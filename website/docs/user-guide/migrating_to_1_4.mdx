@@ -12,7 +12,7 @@ Also search your source and run your type checker for removed names and argument
 | `OpenAIConfig` selecting Chat Completions | `OpenAICompletionsConfig`, or `OpenAIConfig` / `OpenAIResponsesConfig` for the Responses API |
 | `temperature`, `top_p`, `top_k` on `AnthropicConfig` | Nothing: the API rejects them |
 | `anthropic` 1.x | `anthropic>=2,<3` |
-| `google-genai` 2.x | `google-genai>=3,<4` |
+| `google-genai` 2.x | `google-genai>=3.2,<4` |
 | `Agent(assembly=...)` | `middleware=[Middleware(AssemblerMiddleware, ...), Middleware(HaltCheckMiddleware)]` |
 | `Agent(knowledge=KnowledgeConfig(...))` | `plugins=[KnowledgePlugin(...)]` |
 | `Agent(tasks=TaskConfig(...))`, `Agent.tasks`, `run_subtask` / `run_subtasks` | Worker Agents exposed through `Agent.as_tool()` |
@@ -44,7 +44,7 @@ config = OpenAIConfig(model="gpt-5", max_output_tokens=1024)
 
 ## google-genai 3.x
 
-`ag2[gemini]` requires `google-genai>=3.0.0,<4`. Upgrade with `pip install -U "google-genai>=3,<4"`. Developer API requests now go to `v1` by default; set `api_version="v1beta"` for the `-latest` aliases and the `-preview` models that exist only there. See [Gemini API Version and HTTP Client](/docs/user-guide/model_configuration#gemini-api-version-and-http-client).
+`ag2[gemini]` requires `google-genai>=3.2,<4`. Upgrade with `pip install -U "google-genai>=3.2,<4"`. Developer API requests now go to `v1` by default; set `api_version="v1beta"` for the `-latest` aliases and the `-preview` models that exist only there. See [Gemini API Version and HTTP Client](/docs/user-guide/model_configuration#gemini-api-version-and-http-client).
 
 ## Context policies: `assembly=`
 
