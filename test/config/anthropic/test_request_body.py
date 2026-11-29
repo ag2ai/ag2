@@ -93,6 +93,7 @@ async def test_speed_reaches_the_api_when_set(speed: Literal["standard", "fast"]
     await _ask(config)
 
     body = captured["body"]
+    assert {"temperature", "top_p", "top_k"}.isdisjoint(body)
     if speed is None:
         assert "speed" not in body
     else:
