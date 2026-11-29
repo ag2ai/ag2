@@ -20,6 +20,7 @@ from google.genai.decisions import (
     CreateDecisionResponse,
     DecisionInputContentParam,
     NoulAnswer,
+    NoulCriteriaParam,
     NoulQuestionParam,
     QuestionParam,
     ScoreAnswer,
@@ -74,7 +75,8 @@ BLOCK_CODES = frozenset(("safety", "prohibited_content", "blocklist", "image_saf
 _TEXT_SEPARATOR = "\n\n"
 
 _GENERIC_MIME = "application/octet-stream"
-_UNSUPPORTED_HOSTS = ("youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be")
+# YouTube links are video pages, not files; any subdomain (www, m, music, ...) is rejected.
+_UNSUPPORTED_DOMAINS = ("youtube.com", "youtube-nocookie.com", "youtu.be")
 _FILES_API_BASE = "https://generativelanguage.googleapis.com/v1beta/"
 
 # The MIME type the API takes for each file extension, by block kind.
@@ -211,7 +213,11 @@ def _file_media(part: FileIdInput) -> DecisionInputContentParam:
 
 
 def _kind_of(filename: str) -> BinaryType | None:
-    """The block kind a file extension names; ``.webm`` is taken as video."""
+    """The block kind a file extension names; ``.webm`` is taken as video.
+
+    A ``FileIdInput`` carries no kind, so an audio ``.webm`` upload cannot be told apart;
+    send it inline or by URL as ``AudioInput`` instead.
+    """
     suffix = PurePosixPath(filename).suffix.lower()
     for kind in (BinaryType.IMAGE, BinaryType.VIDEO, BinaryType.AUDIO, BinaryType.DOCUMENT):
         if suffix in _MIME_BY_KIND[kind]:
@@ -222,7 +228,7 @@ def _kind_of(filename: str) -> BinaryType | None:
 def _url_media(part: UrlInput) -> DecisionInputContentParam:
     """A media block by URI: an HTTPS URL whose file extension gives its MIME type."""
     url = urlparse(part.url)
-    if url.scheme != "https" or url.hostname in _UNSUPPORTED_HOSTS:
+    if url.scheme != "https" or _is_unsupported_host(url.hostname or ""):
         # The API takes HTTPS and Files API URIs, not `gs://` or YouTube.
         raise UnsupportedInputError(f"UrlInput({url.scheme}://{url.hostname or ''})", PROVIDER)
     if (mime_type := _mime_type(part.kind, url.path)) is None:
@@ -230,6 +236,10 @@ def _url_media(part: UrlInput) -> DecisionInputContentParam:
             "UrlInput without a file extension the API supports for its kind; pass the bytes instead", PROVIDER
         )
     return _media(part, uri=part.url, mime_type=mime_type)
+
+
+def _is_unsupported_host(hostname: str) -> bool:
+    return any(hostname == domain or hostname.endswith("." + domain) for domain in _UNSUPPORTED_DOMAINS)
 
 
 def _media(part: BinaryInput | UrlInput, **fields: str) -> DecisionInputContentParam:
@@ -306,7 +316,7 @@ def _spec_to_question(
         )
 
     if spec.kind == "predicate":
-        return NoulQuestionParam(type="noul", instructions=text)
+        return _noul_question(text, descriptions)
 
     if not 2 <= len(spec.options) <= MAX_OPTIONS:
         raise UnsupportedResponseSchemaError(f"A {spec.kind} needs 2 to {MAX_OPTIONS} options.")
@@ -324,6 +334,18 @@ def _spec_to_question(
         raise UnsupportedResponseSchemaError("A score needs levels numbered from 0.")
     levels = [_level(option.name, descriptions.get(str(option.value)) or option.description) for option in spec.options]
     return ScoreQuestionParam(type="score", instructions=text, criteria=levels)
+
+
+def _noul_question(text: str, descriptions: Mapping[str, str]) -> NoulQuestionParam:
+    """A yes/no question; ``descriptions`` keyed ``"true"`` / ``"false"`` become its criteria."""
+    criteria: NoulCriteriaParam = {}
+    if true_description := descriptions.get("true"):
+        criteria["true_description"] = true_description
+    if false_description := descriptions.get("false"):
+        criteria["false_description"] = false_description
+    if criteria:
+        return NoulQuestionParam(type="noul", instructions=text, criteria=criteria)
+    return NoulQuestionParam(type="noul", instructions=text)
 
 
 def _check_option_id(option_id: str) -> None:
@@ -398,9 +420,19 @@ def _answer_value(spec: DecisionSpec, answer: Answer, *, name: str, boolean_thre
             )
         return answer.choice
     if isinstance(answer, ScoreAnswer) and spec.kind == "score":
-        # `score` is the probability-weighted mean of the level indices; snap to the nearest level.
-        return spec.snap_score(answer.score)
+        return _score_level(spec, answer)
     raise ValueError(f"Gemini Decisions answered question {name!r} ({spec.kind}) with {answer.type!r}.")
+
+
+def _score_level(spec: DecisionSpec, answer: ScoreAnswer) -> int:
+    """The most probable level, as Google advises: ``score`` is the probability-weighted mean and
+    can land on a level that is itself unlikely. Without probabilities, the nearest level to ``score``.
+    """
+    levels = {str(level): level for level in range(len(spec.options))}
+    probabilities = {levels[k]: p for k, p in answer.probabilities.items() if k in levels}
+    if not probabilities:
+        return spec.snap_score(answer.score)
+    return max(probabilities, key=probabilities.__getitem__)
 
 
 def answer_metadata(answer: Answer) -> dict[str, Any]:

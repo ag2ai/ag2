@@ -44,8 +44,9 @@ class GeminiDecisionsConfig(ModelConfig):
     http_client: httpx2.AsyncClient | None = None
     # A ``bool`` schema is ``True`` once the probability of ``true`` reaches this.
     boolean_threshold: float = 0.5
-    # Option descriptions keyed by choice value or score level as a string; they
-    # outrank the docstrings under ``Enum`` members. Single-question schemas only.
+    # Option descriptions keyed by choice value or score level as a string, or by "true" /
+    # "false" for a yes/no question; they outrank the docstrings under ``Enum`` members.
+    # Single-question schemas only.
     descriptions: Mapping[str, str] | None = None
     # Text the question carries after the agent prompt; the schema description is still appended.
     question_instructions: str | None = None
@@ -71,5 +72,5 @@ class GeminiDecisionsConfig(ModelConfig):
         )
 
     def create_files_client(self) -> "FilesClient":
-        # The endpoint takes inline data and URIs; there is no Files API client for it.
+        # The endpoint reads Files API uploads but cannot upload: upload with `GeminiConfig`'s files client.
         raise FilesAPIUnsupportedError(type(self).__name__)
