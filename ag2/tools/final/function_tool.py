@@ -22,6 +22,7 @@ from ag2.middleware import (
     ToolMiddleware,
     ToolResultType,
 )
+from ag2.stream import EventHandler
 from ag2.tools.schemas import ToolSchema
 from ag2.tools.tool import Tool
 from ag2.utils import CONTEXT_OPTION_NAME, _validate_timeout, build_model
@@ -141,7 +142,9 @@ class FunctionTool(Tool):
             result = await execution(event.handled_by(self.source), context)
             await context.send(result)
 
-        stack.enter_context(context.stream.where(ToolCallEvent.name == self.schema.function.name).sub_scope(execute))
+        stack.enter_context(
+            context.stream.where(ToolCallEvent.name == self.schema.function.name).sub_scope(EventHandler(execute))
+        )
 
     async def __call__(self, event: "ToolCallEvent", context: "Context") -> "ToolResultEvent":
         # _execute converts the tool's own TimeoutError into a result, so only
@@ -252,6 +255,14 @@ def _normalize_parameters(schema: FunctionParameters | None, call_model: CallMod
     generated = get_schema(call_model, exclude=(CONTEXT_OPTION_NAME,))
     if generated.get("type") != "object":
         return {"type": "object", "properties": {}}
+    # fast-depends models **kwargs as an ordinary field, so the generated schema
+    # gains a bogus property named after it and no additionalProperties. A **kwargs
+    # parameter is not a real argument: drop it and advertise that extra arguments
+    # are accepted, matching what the runtime already does with them.
+    kwargs_name = call_model.kwargs_name
+    if kwargs_name is not None:
+        generated.get("properties", {}).pop(kwargs_name, None)
+        generated["additionalProperties"] = True
     return generated
 
 
