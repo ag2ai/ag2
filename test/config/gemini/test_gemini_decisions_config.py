@@ -149,6 +149,54 @@ async def test_bool_schema_is_a_noul_thresholded(threshold: float, expected: boo
 
 
 @pytest.mark.asyncio
+async def test_bool_descriptions_are_noul_criteria() -> None:
+    requests: list[httpx2.Request] = []
+    config = _config(requests, {"answer": {"type": "noul", "noul": 0.92, "confidence": 0.92}})
+    guard = Agent(
+        "guard",
+        config=config.copy(descriptions={"true": "Asks for money back.", "false": "Anything else."}),
+        response_schema=ResponseSchema(bool, description="Is the customer asking for a refund?"),
+    )
+
+    await guard.ask("You billed me twice. I want that money back.")
+
+    assert _body(requests[0])["questions"] == {
+        "answer": {
+            "type": "noul",
+            "instructions": "Is the customer asking for a refund?",
+            "criteria": {"true_description": "Asks for money back.", "false_description": "Anything else."},
+        }
+    }
+
+
+class Impact(IntEnum):
+    """How many customers does this affect?"""
+
+    ONE = 0
+    SOME = 1
+    ALL = 2
+
+
+@pytest.mark.asyncio
+async def test_score_is_the_most_probable_level() -> None:
+    requests: list[httpx2.Request] = []
+    answer = {
+        "type": "score",
+        "score": 0.9,
+        "confidence": 0.55,
+        "probabilities": {"0": 0.55, "1": 0.0, "2": 0.45},
+        "legend": {},
+    }
+    agent = Agent("triage", config=_config(requests, {"answer": answer}), response_schema=Impact)
+
+    reply = await agent.ask("Only my account shows the wrong balance.")
+
+    # The mean (0.9) rounds to SOME, which the model gave no probability at all.
+    assert await reply.content() is Impact.ONE
+    assert reply.response.metadata["score"] == 0.9
+
+
+@pytest.mark.asyncio
 async def test_class_schema_is_one_question_per_field() -> None:
     requests: list[httpx2.Request] = []
     answers = {
@@ -224,15 +272,21 @@ async def test_adjacent_text_blocks_are_separated() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "url",
-    ["gs://bucket/cat.png", "https://www.youtube.com/watch?v=abc", "https://example.com/files/abc"],
-    ids=["gcs", "youtube", "no-extension"],
+    ("url", "match"),
+    [
+        ("gs://bucket/cat.png", "gs://"),
+        ("https://www.youtube.com/watch?v=abc", "youtube"),
+        ("https://music.youtube.com/watch?v=abc.png", "youtube"),
+        ("https://www.youtube-nocookie.com/embed/abc.png", "youtube"),
+        ("https://example.com/files/abc", "file extension"),
+    ],
+    ids=["gcs", "youtube", "youtube-music", "youtube-nocookie", "no-extension"],
 )
-async def test_unsupported_urls_are_rejected_before_a_request(url: str) -> None:
+async def test_unsupported_urls_are_rejected_before_a_request(url: str, match: str) -> None:
     requests: list[httpx2.Request] = []
     agent = Agent("guard", config=_config(requests, {}), response_schema=ResponseSchema(bool, description="Cat?"))
 
-    with pytest.raises(UnsupportedInputError):
+    with pytest.raises(UnsupportedInputError, match=match):
         await agent.ask(ImageInput(url))
     assert requests == []
 
@@ -304,15 +358,50 @@ class Padded(Enum):
     B = "b"
 
 
+# One more option than a choice may have.
+ProductLine = Enum("ProductLine", {f"LINE_{i}": f"line-{i}" for i in range(256)})
+
+
+class Verbose(Enum):
+    """Which one?"""
+
+    A = "a" * 129
+    B = "b"
+
+
+class Tabbed(Enum):
+    """Which one?"""
+
+    A = "a\tb"
+    B = "b"
+
+
+@dataclass
+class LongKey:
+    is_this_message_asking_for_a_refund_of_a_duplicate_card_payment_x: Annotated[bool, Question("Refund?")]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("schema", "match"),
     [
         (Lonely, "needs 2 to 255 options"),
+        (ResponseSchema(ProductLine, description="Which product line?"), "needs 2 to 255 options"),
         (Padded, "cannot be an option ID"),
+        (Verbose, "cannot be an option ID"),
+        (Tabbed, "cannot be an option ID"),
         (make_dataclass("NonAscii", [("sécurité", Annotated[bool, Question("Safe?")])]), "cannot be a question key"),
+        (LongKey, "cannot be a question key"),
     ],
-    ids=["one-option", "padded-option-id", "non-ascii-key"],
+    ids=[
+        "one-option",
+        "256-options",
+        "padded-option-id",
+        "129-char-option-id",
+        "control-char-option-id",
+        "non-ascii-key",
+        "65-char-key",
+    ],
 )
 async def test_schemas_the_api_rejects_fail_before_a_request(schema: Any, match: str) -> None:
     requests: list[httpx2.Request] = []
