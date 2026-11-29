@@ -66,6 +66,7 @@ from .events.lifecycle import (
 from .exceptions import ConfigNotProvidedError, HumanInputError
 from .history import CANCELLED_TOOL_RESULT, HUMAN_INPUT_ABANDONED_TOOL_RESULT, History, close_unanswered_tool_calls
 from .hitl import HumanHook, default_hitl_hook, wrap_hitl
+from .knowledge.config import KnowledgeConfig as KnowledgeConfig
 from .knowledge.plugin import validate_knowledge_middleware
 from .middleware.base import (
     AgentTurn,
