@@ -26,6 +26,8 @@ Before upgrading:
 
 `#!python OpenAIConfig` is now an alias for `#!python OpenAIResponsesConfig`. If your code needs Chat Completions, including for a compatible server that only serves `/chat/completions`, use `#!python OpenAICompletionsConfig`.
 
+If your app passes WAV or MP3 audio bytes as user input (`#!python BinaryInput`), keep `#!python OpenAICompletionsConfig` with an audio-capable model. The Responses mapper rejects audio `#!python BinaryInput` before sending a request, even when the configuration uses only named options.
+
 For example, a Chat Completions configuration written in the 1.3 style, `#!python OpenAIConfig(model="gpt-6.2-sol", max_completion_tokens=1024)`, can be migrated in either of these ways:
 
 <Tabs>
