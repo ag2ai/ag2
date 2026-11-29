@@ -47,6 +47,7 @@ from ag2.events import (
     ToolCallEvent,
     ToolCallsEvent,
     Usage,
+    UsageEvent,
 )
 from ag2.response import ResponseProto
 from ag2.tools.builtin.skills import SkillsToolSchema
@@ -243,6 +244,13 @@ class OpenAIResponsesClient(LLMClient):
         *,
         comparison_id: str | None = None,
     ) -> ModelResponse:
+        if response.status == "failed":
+            # A successful HTTP response can still contain a failed model response.
+            # The SDK has no request object on this path, so name its endpoint.
+            await self._raise_failed_response(
+                response, context, httpx2.Request("POST", self._client.base_url.join("responses"))
+            )
+
         model_msg: ModelMessage | None = None
         calls: list[ToolCallEvent] = []
         files: list[BinaryResult] = []
@@ -299,6 +307,27 @@ class OpenAIResponsesClient(LLMClient):
             finish_reason=response.status,
             response_id=response.id,
             files=files,
+            response_force=response.status == "incomplete",
+        )
+
+    @staticmethod
+    async def _raise_failed_response(
+        response: Response, context: "ConversationContext", request: httpx2.Request
+    ) -> None:
+        if response.usage:
+            await context.send(
+                UsageEvent(
+                    normalize_responses_usage(response.usage),
+                    model=response.model,
+                    provider="openai",
+                    finish_reason=response.status,
+                )
+            )
+        error = response.error
+        raise APIError(
+            error.message if error else "The response failed",
+            request,
+            body=error.model_dump() if error else None,
         )
 
     async def _process_stream(
@@ -378,8 +407,20 @@ class OpenAIResponsesClient(LLMClient):
                     if shell_result := shell_calls.close(event.item):
                         await context.send(shell_result)
 
-            elif isinstance(event, ResponseCompletedEvent | ResponseIncompleteEvent | ResponseFailedEvent):
-                # Stream finished; `status` says how
+            elif isinstance(event, ResponseFailedEvent):
+                await self._raise_failed_response(event.response, context, response_stream.response.request)
+
+            elif isinstance(event, ResponseErrorEvent):
+                # The SDK raises only payloads that nest an `error` object; this event
+                # carries its fields flat, so it reaches us and is raised the same way.
+                raise APIError(
+                    event.message,
+                    response_stream.response.request,
+                    body=event.model_dump(include={"code", "message", "param"}),
+                )
+
+            elif isinstance(event, ResponseCompletedEvent | ResponseIncompleteEvent):
+                # Stream finished; `status` says how (`incomplete` keeps the truncated output)
                 if event.response.usage:
                     usage = normalize_responses_usage(event.response.usage)
 
@@ -388,9 +429,6 @@ class OpenAIResponsesClient(LLMClient):
                 response_id = event.response.id
 
                 await self._report_cache_diagnostics(event.response, context, comparison_id)
-
-            elif isinstance(event, ResponseErrorEvent):
-                raise APIError(event.message, response_stream.response.request, body=event.model_dump())
 
         message: ModelMessage | None = None
         if full_content:
@@ -406,4 +444,5 @@ class OpenAIResponsesClient(LLMClient):
             finish_reason=finish_reason,
             response_id=response_id,
             files=files,
+            response_force=finish_reason == "incomplete",
         )
