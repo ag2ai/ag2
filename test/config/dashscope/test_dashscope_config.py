@@ -2,8 +2,17 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from dashscope.api_entities.dashscope_response import DashScopeAPIResponse, MultiModalConversationResponse
+from fast_depends.use import SerializerCls
+
 from ag2.config import DashScopeConfig
 from ag2.config.dashscope import DashScopeClient
+from ag2.context import ConversationContext
+from ag2.events import ModelRequest, Usage
+from ag2.stream import MemoryStream
 
 
 def test_copy_without_overrides_returns_new_equal_instance() -> None:
@@ -48,3 +57,32 @@ def test_defaults() -> None:
 def test_base_url_can_be_overridden() -> None:
     config = DashScopeConfig(model="qwen-plus", base_url="https://dashscope.aliyuncs.com/api/v1")
     assert config.base_url == "https://dashscope.aliyuncs.com/api/v1"
+
+
+@pytest.mark.asyncio
+async def test_usage_total_defaults_to_input_plus_output() -> None:
+    api = DashScopeAPIResponse(
+        status_code=200,
+        request_id="r",
+        code="",
+        message="",
+        output={
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": [{"text": "A dog."}]}}]
+        },
+        usage={"input_tokens": 1271, "output_tokens": 55, "image_tokens": 1247},
+    )
+    response = MultiModalConversationResponse.from_api_response(api)
+    client = DashScopeConfig(model="qwen-vl-max", api_key="k").create()
+    context = ConversationContext(stream=MemoryStream())
+
+    with patch("ag2.config.dashscope.dashscope_client.AioMultiModalConversation") as sdk:
+        sdk.call = AsyncMock(return_value=response)
+        result = await client(
+            [ModelRequest.ensure_request(["describe"])],
+            context,
+            tools=(),
+            response_schema=None,
+            serializer=SerializerCls,
+        )
+
+    assert result.usage == Usage(prompt_tokens=1271, completion_tokens=55, total_tokens=1326)

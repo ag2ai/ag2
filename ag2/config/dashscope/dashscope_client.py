@@ -143,10 +143,12 @@ class DashScopeClient(LLMClient):
             )
 
         u = response.usage or {}
+        prompt_tokens = float(u.get("input_tokens", 0))
+        completion_tokens = float(u.get("output_tokens", 0))
         usage = Usage(
-            prompt_tokens=float(u.get("input_tokens", 0)),
-            completion_tokens=float(u.get("output_tokens", 0)),
-            total_tokens=float(u.get("total_tokens", 0)),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=max(prompt_tokens + completion_tokens, float(u.get("total_tokens", 0))),
         )
 
         return ModelResponse(
@@ -188,10 +190,12 @@ class DashScopeClient(LLMClient):
 
             if chunk.usage:
                 u = chunk.usage
+                prompt_tokens = float(u.get("input_tokens", 0))
+                completion_tokens = float(u.get("output_tokens", 0))
                 usage = Usage(
-                    prompt_tokens=float(u.get("input_tokens", 0)),
-                    completion_tokens=float(u.get("output_tokens", 0)),
-                    total_tokens=float(u.get("total_tokens", 0)),
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=max(prompt_tokens + completion_tokens, float(u.get("total_tokens", 0))),
                 )
 
             for choice in chunk.output.choices:
