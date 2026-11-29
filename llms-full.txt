@@ -212,6 +212,171 @@ asyncio.run(main())
 
 ---
 
+# Migrating to 1.4
+
+Source: https://docs.ag2.ai/docs/user-guide/migrating_to_1_4/
+
+AG2 1.4.0 removes APIs deprecated in 1.3 and changes some configuration defaults. Use this guide to update your code before upgrading.
+
+Before upgrading:
+
+1. On AG2 1.3, run `pytest -W error::DeprecationWarning`, or add `-W error::DeprecationWarning` to the Python command that runs your tests.
+2. Search your code for the names and arguments below, and run your type checker. Warnings alone miss some uses, including `Agent(..., tasks=False)`, `agent.tasks`, `TaskConfig`, and `OpenAIConfig(...)` or `config.copy(...)` calls that do not reach `create()`.
+3. Check your installed Anthropic SDK version separately; AG2 1.3 did not warn about the 1.x to 2.x upgrade.
+
+| 1.3 use | 1.4 action |
+|---|---|
+| `OpenAIConfig` selecting Chat Completions | `OpenAICompletionsConfig`, or `OpenAIConfig` / `OpenAIResponsesConfig` for the Responses API |
+| `temperature`, `top_p`, `top_k` on `AnthropicConfig` | Remove these arguments; the API rejects them |
+| `anthropic` 1.x | `anthropic>=2,<3` |
+| `google-genai` 2.x | `google-genai>=3.2,<4` |
+| `Agent(assembly=...)` | `middleware=[Middleware(AssemblerMiddleware, ...), Middleware(HaltCheckMiddleware)]` |
+| `Agent(knowledge=KnowledgeConfig(...))` | `plugins=[KnowledgePlugin(...)]` |
+| `Agent(tasks=TaskConfig(...))`, `Agent.tasks`, `run_subtask` / `run_subtasks` | Worker Agents exposed through `Agent.as_tool()` |
+| `Agent.task()` | `Task(owner_id=agent.name, spec=TaskSpec(...))` |
+
+## OpenAIConfig is the Responses API
+
+`OpenAIConfig` is now an alias for `OpenAIResponsesConfig`. If your code needs Chat Completions, including for a compatible server that only serves `/chat/completions`, use `OpenAICompletionsConfig`.
+
+If your app passes WAV or MP3 audio bytes as user input (`BinaryInput`), keep `OpenAICompletionsConfig` with an audio-capable model. The Responses mapper rejects audio `BinaryInput` before sending a request, even when the configuration uses only named options.
+
+For example, a Chat Completions configuration written in the 1.3 style, `OpenAIConfig(model="gpt-6.2-sol", max_completion_tokens=1024)`, can be migrated in either of these ways:
+
+=== "Keep Chat Completions"
+    ```python linenums="1"
+    from ag2.config import OpenAICompletionsConfig
+
+    config = OpenAICompletionsConfig(model="gpt-6.2-sol", max_completion_tokens=1024)
+    ```
+
+=== "Move to Responses"
+    ```python linenums="1"
+    from ag2.config import OpenAIConfig
+
+    config = OpenAIConfig(model="gpt-6.2-sol", max_output_tokens=1024)
+    ```
+
+GPT-6.2 Sol supports both APIs, but agents using tools must choose Responses. See [OpenAI's GPT-6.2 guidance](https://developers.openai.com/api/docs/guides/latest-model).
+
+`OpenAIConfig` raises `TypeError` for Chat Completions-only keyword arguments. When moving to Responses, translate `max_completion_tokens` to `max_output_tokens` and `reasoning_effort` to `reasoning`. See [Model Configuration](model_configuration.md).
+
+Before replacing `OpenAIConfig`, find calls that pass options without parameter names. Name those options according to the 1.3 signature, then switch to `OpenAICompletionsConfig` to keep Chat Completions or translate them for Responses. A positional call may still run in 1.4 but use different settings; the `TypeError` above catches only removed keyword arguments.
+
+In 1.4, `OpenAIConfig` requests response storage by default (`store=True`). If you do not want AG2 to request storage, set `OpenAIConfig(model="gpt-6.2-sol", store=False)`. In 1.3, `OpenAIConfig` left `store` unset on Chat Completions requests.
+
+## Anthropic SDK 2.x and sampling parameters
+
+`ag2[anthropic]` requires `anthropic>=2.0.0,<3`. 1.3 did not warn about this, so check `pip show anthropic` and upgrade with `pip install -U "anthropic>=2,<3"`.
+
+`AnthropicConfig` no longer accepts `temperature`, `top_p` or `top_k`. Remove them; the Messages API rejects these options.
+
+If you pass `AnthropicConfig` options positionally, rewrite them as named arguments using the 1.3 signature before removing `temperature`, `top_p` and `top_k`. A call that still runs after the upgrade can otherwise use different settings.
+
+## google-genai 3.x
+
+`ag2[gemini]` requires `google-genai>=3.2,<4`. Upgrade with `pip install -U "google-genai>=3.2,<4"`. Developer API requests now go to `v1` by default; set `api_version="v1beta"` for the `-latest` aliases and the `-preview` models that exist only there. See [Gemini API Version and HTTP Client](model_configuration.md#gemini-api-version-and-http-client).
+
+## Context policies: `assembly=`
+
+```python
+from ag2 import Agent
+from ag2.assembly import AssemblerMiddleware
+from ag2.config import OpenAIResponsesConfig
+from ag2.middleware import HaltCheckMiddleware, Middleware
+from ag2.policies import AlertPolicy, SlidingWindowPolicy
+
+config = OpenAIResponsesConfig(model="gpt-6.2-sol")
+
+# 1.3: Agent("assistant", config=config, assembly=[AlertPolicy(), SlidingWindowPolicy(max_events=50)])
+
+# 1.4
+agent = Agent(
+    "assistant",
+    config=config,
+    middleware=[
+        Middleware(AssemblerMiddleware, policies=[AlertPolicy(), SlidingWindowPolicy(max_events=50)]),
+        Middleware(HaltCheckMiddleware),
+    ],
+)
+```
+
+`HaltCheckMiddleware` is needed only with `AlertPolicy`. Policies added by plugins or `add_policy()` still join the agent's assembler. See [Assembly](advanced/assembly.md).
+
+## Knowledge: `knowledge=`
+
+```python
+from ag2 import Agent
+from ag2.config import OpenAIResponsesConfig
+from ag2.knowledge import KnowledgePlugin, MemoryKnowledgeStore
+
+config = OpenAIResponsesConfig(model="gpt-6.2-sol")
+
+# 1.3: Agent("assistant", config=config, knowledge=KnowledgeConfig(store=MemoryKnowledgeStore()))
+
+# 1.4
+agent = Agent("assistant", config=config, plugins=[KnowledgePlugin(store=MemoryKnowledgeStore())])
+```
+
+Every other `KnowledgeConfig` field moves unchanged into `KnowledgePlugin`. One difference: the plugin's store is a dependency default, so `dependencies={KnowledgeStore: other}` on the Agent or on `ask()` now replaces it. See [Agent Harness](agent_harness.md#migrating-from-knowledge).
+
+## Delegation: `tasks=TaskConfig(...)`
+
+Build the worker explicitly and give the parent its delegate tool. Set the worker's `config`, `prompt` and `tools` explicitly; those settings do not come from the parent. Dependencies flow separately: request values passed to `ask(dependencies=...)` override the worker's configured dependencies, while the parent's configured dependencies fill keys the worker has not configured. Eligible [scoped variables](context/variables.md#variable-scopes-across-subagents) also propagate. For example, a per-request `KnowledgeStore` override can reach the worker.
+
+```python
+from ag2 import Agent, tool
+from ag2.config import OpenAIResponsesConfig
+
+config = OpenAIResponsesConfig(model="gpt-6.2-sol")
+
+@tool
+def search(query: str) -> str:
+    """Search the knowledge base."""
+    return f"results for {query}"
+
+# 1.3: Agent("coordinator", config=config, tools=[search], tasks=TaskConfig())
+
+# 1.4
+worker = Agent(
+    "worker",
+    prompt="Complete the assigned task concisely. Return only the result.",
+    config=config,
+    tools=[search],
+)
+coordinator = Agent(
+    "coordinator",
+    prompt="Delegate independent work to task_worker, then combine the results.",
+    config=config,
+    tools=[search, worker.as_tool(description="Complete a focused sub-task.")],
+)
+```
+
+Prompts that named `run_subtask` or `run_subtasks` must name the delegate tool (`task_worker` above). The [subagent migration guide](subagents.md#migrating-from-taskconfig) maps every `TaskConfig` field and explains how to cap concurrency without `max_concurrency`.
+
+## Tasks: `Agent.task()`
+
+```python
+from ag2 import Agent
+from ag2.task import Task, TaskSpec
+
+agent = Agent("indexer")
+payload = {"region": "eu"}
+
+# 1.3: agent.task("index documents", payload=payload, ttl_seconds=60)
+
+# 1.4
+task = Task(
+    owner_id=agent.name,
+    spec=TaskSpec(title="index documents", payload=dict(payload)),
+    ttl_seconds=60,
+)
+```
+
+Use `dict(payload)` when your code may change the original mapping after creating the task; this keeps the task's top-level payload values unchanged, as in 1.3. A fresh literal needs no copy. `context`, `ttl_seconds`, `checkpoint_store` and `resume_from` are `Task` arguments; `description`, `payload` and `capability` belong to `TaskSpec`. See [Tasks](tasks.md).
+
+---
+
 # Agent Communication
 
 Source: https://docs.ag2.ai/docs/user-guide/agents/
@@ -477,6 +642,7 @@ AG2 supports multiple LLM providers through dedicated configuration classes. Eac
 | **[OpenAI Decisions](https://developers.openai.com/api/docs/guides/decisions)** | `OpenAIDecisionsConfig` | `pip install "ag2[openai]"` |
 | **[Anthropic](https://platform.claude.com/docs/en/build-with-claude/overview)** | `AnthropicConfig` | `pip install "ag2[anthropic]"` |
 | **[Gemini](https://ai.google.dev/gemini-api/docs)** | `GeminiConfig` | `pip install "ag2[gemini]"` |
+| **[Gemini Decisions](https://blog.google/innovation-and-ai/technology/developers-tools/gemini-decisions-api/)** | `GeminiDecisionsConfig` | `pip install "ag2[gemini]"` |
 | **[Gemini on Vertex AI](https://cloud.google.com/vertex-ai/generative-ai/docs)** | `VertexAIConfig` | `pip install "ag2[gemini]"` |
 | **[Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html)** | `BedrockConfig` | `pip install "ag2[bedrock]"` |
 | **[Ollama](https://docs.ollama.com/api/introduction)** | `OllamaConfig` | `pip install "ag2[ollama]"` |
@@ -488,15 +654,13 @@ AG2 supports multiple LLM providers through dedicated configuration classes. Eac
 
 Use `OpenAIResponsesConfig` for new OpenAI integrations. Use `OpenAICompletionsConfig` for the Chat Completions API and compatible endpoints.
 
-!!! warning "OpenAIConfig changes in 1.4.0"
+!!! warning "OpenAIConfig is the Responses API since 1.4.0"
 
-    `OpenAIConfig` still uses Chat Completions, but this compatibility name is deprecated.
-    Its `create()` method emits a `DeprecationWarning`; constructing or copying the config does not.
-    Use `OpenAICompletionsConfig` explicitly to preserve Chat Completions behavior, or migrate to
-    `OpenAIResponsesConfig` for the Responses API. In **1.4.0**, the deprecated Chat Completions
-    binding will be removed and `OpenAIConfig` will become an alias for `OpenAIResponsesConfig`.
-    Chat Completions parameters such as `max_completion_tokens` and `reasoning_effort` must be
-    translated to Responses parameters such as `max_output_tokens` and `reasoning` when migrating.
+    `OpenAIConfig` is an alias for `OpenAIResponsesConfig`. Before 1.4.0 it selected Chat Completions.
+    Code that relied on that, including OpenAI-compatible endpoints that serve only
+    `/chat/completions`, must use `OpenAICompletionsConfig`. Chat Completions parameters such as
+    `max_completion_tokens` and `reasoning_effort` are not accepted by `OpenAIConfig`; translate them to
+    Responses parameters such as `max_output_tokens` and `reasoning`.
 
 ---
 
@@ -543,7 +707,7 @@ To configure a model, import the specific provider's configuration class and ini
     )
     ```
 
-    `ag2[anthropic]` requires `anthropic>=1.15.0,<3`. See [Anthropic Configuration](#anthropic-configuration) for the `httpx2` HTTP client and why `temperature`, `top_p` and `top_k` are deprecated.
+    `ag2[anthropic]` requires `anthropic>=2.0.0,<3`. See [Anthropic Configuration](#anthropic-configuration) for the `httpx2` HTTP client and why it has no `temperature`, `top_p` or `top_k`.
 
 === "Gemini"
     ```python linenums="1"
@@ -557,7 +721,7 @@ To configure a model, import the specific provider's configuration class and ini
     )
     ```
 
-    `ag2[gemini]` requires `google-genai>=1.68.0,<4`; 1.4.0 will require `google-genai>=3`. See [Gemini API Version and HTTP Client](#gemini-api-version-and-http-client) for what changed in `google-genai` 3.x.
+    `ag2[gemini]` requires `google-genai>=3.2,<4`. See [Gemini API Version and HTTP Client](#gemini-api-version-and-http-client) for the defaults that came with `google-genai` 3.x.
 
 === "Amazon Bedrock"
     ```python linenums="1"
@@ -721,7 +885,7 @@ Cache writes are reported on `ModelResponse.usage.cache_creation_input_tokens`. 
 
 ### Anthropic Configuration
 
-`AnthropicConfig` connects to the [Claude API](https://platform.claude.com/docs/en/build-with-claude/overview) through the official `anthropic` SDK. Install the optional dependency with `pip install "ag2[anthropic]"`, which requires `anthropic>=1.15.0,<3`.
+`AnthropicConfig` connects to the [Claude API](https://platform.claude.com/docs/en/build-with-claude/overview) through the official `anthropic` SDK. Install the optional dependency with `pip install "ag2[anthropic]"`, which requires `anthropic>=2.0.0,<3`.
 
 If `api_key` is not passed explicitly, it is resolved from the `ANTHROPIC_API_KEY` environment variable.
 
@@ -777,7 +941,7 @@ Caller-supplied beta headers are preserved when AG2 adds its own tool-related be
 
 #### Custom HTTP Client
 
-`anthropic>=1` is built on [`httpx2`](https://pypi.org/project/httpx2/), so `http_client` takes an `httpx2.AsyncClient`:
+The `anthropic` SDK is built on [`httpx2`](https://pypi.org/project/httpx2/), so `http_client` takes an `httpx2.AsyncClient`:
 
 ```python
 import httpx2
@@ -796,11 +960,11 @@ config = AnthropicConfig(
 
 #### Sampling Parameters
 
-`temperature`, `top_p` and `top_k` on `AnthropicConfig` are deprecated and are removed in 1.4.0. The Messages API version that `anthropic` 2.x sends (`2026-10-21`) no longer accepts them: a request carrying any of them is answered with HTTP 400 `Extra inputs are not permitted`, on every model, Claude Haiku 4.5 included. With `anthropic` 2.x, AG2 therefore drops the value; with `anthropic` 1.x it is still sent. Either way, `config.create()` emits a `DeprecationWarning`.
+`AnthropicConfig` has no `temperature`, `top_p` or `top_k`; they were removed in 1.4.0. The Messages API version that the `anthropic` SDK sends (`2026-10-21`) no longer accepts them: a request carrying any of them is answered with HTTP 400 `Extra inputs are not permitted`, on every model, Claude Haiku 4.5 included.
 
 !!! note "`extra_body`"
 
-    Pass `extra_body` to forward provider-specific keys that have no dedicated field. AG2 does not interpret it, so the API still answers 400 to a sampling key written there.
+    Pass `extra_body` to forward provider-specific keys that have no dedicated field. AG2 does not interpret it, so `extra_body={"temperature": 0}` reaches the API and is answered with 400.
 
 ### Amazon Bedrock Authentication
 
@@ -963,7 +1127,7 @@ The number of thinking tokens consumed is reported on `ModelResponse.usage.think
 
 ### Gemini Responses Cut at the Token Limit
 
-With [long decode](https://ai.google.dev/gemini-api/docs/generate-content/long-decode) (Gemini 4 Argon, with `max_output_tokens` above the 64K per-request cap), Gemini stops a long response at that cap before the answer is complete, with the finish reason `CONTINUATION` and a token to resume from. From `google-genai` 2.30, the SDK resumes such a response automatically, request after request, until the model finishes. AG2 then returns the joined answer, and `ModelResponse.usage` is the sum of all those requests, since each one is billed on its own.
+With [long decode](https://ai.google.dev/gemini-api/docs/generate-content/long-decode) (Gemini 4 Argon, with `max_output_tokens` above the 64K per-request cap), Gemini stops a long response at that cap before the answer is complete, with the finish reason `CONTINUATION` and a token to resume from. The SDK resumes such a response automatically, request after request, until the model finishes. AG2 then returns the joined answer, and `ModelResponse.usage` is the sum of all those requests, since each one is billed on its own.
 
 Set `automatic_continuation=False` on `GeminiConfig` or `VertexAIConfig` to turn the resumption off, for example to cap the cost of a single call:
 
@@ -976,17 +1140,13 @@ config = GeminiConfig(
 )
 ```
 
-A response cut short then reports `response.finish_reason == "continuation"`, so it can be told apart from a finished one. With `google-genai` 2.29, which knows the finish reason but cannot resume, every cut response reports it this way.
+A response cut short then reports `response.finish_reason == "continuation"`, so it can be told apart from a finished one.
 
 ### Gemini API Version and HTTP Client
 
-`ag2[gemini]` accepts `google-genai` 2.x and 3.x. Two defaults change with 3.x.
+`ag2[gemini]` requires `google-genai>=3.2`, which changed two defaults from 2.x.
 
-!!! warning "google-genai 2.x support is removed in 1.4.0"
-
-    With `google-genai` 2.x installed, `config.create()` and `config.create_files_client()` on `GeminiConfig` and `VertexAIConfig` emit a `DeprecationWarning`. 1.4.0 requires `google-genai>=3`; upgrade with `pip install -U "google-genai>=3,<4"`.
-
-**API version.** `google-genai` 3.x sends Developer API requests to `v1`; 2.x sent them to `v1beta`. AG2 follows the installed SDK. The `-latest` aliases (such as `gemini-flash-latest`) and some `-preview` models exist only on `v1beta`, so with 3.x a request for one of them fails until you set `api_version`:
+**API version.** `google-genai` 3.x sends Developer API requests to `v1`; 2.x sent them to `v1beta`. The `-latest` aliases (such as `gemini-flash-latest`) and some `-preview` models exist only on `v1beta`, so a request for one of them fails until you set `api_version`:
 
 ```python
 from ag2.config import GeminiConfig
@@ -997,9 +1157,9 @@ config = GeminiConfig(
 )
 ```
 
-`GeminiConfig` takes `"v1"` or `"v1beta"`; `VertexAIConfig` takes `"v1"` or `"v1beta1"`, and Vertex AI keeps `v1beta1` as its default on both SDK majors. With `api_version` left unset, `google-genai` 3.x also reads the `GOOGLE_GENAI_API_VERSION` environment variable.
+`GeminiConfig` takes `"v1"` or `"v1beta"`; `VertexAIConfig` takes `"v1"` or `"v1beta1"`, and Vertex AI defaults to `v1beta1`. With `api_version` left unset, `google-genai` also reads the `GOOGLE_GENAI_API_VERSION` environment variable.
 
-**HTTP client.** `google-genai` 3.x is built on [`httpx2`](https://pypi.org/project/httpx2/), so `http_client` takes an `httpx2.AsyncClient`, like `AnthropicConfig`. An `httpx.AsyncClient` keeps working with both SDK majors:
+**HTTP client.** `google-genai` 3.x is built on [`httpx2`](https://pypi.org/project/httpx2/), so `http_client` takes an `httpx2.AsyncClient`, like `AnthropicConfig`. An `httpx.AsyncClient` keeps working too:
 
 ```python
 import httpx2
@@ -1010,8 +1170,6 @@ config = GeminiConfig(
     http_client=httpx2.AsyncClient(proxy="http://proxy.example.com:8080"),
 )
 ```
-
-With `google-genai` 2.x, an `httpx2` client raises `TypeError` when `config.create()` builds the client.
 
 ### Ollama Configuration
 
@@ -1303,6 +1461,46 @@ Images that every question should carry, such as a reference photo, go in `quest
 `safety_identifier`, `extra_body` and the usual client options (`base_url`, `organization`, `project`, `timeout`, `max_retries`, `default_headers`, `http_client`) are forwarded to the OpenAI SDK. Usage lands on `ModelResponse.usage`. Decisions bill input tokens only.
 
 For recipes covering classification, routing, detection, scoring, ranking, verification, feature extraction and image inspection, see [Decision Models](decision_models.md).
+
+### Gemini Decisions Configuration
+
+`GeminiDecisionsConfig` connects to Gemini's Decisions API (`POST /v1beta/decisions`) on the Gemini Developer API; it is not available on Vertex AI yet. It ships with the `gemini` extra. Like `GeminiConfig`, it reads `GEMINI_API_KEY` when `api_key` is not passed. `model` defaults to `gemini-decision-1`.
+
+It follows the same contract as [OpenAI Decisions](#openai-decisions-configuration): the agent's `response_schema` is the question, a flat class is one question per field sent in one request, and anything that is not a decision type raises `UnsupportedResponseSchemaError` (from `ag2.config.gemini`) before a request.
+
+```python
+from enum import Enum
+
+from ag2 import Agent
+from ag2.config import GeminiDecisionsConfig
+
+class Department(Enum):
+    """Which department should handle this complaint?"""
+
+    BILLING = "billing"
+    """Payments, invoices, and refunds."""
+    TECHNICAL = "technical"
+    """Problems using the product."""
+
+router = Agent("router", config=GeminiDecisionsConfig(), response_schema=Department)
+
+reply = await router.ask("I was charged twice for my order.")
+await reply.content()                     # Department.BILLING
+reply.response.metadata["confidence"]     # e.g. 0.93
+reply.response.metadata["probabilities"]  # {"billing": 0.95, "technical": 0.05}
+```
+
+Where it differs from OpenAI Decisions:
+
+- **Yes/no questions** (`bool`) are Gemini's `noul` type; the probability of `true` is `metadata["noul"]`, and every answer type carries `metadata["confidence"]`. `descriptions={"true": ..., "false": ...}` describes each outcome.
+- **Score levels** are sent as one rubric line per level: the member name as a label, then its docstring (`Workaround available: A task fails, but another way works.`). The answer is the most probable level in `metadata["probabilities"]`; `metadata["score"]` is the probability-weighted mean, which can fall between levels.
+- **Inputs** are one flat list of blocks with no roles, so earlier assistant replies and tool results are text tagged `[Assistant]` / `[Tool result]`, separated by blank lines. Images, audio, video and documents are sent inline from `BinaryInput` (`ImageInput(path=...)`, `ImageInput(data=..., media_type=...)`, with a real media type, not `application/octet-stream`), by URI from an HTTPS `UrlInput` whose file extension is one the API supports for that kind (for example `.png`, `.heic`, `.wav`, `.webm`, `.mp4`, `.pdf`), or as a file uploaded with Gemini's Files API: `FileIdInput(file.name, filename="call.wav")`, typed by the `filename` extension (an uploaded `.webm` is sent as video). `GeminiDecisionsConfig` cannot upload, so upload with `GeminiConfig().create_files_client()`. `gs://` and YouTube URLs, other binaries, and files uploaded through another provider raise `UnsupportedInputError`. A conversation with no non-blank input raises `ValueError`, as does a `boolean_threshold` outside `0..1`.
+- **Limits** are checked before the request: question keys (field names) are 1 to 64 ASCII letters, digits, `_` or `-`; a choice or score has 2 to 255 options; a choice value is 1 to 128 characters with no leading or trailing spaces. Anything else raises `UnsupportedResponseSchemaError`.
+- **`question_instructions`** is text only, joined after the agent prompt.
+- **Blocked input.** When Gemini's input filters block the request (an HTTP 400 with code `safety`, `prohibited_content`, `blocklist`, `image_safety` or `content_blocked`), no question is answered and `DecisionBlockedError` (from `ag2.config.gemini`) is raised with that code as `reason`. There is no per-question refusal.
+- **Options outside the schema.** An answer that names a choice the schema does not list raises `ValueError` instead of returning it.
+
+Tools raise `UnsupportedToolError`, there is no streaming, and `create_files_client()` raises `FilesAPIUnsupportedError` (a `NotImplementedError`). `api_version` defaults to `v1beta`, the version that serves the endpoint; `http_client` takes an `httpx2.AsyncClient`, and `extra_body` is merged into the request. Usage lands on `ModelResponse.usage`; decisions bill input tokens only.
 
 ### TypeSafe (Jev) Configuration
 
@@ -2311,7 +2509,7 @@ Source: https://docs.ag2.ai/docs/user-guide/decision_models/
 
 # Decision Models
 
-A decision model answers **typed questions** instead of generating text: is this true, which of these options, or where does it sit on a rubric. AG2 supports two of them, [OpenAI's Decisions API](model_configuration.md#openai-decisions-configuration) and [TypeSafe's Jev](model_configuration.md#typesafe-jev-configuration). This page collects recipes for the everyday jobs they are built for.
+A decision model answers **typed questions** instead of generating text: is this true, which of these options, or where does it sit on a rubric. AG2 supports three of them: [OpenAI's Decisions API](model_configuration.md#openai-decisions-configuration), [Gemini's Decisions API](model_configuration.md#gemini-decisions-configuration) and [TypeSafe's Jev](model_configuration.md#typesafe-jev-configuration). The recipes below show OpenAI and TypeSafe. To run one on Gemini, swap in `GeminiDecisionsConfig()`, read the yes/no probability from `metadata["noul"]` (see the table below), pass option descriptions as `descriptions=` (TypeSafe's recipes call it `criteria=`), and keep `question_instructions` to text. This page collects recipes for the everyday jobs they are built for.
 
 On a decision model the agent's `response_schema` is not a format hint, it **is** the question. The prompt and the schema's description become the question text, and the answer comes back as a value of that schema together with the probabilities behind it.
 
@@ -2333,7 +2531,7 @@ Anything else (`str`, a nested or optional field, a list) is rejected with `Unsu
 
 ## Set up
 
-Both providers ship as optional extras and read their key from the environment.
+Each provider ships as an optional extra and reads its key from the environment.
 
 === "OpenAI Decisions"
     ```bash
@@ -2345,6 +2543,18 @@ Both providers ship as optional extras and read their key from the environment.
     from ag2.config import OpenAIDecisionsConfig
 
     config = OpenAIDecisionsConfig()  # model="gpt-6-luna"
+    ```
+
+=== "Gemini Decisions"
+    ```bash
+    pip install "ag2[gemini]"
+    export GEMINI_API_KEY="..."
+    ```
+
+    ```python linenums="1"
+    from ag2.config import GeminiDecisionsConfig
+
+    config = GeminiDecisionsConfig()  # model="gemini-decision-1"
     ```
 
 === "TypeSafe"
@@ -2359,16 +2569,16 @@ Both providers ship as optional extras and read their key from the environment.
     config = TypeSafeConfig()  # model="jev-latest"
     ```
 
-The answer is on `await reply.content()`. Everything else the model returned is on `reply.response.metadata`, and the two providers name a few fields differently:
+The answer is on `await reply.content()`. Everything else the model returned is on `reply.response.metadata`, and the providers name a few fields differently:
 
-| Metadata | OpenAI Decisions | TypeSafe |
-| :--- | :--- | :--- |
-| Yes/no probability | `metadata["probability"]` | `metadata["noul"]` |
-| Choice probabilities | `metadata["probabilities"]`, a list of `{"value": ..., "probability": ...}` | `metadata["probabilities"]`, a `{label: probability}` dict |
-| Confidence (choice and score) | `metadata["confidence"]` | `metadata["confidence"]` |
-| Expected score, before snapping to a level | `metadata["score"]` | `metadata["score"]` |
-| Option descriptions on the config | `descriptions={...}` | `criteria={...}` |
-| Question and options beside the type | `Annotated[T, Question(...)]` | `Annotated[T, Question(...)]` |
+| Metadata | OpenAI Decisions | Gemini Decisions | TypeSafe |
+| :--- | :--- | :--- | :--- |
+| Yes/no probability | `metadata["probability"]` | `metadata["noul"]` | `metadata["noul"]` |
+| Choice probabilities | `metadata["probabilities"]`, a list of `{"value": ..., "probability": ...}` | `metadata["probabilities"]`, a `{value: probability}` dict | `metadata["probabilities"]`, a `{label: probability}` dict |
+| Confidence | `metadata["confidence"]` (choice and score) | `metadata["confidence"]` (every type) | `metadata["confidence"]` (choice and score) |
+| Expected score, before snapping to a level | `metadata["score"]` | `metadata["score"]` | `metadata["score"]` |
+| Option descriptions on the config | `descriptions={...}` | `descriptions={...}` | `criteria={...}` |
+| Question and options beside the type | `Annotated[T, Question(...)]` | `Annotated[T, Question(...)]` | `Annotated[T, Question(...)]` |
 
 ## Classification
 
@@ -5290,14 +5500,14 @@ Agent(
 )
 ```
 
-The loop-related parameters (`config`, `tools`, `middleware`, `observers`, `prompt`, ...) are covered in [Agent Communication](agents.md) and the parameter-specific guides. Context policies use `middleware=`; persistent knowledge is configured through `plugins=[KnowledgePlugin(...)]`. Legacy `knowledge=` and `tasks=` remain available during their deprecation period. The legacy `assembly=` parameter is deprecated and will be removed in 1.4.0.
+The loop-related parameters (`config`, `tools`, `middleware`, `observers`, `prompt`, ...) are covered in [Agent Communication](agents.md) and the parameter-specific guides. Context policies use `middleware=`; persistent knowledge is configured through `plugins=[KnowledgePlugin(...)]`.
 
 ## Context policies through `middleware=`
 
 Wrap your [`AssemblyPolicy`](advanced/assembly.md) instances in `Middleware(AssemblerMiddleware, policies=[...])`. Add `Middleware(HaltCheckMiddleware)` immediately after it when using `AlertPolicy`.
 
-!!! warning "`assembly=` is deprecated"
-    `Agent(assembly=...)` keeps its existing behavior and emits a `DeprecationWarning` where the agent is constructed. It will be removed in **1.4.0**. Migrate to `middleware=` as shown below.
+!!! note "`assembly=` was removed in 1.4.0"
+    `Agent(assembly=...)` no longer exists. Register the same policies through `middleware=` as shown below.
 
 ```python
 from ag2 import Agent
@@ -5388,8 +5598,7 @@ Provide each strategy together with its trigger. Omit compaction or aggregation 
 
 ### Migrating from `knowledge=`
 
-`Agent(knowledge=...)` emits one `DeprecationWarning` at construction in 1.3
-and will be removed in **1.4.0**. Move the same settings into a plugin:
+`Agent(knowledge=...)` was removed in **1.4.0**. Move the same settings into a plugin:
 
 ```python
 from ag2 import Agent
@@ -5405,9 +5614,7 @@ agent = Agent(
 
 Move `expose_tool`, `write_event_log`, `bootstrap`, `compact`, `compact_trigger`,
 `aggregate`, and `aggregate_trigger` unchanged into `KnowledgePlugin`.
-`KnowledgeConfig` and its current imports remain available; only the Agent
-parameter is deprecated. Supplying both configurations raises `ValueError`
-before bootstrap. For policy-only memory, use
+`KnowledgeConfig` and its current imports remain available. For policy-only memory, use
 `KnowledgePlugin(store, expose_tool=False)`. Custom `StoreBootstrap`,
 `CompactStrategy`, and `AggregateStrategy` implementations keep their protocols.
 
@@ -5423,8 +5630,7 @@ and skips logging, as before migration.
 
 The store is a plugin dependency default. Explicit Agent or invocation
 `dependencies={KnowledgeStore: other_store}` overrides it for policies, tools,
-bootstrap, and maintenance together. Legacy `knowledge=` retains its previous
-precedence during the compatibility period. An invocation-only plugin is
+bootstrap, and maintenance together. An invocation-only plugin is
 removed after that invocation, including its tools and dependency default.
 A worker needs its own plugin; delegation does not inherit the parent's tools.
 
@@ -5452,12 +5658,11 @@ To let the model compose a worker per objective, use
 
 ### Migrating from TaskConfig
 
-!!! warning "Deprecated - removal in 1.4.0"
+!!! note "Removed in 1.4.0"
     `TaskConfig`, `Agent(tasks=...)`, `Agent.tasks`, and the auto-injected
-    `run_subtask` / `run_subtasks` tools remain available during the deprecation
-    period and will be removed in **1.4.0**. Move the worker's config, prompt and
-    tools onto an explicit Agent, then register its `Agent.as_tool()` on the
-    parent. See the [migration guide](subagents.md#migrating-from-taskconfig)
+    `run_subtask` / `run_subtasks` tools were removed in **1.4.0**. Move the
+    worker's config, prompt and tools onto an explicit Agent, then register its
+    `Agent.as_tool()` on the parent. See the [migration guide](subagents.md#migrating-from-taskconfig)
     for the field mapping and concurrency changes.
 
 ## Agent.as_tool()
@@ -5500,8 +5705,7 @@ An Agent reports what it is made of, so you can compare two agents, assert on co
 | `middleware` | agent-level middleware, in registration order |
 | `dependencies` / `variables` | injected values, keyed as supplied |
 | `config` / `response_schema` / `hitl_hook` | model config, schema, human-input hook |
-| `observers` / `assembly` | observers, assembly policies |
-| `tasks` | `TaskConfig` or `None`; deprecated, removed in 1.4.0 |
+| `observers` / `assembly` | observers, assembly policies from plugins and `add_policy()` |
 
 Sequences come back as tuples and mappings as read-only views, so an agent cannot be changed through them.
 
@@ -5949,8 +6153,8 @@ Breaking work across multiple agents gives you:
 !!! note
     When the LLM returns multiple tool calls in a single response, the framework dispatches them concurrently. Plain variables are deep-copied for each branch; explicitly shared variables remain visible across the tree. See [Variable Scopes Across Subagents](context/variables.md#variable-scopes-across-subagents) for ownership and synchronization rules.
 
-!!! warning "TaskConfig is deprecated"
-    `TaskConfig`, `Agent(tasks=...)`, `Agent.tasks`, and the automatically injected `run_subtask` / `run_subtasks` tools will be removed in **1.4.0**. Existing code continues to work with deprecation warnings. Use `Agent.as_tool()` for new code and follow the [migration guide](subagents.md#migrating-from-taskconfig) below.
+!!! note "TaskConfig was removed in 1.4.0"
+    `TaskConfig`, `Agent(tasks=...)`, `Agent.tasks`, and the automatically injected `run_subtask` / `run_subtasks` tools were removed in **1.4.0**. Use `Agent.as_tool()` and follow the [migration guide](subagents.md#migrating-from-taskconfig) below.
 
 ## Subagents API
 
@@ -6133,10 +6337,6 @@ coordinator = Agent(
 
 !!! warning "Use a function, not a middleware object"
     Tool middleware is deep-copied when its tool is registered. A callable *object* holding the semaphore is copied once per delegate, so each delegate silently gets its own cap. A function and its closure are not copied, so every delegate shares one semaphore. Create the limiter inside the event loop that runs the agent; an `asyncio.Semaphore` must not be shared across loops.
-
-### Deprecation warnings
-
-`Agent(tasks=TaskConfig(...))` emits one `DeprecationWarning` pointing at the line that builds the Agent. Constructing, copying or pickling a `TaskConfig` doesn't warn at runtime, but type checkers flag every use of the class. Reading `Agent.tasks` and leaving tasks disabled emit no warning.
 
 ## Background Subagents
 
@@ -14635,7 +14835,6 @@ Human-in-the-loop works as it does on an `Agent`: pass `hitl_hook=` to the `Live
 | History | Returned via `AgentReply` | Lives on the session's stream |
 | Turn detection | Application-driven (you call `ask`) | Provider-driven (VAD) |
 | Structured output | Supported | Not supported |
-| `tasks` / `run_subtask` | Supported (deprecated, removed in 1.4.0) | Not supported |
 
 If you need both - for example, a realtime voice front-end that hands off to a tasking agent - drive the handoff through a tool on the `LiveAgent` that delegates to a separate `Agent` using `Agent.as_tool()`.
 
@@ -16160,8 +16359,8 @@ A policy receives the current `prompts` and `events`, returns modified copies. P
 
 Register `AssemblerMiddleware` through `middleware=`. Put `HaltCheckMiddleware` immediately after it when using `AlertPolicy`, so a FATAL alert stops the model call. Middleware runs in list order, from outermost to innermost.
 
-!!! warning "`assembly=` is deprecated"
-    `Agent(assembly=...)` will be removed in **1.4.0**. Until then it keeps its existing behavior and emits a `DeprecationWarning` where the agent is constructed, including when an empty iterable was explicitly supplied. Use the middleware configuration below instead; `AssemblyPolicy` and the built-in policies remain supported.
+!!! note "`assembly=` was removed in 1.4.0"
+    `Agent(assembly=...)` no longer exists. Use the middleware configuration below instead; `AssemblyPolicy` and the built-in policies remain supported.
 
 ```python
 from ag2 import Agent
@@ -16199,7 +16398,7 @@ Inside each turn the `AssemblerMiddleware`:
 4. Restores the original prompt afterward.
 
 !!! tip
-    `AssemblerMiddleware` and `AssemblyPolicy` live in `ag2.assembly`; `Middleware` and `HaltCheckMiddleware` are imported from `ag2.middleware`. If you also use the legacy `assembly=` parameter, both policy chains run; migrate the policies rather than registering them twice. `agent.assembly` reports only legacy and plugin policies, not policies registered through middleware.
+    `AssemblerMiddleware` and `AssemblyPolicy` live in `ag2.assembly`; `Middleware` and `HaltCheckMiddleware` are imported from `ag2.middleware`. `agent.assembly` reports only policies from plugins and `add_policy()`, not policies registered through middleware.
 
 ## Ordering matters
 
@@ -17111,7 +17310,7 @@ endpoint on both routes as shown in the simpler example above.
 | `transport` | `streaming: true` | Always |
 | `tools` | `supported: true`, `clientProvided: true` | `clientProvided` on `AGUIStream` only: the A2UI transport ignores `RunAgentInput.tools` |
 | `state` | `snapshots: true` | `AGUIStream` only |
-| `multiAgent` | `supported: true`, `delegation: true`; named `subagents` for `as_tool` | The agent has delegation tools or uses the deprecated `tasks=TaskConfig(...)` API (removed in 1.4.0) |
+| `multiAgent` | `supported: true`, `delegation: true`; named `subagents` for `as_tool` | The agent has delegation tools |
 | `reasoning` | `encrypted: true` for Gemini function-call signatures | Gemini agents only |
 | `multimodal` | `input`: media the configured provider mapper accepts | Always |
 | `humanInTheLoop` | `supported: true`, `interrupts` | `interrupts` is `false` when the agent has its own `hitl_hook` |
@@ -17236,12 +17435,9 @@ answers its call: the model sees the empty string.
 
 ## Delegations
 
-Each delegation to a sub-agent (`agent.as_tool(...)`, `run_subtask`) reaches the
+Each delegation to a sub-agent (`agent.as_tool(...)`) reaches the
 client as a subagent invocation with its own `subagentRunId`, so two parallel
 delegations to the same agent can be told apart:
-
-!!! warning "Legacy automatic subtask tools"
-    `run_subtask` / `run_subtasks` enabled by `TaskConfig` are deprecated and will be removed in **1.4.0**. Use [explicit delegation](../subagents.md#migrating-from-taskconfig) through `Agent.as_tool()`; its AG-UI capabilities and lifecycle reporting remain supported.
 
 ```text
 SUBAGENT_STARTED  {"subagentRunId":"4f1c...","name":"researcher","description":"<the objective>"}
@@ -17553,6 +17749,8 @@ To keep the browser talking to the AG2 endpoint directly, with no runtime proces
 
 The same endpoint can also power a bot in Slack and other messaging platforms - see [Channels](channels.md).
 
+It can also run as an AI coworker in [OpenBot](https://open.bot), an open-source, self-hostable agent workspace: create a Bot in OpenBot, choose to bring your own agent, select AG2 as the framework, and enter the endpoint's address.
+
 ## AG-UI Dojo
 
 For protocol-level testing and event inspection, use the AG2 Dojo profile:
@@ -17565,6 +17763,7 @@ For protocol-level testing and event inspection, use the AG2 Dojo profile:
 2. Follow the [CopilotKit UI quickstart](copilotkit-quickstart.md) or the [assistant-ui quickstart](assistant-ui-quickstart.md) to connect a React/Next.js client.
 3. Validate runtime behavior with the [AG2 Dojo - agentic_chat](https://dojo.ag-ui.com/ag2/feature/agentic_chat).
 4. Run the same endpoint as a bot in Slack and other messaging platforms with [Channels](channels.md).
+5. Register the same endpoint as a Bot in [OpenBot](https://open.bot).
 
 ---
 
@@ -20684,6 +20883,7 @@ acp_agent = ACPAgent(
 | `auth` | Authentication provider. `None` (the default) advertises no methods and rejects `authenticate` |
 | `prompt_content` | Which non-text prompt content to advertise - see [Multimodal content](#multimodal-content) |
 | `stream_thoughts` | Whether to forward the agent's reasoning as `agent_thought_chunk` updates. Off by default |
+| `accept_system_prompt` | Whether a client may add instructions with ACP `systemPrompt`. Off by default - see [Client instructions](#client-instructions) |
 | `hitl_hook` | How to answer a turn that calls `context.input()` - see [Human input](#human-input). `None` (the default) fails such a turn |
 | `on_session` | Called with `(session, origin)` after `session/new` (`"created"`) and `session/load` (`"loaded"`) - see [Loading a session](#loading-a-session) |
 
@@ -20716,6 +20916,43 @@ of provider modalities to consult - the ACP mapper will happily build an
 `AudioInput` that the Anthropic mapper then rejects. So this is a declaration by
 whoever deploys the agent, not a guess. Audio is off by default because most providers do
 not accept it.
+
+### Client instructions
+
+A client may send its own instructions with `session/new` or `session/load`
+as ACP `systemPrompt`. They join the agent's instructions at system level, so whoever
+connects could steer the agent further than a user message can. That is why it is off by
+default: such a request is refused with `invalid_params`, and no session is created.
+
+A host that trusts its clients that far opts in:
+
+```python
+from ag2 import Agent
+from ag2.acp import ACPAgent
+from ag2.config import AnthropicConfig
+
+agent = Agent(
+    "workie",
+    "You review pull requests.",
+    config=AnthropicConfig(model="claude-haiku-4-5-20251001"),
+)
+
+acp_agent = ACPAgent(agent, accept_system_prompt=True)
+```
+
+The agent then advertises `sessionCapabilities.systemPrompt`, and a prompt in `append` mode
+is added after the agent's own instructions for every turn of that session. Only text
+content is accepted. `override` mode is still refused, since it would drop the instructions
+the agent was built with.
+
+On `session/load`:
+
+- A load that sends no `systemPrompt` keeps the one the live session already has.
+- A load that sends one replaces it, but only once the load has succeeded. A refused load
+  - by `on_session`, or because a turn is in progress - leaves the session's
+  instructions as they were.
+- A session restored from storage starts without client instructions, unless the load
+  sends them.
 
 ## Authentication
 
@@ -20827,7 +21064,9 @@ interface from that answer. Claiming a feature that is not wired is worse than a
 its absence - the client offers users a button that cannot work.
 
 Reported as **not** supported: `session/resume`, `session/fork`,
-`session/list`, `session/delete`, `session/close`, and
+`session/list`, `session/delete`, `session/close`,
+`session/archive`, `session/unarchive`, `session/status`,
+`session/options`, `session/set_title`, `auth/status`, and
 connecting to client-provided MCP servers over any transport. The client's own filesystem
 and terminal methods are never called either - those the client offers, so there is nothing
 to declare.
@@ -20853,6 +21092,15 @@ protocol flag besides.
 A `cwd`, an additional directory or an MCP server named by a client is recorded as
 *context* and acted on by nothing. A path a client names is not authority to reach it;
 deciding what to honour belongs to the application embedding the agent.
+
+A client's initial `configOptions` on `session/new` and `session/load` are
+ignored, as ACP requires for option ids the agent does not know, and this one has none.
+A request that names the same id twice is refused with `invalid_params`.
+
+Request field names are reserved in a request's `_meta`, in either spelling
+(`sessionId` / `session_id`), because the SDK would let metadata overwrite the field
+itself. A request whose `_meta` uses one is refused with `invalid_params`. Since ACP 1.1
+that includes `systemPrompt` and `configOptions`.
 
 ## Testing
 
@@ -20914,6 +21162,18 @@ observe, gate, and orchestrate it like any other AG2 agent.
 ```bash
 pip install "ag2[acp]"
 ```
+
+Claude Code and Codex are reached through separate ACP adapters, which you install
+yourself; OpenCode and Kilo Code speak ACP from their own CLI. Keep whichever you use up
+to date: an outdated one still runs turns, but silently lacks newer protocol features -
+with older Claude Code and Codex adapters, the agent's instructions never reach the CLI
+agent (see *Instructions* below). To install or update the two adapters:
+
+```bash
+npm install -g @agentclientprotocol/claude-agent-acp@latest @agentclientprotocol/codex-acp@latest
+```
+
+`npm ls -g --depth=0` shows the installed versions.
 
 The integration is a configuration class - a subclass of `ACPConfig` carrying the
 launch defaults for each adapter (`ClaudeCodeConfig`, `CodexConfig`,
@@ -20989,17 +21249,43 @@ Each adapter is a preset with its own launch command and authentication:
 
 !!! note "Model selection"
 
-    `model` is applied at session start via ACP `session/set_config_option`
-    when the agent advertises a model picker - Claude Code, Codex, OpenCode
-    and Kilo Code all do. Use the agent's own advertised ids: for OpenCode and
-    Kilo Code that is `"provider/model"` as listed by `opencode models` /
-    `kilo models`; Claude Code and Codex advertise bare ids. A value the agent
-    does not offer raises `ValueError` before the first turn; leaving `model`
-    unset keeps the agent's default.
+    `model` is applied at session start when the agent advertises a model picker -
+    a select config option in the `model` category, or an uncategorised one with
+    the id `model` - and Claude Code, Codex, OpenCode and Kilo Code all do. An agent that also
+    advertises `sessionCapabilities.options` gets it with `session/new`, so the
+    session starts on it; when the session it creates is not on that model (or the
+    agent lacks the capability), it gets it via `session/set_config_option` right
+    after. Use the agent's own advertised ids: for OpenCode and Kilo Code that is
+    `"provider/model"` as listed by `opencode models` / `kilo models`; Claude Code
+    and Codex advertise bare ids. A value the agent does not offer raises
+    `ValueError` before the first turn - judged by the options the created session
+    reports - and so does an agent whose `session/set_config_option` response still
+    reports another model; leaving `model` unset keeps the agent's default.
 
     **For Kilo Code, always set `model` explicitly**: a fresh Kilo ACP session
     may default to an unsuitable model (an image model, at the time of
     writing), which ends every turn with an empty reply.
+
+!!! note "Instructions"
+
+    The agent's `prompt` (and any `@agent.prompt` hooks) reaches the CLI agent as
+    ACP `systemPrompt` in `append` mode: added to the CLI agent's own instructions,
+    not replacing them. It is sent once, with `session/new`, from the first turn.
+    Prompt changes from plugins or middleware supplied to a single invocation
+    apply only to that invocation. When they differ from the session instructions,
+    AG2 leaves them out of the ACP system prompt and logs a warning. If invocation
+    middleware changes the prompt through `on_turn`, AG2 uses the snapshot from
+    before that hook to keep subsequent prompt assembly from carrying its changes
+    into the session. ACP allows the system prompt only for an agent that advertises
+    `sessionCapabilities.systemPrompt`; for any other the instructions cannot be
+    delivered, and AG2 logs a warning saying so.
+
+    Whether an agent advertises it depends on the adapter version. Older
+    adapters do not, so with them the agent's `prompt` never reaches the CLI agent;
+    `claude-agent-acp` 0.113 and `codex-acp` 2.12 do (0.55 and 1.1 did not). If you
+    see the warning, update the adapter with the `npm install` command at the top of
+    this page. The same versions also take `model` with `session/new` (see *Model
+    selection*).
 
 !!! warning "Empty replies"
 
@@ -21449,11 +21735,11 @@ config = ACPRemoteConfig(
 | `command` | preset per agent | Executable + args launching the agent in ACP mode |
 | `cwd` | `"."` | Workspace root for the session |
 | `env` | `None` | Extra environment variables for the subprocess |
-| `model` | `None` | Agent model selection - applied via `session/set_config_option` when the agent advertises a model picker |
+| `model` | `None` | Agent model selection - applied at session start when the agent advertises a model picker (see *Model selection* above) |
 | `permission_policy` | `"ask"` | `ask` / `auto` / `deny` |
 | `elicitation_policy` | `"ask"` | `ask` / `decline` - whether the agent may ask *you* a question |
 | `fs_root` | `cwd` | Root for mediated `fs/*` access (path-confined) |
-| `allow_terminal` | `True` | Advertise the ACP terminal capability |
+| `allow_terminal` | `True` | Let the agent run commands on this host via ACP `terminal/*`; `False` refuses them |
 | `additional_directories` | `[]` | Extra workspace roots |
 | `startup_timeout` | `30.0` | Tool-gateway HTTP server startup timeout (s) |
 | `turn_timeout` | `None` | Per-prompt-turn timeout (s) |
@@ -28641,7 +28927,7 @@ Source: https://docs.ag2.ai/docs/user-guide/code_examples/05_research_squad/
 Two complementary multi-Agent patterns in one example. First, a coordinator calls a researcher's delegate tool for three independent factual lookups, requesting concurrent calls in one response. Then a second coordinator delegates arithmetic to a `math_expert` Agent. Both use `Agent.as_tool()` with explicitly constructed workers.
 
 !!! note "Migrating older examples"
-    `TaskConfig` and the automatically injected `run_subtask` / `run_subtasks` tools are deprecated and will be removed in **1.4.0**. This example uses [explicit delegation](../subagents.md#migrating-from-taskconfig).
+    `TaskConfig` and the automatically injected `run_subtask` / `run_subtasks` tools were removed in **1.4.0**. This example uses [explicit delegation](../subagents.md#migrating-from-taskconfig).
 
 ## What it covers
 
