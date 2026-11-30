@@ -16,6 +16,7 @@ from ag2.events import (
     DataInput,
     ModelRequest,
     ModelResponse,
+    MultipartModelMessage,
     TextInput,
     ToolResultsEvent,
     UrlInput,
@@ -97,7 +98,16 @@ def convert_messages(
             result.append({"role": "user", "content": f"[Summary of earlier conversation]\n{message.summary}"})
 
         elif isinstance(message, ModelResponse):
-            result.append(message.to_api())
+            if isinstance(message.message, MultipartModelMessage):
+                assistant: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": [{"text": part} for part in message.message.parts],
+                }
+                if message.tool_calls:
+                    assistant["tool_calls"] = message.tool_calls.to_api()
+                result.append(assistant)
+            else:
+                result.append(message.to_api())
 
         elif isinstance(message, ToolResultsEvent):
             for r in message.results:

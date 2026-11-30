@@ -19,6 +19,7 @@ from ag2.events import (
     ModelMessageChunk,
     ModelReasoning,
     ModelResponse,
+    MultipartModelMessage,
     ToolCallEvent,
     ToolCallsEvent,
     Usage,
@@ -120,16 +121,19 @@ class DashScopeClient(LLMClient):
         if reasoning := msg.get("reasoning_content"):
             await context.send(ModelReasoning(reasoning))
 
-        model_msg: ModelMessage | None = None
+        model_msg: ModelMessage | MultipartModelMessage | None = None
         content = msg.get("content")
         if isinstance(content, str) and content:
             model_msg = ModelMessage(content)
             await context.send(model_msg)
         elif isinstance(content, list):
+            parts: list[str] = []
             for block in content:
-                if isinstance(block, dict) and (text := block.get("text")):
-                    model_msg = ModelMessage(text)
-                    await context.send(model_msg)
+                if isinstance(block, dict) and isinstance(text := block.get("text"), str) and text:
+                    parts.append(text)
+                    await context.send(ModelMessageChunk(text))
+            if parts:
+                model_msg = MultipartModelMessage(parts)
 
         calls = []
         for tc in msg.get("tool_calls") or []:
