@@ -105,7 +105,7 @@ zai = ["zai-sdk>=0.2.3,<1"]
 mistral = ["mistralai>=3.9.0,<4"]
 ollama = ["ollama>=0.5.2,<1"]
 bedrock = ["aiobotocore>=3.9.1,<4"]
-dashscope = ["dashscope>=1.25.13"]
+dashscope = ["dashscope>=2.1.2,<3"]
 typesafe = ["typesafe-sdk>=0.7.5,<0.8"]
 
 redis = ["redis>=8.2.0,<9"]
@@ -520,11 +520,6 @@ implicit_reexport = true
 
 [[tool.mypy.overrides]]
 module = "xai_sdk.*"
-follow_untyped_imports = true
-
-# DashScope's response models are annotated but the SDK ships no py.typed marker.
-[[tool.mypy.overrides]]
-module = "dashscope.api_entities.dashscope_response"
 follow_untyped_imports = true
 
 # `mcp-ui-server` is fully annotated but ships no `py.typed` marker, so mypy

@@ -6,7 +6,7 @@ import base64
 from collections.abc import Iterable
 from typing import Any
 
-from dashscope.api_entities.dashscope_response import MultiModalConversationUsage
+from dashscope.legacy_1x.api_entities.dashscope_response import MultiModalConversationUsage
 from fast_depends.library.serializer import SerializerProto
 
 from ag2.compact import CompactionSummary
