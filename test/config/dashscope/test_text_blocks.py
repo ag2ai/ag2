@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import AsyncIterator
+from functools import partial
 from typing import cast
 from unittest.mock import AsyncMock, patch
 
@@ -13,7 +14,7 @@ from fast_depends.pydantic import PydanticSerializer
 
 from ag2 import Context, MemoryStream
 from ag2.config import DashScopeConfig
-from ag2.events import BaseEvent, ModelMessage, ModelMessageChunk, ModelRequest
+from ag2.events import BaseEvent, ModelMessage, ModelMessageChunk, ModelRequest, MultipartModelMessage
 
 
 def _response(content: str | list[dict[str, str]]) -> MultiModalConversationResponse:
@@ -37,30 +38,32 @@ async def _stream_response() -> AsyncIterator[MultiModalConversationResponse]:
     yield _response([{"text": "paragraph."}])
 
 
+async def _record_event(events: list[BaseEvent], event: BaseEvent) -> None:
+    events.append(event)
+
+
 @pytest.fixture
 def captured_context() -> tuple[Context, list[BaseEvent]]:
     stream = MemoryStream()
     events: list[BaseEvent] = []
-
-    async def capture(event: BaseEvent) -> None:
-        events.append(event)
-
-    stream.subscribe(capture)
+    stream.subscribe(partial(_record_event, events))
     return Context(stream=stream), events
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("content", "expected", "transient_text"),
+    ("content", "expected", "expected_events"),
     [
         pytest.param(
             [{"text": "First paragraph."}, {"image": "image.png"}, {"text": ""}, {"text": "\n\nSecond paragraph."}],
             "First paragraph.\n\nSecond paragraph.",
-            ["First paragraph.", "\n\nSecond paragraph."],
+            [ModelMessageChunk("First paragraph."), ModelMessageChunk("\n\nSecond paragraph.")],
             id="multiple-text-blocks",
         ),
-        pytest.param([{"text": "One paragraph."}], "One paragraph.", ["One paragraph."], id="single-block"),
-        pytest.param("Plain reply.", "Plain reply.", ["Plain reply."], id="plain-text"),
+        pytest.param(
+            [{"text": "One paragraph."}], "One paragraph.", [ModelMessageChunk("One paragraph.")], id="single-block"
+        ),
+        pytest.param("Plain reply.", "Plain reply.", [ModelMessage("Plain reply.")], id="plain-text"),
         pytest.param("", None, [], id="empty-string"),
         pytest.param([], None, [], id="empty-list"),
         pytest.param([{"text": ""}, {"image": "image.png"}], None, [], id="no-nonempty-text"),
@@ -69,7 +72,7 @@ def captured_context() -> tuple[Context, list[BaseEvent]]:
 async def test_non_streaming_text_blocks(
     content: str | list[dict[str, str]],
     expected: str | None,
-    transient_text: list[str],
+    expected_events: list[ModelMessage | ModelMessageChunk],
     captured_context: tuple[Context, list[BaseEvent]],
 ) -> None:
     context, events = captured_context
@@ -84,8 +87,10 @@ async def test_non_streaming_text_blocks(
             serializer=PydanticSerializer(),
         )
 
-    assert events == [ModelMessage(text) for text in transient_text]
+    assert events == expected_events
     assert response.content == expected
+    if isinstance(content, list) and expected is not None:
+        assert response.message == MultipartModelMessage([event.content for event in expected_events])
 
 
 @pytest.mark.asyncio
