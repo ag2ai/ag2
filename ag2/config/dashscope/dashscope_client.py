@@ -126,10 +126,15 @@ class DashScopeClient(LLMClient):
             model_msg = ModelMessage(content)
             await context.send(model_msg)
         elif isinstance(content, list):
+            text_blocks: list[str] = []
             for block in content:
                 if isinstance(block, dict) and (text := block.get("text")):
                     model_msg = ModelMessage(text)
                     await context.send(model_msg)
+                    text_blocks.append(model_msg.content)
+            if len(text_blocks) > 1:
+                # Preserve the per-block events and return the full reply.
+                model_msg = ModelMessage("".join(text_blocks))
 
         calls = []
         for tc in msg.get("tool_calls") or []:
