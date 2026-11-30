@@ -68,10 +68,10 @@ jobs:
       # From PyPI rather than GitHub Releases, whose downloads time out with 504s.
       - name: Install just
         run: uv pip install --system "rust-just==1.58.0"
-      - name: Install Redis server
+      - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends redis-server
+          sudo apt-get install -y --no-install-recommends redis-server libxml2-dev libxslt1-dev
       - name: Install packages and dependencies
         run: |
           # The tests run on CPU; the default Linux wheel of torch pulls in several GB of CUDA libraries.
