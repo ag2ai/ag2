@@ -26,7 +26,7 @@ from ag2.events import (
 from ag2.response import ResponseProto
 from ag2.tools.schemas import ToolSchema
 
-from .mappers import convert_messages, response_proto_to_format, tool_to_api
+from .mappers import convert_messages, normalize_usage, response_proto_to_format, tool_to_api
 
 if TYPE_CHECKING:
     from dashscope import MultiModalConversationResponse
@@ -142,19 +142,10 @@ class DashScopeClient(LLMClient):
                 )
             )
 
-        u = response.usage or {}
-        prompt_tokens = float(u.get("input_tokens", 0))
-        completion_tokens = float(u.get("output_tokens", 0))
-        usage = Usage(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=max(prompt_tokens + completion_tokens, float(u.get("total_tokens", 0))),
-        )
-
         return ModelResponse(
             message=model_msg,
             tool_calls=ToolCallsEvent(calls),
-            usage=usage,
+            usage=normalize_usage(response.usage),
             model=self._model,
             provider="dashscope",
             finish_reason=choice.get("finish_reason"),
@@ -189,14 +180,7 @@ class DashScopeClient(LLMClient):
                 raise RuntimeError(f"DashScope error: {chunk.code} - {chunk.message}")
 
             if chunk.usage:
-                u = chunk.usage
-                prompt_tokens = float(u.get("input_tokens", 0))
-                completion_tokens = float(u.get("output_tokens", 0))
-                usage = Usage(
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    total_tokens=max(prompt_tokens + completion_tokens, float(u.get("total_tokens", 0))),
-                )
+                usage = normalize_usage(chunk.usage)
 
             for choice in chunk.output.choices:
                 if fr := choice.get("finish_reason"):
