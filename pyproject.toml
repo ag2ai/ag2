@@ -522,6 +522,11 @@ implicit_reexport = true
 module = "xai_sdk.*"
 follow_untyped_imports = true
 
+# DashScope's response models are annotated but the SDK ships no py.typed marker.
+[[tool.mypy.overrides]]
+module = "dashscope.api_entities.dashscope_response"
+follow_untyped_imports = true
+
 # `mcp-ui-server` is fully annotated but ships no `py.typed` marker, so mypy
 # would hand us `Any` from every name we import. Following it uses its real types.
 [[tool.mypy.overrides]]
