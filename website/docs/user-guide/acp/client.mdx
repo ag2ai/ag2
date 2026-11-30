@@ -602,7 +602,7 @@ config = ACPRemoteConfig(
 | `permission_policy` | `"ask"` | `ask` / `auto` / `deny` |
 | `elicitation_policy` | `"ask"` | `ask` / `decline` — whether the agent may ask *you* a question |
 | `fs_root` | `cwd` | Root for mediated `fs/*` access (path-confined) |
-| `allow_terminal` | `True` | Advertise the ACP terminal capability |
+| `allow_terminal` | `True` | Let the agent run commands on this host via ACP `terminal/*`; `False` refuses them |
 | `additional_directories` | `[]` | Extra workspace roots |
 | `startup_timeout` | `30.0` | Tool-gateway HTTP server startup timeout (s) |
 | `turn_timeout` | `None` | Per-prompt-turn timeout (s) |
