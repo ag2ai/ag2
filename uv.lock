@@ -57,7 +57,7 @@ wheels = [
 
 [[package]]
 name = "ag2"
-version = "1.3.4"
+version = "1.4.0"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
@@ -318,7 +318,7 @@ requires-dist = [
     { name = "aiobotocore", marker = "extra == 'bedrock'", specifier = ">=3.9.1,<4" },
     { name = "anthropic", marker = "extra == 'anthropic'", specifier = ">=2.0.0,<3" },
     { name = "anyio", specifier = ">=4.0.0,<5.0.0" },
-    { name = "dashscope", marker = "extra == 'dashscope'", specifier = ">=1.25.13" },
+    { name = "dashscope", marker = "extra == 'dashscope'", specifier = ">=2.1.2,<3" },
     { name = "ddgs", marker = "extra == 'ddgs'", specifier = ">=9.0.0,<10" },
     { name = "elevenlabs", marker = "extra == 'elevenlabs'", specifier = ">=2.73.0,<3" },
     { name = "fast-depends", extras = ["pydantic"], specifier = ">=3.0.8,<4.0.0" },
@@ -1560,23 +1560,30 @@ wheels = [
 
 [[package]]
 name = "dashscope"
-version = "1.27.7"
+version = "2.1.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
     { name = "certifi" },
     { name = "cryptography" },
+    { name = "fastapi" },
     { name = "httpx" },
     { name = "httpx-sse" },
+    { name = "opentelemetry-sdk" },
+    { name = "pydantic" },
+    { name = "pyyaml" },
     { name = "requests" },
     { name = "rich" },
+    { name = "tenacity" },
+    { name = "tiktoken" },
     { name = "typer" },
     { name = "typing-extensions" },
+    { name = "uvicorn" },
     { name = "websocket-client" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/24/a8/c92b104a7e7f47b74d79904c1ff29dbca470c090ce805beecb29abbe4888/dashscope-1.27.7.tar.gz", hash = "sha256:6736697d8308f051a19616f64f85f7bd3d52abf52e9689a66ea18642df3cc757", size = 1829398, upload-time = "2026-09-24T05:12:21.762Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/48/97/fa16f4cf1453b83fec83cc388c8ff3877138344a49ddbdc327a7d9b4b166/dashscope-2.1.2.tar.gz", hash = "sha256:5e72da140580fb2cb3d3332ed7607a9e0bf655efe632a2c9ada5e774d4a12b81", size = 1104036, upload-time = "2026-11-27T08:08:42.565Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/72/6f/912e99746b5b5bed6db875dd56b00a9d4401a0abf6180d77c1f961f4972f/dashscope-1.27.7-py3-none-any.whl", hash = "sha256:e034664fc78d487bd949753807abc2640c154cfcecff7a59b8b2a4b6ec156bf9", size = 2010509, upload-time = "2026-09-24T05:12:18.729Z" },
+    { url = "https://files.pythonhosted.org/packages/41/42/4f537398d90e93b9c585acc5d994a067860f0f546e822dbc8df437f270be/dashscope-2.1.2-py3-none-any.whl", hash = "sha256:908add85ec0bd15ddc2ff54a19a52cec7289a19df7e2eb906c051e3e73a24464", size = 813800, upload-time = "2026-11-27T08:08:41.048Z" },
 ]
 
 [[package]]
