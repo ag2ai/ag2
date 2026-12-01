@@ -53,6 +53,7 @@ async def agent_asks(
     workspace: Path,
     permission_policy: PermissionPolicy = "ask",
     hitl_hook: HumanHook | None = None,
+    allow_terminal: bool = True,
 ) -> Any:
     """Run one turn in which the agent does ``act``, and return what ``act`` returned.
 
@@ -63,6 +64,7 @@ async def agent_asks(
         lambda conn: CallingAgent(conn, act, outcome),
         cwd=str(workspace),
         permission_policy=permission_policy,
+        allow_terminal=allow_terminal,
     )
     try:
         await Agent("acp", config=cfg, hitl_hook=hitl_hook).ask("go")
@@ -325,6 +327,40 @@ class TestTerminal:
             assert exited.exit_code is not None
         else:
             assert exited.signal is not None
+
+
+@pytest.mark.asyncio
+class TestTerminalDisallowed:
+    """``allow_terminal=False`` refuses the terminal methods, not only stops advertising them."""
+
+    async def test_a_command_is_refused_and_never_runs(self, tmp_path: Path) -> None:
+        marker = tmp_path / "ran"
+
+        async def act(conn: acp.Client, sid: str) -> Any:
+            return await conn.create_terminal(
+                session_id=sid,
+                command=sys.executable,
+                args=["-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).touch()", str(marker)],
+            )
+
+        refused = await agent_asks(act, tmp_path, allow_terminal=False)
+
+        assert isinstance(refused, RequestError)
+        assert refused.code == RequestError.method_not_found("terminal/create").code
+        assert not marker.exists()
+
+    @pytest.mark.parametrize(
+        "method",
+        ["terminal_output", "wait_for_terminal_exit", "kill_terminal", "release_terminal"],
+    )
+    async def test_the_other_terminal_methods_are_refused(self, tmp_path: Path, method: str) -> None:
+        async def act(conn: acp.Client, sid: str) -> Any:
+            return await getattr(conn, method)(session_id=sid, terminal_id="term-1")
+
+        refused = await agent_asks(act, tmp_path, allow_terminal=False)
+
+        assert isinstance(refused, RequestError)
+        assert refused.code == RequestError.method_not_found(method).code
 
 
 @pytest.mark.asyncio
