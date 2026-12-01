@@ -4,13 +4,18 @@
 
 import pytest
 
-from ag2.events import ToolCallEvent, ToolResultEvent, ToolResultsEvent
+from ag2.events import ToolCallEvent, ToolErrorEvent, ToolResultEvent, ToolResultsEvent
+from ag2.testing import TestConfig
 
 from ._helpers import make_pair
 
 
 def get_weather(city: str) -> str:
     return f"It is sunny in {city}"
+
+
+def fetch_weather() -> str:
+    raise TimeoutError()
 
 
 @pytest.mark.asyncio
@@ -41,6 +46,23 @@ class TestE2EClientTools:
         pair.tracking.mock.assert_called_with(
             ToolResultsEvent([ToolResultEvent.from_call(tool_call, "It is sunny in Paris")]),
         )
+
+    async def test_client_tool_error_without_message_reaches_server_model(self) -> None:
+        tool_call = ToolCallEvent(name="fetch_weather", arguments="{}")
+        pair = make_pair(
+            tool_call,
+            after_tool=TestConfig("Weather unavailable", raise_tool_errors=False),
+            client_tools=[fetch_weather],
+            streaming=False,
+        )
+
+        await pair.client.ask("What's the weather?")
+
+        [tool_results] = pair.tracking.mock.call_args.args
+        assert isinstance(tool_results, ToolResultsEvent)
+        [result] = tool_results.results
+        assert isinstance(result, ToolErrorEvent)
+        assert (result.parent_id, result.name, str(result.error)) == (tool_call.id, "fetch_weather", "")
 
     async def test_streaming_tool_round_trip(self) -> None:
         pair = make_pair(
