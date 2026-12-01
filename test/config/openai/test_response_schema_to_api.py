@@ -7,9 +7,9 @@ from typing import Annotated
 
 import pytest
 from dirty_equals import IsPartialDict
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, RootModel
 
-from ag2.config.openai.mappers import response_proto_to_schema
+from ag2.config.openai.mappers import response_proto_to_schema, response_proto_to_text_config
 from ag2.response import ResponseSchema
 from ag2.response.schema import RawSchema
 
@@ -281,3 +281,21 @@ class TestRawSchema:
                 "strict": True,
             },
         }
+
+
+@pytest.mark.parametrize("responses_api", [False, True])
+def test_root_model_array_response_has_object_schema(responses_api: bool) -> None:
+    class Tags(RootModel[list[str]]):
+        pass
+
+    schema = ResponseSchema(Tags)
+    if responses_api:
+        result = response_proto_to_text_config(schema)["format"]
+    else:
+        result = response_proto_to_schema(schema)["json_schema"]
+
+    assert result["schema"] == IsPartialDict({
+        "type": "object",
+        "required": ["data"],
+        "additionalProperties": False,
+    })
