@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from dataclasses import dataclass, field
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -178,18 +177,24 @@ async def test_loop_detector_observes_descendants_without_combining_sibling_hist
 
 
 @pytest.mark.asyncio
-async def test_alert_policy_delivers_loop_alerts_from_each_subtask() -> None:
-    detector, policy, context = LoopDetector(), AlertPolicy(), MagicMock()
-    call = ToolCallEvent(name="do_nothing", arguments="{}")
+async def test_alert_policy_delivers_loop_alerts_from_each_subtask(context: Context) -> None:
+    detector, policy = LoopDetector(), AlertPolicy()
     alerts: list[BaseEvent] = []
     for task_id in ("task-a", "task-b"):
-        child = ChildEvent(inner=call, task_id=task_id, path=(task_id,), agent_name="worker", origin_event_id=call.id)
-        alert = await detector.process([child] * 3, context)
+        calls = [ToolCallEvent(name="do_nothing", arguments="{}") for _ in range(3)]
+        children: list[BaseEvent] = [
+            ChildEvent(inner=call, task_id=task_id, path=(task_id,), agent_name="worker", origin_event_id=call.id)
+            for call in calls
+        ]
+        alert = await detector.process(children, context)
         assert alert is not None
         alerts.append(alert)
 
-    first, _ = await policy.apply([], alerts[:1], context)
-    second, _ = await policy.apply([], alerts, context)
+    first_prompts, _ = await policy.apply([], alerts[:1], context)
+    second_prompts, _ = await policy.apply([], alerts, context)
 
-    assert "task-a" in first[0]
-    assert "task-b" in second[0]
+    (first_prompt,) = first_prompts
+    (second_prompt,) = second_prompts
+    assert "in subtask task-a (agent 'worker')" in first_prompt
+    assert "in subtask task-b (agent 'worker')" in second_prompt
+    assert "task-a" not in second_prompt
