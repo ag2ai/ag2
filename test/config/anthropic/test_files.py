@@ -4,6 +4,7 @@
 
 from email import policy
 from email.parser import BytesParser
+from unittest.mock import Mock
 
 import httpx2
 import pytest
@@ -33,23 +34,24 @@ def _assert_stable(request: httpx2.Request, method: str, path: str) -> None:
     assert "anthropic-beta" not in request.headers
 
 
+def _upload_response(request: httpx2.Request) -> httpx2.Response:
+    _assert_stable(request, "POST", "/v1/files")
+    content_type = request.headers["content-type"]
+    assert content_type.startswith("multipart/form-data;")
+    multipart = BytesParser(policy=policy.default).parsebytes(
+        f"Content-Type: {content_type}\r\n\r\n".encode() + request.content
+    )
+    [part] = list(multipart.iter_parts())
+    assert part.get_param("name", header="content-disposition") == "file"
+    assert part.get_filename() == "output.csv"
+    assert part.get_content_type() == "text/csv"
+    assert part.get_payload(decode=True) == b"red,blue\n"
+    return httpx2.Response(200, json=_METADATA)
+
+
 @pytest.mark.asyncio
 async def test_upload_sends_multipart_and_maps_metadata() -> None:
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        _assert_stable(request, "POST", "/v1/files")
-        content_type = request.headers["content-type"]
-        assert content_type.startswith("multipart/form-data;")
-        multipart = BytesParser(policy=policy.default).parsebytes(
-            f"Content-Type: {content_type}\r\n\r\n".encode() + request.content
-        )
-        [part] = list(multipart.iter_parts())
-        assert part.get_param("name", header="content-disposition") == "file"
-        assert part.get_filename() == "output.csv"
-        assert part.get_content_type() == "text/csv"
-        assert part.get_payload(decode=True) == b"red,blue\n"
-        return httpx2.Response(200, json=_METADATA)
-
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(_upload_response)) as http_client:
         result = await _files(http_client).upload(b"red,blue\n", "output.csv", purpose="analysis")
 
     assert result == UploadedFile(
@@ -62,16 +64,17 @@ async def test_upload_sends_multipart_and_maps_metadata() -> None:
     )
 
 
+def _read_response(request: httpx2.Request) -> httpx2.Response:
+    if request.url.path.endswith("/content"):
+        _assert_stable(request, "GET", "/v1/files/file-011CNha8/content")
+        return httpx2.Response(200, content=b"file-data", headers={"content-type": "application/octet-stream"})
+    _assert_stable(request, "GET", "/v1/files/file-011CNha8")
+    return httpx2.Response(200, json=_METADATA)
+
+
 @pytest.mark.asyncio
 async def test_read_combines_binary_download_with_file_metadata() -> None:
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        if request.url.path.endswith("/content"):
-            _assert_stable(request, "GET", "/v1/files/file-011CNha8/content")
-            return httpx2.Response(200, content=b"file-data", headers={"content-type": "application/octet-stream"})
-        _assert_stable(request, "GET", "/v1/files/file-011CNha8")
-        return httpx2.Response(200, json=_METADATA)
-
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(_read_response)) as http_client:
         result = await _files(http_client).read("file-011CNha8")
 
     assert result == FileContent(name="output.csv", data=b"file-data", media_type="text/csv")
@@ -109,16 +112,15 @@ async def test_list_follows_sdk_pages(page_count: int) -> None:
     assert cursors == [None, *[f"file-{page}" for page in range(1, page_count)]]
 
 
+def _delete_response(request: httpx2.Request) -> httpx2.Response:
+    _assert_stable(request, "DELETE", "/v1/files/file-011CNha8")
+    return httpx2.Response(200, json={"id": "file-011CNha8", "type": "file_deleted"})
+
+
 @pytest.mark.asyncio
 async def test_delete_uses_stable_endpoint() -> None:
-    requests: list[httpx2.Request] = []
-
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        requests.append(request)
-        return httpx2.Response(200, json={"id": "file-011CNha8", "type": "file_deleted"})
-
+    handler = Mock(wraps=_delete_response)
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
         await _files(http_client).delete("file-011CNha8")
 
-    [request] = requests
-    _assert_stable(request, "DELETE", "/v1/files/file-011CNha8")
+    handler.assert_called_once()
