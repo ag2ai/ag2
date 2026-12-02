@@ -1,0 +1,166 @@
+---
+title: Migrating to 1.4
+sidebarTitle: Migration · 1.4
+---
+
+AG2 1.4.0 removes APIs deprecated in 1.3 and changes some configuration defaults. Use this guide to update your code before upgrading.
+
+Before upgrading:
+
+1. On AG2 1.3, run `pytest -W error::DeprecationWarning`, or add `-W error::DeprecationWarning` to the Python command that runs your tests.
+2. Search your code for the names and arguments below, and run your type checker. Warnings alone miss some uses, including `#!python Agent(..., tasks=False)`, `#!python agent.tasks`, `#!python TaskConfig`, and `#!python OpenAIConfig(...)` or `#!python config.copy(...)` calls that do not reach `#!python create()`.
+3. Check your installed Anthropic SDK version separately; AG2 1.3 did not warn about the 1.x to 2.x upgrade.
+
+| 1.3 use | 1.4 action |
+|---|---|
+| `#!python OpenAIConfig` selecting Chat Completions | `#!python OpenAICompletionsConfig`, or `#!python OpenAIConfig` / `#!python OpenAIResponsesConfig` for the Responses API |
+| `#!python temperature`, `#!python top_p`, `#!python top_k` on `#!python AnthropicConfig` | Remove these arguments; the API rejects them |
+| `anthropic` 1.x | `anthropic>=2,<3` |
+| `google-genai` 2.x | `google-genai>=3.2,<4` |
+| `#!python Agent(assembly=...)` | `#!python middleware=[Middleware(AssemblerMiddleware, ...), Middleware(HaltCheckMiddleware)]` |
+| `#!python Agent(knowledge=KnowledgeConfig(...))` | `#!python plugins=[KnowledgePlugin(...)]` |
+| `#!python Agent(tasks=TaskConfig(...))`, `#!python Agent.tasks`, `#!python run_subtask` / `#!python run_subtasks` | Worker Agents exposed through `#!python Agent.as_tool()` |
+| `#!python Agent.task()` | `#!python Task(owner_id=agent.name, spec=TaskSpec(...))` |
+
+## OpenAIConfig is the Responses API
+
+`#!python OpenAIConfig` is now an alias for `#!python OpenAIResponsesConfig`. If your code needs Chat Completions, including for a compatible server that only serves `/chat/completions`, use `#!python OpenAICompletionsConfig`.
+
+If your app passes WAV or MP3 audio bytes as user input (`#!python BinaryInput`), keep `#!python OpenAICompletionsConfig` with an audio-capable model. The Responses mapper rejects audio `#!python BinaryInput` before sending a request, even when the configuration uses only named options.
+
+For example, a Chat Completions configuration written in the 1.3 style, `#!python OpenAIConfig(model="gpt-6.2-sol", max_completion_tokens=1024)`, can be migrated in either of these ways:
+
+<Tabs>
+  <Tab title="Keep Chat Completions">
+```python linenums="1"
+from ag2.config import OpenAICompletionsConfig
+
+config = OpenAICompletionsConfig(model="gpt-6.2-sol", max_completion_tokens=1024)
+```
+  </Tab>
+  <Tab title="Move to Responses">
+```python linenums="1"
+from ag2.config import OpenAIConfig
+
+config = OpenAIConfig(model="gpt-6.2-sol", max_output_tokens=1024)
+```
+  </Tab>
+</Tabs>
+
+GPT-6.2 Sol supports both APIs, but agents using tools must choose Responses. See [OpenAI's GPT-6.2 guidance](https://developers.openai.com/api/docs/guides/latest-model){.external-link target="_blank"}.
+
+`#!python OpenAIConfig` raises `#!python TypeError` for Chat Completions-only keyword arguments. When moving to Responses, translate `#!python max_completion_tokens` to `#!python max_output_tokens` and `#!python reasoning_effort` to `#!python reasoning`. See [Model Configuration](/docs/user-guide/model_configuration).
+
+Before replacing `#!python OpenAIConfig`, find calls that pass options without parameter names. Name those options according to the 1.3 signature, then switch to `#!python OpenAICompletionsConfig` to keep Chat Completions or translate them for Responses. A positional call may still run in 1.4 but use different settings; the `#!python TypeError` above catches only removed keyword arguments.
+
+In 1.4, `#!python OpenAIConfig` requests response storage by default (`#!python store=True`). If you do not want AG2 to request storage, set `#!python OpenAIConfig(model="gpt-6.2-sol", store=False)`. In 1.3, `#!python OpenAIConfig` left `#!python store` unset on Chat Completions requests.
+
+## Anthropic SDK 2.x and sampling parameters
+
+`ag2[anthropic]` requires `anthropic>=2.0.0,<3`. 1.3 did not warn about this, so check `pip show anthropic` and upgrade with `pip install -U "anthropic>=2,<3"`.
+
+`#!python AnthropicConfig` no longer accepts `#!python temperature`, `#!python top_p` or `#!python top_k`. Remove them; the Messages API rejects these options.
+
+If you pass `#!python AnthropicConfig` options positionally, rewrite them as named arguments using the 1.3 signature before removing `#!python temperature`, `#!python top_p` and `#!python top_k`. A call that still runs after the upgrade can otherwise use different settings.
+
+## google-genai 3.x
+
+`ag2[gemini]` requires `google-genai>=3.2,<4`. Upgrade with `pip install -U "google-genai>=3.2,<4"`. Developer API requests now go to `v1` by default; set `#!python api_version="v1beta"` for the `-latest` aliases and the `-preview` models that exist only there. See [Gemini API Version and HTTP Client](/docs/user-guide/model_configuration#gemini-api-version-and-http-client).
+
+## Context policies: `#!python assembly=`
+
+```python linenums="1"
+from ag2 import Agent
+from ag2.assembly import AssemblerMiddleware
+from ag2.config import OpenAIResponsesConfig
+from ag2.middleware import HaltCheckMiddleware, Middleware
+from ag2.policies import AlertPolicy, SlidingWindowPolicy
+
+config = OpenAIResponsesConfig(model="gpt-6.2-sol")
+
+# 1.3: Agent("assistant", config=config, assembly=[AlertPolicy(), SlidingWindowPolicy(max_events=50)])
+
+# 1.4
+agent = Agent(
+    "assistant",
+    config=config,
+    middleware=[
+        Middleware(AssemblerMiddleware, policies=[AlertPolicy(), SlidingWindowPolicy(max_events=50)]),
+        Middleware(HaltCheckMiddleware),
+    ],
+)
+```
+
+`#!python HaltCheckMiddleware` is needed only with `#!python AlertPolicy`. Policies added by plugins or `#!python add_policy()` still join the agent's assembler. See [Assembly](/docs/user-guide/advanced/assembly).
+
+## Knowledge: `#!python knowledge=`
+
+```python linenums="1"
+from ag2 import Agent
+from ag2.config import OpenAIResponsesConfig
+from ag2.knowledge import KnowledgePlugin, MemoryKnowledgeStore
+
+config = OpenAIResponsesConfig(model="gpt-6.2-sol")
+
+# 1.3: Agent("assistant", config=config, knowledge=KnowledgeConfig(store=MemoryKnowledgeStore()))
+
+# 1.4
+agent = Agent("assistant", config=config, plugins=[KnowledgePlugin(store=MemoryKnowledgeStore())])
+```
+
+Every other `#!python KnowledgeConfig` field moves unchanged into `#!python KnowledgePlugin`. One difference: the plugin's store is a dependency default, so `#!python dependencies={KnowledgeStore: other}` on the Agent or on `#!python ask()` now replaces it. See [Agent Harness](/docs/user-guide/agent_harness#migrating-from-knowledge).
+
+## Delegation: `#!python tasks=TaskConfig(...)`
+
+Build the worker explicitly and give the parent its delegate tool. Set the worker's `#!python config`, `#!python prompt` and `#!python tools` explicitly; those settings do not come from the parent. Dependencies flow separately: request values passed to `#!python ask(dependencies=...)` override the worker's configured dependencies, while the parent's configured dependencies fill keys the worker has not configured. Eligible [scoped variables](/docs/user-guide/context/variables#variable-scopes-across-subagents) also propagate. For example, a per-request `#!python KnowledgeStore` override can reach the worker.
+
+```python linenums="1"
+from ag2 import Agent, tool
+from ag2.config import OpenAIResponsesConfig
+
+config = OpenAIResponsesConfig(model="gpt-6.2-sol")
+
+@tool
+def search(query: str) -> str:
+    """Search the knowledge base."""
+    return f"results for {query}"
+
+# 1.3: Agent("coordinator", config=config, tools=[search], tasks=TaskConfig())
+
+# 1.4
+worker = Agent(
+    "worker",
+    prompt="Complete the assigned task concisely. Return only the result.",
+    config=config,
+    tools=[search],
+)
+coordinator = Agent(
+    "coordinator",
+    prompt="Delegate independent work to task_worker, then combine the results.",
+    config=config,
+    tools=[search, worker.as_tool(description="Complete a focused sub-task.")],
+)
+```
+
+Prompts that named `#!python run_subtask` or `#!python run_subtasks` must name the delegate tool (`#!python task_worker` above). The [subagent migration guide](/docs/user-guide/subagents#migrating-from-taskconfig) maps every `#!python TaskConfig` field and explains how to cap concurrency without `#!python max_concurrency`.
+
+## Tasks: `#!python Agent.task()`
+
+```python linenums="1"
+from ag2 import Agent
+from ag2.task import Task, TaskSpec
+
+agent = Agent("indexer")
+payload = {"region": "eu"}
+
+# 1.3: agent.task("index documents", payload=payload, ttl_seconds=60)
+
+# 1.4
+task = Task(
+    owner_id=agent.name,
+    spec=TaskSpec(title="index documents", payload=dict(payload)),
+    ttl_seconds=60,
+)
+```
+
+Use `#!python dict(payload)` when your code may change the original mapping after creating the task; this keeps the task's top-level payload values unchanged, as in 1.3. A fresh literal needs no copy. `#!python context`, `#!python ttl_seconds`, `#!python checkpoint_store` and `#!python resume_from` are `#!python Task` arguments; `#!python description`, `#!python payload` and `#!python capability` belong to `#!python TaskSpec`. See [Tasks](/docs/user-guide/tasks).

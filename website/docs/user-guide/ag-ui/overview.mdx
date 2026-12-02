@@ -273,7 +273,7 @@ endpoint on both routes as shown in the simpler example above.
 | `transport` | `streaming: true` | Always |
 | `tools` | `supported: true`, `clientProvided: true` | `clientProvided` on `AGUIStream` only: the A2UI transport ignores `RunAgentInput.tools` |
 | `state` | `snapshots: true` | `AGUIStream` only |
-| `multiAgent` | `supported: true`, `delegation: true`; named `subagents` for `as_tool` | The agent has delegation tools or uses the deprecated `tasks=TaskConfig(...)` API (removed in 1.4.0) |
+| `multiAgent` | `supported: true`, `delegation: true`; named `subagents` for `as_tool` | The agent has delegation tools |
 | `reasoning` | `encrypted: true` for Gemini function-call signatures | Gemini agents only |
 | `multimodal` | `input`: media the configured provider mapper accepts | Always |
 | `humanInTheLoop` | `supported: true`, `interrupts` | `interrupts` is `false` when the agent has its own `hitl_hook` |
@@ -398,12 +398,9 @@ answers its call: the model sees the empty string.
 
 ## Delegations
 
-Each delegation to a sub-agent (`agent.as_tool(...)`, `run_subtask`) reaches the
+Each delegation to a sub-agent (`agent.as_tool(...)`) reaches the
 client as a subagent invocation with its own `subagentRunId`, so two parallel
 delegations to the same agent can be told apart:
-
-!!! warning "Legacy automatic subtask tools"
-    `run_subtask` / `run_subtasks` enabled by `TaskConfig` are deprecated and will be removed in **1.4.0**. Use [explicit delegation](/docs/user-guide/subagents#migrating-from-taskconfig) through `Agent.as_tool()`; its AG-UI capabilities and lifecycle reporting remain supported.
 
 ```text
 SUBAGENT_STARTED  {"subagentRunId":"4f1c...","name":"researcher","description":"<the objective>"}
@@ -715,6 +712,8 @@ To keep the browser talking to the AG2 endpoint directly, with no runtime proces
 
 The same endpoint can also power a bot in Slack and other messaging platforms — see [Channels](/docs/user-guide/ag-ui/channels).
 
+It can also run as an AI coworker in [OpenBot](https://open.bot){.external-link target="_blank"}, an open-source, self-hostable agent workspace: create a Bot in OpenBot, choose to bring your own agent, select AG2 as the framework, and enter the endpoint's address.
+
 ## AG-UI Dojo
 
 For protocol-level testing and event inspection, use the AG2 Dojo profile:
@@ -727,3 +726,4 @@ For protocol-level testing and event inspection, use the AG2 Dojo profile:
 2. Follow the [CopilotKit UI quickstart](/docs/user-guide/ag-ui/copilotkit-quickstart) or the [assistant-ui quickstart](/docs/user-guide/ag-ui/assistant-ui-quickstart) to connect a React/Next.js client.
 3. Validate runtime behavior with the [AG2 Dojo - agentic_chat](https://dojo.ag-ui.com/ag2/feature/agentic_chat){.external-link target="_blank"}.
 4. Run the same endpoint as a bot in Slack and other messaging platforms with [Channels](/docs/user-guide/ag-ui/channels).
+5. Register the same endpoint as a Bot in [OpenBot](https://open.bot){.external-link target="_blank"}.
