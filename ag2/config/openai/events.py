@@ -41,6 +41,14 @@ from ag2.tools.builtin.mcp_server import MCP_SERVER_TOOL_NAME
 from ag2.tools.builtin.shell import SHELL_TOOL_NAME
 from ag2.tools.builtin.web_search import WEB_SEARCH_TOOL_NAME
 
+_IMAGE_GENERATION_MEDIA_TYPES = {
+    "png": "image/png",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+    "gif": "image/gif",
+    "svg": "image/svg+xml",
+}
+
 OpenAIServerToolItem: TypeAlias = (
     ResponseFunctionWebSearch
     | ResponseCodeInterpreterToolCall
@@ -159,7 +167,8 @@ class OpenAIServerToolResultEvent(BuiltinToolResultEvent):
 
         elif isinstance(item, ImageGenerationCall) and item.result:
             name = IMAGE_GENERATION_TOOL_NAME
-            parts = [BinaryInput(b64decode(item.result), media_type="image/png", kind=BinaryType.IMAGE)]
+            media_type = _IMAGE_GENERATION_MEDIA_TYPES.get(item.output_format, "image/png")
+            parts = [BinaryInput(b64decode(item.result), media_type=media_type, kind=BinaryType.IMAGE)]
             metadata = item.model_dump(exclude={"result", "status", "type"})
 
         elif isinstance(item, ResponseFileSearchToolCall):

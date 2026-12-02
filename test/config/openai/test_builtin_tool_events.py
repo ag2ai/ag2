@@ -534,6 +534,38 @@ class TestResultParts:
             ),
         ]
 
+    @pytest.mark.parametrize(
+        ("output_format", "media_type"),
+        [
+            ("png", "image/png"),
+            ("jpeg", "image/jpeg"),
+            ("webp", "image/webp"),
+            ("gif", "image/gif"),
+            ("svg", "image/svg+xml"),
+            (None, "image/png"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_image_generation_labels_media_type_from_output_format(
+        self, output_format: str | None, media_type: str
+    ) -> None:
+        image = ImageGenerationCall(
+            id="ig_1",
+            status="completed",
+            type="image_generation_call",
+            result="YWJj",  # base64 "abc"
+            revised_prompt=None,
+            output_format=output_format,
+        )
+
+        _, events = await _process([image])
+
+        [_, result_event] = events
+        assert isinstance(result_event, OpenAIServerToolResultEvent)
+        [part] = result_event.result.parts
+        assert isinstance(part, BinaryInput)
+        assert part.media_type == media_type
+
     async def test_image_generation_response_files_share_bytes(self) -> None:
         # Single-decode invariant: response.files reuses the bytes from the event,
         # so the framework only base64-decodes the image once.
