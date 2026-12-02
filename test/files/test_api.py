@@ -36,6 +36,20 @@ class TestFilesAPIUpload:
         assert uploaded.purpose == "retrieval"
         assert await files.read(uploaded.file_id) == FileContent(name="notes.md", data=b"# notes")
 
+    async def test_expands_tilde_in_path(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        files = FilesAPI(TestConfig(files=TestFilesClient()))
+        home = tmp_path / "home"
+        home.mkdir()
+        (home / "f.bin").write_bytes(b"payload")
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.chdir(tmp_path)
+
+        uploaded = await files.upload(path="~/f.bin")
+
+        assert uploaded.filename == "f.bin"
+        assert await files.read(uploaded.file_id) == FileContent(name="f.bin", data=b"payload")
+        assert not (tmp_path / "~").exists()
+
     async def test_keeps_surviving_files_after_a_deletion(self) -> None:
         files = FilesAPI(TestConfig(files=TestFilesClient()))
         first = await files.upload(b"a", "a.txt")

@@ -36,7 +36,7 @@ class FilesAPI(FilesClient):
         if isinstance(data, str):
             raise TypeError("upload() takes the file content as bytes; pass a file path as path=...")
         if path is not None:
-            p = Path(path)
+            p = Path(path).expanduser()
             data = p.read_bytes()
             filename = filename or p.name
         if data is None:
