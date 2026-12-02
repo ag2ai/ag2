@@ -45,6 +45,11 @@ class ToolCallsEvent(BaseEvent):
     """Container event holding a collection of tool calls."""
 
     calls: list["ToolCallEvent"] = Field(default_factory=list, kw_only=False)
+    truncated_call_id: str | None = Field(default=None, compare=False)
+    """The id of the last call when the model's output limit may have cut it off.
+
+    The executor answers it with an error instead of running it.
+    """
 
     def __len__(self) -> int:
         return len(self.calls)
