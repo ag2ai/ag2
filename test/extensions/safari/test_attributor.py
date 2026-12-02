@@ -143,6 +143,7 @@ def test_default_chat_settings_match_reference_date_and_non_thinking(taxonomy: t
         prefix = tokenizer.apply_chat_template(
             [{"role": "user", "content": PromptTemplate().diagnostic_text(conversation, taxonomy, metadata=metadata)}],
             tokenize=True,
+            return_dict=False,
             add_generation_prompt=True,
             date_string="01 Oct 2026",
             enable_thinking=False,
