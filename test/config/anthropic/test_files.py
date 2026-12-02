@@ -93,7 +93,7 @@ class TestAnthropicFilesClient:
     async def test_upload(self, mock_anthropic_cls: MagicMock, anthropic_config: MagicMock) -> None:
         mock_client = AsyncMock()
         mock_anthropic_cls.return_value = mock_client
-        mock_client.beta.files.upload.return_value = SimpleNamespace(
+        mock_client.files.upload.return_value = SimpleNamespace(
             id="file-011CNha8",
             filename="document.pdf",
             size_bytes=1024000,
@@ -119,4 +119,25 @@ class TestAnthropicFilesClient:
 
         await AnthropicFilesClient(anthropic_config).delete("file-011CNha8")
 
-        mock_client.beta.files.delete.assert_awaited_once_with("file-011CNha8")
+        mock_client.files.delete.assert_awaited_once_with("file-011CNha8")
+
+
+@pytest.mark.asyncio
+async def test_upload_uses_the_stable_namespace() -> None:
+    """The stable Files namespace needs no `files-api-2025-04-14` beta header."""
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json=_METADATA)
+
+    config = AnthropicConfig(
+        model="test",
+        api_key="test",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    )
+
+    await AnthropicFilesClient(config).upload(b"csv,data", "output.csv")
+
+    assert len(requests) == 1
+    assert "anthropic-beta" not in requests[0].headers

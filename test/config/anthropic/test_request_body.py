@@ -19,7 +19,7 @@ from fast_depends.use import SerializerCls
 
 from ag2 import Context, MemoryStream
 from ag2.config.anthropic import AnthropicClient, AnthropicConfig
-from ag2.events import ImageInput, ModelRequest, ModelResponse, TextInput
+from ag2.events import FileIdInput, ImageInput, ModelRequest, ModelResponse, TextInput
 from ag2.exceptions import WebFetchOptionUnsupportedError, WebFetchUrlSourceToolNotFoundError
 from ag2.tools.builtin.mcp_server import MCPServerTool
 from ag2.tools.builtin.web_fetch import ExceptTools, OnlyTools, UrlSources, WebFetchTool
@@ -124,6 +124,32 @@ async def test_speed_preserves_the_users_beta_header_with_mcp(
     assert captured["body"] == IsPartialDict({"speed": speed})
     headers = captured["headers"]
     assert headers.get_list("anthropic-beta") == ["fast-mode-2026-02-01,mcp-client-2025-11-20"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_a_file_id_reference_needs_no_files_beta(streaming: bool) -> None:
+    """The Files API is stable, so a file reference carries no beta header."""
+    captured: _Captured = {}
+    config = AnthropicConfig(
+        model="claude-haiku-4-5",
+        api_key="test",
+        streaming=streaming,
+        http_client=_capturing_client(captured, stream=streaming),
+    )
+
+    await config.create()(
+        messages=[ModelRequest([FileIdInput("file-011CNha8", filename="report.pdf")])],
+        context=Context(stream=MemoryStream()),
+        response_schema=None,
+        serializer=SerializerCls,
+        tools=[],
+    )
+
+    block = captured["body"]["messages"][0]["content"][0]
+    assert block["type"] == "document"
+    assert block["source"] == {"type": "file", "file_id": "file-011CNha8"}
+    assert "anthropic-beta" not in captured["headers"]
 
 
 @pytest.mark.asyncio
