@@ -1855,8 +1855,9 @@ class Agent(PluginTarget, Generic[TResult]):
 
 
 # Chat Completions reports ``length``; Anthropic (and Gemini after lowercasing)
-# report ``max_tokens``. The last tool call in that response may be incomplete.
-_OUTPUT_LIMIT_FINISH_REASONS = frozenset({"length", "max_tokens"})
+# report ``max_tokens``; xAI maps REASON_MAX_LEN to ``max_len``. The last tool
+# call in that response may be incomplete.
+_OUTPUT_LIMIT_FINISH_REASONS = frozenset({"length", "max_tokens", "max_len"})
 
 
 async def _execute_turn(event: BaseEvent, context: Context) -> ModelResponse:

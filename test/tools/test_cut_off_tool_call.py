@@ -5,7 +5,7 @@
 """A tool call cut off by the output token limit must not execute.
 
 When the model hits the output limit (Chat Completions ``finish_reason="length"``,
-Anthropic ``stop_reason="max_tokens"``) and the last tool call has no arguments
+Anthropic ``stop_reason="max_tokens"``, xAI ``finish_reason="max_len"``) and the last tool call has no arguments
 yet, empty JSON becomes ``{}``. A tool whose parameters all have defaults then
 runs those defaults. The call is incomplete and must not run; the model gets an
 error result so it can call again with complete arguments.
@@ -296,7 +296,7 @@ async def test_complete_empty_defaulted_call_still_runs() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("finish_reason", ["length", "max_tokens"])
+@pytest.mark.parametrize("finish_reason", ["length", "max_tokens", "max_len"])
 async def test_agent_loop_does_not_execute_truncated_defaulted_tool(finish_reason: str) -> None:
     ran: list[str] = []
     tracking = TrackingConfig(
