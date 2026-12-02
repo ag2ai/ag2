@@ -1854,6 +1854,11 @@ class Agent(PluginTarget, Generic[TResult]):
         )
 
 
+# Chat Completions reports ``length``; Anthropic (and Gemini after lowercasing)
+# report ``max_tokens``. The last tool call in that response may be incomplete.
+_OUTPUT_LIMIT_FINISH_REASONS = frozenset({"length", "max_tokens"})
+
+
 async def _execute_turn(event: BaseEvent, context: Context) -> ModelResponse:
     # Drain stream-level inbox before the first model call: any messages
     # enqueued by background tasks from a previous ``ask`` (or any other
@@ -1884,6 +1889,8 @@ async def _execute_turn(event: BaseEvent, context: Context) -> ModelResponse:
             # directly). _call_client (auto-subscribed to ToolResultsEvent)
             # drains pending input and calls the LLM; we capture whichever
             # ModelResponse lands first.
+            if message.finish_reason in _OUTPUT_LIMIT_FINISH_REASONS:
+                message.tool_calls.cut_off = True
             async with context.stream.get(ModelResponse) as result:
                 await context.send(message.tool_calls)
                 message = await result
