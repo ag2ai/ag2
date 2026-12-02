@@ -1,0 +1,176 @@
+---
+title: SAFARI Training-Free Failure Attribution
+sidebarTitle: SAFARI Attribution
+---
+
+The `ag2.extensions.safari` module attributes failed multi-agent runs to their **decisive step**, **responsible agent** and **error category** using one open-weight language model. It combines execution evidence with independent error-definition checks and returns the standard [`Attribution`](/docs/user-guide/evaluation/scorers#failure-attribution-failure_attribution) model used by `ag2.eval`.
+
+Diagnosis has two parts: **Who/When localization** identifies responsibility in the recorded execution, and **What classification** evaluates the supplied error definitions at the selected event. The caller provides the task, recorded events, their visible histories and an error taxonomy.
+
+## Installation
+
+The extension needs PyTorch, Hugging Face Transformers and an open-weight chat model, such as `Qwen/Qwen3-4B` or `meta-llama/Llama-3.2-3B-Instruct`. A GPU is recommended for these models.
+
+```bash
+pip install ag2 "torch>=2.5,<3" "transformers>=4.57,<6"
+```
+
+```python linenums="1"
+from ag2.extensions.safari import Conversation, ErrorMode, Event, SAFARIAttributor, safari_failure_attribution
+```
+
+The scoring backend supports Llama, Qwen2 and Qwen3 causal language models with `eager` or `sdpa` attention. Use a fast tokenizer with a chat template. The input types, trace adapter and scorer factory also import without PyTorch; constructing the model API then raises an install hint.
+
+## Quick start
+
+Load a model, provide the categories used by your application, and attribute a failed execution. This example records an incorrect calculation followed by an agent repeating that result.
+
+```python linenums="1"
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from ag2.extensions.safari import Conversation, ErrorMode, Event, SAFARIAttributor
+
+model_id = "Qwen/Qwen3-4B"
+tokenizer = AutoTokenizer.from_pretrained(model_id)
+model = AutoModelForCausalLM.from_pretrained(
+    model_id, torch_dtype=torch.bfloat16, attn_implementation="sdpa"
+).to("cuda").eval()
+
+taxonomy = (
+    ErrorMode("arithmetic", "Arithmetic error", "The calculation or numerical result is incorrect."),
+    ErrorMode("constraint", "Constraint violation", "The action violates an explicit task constraint."),
+)
+attributor = SAFARIAttributor(model, tokenizer, taxonomy)
+
+conversation = Conversation.sequential(
+    "Add 12, 18 and 20, then report the total.",
+    [
+        Event("Planner", "Add the three supplied values.", coordinate="1"),
+        Event("Calculator", "The total is 50.", coordinate="2"),
+        Event("Analyst", "12 + 18 + 20 = 60. Report 60.", coordinate="3"),
+        Event("Writer", "Final answer: 60.", coordinate="4"),
+    ],
+)
+
+attribution = attributor.attribute(conversation)
+print(attribution.decisive_step, attribution.responsible_agent, attribution.error_mode)
+```
+
+`attribute` returns `Attribution`. Its `decisive_step` is a zero-based index into `conversation.events`; an event's `coordinate` preserves its original identity in the model input. The example categories are an application schema; use your benchmark or application's own names and definitions.
+
+## Use it as an eval scorer
+
+`safari_failure_attribution` wraps the attributor as an `ag2.eval` scorer. Each trace is converted into a conversation, and the scorer emits a `Feedback` whose `value` is the error category. Its `detail` contains the full `Attribution`, with `decisive_step` mapped back to the original `trace.events` index.
+
+Using the attributor above, evaluate a recorded failed run:
+
+```python linenums="1"
+from ag2.eval import InMemoryTraceSource, Suite, Trace, TraceRef, evaluate_traces
+from ag2.events import ModelMessage, ModelResponse
+from ag2.extensions.safari import safari_failure_attribution
+
+trace = Trace(
+    events=[ModelResponse(message=ModelMessage("12 + 18 + 20 = 60."))],
+    exception=None,
+    duration_ms=0,
+)
+failed_runs = InMemoryTraceSource([(TraceRef("demo", task_id="demo"), trace)])
+failed_suite = Suite.from_list([
+    {"task_id": "demo", "inputs": {"input": "Add 12, 18 and 20."}}
+])
+blame = safari_failure_attribution(
+    attributor,
+    agent_name="Calculator",
+    assume_sequential=True,
+)
+result = await evaluate_traces(
+    failed_runs,
+    suite=failed_suite,
+    scorers=[blame],
+    store_dir="./safari-results",
+)
+print(result.value_counts("failure_safari"))
+```
+
+Model inference runs in a worker thread so the event loop remains responsive.
+
+!!! note "Evaluation workflow"
+    Use SAFARI after task evaluation to attribute failed executions.
+
+!!! note "Trace conversion and visibility"
+    `conversation_from_trace` converts recorded text responses, tool calls, text tool results, errors and task outcomes. `agent_name` identifies the traced agent; a `ChildEvent` retains its public author. Pass `subagents={tool_name: agent_name}` to identify delegated tool results. A delegation result represents the recorded result of that subtask.
+
+    `assume_sequential=True` declares that each event could see every preceding event. For concurrent or partially visible runs, supply `visibility=your_visibility_resolver` instead. The resolver returns visible predecessor indices in the original trace. Use a `Conversation` directly when your application already records the events and their visibility relation.
+
+## How it works
+
+1. **Localization: Who and When.** The model scores each recorded event under the history visible to its author. Its mean negative token log-likelihood gives predictive surprise `S`. Diagnostic support `D` is the difference between the mean log-likelihood of the same step/agent diagnosis with the execution content present and with event bodies withheld. The event score is `F = S + alpha*D`, where `alpha = min(1, std(S)/std(D))` within the record, or `1` when either spread is zero. Events sharing a visible history form a group. Temporal affinity discounts later groups when their predecessors already contain a strong anomaly. The selected group's highest-`F` event nominates the responsible agent; that agent's highest-`F` event supplies the decisive step.
+2. **Classification: What.** At the selected event, each error definition receives its own Yes/No question. The Yes/No log odds give definition fit `U`. A second term `C` compares category-name support with the event content present and withheld, normalizing over the legal category-name token branches. The category with the highest `U+C` is returned.
+3. **Shared execution.** Identical token prefixes are computed once within each stage. An attention mask isolates branches, while tree-depth position IDs preserve each branch's standalone positions. The complete attribution uses three decoder executions: predictive evidence, diagnostic contrasts and error classification.
+
+The classifier uses the task, selected event, its recorded position and the supplied definition. Category names must have distinct prefix-free token paths, and ` Yes` and ` No` must encode as distinct single tokens.
+
+### Concurrent executions
+
+`Conversation.sequential` is an explicit declaration of fully visible sequential execution. For parallel agents, provide `predecessors[t]`: all earlier events visible to event `t`.
+
+```python linenums="1"
+from ag2.extensions.safari import Conversation, Event
+
+conversation = Conversation(
+    task="Independently add 12, 18 and 20, then compare the totals.",
+    events=(
+        Event("Planner", "Compute independently.", coordinate="1"),
+        Event("CalculatorA", "The total is 50.", coordinate="2"),
+        Event("CalculatorB", "The total is 60.", coordinate="3"),
+        Event("Writer", "Final answer: 60.", coordinate="4"),
+    ),
+    predecessors=((), (0,), (0,), (0, 1, 2)),
+)
+```
+
+The two calculators share a visible history and cannot read one another's output. Predecessor sets must be sorted, unique, strictly earlier and transitively closed.
+
+### Inspect the decision
+
+Use `diagnose` to inspect the evidence and execution work for a conversation:
+
+```python linenums="1"
+diagnosis = attributor.diagnose(conversation)
+print(diagnosis.attribution.model_dump())
+print(diagnosis.surprise, diagnosis.diagnostic_evidence)
+print(diagnosis.modes)
+print(diagnosis.decoder_forwards, diagnosis.processed_tokens)
+```
+
+`Diagnosis.usage` reports processed input positions, the independent-query equivalent and scored targets for each stage. Computation grows with the execution and taxonomy; the dense attention mask uses quadratic space in packed nodes. `max_context`, `max_nodes` and `projection_tile` bound query length, packed-tree size and vocabulary projection memory. Inputs exceeding a bound raise a `ValueError`.
+
+### Input settings
+
+The default chat settings are `date_string="01 Oct 2026"` and `enable_thinking=False`. The diagnostic context uses taxonomy entries in the supplied schema order; independent category branches use ID order.
+
+Category questions use `add_special_tokens=True` after chat rendering, including tokenizer-added BOS tokens. Predictive bodies, diagnostic prompts, JSON targets and Yes/No targets use `add_special_tokens=False`. Configure the instructions and chat settings through `PromptTemplate` and `chat_template_kwargs`.
+
+## Reference
+
+| Name | Purpose |
+| :--- | :--- |
+| `Conversation`, `Event` | Recorded task, event identities and visible histories; `Conversation.sequential` declares fully visible execution |
+| `ErrorMode` | Category ID, meaningful name and definition |
+| `PromptTemplate` | Predictive, diagnostic and definition-question wording |
+| `SAFARIAttributor` | `attribute` / `diagnose` with one model |
+| `Diagnosis` | Attribution, event evidence, category scores and stage usage |
+| `StageUsage` | Decoder calls and processed, independent-equivalent and scored token counts |
+| `conversation_from_trace`, `TraceConversation` | Convert an AG2 trace while retaining original event indices |
+| `safari_failure_attribution` | The `ag2.eval` scorer |
+
+## Testing
+
+The bundled unit tests use tiny random Llama and Qwen models and an in-memory tokenizer. They run offline on CPU and check independent-score agreement, visibility, branch isolation, prompt encoding and eval integration.
+
+```bash
+pytest test/extensions/safari
+```
+
+Maintainers: [@wuliang211](https://github.com/wuliang211){.external-link target="_blank"} (Liang Wu) and [@Xinrui17](https://github.com/Xinrui17){.external-link target="_blank"} (Xinrui He). Based on research by Xinrui He and Liang Wu.

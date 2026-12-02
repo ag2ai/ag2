@@ -534,10 +534,10 @@ follow_untyped_imports = true
 module = ["nlip_sdk.*", "nlip_server.*"]
 follow_untyped_imports = true
 
-# `ag2/extensions/mi4afa` is built on torch / transformers. They are too heavy for the
+# `ag2/extensions/mi4afa` and `safari` use torch / transformers. They are too heavy for the
 # `types` group, so the type-check job runs without them and their types are Any there.
 [[tool.mypy.overrides]]
-module = "ag2.extensions.mi4afa.*"
+module = ["ag2.extensions.mi4afa.*", "ag2.extensions.safari.*"]
 disallow_any_unimported = false
 
 # `sounddevice` ships no stubs, so its types arrive as Any at this module's boundary.
