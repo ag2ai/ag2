@@ -7,6 +7,8 @@ import pytest
 from ag2 import Context, ToolResult
 from ag2.events import (
     BaseEvent,
+    BuiltinToolCallEvent,
+    BuiltinToolResultEvent,
     ModelRequest,
     ModelResponse,
     TextInput,
@@ -182,6 +184,18 @@ class TestContentSizing:
         policy = TokenBudgetPolicy(max_tokens=1000)
 
         _, result = await policy.apply([], [call, big, last], context)
+
+        assert result == [last]
+
+    @pytest.mark.asyncio
+    async def test_long_builtin_tool_result_is_trimmed(self, context: Context) -> None:
+        first = ModelRequest([TextInput("Fetch the page")])
+        call = BuiltinToolCallEvent(id="fetch", name="web_fetch", arguments="{}")
+        big = BuiltinToolResultEvent(parent_id=call.id, name=call.name, result=ToolResult("y" * 10_000))
+        last = ModelRequest([TextInput("next")])
+        policy = TokenBudgetPolicy(max_tokens=1000)
+
+        _, result = await policy.apply([], [first, call, big, last], context)
 
         assert result == [last]
 

@@ -13,9 +13,9 @@ from ag2.events import BaseEvent, estimated_tokens
 class TokenBudgetPolicy(AssemblyPolicy):
     """Keep events within a token budget.
 
-    Sizes each event from its full content with the shared estimate (text by
-    ``chars_per_token``, non-text by a per-modality budget), never from the
-    truncated ``str(event)`` repr. Retains most recent events first.
+    Uses the shared estimate for message and tool content (text by
+    ``chars_per_token``, non-text by a per-modality budget). Retains most
+    recent events first.
 
     The budget is a target, not a guarantee: events the cut orphaned are dropped
     from the span, and a span that would reduce to nothing widens past the budget
