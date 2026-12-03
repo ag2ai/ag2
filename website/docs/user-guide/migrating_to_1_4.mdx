@@ -57,7 +57,7 @@ In 1.4, `#!python OpenAIConfig` requests response storage by default (`#!python 
 
 ## Anthropic SDK 2.x and sampling parameters
 
-`ag2[anthropic]` requires `anthropic>=2.0.0,<3`. 1.3 did not warn about this, so check `pip show anthropic` and upgrade with `pip install -U "anthropic>=2,<3"`.
+Upgrade `ag2[anthropic]` to install a compatible Anthropic SDK. See [Anthropic Configuration](/docs/user-guide/model_configuration#anthropic-configuration) for the supported SDK versions.
 
 `#!python AnthropicConfig` no longer accepts `#!python temperature`, `#!python top_p` or `#!python top_k`. Remove them; the Messages API rejects these options.
 
