@@ -42,6 +42,9 @@ class TestFilesAPIUpload:
         home.mkdir()
         (home / "f.bin").write_bytes(b"payload")
         monkeypatch.setenv("HOME", str(home))
+        # Windows' expanduser ignores HOME and reads USERPROFILE instead,
+        # so point that at the same fake home or "~" stays unexpanded there.
+        monkeypatch.setenv("USERPROFILE", str(home))
         monkeypatch.chdir(tmp_path)
 
         uploaded = await files.upload(path="~/f.bin")
