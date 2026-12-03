@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -36,22 +37,17 @@ class TestFilesAPIUpload:
         assert uploaded.purpose == "retrieval"
         assert await files.read(uploaded.file_id) == FileContent(name="notes.md", data=b"# notes")
 
-    async def test_expands_tilde_in_path(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_expands_tilde_in_path(self) -> None:
         files = FilesAPI(TestConfig(files=TestFilesClient()))
-        home = tmp_path / "home"
-        home.mkdir()
-        (home / "f.bin").write_bytes(b"payload")
-        monkeypatch.setenv("HOME", str(home))
-        # Windows' expanduser ignores HOME and reads USERPROFILE instead,
-        # so point that at the same fake home or "~" stays unexpanded there.
-        monkeypatch.setenv("USERPROFILE", str(home))
-        monkeypatch.chdir(tmp_path)
+        home = Path.home()
+        with TemporaryDirectory(dir=home, prefix="ag2-test-") as directory:
+            path = Path(directory) / "f.bin"
+            path.write_bytes(b"payload")
 
-        uploaded = await files.upload(path="~/f.bin")
+            uploaded = await files.upload(path=f"~/{path.relative_to(home).as_posix()}")
 
         assert uploaded.filename == "f.bin"
         assert await files.read(uploaded.file_id) == FileContent(name="f.bin", data=b"payload")
-        assert not (tmp_path / "~").exists()
 
     async def test_keeps_surviving_files_after_a_deletion(self) -> None:
         files = FilesAPI(TestConfig(files=TestFilesClient()))

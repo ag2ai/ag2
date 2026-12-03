@@ -29,6 +29,8 @@ class FilesAPI(FilesClient):
     ) -> UploadedFile:
         """Upload a file to the provider.
 
+        A leading ``~`` in ``path`` is expanded before the file is read.
+
         Provider-specific options can be passed as keyword arguments and are
         forwarded to the underlying client (e.g. ``knowledge_id`` for Z.AI's
         ``retrieval`` purpose). Clients ignore options they do not recognize.
