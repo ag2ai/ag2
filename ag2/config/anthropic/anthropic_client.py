@@ -64,7 +64,6 @@ from .mappers import (
     convert_messages,
     extract_mcp_servers,
     extract_skills_for_container,
-    has_file_id_references,
     inject_cache_breakpoint,
     normalize_usage,
     response_proto_to_output_config,
@@ -183,9 +182,6 @@ class AnthropicClient(LLMClient):
             create_kwargs["container"] = {"skills": anthropic_skills}
             # Skills require both the code-execution and the skills beta.
             betas.update(("code-execution-2025-08-25", "skills-2025-10-02"))
-
-        if has_file_id_references(messages):
-            betas.add("files-api-2025-04-14")
 
         if betas:
             # The `anthropic` SDK matches header names case-insensitively, so this
