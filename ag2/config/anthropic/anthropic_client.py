@@ -12,6 +12,7 @@ import httpx2
 from anthropic import NOT_GIVEN, AsyncAnthropic, OpenTelemetryClientOption
 from anthropic.types import (
     ContainerUploadBlock,
+    ContentBlock,
     Message,
     RedactedThinkingBlock,
     ServerToolUseBlock,
@@ -39,13 +40,13 @@ from ag2.tools.builtin.skills import SkillsToolSchema
 from ag2.tools.schemas import ToolSchema
 
 from .events import (
+    AnthropicAssistantEvent,
     AnthropicCacheDiagnostics,
     AnthropicContainerUploadEvent,
     AnthropicRedactedThinkingEvent,
     AnthropicServerToolCallEvent,
     AnthropicServerToolResultBlockType,
     AnthropicServerToolResultEvent,
-    AnthropicThinkingEvent,
 )
 
 logger = logging.getLogger(__name__)
@@ -198,6 +199,7 @@ class AnthropicClient(LLMClient):
 
         max_continuations = 5
         continuation_usage = Usage()
+        assistant_blocks: list[ContentBlock] = []
 
         if self._streaming:
             if self._cache_diagnostics:
@@ -211,6 +213,7 @@ class AnthropicClient(LLMClient):
                 if result.finish_reason != "pause_turn":
                     break
                 continuation_usage += result.usage
+                assistant_blocks.extend(final_msg.content)
                 anthropic_messages.append({"role": "assistant", "content": final_msg.content})
                 create_kwargs["messages"] = anthropic_messages
                 if self._cache_diagnostics:
@@ -220,8 +223,7 @@ class AnthropicClient(LLMClient):
                     final_msg = await stream.get_final_message()
                 await self._report_cache_diagnostics(final_msg, create_kwargs, context)
 
-            result.usage += continuation_usage
-            return result
+            assistant_blocks.extend(final_msg.content)
         else:
             if self._cache_diagnostics:
                 create_kwargs["diagnostics"] = {"previous_message_id": self._last_message_id}
@@ -233,6 +235,7 @@ class AnthropicClient(LLMClient):
                     break
                 continuation_usage += _message_usage(response)
                 await self._emit_builtin_tool_events(response.content, context)
+                assistant_blocks.extend(response.content)
                 anthropic_messages.append({"role": "assistant", "content": response.content})
                 create_kwargs["messages"] = anthropic_messages
                 if self._cache_diagnostics:
@@ -241,8 +244,14 @@ class AnthropicClient(LLMClient):
                 await self._report_cache_diagnostics(response, create_kwargs, context)
 
             result = await self._process_response(response, context)
-            result.usage += continuation_usage
-            return result
+            assistant_blocks.extend(response.content)
+
+        if any(isinstance(block, (ThinkingBlock, RedactedThinkingBlock)) for block in assistant_blocks):
+            # The SDK's final stream snapshot already includes thinking text and signature.
+            # Keep completed turns too: models that preserve thinking can reuse it later.
+            await context.send(AnthropicAssistantEvent(blocks=assistant_blocks))
+        result.usage += continuation_usage
+        return result
 
     async def _report_cache_diagnostics(
         self,
@@ -298,7 +307,6 @@ class AnthropicClient(LLMClient):
             if isinstance(block, ThinkingBlock):
                 if block.thinking:
                     await context.send(ModelReasoning(block.thinking))
-                await context.send(AnthropicThinkingEvent(block=block))
 
             elif isinstance(block, TextBlock):
                 model_msg = ModelMessage(block.text)
@@ -358,7 +366,6 @@ class AnthropicClient(LLMClient):
 
         current_tool: dict[str, Any] | None = None
         current_server: dict[str, Any] | None = None
-        current_thinking: dict[str, str] | None = None
 
         async for event in stream:
             event_type = event.type
@@ -378,9 +385,6 @@ class AnthropicClient(LLMClient):
                     # event is built at content_block_stop so it carries the whole
                     # thing. Building it now replays an empty input.
                     current_server = {"block": block, "arguments": ""}
-                elif block_type == "thinking":
-                    # Text and signature arrive as deltas; the block is replayed whole at content_block_stop.
-                    current_thinking = {"thinking": block.thinking or "", "signature": block.signature or ""}
                 elif isinstance(block, RedactedThinkingBlock):
                     await context.send(AnthropicRedactedThinkingEvent(block=block))
                 elif isinstance(block, ContainerUploadBlock):
@@ -404,13 +408,7 @@ class AnthropicClient(LLMClient):
                     await context.send(ModelMessageChunk(delta.text))
 
                 elif delta_type == "thinking_delta":
-                    if current_thinking is not None:
-                        current_thinking["thinking"] += delta.thinking
                     await context.send(ModelReasoning(delta.thinking))
-
-                elif delta_type == "signature_delta":
-                    if current_thinking is not None:
-                        current_thinking["signature"] += delta.signature
 
                 elif delta_type == "input_json_delta":
                     if current_tool is not None:
@@ -419,18 +417,7 @@ class AnthropicClient(LLMClient):
                         current_server["arguments"] += delta.partial_json
 
             elif event_type == "content_block_stop":
-                if current_thinking is not None:
-                    await context.send(
-                        AnthropicThinkingEvent(
-                            block=ThinkingBlock(
-                                type="thinking",
-                                thinking=current_thinking["thinking"],
-                                signature=current_thinking["signature"],
-                            )
-                        )
-                    )
-                    current_thinking = None
-                elif current_tool is not None:
+                if current_tool is not None:
                     calls.append(
                         ToolCallEvent(
                             id=current_tool["id"],

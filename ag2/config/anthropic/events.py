@@ -17,6 +17,7 @@ from anthropic.types import (
     CodeExecutionToolResultBlock,
     CodeExecutionToolResultError,
     ContainerUploadBlock,
+    ContentBlock,
     Diagnostics,
     EncryptedCodeExecutionResultBlock,
     PlainTextSource,
@@ -27,7 +28,6 @@ from anthropic.types import (
     TextEditorCodeExecutionToolResultBlock,
     TextEditorCodeExecutionToolResultError,
     TextEditorCodeExecutionViewResultBlock,
-    ThinkingBlock,
     ToolSearchToolResultBlock,
     ToolSearchToolResultError,
     ToolSearchToolSearchResultBlock,
@@ -68,19 +68,16 @@ AnthropicServerToolResultBlockType: TypeAlias = (
 )
 
 
-class AnthropicThinkingEvent(BaseEvent, ProviderReplay):
-    """A thinking block with its ``signature``, kept for the next request.
+class AnthropicAssistantEvent(BaseEvent, ProviderReplay):
+    """Ordered assistant content when Claude supplies signed or redacted thinking.
 
-    With extended thinking on, the API refuses a tool loop whose assistant turn comes back
-    without the thinking block that preceded its ``tool_use`` ("a final `assistant` message
-    must start with a thinking block"), and the block must come back unmodified, signature
-    included. ``ModelReasoning`` carries the text for display but is transient, so this
-    event is the replay anchor.
+    Keep this with its ModelResponse: Anthropic expects thinking and its surrounding
+    blocks in their original order, and a trimmed turn must not replay calls without it.
     """
 
-    __replay_role__ = "anchor"
+    __replay_role__ = "turn"
 
-    block: ThinkingBlock = Field(repr=False)
+    blocks: list[ContentBlock] = Field(repr=False)
 
 
 class AnthropicRedactedThinkingEvent(BaseEvent, ProviderReplay):

@@ -43,10 +43,10 @@ from fast_depends.library.serializer import SerializerProto
 
 from ag2.compact import CompactionSummary
 from ag2.config.anthropic.events import (
+    AnthropicAssistantEvent,
     AnthropicRedactedThinkingEvent,
     AnthropicServerToolCallEvent,
     AnthropicServerToolResultEvent,
-    AnthropicThinkingEvent,
 )
 from ag2.events import (
     BaseEvent,
@@ -617,11 +617,30 @@ def _text_block(text: str) -> TextBlockParam:
     return {"type": "text", "text": text}
 
 
+def _replay_events(messages: Iterable[BaseEvent]) -> list[BaseEvent]:
+    # The full response supersedes its earlier per-block observations, not those
+    # of any preceding response. Scan backwards because the full event comes last.
+    events: list[BaseEvent] = []
+    has_native_turn = False
+    for event in reversed(list(messages)):
+        if isinstance(event, AnthropicAssistantEvent):
+            has_native_turn = True
+        elif isinstance(event, (ModelResponse, ModelRequest, ToolResultsEvent, CompactionSummary)):
+            has_native_turn = False
+        elif has_native_turn and isinstance(
+            event, (AnthropicServerToolCallEvent, AnthropicServerToolResultEvent, AnthropicRedactedThinkingEvent)
+        ):
+            continue
+        events.append(event)
+    events.reverse()
+    return events
+
+
 def convert_messages(
     messages: Iterable[BaseEvent],
     serializer: SerializerProto,
 ) -> list[MessageParam]:
-    event_list = list(messages)
+    event_list = _replay_events(messages)
 
     # Collect all tool_use IDs present in the conversation so we can
     # drop orphaned tool_result blocks whose matching tool_use was
@@ -684,8 +703,26 @@ def convert_messages(
                 if r.parent_id in valid_tool_ids:
                     emitted_result_ids.add(r.parent_id)
 
+    native_turn: AnthropicAssistantEvent | None = None
     for message in event_list:
-        if isinstance(message, ModelResponse):
+        if isinstance(message, AnthropicAssistantEvent):
+            native_turn = message
+
+        elif isinstance(message, ModelResponse):
+            if native_turn is not None:
+                resolved = {call.id for call in message.tool_calls.calls} & resolved_tool_ids
+                # The SDK models contain the corresponding wire payload. Exclude
+                # SDK-only parsed output and container uploads, which are response-only.
+                native_blocks = [
+                    cast(ContentBlockParam, block.model_dump(exclude={"parsed_output"}, exclude_none=True, mode="json"))
+                    for block in native_turn.blocks
+                    if block.type != "container_upload" and (block.type != "tool_use" or block.id in resolved)
+                ]
+                if native_blocks:
+                    turns.append(_turn("assistant", native_blocks))
+                native_turn = None
+                continue
+
             content: list[ContentBlockParam] = []
             if message.message:
                 content.append(_text_block(message.message.content))
@@ -715,30 +752,11 @@ def convert_messages(
                     use_block["toolset_name"] = toolset_name
                 content.append(use_block)
             if content:
-                if (
-                    turns
-                    and turns[-1]["role"] == "assistant"
-                    and isinstance(open_turn := turns[-1]["content"], list)
-                    and open_turn
-                    and open_turn[-1]["type"] in ("thinking", "redacted_thinking")
-                ):
-                    # The thinking that preceded this response opened its turn; the
-                    # tool_use blocks have to follow it inside the same assistant message.
-                    open_turn.extend(content)
-                else:
-                    turns.append(_turn("assistant", content))
+                turns.append(_turn("assistant", content))
 
-        # Thinking and redacted thinking ride along: Anthropic requires the blocks
-        # echoed back unchanged. AnthropicContainerUploadEvent deliberately has no
-        # branch — the API refuses container_upload inside an assistant turn.
+        # Older histories and responses without signed thinking replay these individually.
         elif isinstance(
-            message,
-            (
-                AnthropicServerToolCallEvent,
-                AnthropicServerToolResultEvent,
-                AnthropicThinkingEvent,
-                AnthropicRedactedThinkingEvent,
-            ),
+            message, (AnthropicServerToolCallEvent, AnthropicServerToolResultEvent, AnthropicRedactedThinkingEvent)
         ):
             # The one untyped boundary: the dump of the SDK's own response block, which
             # pydantic validated on the way in, is the param block of the same kind.
@@ -749,6 +767,7 @@ def convert_messages(
                 turns.append(_turn("assistant", [block]))
 
         elif isinstance(message, ToolResultsEvent):
+            native_turn = None
             tool_results: list[ContentBlockParam] = []
             for r in message.results:
                 # Drop orphan tool_result whose matching tool_use was
@@ -764,6 +783,7 @@ def convert_messages(
                 turns.append(_turn("user", tool_results))
 
         elif isinstance(message, ModelRequest):
+            native_turn = None
             content_parts: list[ContentBlockParam] = []
             for inp in message.parts:
                 if isinstance(inp, TextInput):
@@ -818,6 +838,7 @@ def convert_messages(
                     turns.append(_turn("user", content_parts))
 
         elif isinstance(message, CompactionSummary):
+            native_turn = None
             # Surface the summary as a user turn so it stays visible and gives a valid opening turn
             turns.append(_turn("user", f"[Summary of earlier conversation]\n{message.summary}"))
 
