@@ -7,9 +7,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from nlip_sdk.nlip import NLIP_Factory, NLIP_Message
+from pydantic_core import PydanticSerializationError, to_json
 
 from ag2.events import (
     BaseEvent,
+    DataInput,
     Input,
     ModelMessage,
     ModelRequest,
@@ -220,7 +222,22 @@ def payload_to_calls(payload: Mapping[str, Any]) -> list[ToolCallEvent]:
 
 
 def _tool_result_to_text(result: ToolResult) -> str:
-    return "".join(part.content if isinstance(part, TextInput) else str(part) for part in result.parts)
+    # A ``DataInput`` part (a tool that returned a ``dict``, a number, a
+    # list, …) is rendered as JSON, the same text the provider mappers give
+    # the model for a local tool. Other non-text parts fall back to ``str()``.
+    return "".join(_result_part_to_text(part) for part in result.parts)
+
+
+def _result_part_to_text(part: Input) -> str:
+    if isinstance(part, TextInput):
+        return part.content
+    if isinstance(part, DataInput):
+        try:
+            return to_json(part.data).decode()
+        except PydanticSerializationError:
+            # A value with no JSON form must not fail the tool round trip.
+            return str(part.data)
+    return str(part)
 
 
 def result_event_to_payload(ev: ToolResultEvent) -> dict[str, Any]:
