@@ -61,7 +61,7 @@ class ToolExecutor:
         client_calls: list[ClientToolCallEvent] = []
 
         # Execute called tools in parallel
-        tasks = [asyncio.ensure_future(_execute_call(context, call)) for call in event.calls]
+        tasks = [asyncio.ensure_future(_execute_call(context, call, event.truncated_call_id)) for call in event.calls]
         try:
             outcomes = await asyncio.gather(*tasks)
         except (HumanInputError, asyncio.CancelledError):
@@ -169,8 +169,17 @@ def _client_call_for_response(call: ToolCallEvent, outcome: ClientToolCallEvent)
 
 
 async def _execute_call(
-    context: Context, call: ToolCallEvent
+    context: Context, call: ToolCallEvent, truncated_call_id: str | None = None
 ) -> ToolErrorEvent | ToolResultEvent | ClientToolCallEvent:
+    if call.id == truncated_call_id:
+        return ToolErrorEvent.from_call(
+            call,
+            ValueError(
+                "The model's response was cut off by the output token limit while writing this tool call, "
+                "so it was not executed. Call it again with complete arguments."
+            ),
+        )
+
     async with context.stream.get(
         (ToolErrorEvent.parent_id == call.id)
         | (ToolResultEvent.parent_id == call.id)
