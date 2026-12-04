@@ -18,6 +18,10 @@ def fetch_weather() -> str:
     raise TimeoutError()
 
 
+def lookup_weather(city: str) -> dict[str, str | int]:
+    return {"city": city, "temp_c": 21}
+
+
 @pytest.mark.asyncio
 class TestE2EClientTools:
     async def test_round_trip_with_local_tool(self) -> None:
@@ -63,6 +67,21 @@ class TestE2EClientTools:
         [result] = tool_results.results
         assert isinstance(result, ToolErrorEvent)
         assert (result.parent_id, result.name, str(result.error)) == (tool_call.id, "fetch_weather", "")
+
+    async def test_structured_client_tool_result_reaches_server_model_as_json(self) -> None:
+        tool_call = ToolCallEvent(name="lookup_weather", arguments='{"city": "Paris"}')
+        pair = make_pair(
+            tool_call,
+            after_tool="all good",
+            client_tools=[lookup_weather],
+            streaming=False,
+        )
+
+        await pair.client.ask("paris?")
+
+        pair.tracking.mock.assert_called_with(
+            ToolResultsEvent([ToolResultEvent.from_call(tool_call, '{"city":"Paris","temp_c":21}')]),
+        )
 
     async def test_streaming_tool_round_trip(self) -> None:
         pair = make_pair(
