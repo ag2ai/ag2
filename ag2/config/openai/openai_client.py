@@ -213,6 +213,10 @@ class OpenAIClient(LLMClient):
             response_id = chunk.id
 
             for choice in chunk.choices:
+                # With `n` > 1 the server streams every choice; like `_process_completion`, keep only the first.
+                # Some compatible servers omit `index` (None): that is the first choice too.
+                if choice.index:
+                    continue
                 if choice.finish_reason:
                     finish_reason = choice.finish_reason
                 delta = choice.delta
