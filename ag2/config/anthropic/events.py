@@ -4,7 +4,7 @@
 
 import json
 from base64 import b64decode
-from typing import Any, TypeAlias
+from typing import Any, TypeAlias, assert_never
 
 from anthropic.types import (
     Base64PDFSource,
@@ -70,7 +70,7 @@ AnthropicServerToolResultBlockType: TypeAlias = (
 
 
 class AnthropicAssistantEvent(BaseEvent, ProviderReplay):
-    """Ordered assistant content for a signed or continued response."""
+    """Ordered assistant content that cannot be rebuilt from the normalized response."""
 
     __conversational__ = False
     __replay_role__ = "turn"
@@ -90,13 +90,14 @@ class AnthropicThinkingEvent(BaseEvent, ProviderReplay):
 class AnthropicRedactedThinkingEvent(BaseEvent, ProviderReplay):
     """Safety-redacted thinking, opaque and encrypted.
 
-    Anthropic requires the block echoed back unchanged on the next turn, so it is
-    a replay anchor rather than a transient reasoning event.
+    Legacy records replay this anchor unchanged. New observations carry the
+    block for subscribers, but only the whole response snapshot is replayed.
     """
 
     __replay_role__ = "anchor"
 
     block: RedactedThinkingBlock = Field(repr=False)
+    observation_only: bool = Field(default=False, compare=False, repr=False)
 
 
 class AnthropicContainerUploadEvent(BaseEvent):
@@ -114,10 +115,15 @@ class AnthropicContainerUploadEvent(BaseEvent):
 
 
 class AnthropicServerToolCallEvent(BuiltinToolCallEvent):
+    """Server tool observation; older records can also supply standalone replay."""
+
     block: ServerToolUseBlock = Field(repr=False)
+    observation_only: bool = Field(default=False, compare=False, repr=False)
 
     @classmethod
-    def from_block(cls, block: ServerToolUseBlock) -> "AnthropicServerToolCallEvent | None":
+    def from_block(
+        cls, block: ServerToolUseBlock, *, observation_only: bool = False
+    ) -> "AnthropicServerToolCallEvent | None":
         match block.name:
             case "web_search":
                 name = WEB_SEARCH_TOOL_NAME
@@ -134,14 +140,18 @@ class AnthropicServerToolCallEvent(BuiltinToolCallEvent):
             name=name,
             arguments=json.dumps(block.input),
             block=block,
+            observation_only=observation_only,
         )
 
 
 class AnthropicServerToolResultEvent(BuiltinToolResultEvent):
     block: AnthropicServerToolResultBlockType = Field(repr=False)
+    observation_only: bool = Field(default=False, compare=False, repr=False)
 
     @classmethod
-    def from_block(cls, block: object) -> "AnthropicServerToolResultEvent | None":
+    def from_block(
+        cls, block: AnthropicServerToolResultBlockType, *, observation_only: bool = False
+    ) -> "AnthropicServerToolResultEvent":
         name: str
         parts: list[Input] = []
         metadata: dict[str, Any] = {}
@@ -245,13 +255,14 @@ class AnthropicServerToolResultEvent(BuiltinToolResultEvent):
                 metadata = {"tool_references": references}
 
         else:
-            return None
+            assert_never(block)
 
         return cls(
             parent_id=block.tool_use_id,
             name=name,
             result=ToolResult(parts=parts, metadata=metadata),
             block=block,
+            observation_only=observation_only,
         )
 
 

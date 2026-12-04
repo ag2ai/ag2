@@ -69,6 +69,7 @@ from .mappers import (
     inject_cache_breakpoint,
     normalize_usage,
     response_proto_to_output_config,
+    serialize_assistant_blocks,
     tools_to_api,
 )
 
@@ -219,7 +220,8 @@ class AnthropicClient(LLMClient):
             if not self._streaming:
                 await self._emit_builtin_tool_events(response.content, context)
             continuation_usage += _message_usage(response)
-            anthropic_messages.append({"role": "assistant", "content": response.content})
+            if content := serialize_assistant_blocks(response.content):
+                anthropic_messages.append({"role": "assistant", "content": content})
             create_kwargs["messages"] = anthropic_messages
             continued = True
             remaining_continuations -= 1
@@ -227,7 +229,17 @@ class AnthropicClient(LLMClient):
         if not self._streaming:
             result = await self._process_response(response, context)
 
-        if continued or any(isinstance(block, (ThinkingBlock, RedactedThinkingBlock)) for block in assistant_blocks):
+        if (
+            continued
+            or len(assistant_blocks) > 1
+            or any(
+                isinstance(
+                    block,
+                    (ThinkingBlock, RedactedThinkingBlock, ServerToolUseBlock, AnthropicServerToolResultBlockType),
+                )
+                for block in assistant_blocks
+            )
+        ):
             # The SDK's final stream snapshot already includes thinking text and signature.
             await context.send(AnthropicAssistantEvent(blocks=assistant_blocks, response_id=response.id))
         result.usage += continuation_usage
@@ -256,18 +268,16 @@ class AnthropicClient(LLMClient):
 
     async def _emit_builtin_tool_events(
         self,
-        content_blocks: list[Any],
+        content_blocks: Sequence[ContentBlock],
         context: "ConversationContext",
     ) -> None:
         """Emit typed server-tool events for server-side tool blocks."""
         for block in content_blocks:
             if isinstance(block, ServerToolUseBlock):
-                if call_event := AnthropicServerToolCallEvent.from_block(block):
+                if call_event := AnthropicServerToolCallEvent.from_block(block, observation_only=True):
                     await context.send(call_event)
-            elif isinstance(block, AnthropicServerToolResultBlockType) and (
-                result_event := AnthropicServerToolResultEvent.from_block(block)
-            ):
-                await context.send(result_event)
+            elif isinstance(block, AnthropicServerToolResultBlockType):
+                await context.send(AnthropicServerToolResultEvent.from_block(block, observation_only=True))
 
     def _build_system(self, prompt: Iterable[str]) -> Any:
         text = "\n".join(prompt)
@@ -303,19 +313,17 @@ class AnthropicClient(LLMClient):
                 )
 
             elif isinstance(block, ServerToolUseBlock):
-                if call_event := AnthropicServerToolCallEvent.from_block(block):
+                if call_event := AnthropicServerToolCallEvent.from_block(block, observation_only=True):
                     await context.send(call_event)
 
             elif isinstance(block, RedactedThinkingBlock):
-                await context.send(AnthropicRedactedThinkingEvent(block=block))
+                await context.send(AnthropicRedactedThinkingEvent(block=block, observation_only=True))
 
             elif isinstance(block, ContainerUploadBlock):
                 await context.send(AnthropicContainerUploadEvent(block=block))
 
-            elif isinstance(block, AnthropicServerToolResultBlockType) and (
-                result_event := AnthropicServerToolResultEvent.from_block(block)
-            ):
-                await context.send(result_event)
+            elif isinstance(block, AnthropicServerToolResultBlockType):
+                await context.send(AnthropicServerToolResultEvent.from_block(block, observation_only=True))
 
             else:
                 # Without this the next block type Anthropic adds disappears with
@@ -366,12 +374,11 @@ class AnthropicClient(LLMClient):
                     # thing. Building it now replays an empty input.
                     current_server = {"block": block, "arguments": ""}
                 elif isinstance(block, RedactedThinkingBlock):
-                    await context.send(AnthropicRedactedThinkingEvent(block=block))
+                    await context.send(AnthropicRedactedThinkingEvent(block=block, observation_only=True))
                 elif isinstance(block, ContainerUploadBlock):
                     await context.send(AnthropicContainerUploadEvent(block=block))
                 elif isinstance(block, AnthropicServerToolResultBlockType):
-                    if result_event := AnthropicServerToolResultEvent.from_block(block):
-                        await context.send(result_event)
+                    await context.send(AnthropicServerToolResultEvent.from_block(block, observation_only=True))
                 elif block_type not in ("text", "thinking"):
                     logger.warning(
                         "Dropping unhandled Anthropic content block type=%r (%s)",
@@ -420,7 +427,7 @@ class AnthropicClient(LLMClient):
                             block.id,
                             block.input,
                         )
-                    if call_event := AnthropicServerToolCallEvent.from_block(block):
+                    if call_event := AnthropicServerToolCallEvent.from_block(block, observation_only=True):
                         await context.send(call_event)
                     current_server = None
 

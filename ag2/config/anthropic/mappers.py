@@ -640,24 +640,38 @@ def _ends_replay_group(event: BaseEvent) -> bool:
     )
 
 
-def _replay_events(messages: Iterable[BaseEvent]) -> tuple[list[BaseEvent], dict[str, AnthropicAssistantEvent]]:
+def serialize_assistant_blocks(
+    blocks: Iterable[ContentBlock], *, resolved_tool_ids: set[str] | None = None
+) -> list[ContentBlockParam]:
+    # The SDK models carry the wire payload plus response-only fields/blocks.
+    return [
+        cast(ContentBlockParam, block.model_dump(exclude={"parsed_output"}, exclude_none=True, mode="json"))
+        for block in blocks
+        if block.type != "container_upload"
+        and (block.type != "tool_use" or resolved_tool_ids is None or block.id in resolved_tool_ids)
+    ]
+
+
+def _replay_events(messages: Iterable[BaseEvent]) -> tuple[list[BaseEvent], dict[int, AnthropicAssistantEvent]]:
     # A snapshot can only replay with its own response. Its block observations
     # never replay separately, even if the snapshot's response was lost. Service
     # views do not end a replay group.
     events: list[BaseEvent] = []
-    snapshots: dict[str, AnthropicAssistantEvent] = {}
+    snapshots: dict[int, AnthropicAssistantEvent] = {}
     response_id: str | None = None
+    response_index = -1
     covered: Counter[tuple[str, str]] = Counter()
     for event in reversed(list(messages)):
         if isinstance(event, ModelResponse):
             response_id = event.response_id
+            response_index = len(events)
             covered.clear()
         elif _ends_replay_group(event):
             response_id = None
             covered.clear()
         elif isinstance(event, AnthropicAssistantEvent):
-            if response_id is not None and event.response_id == response_id and response_id not in snapshots:
-                snapshots[response_id] = event
+            if response_id is not None and event.response_id == response_id and response_index not in snapshots:
+                snapshots[response_index] = event
             covered.update(key for block in event.blocks if (key := _observation_key(block)) is not None)
             continue
         elif isinstance(
@@ -667,9 +681,11 @@ def _replay_events(messages: Iterable[BaseEvent]) -> tuple[list[BaseEvent], dict
             if key is not None and covered[key]:
                 covered[key] -= 1
                 continue
+            if event.observation_only:
+                continue
         events.append(event)
     events.reverse()
-    return events, snapshots
+    return events, {len(events) - 1 - index: snapshot for index, snapshot in snapshots.items()}
 
 
 def convert_messages(
@@ -739,29 +755,20 @@ def convert_messages(
                 if r.parent_id in valid_tool_ids:
                     emitted_result_ids.add(r.parent_id)
 
-    legacy_thinking = False
-    for message in event_list:
-        if _ends_replay_group(message):
-            legacy_thinking = False
+    legacy_blocks: list[ContentBlockParam] = []
+    for index, message in enumerate(event_list):
+        if legacy_blocks and _ends_replay_group(message):
+            turns.append(_turn("assistant", legacy_blocks))
+            legacy_blocks = []
         if isinstance(message, ModelResponse):
-            if (
-                message.response_id is not None
-                and (native_turn := snapshots.pop(message.response_id, None)) is not None
-            ):
-                legacy_thinking = False
+            if (native_turn := snapshots.get(index)) is not None:
                 resolved = {call.id for call in message.tool_calls.calls} & resolved_tool_ids
-                # The SDK models contain the corresponding wire payload. Exclude
-                # SDK-only parsed output and container uploads, which are response-only.
-                native_blocks = [
-                    cast(ContentBlockParam, block.model_dump(exclude={"parsed_output"}, exclude_none=True, mode="json"))
-                    for block in native_turn.blocks
-                    if block.type != "container_upload" and (block.type != "tool_use" or block.id in resolved)
-                ]
-                if native_blocks:
-                    turns.append(_turn("assistant", native_blocks))
+                if native_blocks := serialize_assistant_blocks(native_turn.blocks, resolved_tool_ids=resolved):
+                    turns.append(_turn("assistant", [*legacy_blocks, *native_blocks]))
+                legacy_blocks = []
                 continue
 
-            content: list[ContentBlockParam] = []
+            content, legacy_blocks = legacy_blocks, []
             if message.message:
                 content.append(_text_block(message.message.content))
             # Skip tool_use blocks whose matching tool_result is missing
@@ -790,17 +797,7 @@ def convert_messages(
                     use_block["toolset_name"] = toolset_name
                 content.append(use_block)
             if content:
-                if (
-                    legacy_thinking
-                    and turns
-                    and turns[-1]["role"] == "assistant"
-                    and isinstance(open_turn := turns[-1]["content"], list)
-                ):
-                    # Legacy thinking anchors open the assistant message on their own.
-                    open_turn.extend(content)
-                else:
-                    turns.append(_turn("assistant", content))
-            legacy_thinking = False
+                turns.append(_turn("assistant", content))
 
         # Older histories and ordinary unsigned responses replay these individually.
         elif isinstance(
@@ -812,15 +809,15 @@ def convert_messages(
                 AnthropicThinkingEvent,
             ),
         ):
-            # The one untyped boundary: the dump of the SDK's own response block, which
-            # pydantic validated on the way in, is the param block of the same kind.
-            block = cast(ContentBlockParam, message.block.model_dump(exclude_none=True, mode="json"))
-            if isinstance(message, (AnthropicThinkingEvent, AnthropicRedactedThinkingEvent)):
-                legacy_thinking = True
-            if turns and turns[-1]["role"] == "assistant" and isinstance(open_turn := turns[-1]["content"], list):
-                open_turn.append(block)
+            blocks = serialize_assistant_blocks([message.block])
+            if legacy_blocks or isinstance(message, (AnthropicThinkingEvent, AnthropicRedactedThinkingEvent)):
+                # Wait for the response so an interleaved status view cannot
+                # separate the signed block from its tool calls.
+                legacy_blocks.extend(blocks)
+            elif turns and turns[-1]["role"] == "assistant" and isinstance(open_turn := turns[-1]["content"], list):
+                open_turn.extend(blocks)
             else:
-                turns.append(_turn("assistant", [block]))
+                turns.append(_turn("assistant", blocks))
 
         elif isinstance(message, ToolResultsEvent):
             tool_results: list[ContentBlockParam] = []
@@ -907,6 +904,8 @@ def convert_messages(
                 result_block = _tool_result_block(message, serializer, toolset_names.get(parent))
                 turns.append(_turn("user", [result_block]))
 
+    if legacy_blocks:
+        turns.append(_turn("assistant", legacy_blocks))
     return turns
 
 
