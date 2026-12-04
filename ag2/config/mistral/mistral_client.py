@@ -56,16 +56,46 @@ MISTRAL_DEFAULT_SERVER_URL = "https://api.mistral.ai"
 IMAGE_FETCH_TIMEOUT_S = 30.0
 
 _IMAGE_EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif"}
-_EXTENSION_MEDIA_TYPES = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp"}
+_EXTENSION_MEDIA_TYPES = {
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "png": "image/png",
+    "webp": "image/webp",
+    "gif": "image/gif",
+}
+
+_MAGIC_BYTES_MEDIA_TYPES = (
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+)
 
 
-def _image_media_type(url: str, content_type: str | None) -> str:
-    """Blob storage serves these as octet-stream, so fall back to the URL suffix."""
+def _media_type_from_magic_bytes(data: bytes) -> str | None:
+    """Sniff the image type from the response body (WebP has a mid-header tag)."""
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    for prefix, media_type in _MAGIC_BYTES_MEDIA_TYPES:
+        if data.startswith(prefix):
+            return media_type
+    return None
+
+
+def _image_media_type(url: str, content_type: str | None, data: bytes = b"") -> str:
+    """Blob storage serves these as octet-stream, so fall back to the URL suffix.
+
+    Signed URLs often carry no image extension at all, so when the suffix is
+    missing or unknown the response body is sniffed by magic bytes instead of
+    assuming JPEG.
+    """
     declared = (content_type or "").split(";")[0].strip()
     if declared.startswith("image/"):
         return declared
     suffix = urlparse(url).path.rsplit(".", 1)[-1].lower()
-    return _EXTENSION_MEDIA_TYPES.get(suffix, "image/jpeg")
+    if suffix in _EXTENSION_MEDIA_TYPES:
+        return _EXTENSION_MEDIA_TYPES[suffix]
+    return _media_type_from_magic_bytes(data) or "image/jpeg"
 
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh"]
@@ -192,7 +222,7 @@ class MistralClient(LLMClient):
         except httpx2.HTTPError:
             return None
 
-        media_type = _image_media_type(url, response.headers.get("content-type"))
+        media_type = _image_media_type(url, response.headers.get("content-type"), response.content)
         return BinaryResult(
             response.content,
             metadata={
