@@ -45,6 +45,7 @@ from .events import (
     AnthropicServerToolCallEvent,
     AnthropicServerToolResultBlockType,
     AnthropicServerToolResultEvent,
+    AnthropicThinkingEvent,
 )
 
 logger = logging.getLogger(__name__)
@@ -297,6 +298,7 @@ class AnthropicClient(LLMClient):
             if isinstance(block, ThinkingBlock):
                 if block.thinking:
                     await context.send(ModelReasoning(block.thinking))
+                await context.send(AnthropicThinkingEvent(block=block))
 
             elif isinstance(block, TextBlock):
                 model_msg = ModelMessage(block.text)
@@ -356,6 +358,7 @@ class AnthropicClient(LLMClient):
 
         current_tool: dict[str, Any] | None = None
         current_server: dict[str, Any] | None = None
+        current_thinking: dict[str, str] | None = None
 
         async for event in stream:
             event_type = event.type
@@ -375,6 +378,9 @@ class AnthropicClient(LLMClient):
                     # event is built at content_block_stop so it carries the whole
                     # thing. Building it now replays an empty input.
                     current_server = {"block": block, "arguments": ""}
+                elif block_type == "thinking":
+                    # Text and signature arrive as deltas; the block is replayed whole at content_block_stop.
+                    current_thinking = {"thinking": block.thinking or "", "signature": block.signature or ""}
                 elif isinstance(block, RedactedThinkingBlock):
                     await context.send(AnthropicRedactedThinkingEvent(block=block))
                 elif isinstance(block, ContainerUploadBlock):
@@ -398,7 +404,13 @@ class AnthropicClient(LLMClient):
                     await context.send(ModelMessageChunk(delta.text))
 
                 elif delta_type == "thinking_delta":
+                    if current_thinking is not None:
+                        current_thinking["thinking"] += delta.thinking
                     await context.send(ModelReasoning(delta.thinking))
+
+                elif delta_type == "signature_delta":
+                    if current_thinking is not None:
+                        current_thinking["signature"] += delta.signature
 
                 elif delta_type == "input_json_delta":
                     if current_tool is not None:
@@ -407,7 +419,18 @@ class AnthropicClient(LLMClient):
                         current_server["arguments"] += delta.partial_json
 
             elif event_type == "content_block_stop":
-                if current_tool is not None:
+                if current_thinking is not None:
+                    await context.send(
+                        AnthropicThinkingEvent(
+                            block=ThinkingBlock(
+                                type="thinking",
+                                thinking=current_thinking["thinking"],
+                                signature=current_thinking["signature"],
+                            )
+                        )
+                    )
+                    current_thinking = None
+                elif current_tool is not None:
                     calls.append(
                         ToolCallEvent(
                             id=current_tool["id"],

@@ -27,6 +27,7 @@ from anthropic.types import (
     TextEditorCodeExecutionToolResultBlock,
     TextEditorCodeExecutionToolResultError,
     TextEditorCodeExecutionViewResultBlock,
+    ThinkingBlock,
     ToolSearchToolResultBlock,
     ToolSearchToolResultError,
     ToolSearchToolSearchResultBlock,
@@ -65,6 +66,21 @@ AnthropicServerToolResultBlockType: TypeAlias = (
     | TextEditorCodeExecutionToolResultBlock
     | ToolSearchToolResultBlock
 )
+
+
+class AnthropicThinkingEvent(BaseEvent, ProviderReplay):
+    """A thinking block with its ``signature``, kept for the next request.
+
+    With extended thinking on, the API refuses a tool loop whose assistant turn comes back
+    without the thinking block that preceded its ``tool_use`` ("a final `assistant` message
+    must start with a thinking block"), and the block must come back unmodified, signature
+    included. ``ModelReasoning`` carries the text for display but is transient, so this
+    event is the replay anchor.
+    """
+
+    __replay_role__ = "anchor"
+
+    block: ThinkingBlock = Field(repr=False)
 
 
 class AnthropicRedactedThinkingEvent(BaseEvent, ProviderReplay):

@@ -46,6 +46,7 @@ from ag2.config.anthropic.events import (
     AnthropicRedactedThinkingEvent,
     AnthropicServerToolCallEvent,
     AnthropicServerToolResultEvent,
+    AnthropicThinkingEvent,
 )
 from ag2.events import (
     BaseEvent,
@@ -714,14 +715,30 @@ def convert_messages(
                     use_block["toolset_name"] = toolset_name
                 content.append(use_block)
             if content:
-                turns.append(_turn("assistant", content))
+                if (
+                    turns
+                    and turns[-1]["role"] == "assistant"
+                    and isinstance(open_turn := turns[-1]["content"], list)
+                    and open_turn
+                    and open_turn[-1]["type"] in ("thinking", "redacted_thinking")
+                ):
+                    # The thinking that preceded this response opened its turn; the
+                    # tool_use blocks have to follow it inside the same assistant message.
+                    open_turn.extend(content)
+                else:
+                    turns.append(_turn("assistant", content))
 
-        # AnthropicRedactedThinkingEvent rides along: Anthropic requires the block
+        # Thinking and redacted thinking ride along: Anthropic requires the blocks
         # echoed back unchanged. AnthropicContainerUploadEvent deliberately has no
         # branch — the API refuses container_upload inside an assistant turn.
         elif isinstance(
             message,
-            (AnthropicServerToolCallEvent, AnthropicServerToolResultEvent, AnthropicRedactedThinkingEvent),
+            (
+                AnthropicServerToolCallEvent,
+                AnthropicServerToolResultEvent,
+                AnthropicThinkingEvent,
+                AnthropicRedactedThinkingEvent,
+            ),
         ):
             # The one untyped boundary: the dump of the SDK's own response block, which
             # pydantic validated on the way in, is the param block of the same kind.
