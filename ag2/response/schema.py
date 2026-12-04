@@ -8,7 +8,7 @@ from types import UnionType
 from typing import TYPE_CHECKING, Annotated, Any, Union, get_args, get_origin, overload
 
 from fast_depends import Provider
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, create_model
+from pydantic import BaseModel, ConfigDict, Field, RootModel, TypeAdapter, create_model
 from typing_extensions import TypeVar as TypeVar313
 
 from ag2.annotations import Context
@@ -187,6 +187,7 @@ def make_adapter(types: "TypeForm[Any] | ClassInfo", *, embed: bool = True) -> t
         return None, True
 
     final_type: Any
+    root_schema: dict[str, Any] | None = None
     if isinstance(bare, list | tuple):
         # Process `[T1, T2]` and `(T1, T2)`
         final_type = Union[tuple(bare)]  # noqa: UP007
@@ -194,6 +195,17 @@ def make_adapter(types: "TypeForm[Any] | ClassInfo", *, embed: bool = True) -> t
     elif origin and origin in (Union, UnionType):
         # Process `typing.Union[T1, T2]` and `T1 | T2`
         final_type = types
+
+    elif _is_safe_subclass(bare, RootModel):
+        # RootModel serializes its root, which is not necessarily an object.
+        final_type = types
+        root_schema = TypeAdapter(final_type).json_schema()
+        root = root_schema
+        seen_refs: set[str] = set()
+        while (ref := root.get("$ref")) and ref.startswith("#/$defs/") and ref not in seen_refs:
+            seen_refs.add(ref)
+            root = root_schema["$defs"][ref.removeprefix("#/$defs/")]
+        embedded_type = root.get("type") != "object"
 
     elif any((
         is_dataclass(bare),
@@ -212,9 +224,14 @@ def make_adapter(types: "TypeForm[Any] | ClassInfo", *, embed: bool = True) -> t
         embedded_type = False
 
     if embedded_type:
+        config = ConfigDict(title="ResponseSchema")
+        if root_schema is not None:
+            config["title"] = root_schema.get("title", "ResponseSchema")
+            if "description" in root_schema:
+                config["json_schema_extra"] = {"description": root_schema["description"]}
         final_type = create_model(
             "_EmbeddedSchema",
-            __config__=ConfigDict(title="ResponseSchema"),
+            __config__=config,
             data=(final_type, Field(description='Response with a one-field JSON `"{"data":...}"`')),
         )
 
