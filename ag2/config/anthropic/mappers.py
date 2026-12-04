@@ -5,6 +5,7 @@
 import base64
 import json
 import logging
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from typing import Any, Literal, TypeAlias, cast
 
@@ -12,14 +13,17 @@ from anthropic.types import (
     CacheControlEphemeralParam,
     CitationsConfigParam,
     CodeExecutionTool20260521Param,
+    ContentBlock,
     ContentBlockParam,
     DirectCallerParam,
     DocumentBlockParam,
     ImageBlockParam,
     MemoryTool20250818Param,
     MessageParam,
+    RedactedThinkingBlock,
     ServerToolCaller20260120Param,
     ServerToolCallerParam,
+    ServerToolUseBlock,
     TextBlockParam,
     ToolBash20250124Param,
     ToolParam,
@@ -46,7 +50,9 @@ from ag2.config.anthropic.events import (
     AnthropicAssistantEvent,
     AnthropicRedactedThinkingEvent,
     AnthropicServerToolCallEvent,
+    AnthropicServerToolResultBlockType,
     AnthropicServerToolResultEvent,
+    AnthropicThinkingEvent,
 )
 from ag2.events import (
     BaseEvent,
@@ -63,6 +69,7 @@ from ag2.events import (
     ToolResultsEvent,
     UrlInput,
     Usage,
+    is_conversational,
 )
 
 logger = logging.getLogger(__name__)
@@ -617,30 +624,59 @@ def _text_block(text: str) -> TextBlockParam:
     return {"type": "text", "text": text}
 
 
-def _replay_events(messages: Iterable[BaseEvent]) -> list[BaseEvent]:
-    # The full response supersedes its earlier per-block observations, not those
-    # of any preceding response. Scan backwards because the full event comes last.
+def _observation_key(block: ContentBlock) -> tuple[str, str] | None:
+    if isinstance(block, ServerToolUseBlock):
+        return block.type, block.id
+    if isinstance(block, AnthropicServerToolResultBlockType):
+        return block.type, block.tool_use_id
+    if isinstance(block, RedactedThinkingBlock):
+        return block.type, block.data
+    return None
+
+
+def _ends_replay_group(event: BaseEvent) -> bool:
+    return isinstance(event, (ToolResultsEvent, CompactionSummary)) or (
+        isinstance(event, ModelRequest) and is_conversational(event)
+    )
+
+
+def _replay_events(messages: Iterable[BaseEvent]) -> tuple[list[BaseEvent], dict[str, AnthropicAssistantEvent]]:
+    # A snapshot can only replay with its own response. Its block observations
+    # never replay separately, even if the snapshot's response was lost. Service
+    # views do not end a replay group.
     events: list[BaseEvent] = []
-    has_native_turn = False
+    snapshots: dict[str, AnthropicAssistantEvent] = {}
+    response_id: str | None = None
+    covered: Counter[tuple[str, str]] = Counter()
     for event in reversed(list(messages)):
-        if isinstance(event, AnthropicAssistantEvent):
-            has_native_turn = True
-        elif isinstance(event, (ModelResponse, ModelRequest, ToolResultsEvent, CompactionSummary)):
-            has_native_turn = False
-        elif has_native_turn and isinstance(
+        if isinstance(event, ModelResponse):
+            response_id = event.response_id
+            covered.clear()
+        elif _ends_replay_group(event):
+            response_id = None
+            covered.clear()
+        elif isinstance(event, AnthropicAssistantEvent):
+            if response_id is not None and event.response_id == response_id and response_id not in snapshots:
+                snapshots[response_id] = event
+            covered.update(key for block in event.blocks if (key := _observation_key(block)) is not None)
+            continue
+        elif isinstance(
             event, (AnthropicServerToolCallEvent, AnthropicServerToolResultEvent, AnthropicRedactedThinkingEvent)
         ):
-            continue
+            key = _observation_key(event.block)
+            if key is not None and covered[key]:
+                covered[key] -= 1
+                continue
         events.append(event)
     events.reverse()
-    return events
+    return events, snapshots
 
 
 def convert_messages(
     messages: Iterable[BaseEvent],
     serializer: SerializerProto,
 ) -> list[MessageParam]:
-    event_list = _replay_events(messages)
+    event_list, snapshots = _replay_events(messages)
 
     # Collect all tool_use IDs present in the conversation so we can
     # drop orphaned tool_result blocks whose matching tool_use was
@@ -703,13 +739,16 @@ def convert_messages(
                 if r.parent_id in valid_tool_ids:
                     emitted_result_ids.add(r.parent_id)
 
-    native_turn: AnthropicAssistantEvent | None = None
+    legacy_thinking = False
     for message in event_list:
-        if isinstance(message, AnthropicAssistantEvent):
-            native_turn = message
-
-        elif isinstance(message, ModelResponse):
-            if native_turn is not None:
+        if _ends_replay_group(message):
+            legacy_thinking = False
+        if isinstance(message, ModelResponse):
+            if (
+                message.response_id is not None
+                and (native_turn := snapshots.pop(message.response_id, None)) is not None
+            ):
+                legacy_thinking = False
                 resolved = {call.id for call in message.tool_calls.calls} & resolved_tool_ids
                 # The SDK models contain the corresponding wire payload. Exclude
                 # SDK-only parsed output and container uploads, which are response-only.
@@ -720,7 +759,6 @@ def convert_messages(
                 ]
                 if native_blocks:
                     turns.append(_turn("assistant", native_blocks))
-                native_turn = None
                 continue
 
             content: list[ContentBlockParam] = []
@@ -752,22 +790,39 @@ def convert_messages(
                     use_block["toolset_name"] = toolset_name
                 content.append(use_block)
             if content:
-                turns.append(_turn("assistant", content))
+                if (
+                    legacy_thinking
+                    and turns
+                    and turns[-1]["role"] == "assistant"
+                    and isinstance(open_turn := turns[-1]["content"], list)
+                ):
+                    # Legacy thinking anchors open the assistant message on their own.
+                    open_turn.extend(content)
+                else:
+                    turns.append(_turn("assistant", content))
+            legacy_thinking = False
 
-        # Older histories and responses without signed thinking replay these individually.
+        # Older histories and ordinary unsigned responses replay these individually.
         elif isinstance(
-            message, (AnthropicServerToolCallEvent, AnthropicServerToolResultEvent, AnthropicRedactedThinkingEvent)
+            message,
+            (
+                AnthropicServerToolCallEvent,
+                AnthropicServerToolResultEvent,
+                AnthropicRedactedThinkingEvent,
+                AnthropicThinkingEvent,
+            ),
         ):
             # The one untyped boundary: the dump of the SDK's own response block, which
             # pydantic validated on the way in, is the param block of the same kind.
             block = cast(ContentBlockParam, message.block.model_dump(exclude_none=True, mode="json"))
+            if isinstance(message, (AnthropicThinkingEvent, AnthropicRedactedThinkingEvent)):
+                legacy_thinking = True
             if turns and turns[-1]["role"] == "assistant" and isinstance(open_turn := turns[-1]["content"], list):
                 open_turn.append(block)
             else:
                 turns.append(_turn("assistant", [block]))
 
         elif isinstance(message, ToolResultsEvent):
-            native_turn = None
             tool_results: list[ContentBlockParam] = []
             for r in message.results:
                 # Drop orphan tool_result whose matching tool_use was
@@ -783,7 +838,6 @@ def convert_messages(
                 turns.append(_turn("user", tool_results))
 
         elif isinstance(message, ModelRequest):
-            native_turn = None
             content_parts: list[ContentBlockParam] = []
             for inp in message.parts:
                 if isinstance(inp, TextInput):
@@ -838,7 +892,6 @@ def convert_messages(
                     turns.append(_turn("user", content_parts))
 
         elif isinstance(message, CompactionSummary):
-            native_turn = None
             # Surface the summary as a user turn so it stays visible and gives a valid opening turn
             turns.append(_turn("user", f"[Summary of earlier conversation]\n{message.summary}"))
 

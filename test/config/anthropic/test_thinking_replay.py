@@ -22,6 +22,7 @@ from anthropic.types import (
     RawMessageStartEvent,
     RawMessageStopEvent,
     RawMessageStreamEvent,
+    RedactedThinkingBlock,
     ServerToolUseBlock,
     SignatureDelta,
     TextBlock,
@@ -36,9 +37,21 @@ from anthropic.types.raw_message_delta_event import Delta
 from dirty_equals import IsPartialDict
 from fast_depends.use import SerializerCls
 
-from ag2 import Context
+from ag2 import Agent, Context, MemoryStream
+from ag2._model_input import observation_request
+from ag2.compact import TailWindowCompact
 from ag2.config.anthropic import AnthropicClient, AnthropicConfig
-from ag2.events import BaseEvent, ModelRequest, ModelResponse, TextInput, ToolResultsEvent
+from ag2.events import (
+    BaseEvent,
+    BuiltinToolCallEvent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    StatusObservation,
+    TextInput,
+    ToolResultsEvent,
+)
+from ag2.events._serialization import deserialize_value
 from ag2.policies import SlidingWindowPolicy
 from ag2.tools import WebSearchTool, tool
 from ag2.tools.final.function_tool import FunctionTool
@@ -78,7 +91,7 @@ def _stream_response(message: Message) -> httpx2.Response:
                 ThinkingDelta(type="thinking_delta", thinking=block.thinking[5:]),
                 SignatureDelta(type="signature_delta", signature=block.signature),
             ]
-        elif isinstance(block, ToolUseBlock):
+        elif isinstance(block, (ToolUseBlock, ServerToolUseBlock)):
             start = block.model_copy(update={"input": {}})
             deltas = [InputJSONDelta(type="input_json_delta", partial_json=json.dumps(block.input))]
         elif isinstance(block, TextBlock):
@@ -106,7 +119,9 @@ class MessagesStub:
         self.requests: list[dict[str, object]] = []
         self.replies: deque[Message] = deque()
 
-    def reply(self, content: list[ContentBlock], *, stop: Literal["tool_use", "end_turn"] = "end_turn") -> None:
+    def reply(
+        self, content: list[ContentBlock], *, stop: Literal["tool_use", "end_turn", "pause_turn"] = "end_turn"
+    ) -> None:
         self.replies.append(
             Message(
                 id=f"msg_{len(self.requests) + len(self.replies) + 1}",
@@ -128,7 +143,7 @@ class MessagesStub:
         return httpx2.Response(200, json=message.model_dump(mode="json", exclude_unset=True))
 
 
-def _client(http_client: httpx2.AsyncClient, *, streaming: bool = False) -> AnthropicClient:
+def _config(http_client: httpx2.AsyncClient, *, streaming: bool = False, thinking: bool = True) -> AnthropicConfig:
     return AnthropicConfig(
         model="claude-sonnet-4-6",
         api_key="test",
@@ -136,8 +151,8 @@ def _client(http_client: httpx2.AsyncClient, *, streaming: bool = False) -> Anth
         prompt_caching=False,
         http_client=http_client,
         streaming=streaming,
-        extra_body={"thinking": {"type": "enabled", "budget_tokens": 2000}},
-    ).create()
+        extra_body={"thinking": {"type": "enabled", "budget_tokens": 2000}} if thinking else {},
+    )
 
 
 async def _call(
@@ -186,7 +201,7 @@ class TestAnthropicThinkingReplay:
         tools = await weather.schemas(context)
 
         async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
-            client = _client(http_client, streaming=streaming)
+            client = _config(http_client, streaming=streaming).create()
             await _run_weather_tool(client, context, weather, tools)
             reply = await _call(client, context, tools)
 
@@ -194,11 +209,13 @@ class TestAnthropicThinkingReplay:
         assert follow_up == IsPartialDict({"messages": _expected_weather_messages(tool_turn)})
         assert reply.content == "Sunny."
 
+    @pytest.mark.parametrize("streaming", [False, True], ids=["json", "sse"])
     async def test_replays_text_and_server_tool_blocks_in_response_order(
-        self, context: Context, weather: FunctionTool, tool_turn: list[ContentBlock]
+        self, context: Context, weather: FunctionTool, tool_turn: list[ContentBlock], streaming: bool
     ) -> None:
         mixed_turn: list[ContentBlock] = [
             tool_turn[0],
+            RedactedThinkingBlock(type="redacted_thinking", data="opaque"),
             TextBlock(type="text", text="I'll check the forecast."),
             ServerToolUseBlock(type="server_tool_use", id="srvtoolu_1", name="web_search", input={"query": "Paris"}),
             WebSearchToolResultBlock(type="web_search_tool_result", tool_use_id="srvtoolu_1", content=[]),
@@ -211,7 +228,7 @@ class TestAnthropicThinkingReplay:
         tools = [*(await weather.schemas(context)), *(await WebSearchTool().schemas(context))]
 
         async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
-            client = _client(http_client)
+            client = _config(http_client, streaming=streaming).create()
             await _run_weather_tool(client, context, weather, tools)
             await _call(client, context, tools)
 
@@ -228,7 +245,7 @@ class TestAnthropicThinkingReplay:
         policy = SlidingWindowPolicy(max_events=3)
 
         async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
-            client = _client(http_client)
+            client = _config(http_client).create()
             await _run_weather_tool(client, context, weather, tools)
             await context.send(ModelRequest([TextInput("New question")]))
             _, trimmed = await policy.apply([], list(await context.stream.history.get_events()), context)
@@ -248,7 +265,7 @@ class TestAnthropicThinkingReplay:
         await context.send(ModelRequest([TextInput("Weather today?")]))
 
         async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
-            client = _client(http_client)
+            client = _config(http_client).create()
             response = await _call(client, context, [])
             await context.send(response)
             await context.send(ModelRequest([TextInput("And tomorrow?")]))
@@ -265,3 +282,219 @@ class TestAnthropicThinkingReplay:
                 {"role": "user", "content": "And tomorrow?"},
             ]
         })
+
+    @pytest.mark.parametrize("streaming", [False, True], ids=["json", "sse"])
+    async def test_agent_replays_two_tool_rounds_and_next_user_turn(
+        self, weather: FunctionTool, tool_turn: list[ContentBlock], streaming: bool
+    ) -> None:
+        second_turn: list[ContentBlock] = [
+            ThinkingBlock(type="thinking", thinking="Check again.", signature="sig-second"),
+            ToolUseBlock(type="tool_use", id="toolu_2", name="weather", input={"city": "Lyon"}),
+        ]
+        final_turn: list[ContentBlock] = [
+            RedactedThinkingBlock(type="redacted_thinking", data="opaque"),
+            TextBlock(type="text", text="Sunny in both cities."),
+        ]
+        api = MessagesStub()
+        api.reply(tool_turn, stop="tool_use")
+        api.reply(second_turn, stop="tool_use")
+        api.reply(final_turn)
+        api.reply([TextBlock(type="text", text="Tomorrow too.")])
+        stream = MemoryStream()
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
+            agent = Agent("weather", config=_config(http_client, streaming=streaming), tools=[weather])
+            await agent.ask("Weather in Paris?", stream=stream)
+            await agent.ask("And tomorrow?", stream=stream)
+
+        _, first_follow_up, second_follow_up, next_turn = api.requests
+        first_round = _expected_weather_messages(tool_turn)
+        both_rounds = [
+            *first_round,
+            {
+                "role": "assistant",
+                "content": [block.model_dump(mode="json", exclude_unset=True) for block in second_turn],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_2", "content": "Sunny in Lyon."}],
+            },
+        ]
+        assert first_follow_up == IsPartialDict({"messages": first_round})
+        assert second_follow_up == IsPartialDict({"messages": both_rounds})
+        assert next_turn == IsPartialDict({
+            "messages": [
+                *both_rounds,
+                {
+                    "role": "assistant",
+                    "content": [block.model_dump(mode="json", exclude_unset=True) for block in final_turn],
+                },
+                {"role": "user", "content": "And tomorrow?"},
+            ]
+        })
+
+    @pytest.mark.parametrize("streaming", [False, True], ids=["json", "sse"])
+    @pytest.mark.parametrize("thinking", [False, True], ids=["unsigned", "redacted"])
+    async def test_replays_paused_text_and_server_tool_once_on_next_turn(
+        self, context: Context, streaming: bool, thinking: bool
+    ) -> None:
+        paused: list[ContentBlock] = [
+            TextBlock(type="text", text="Before search."),
+            ServerToolUseBlock(type="server_tool_use", id="srvtoolu_1", name="web_search", input={"query": "Paris"}),
+        ]
+        if thinking:
+            paused.insert(0, RedactedThinkingBlock(type="redacted_thinking", data="opaque"))
+        completed: list[ContentBlock] = [
+            WebSearchToolResultBlock(type="web_search_tool_result", tool_use_id="srvtoolu_1", content=[]),
+            TextBlock(type="text", text="After search."),
+        ]
+        api = MessagesStub()
+        api.reply(paused, stop="pause_turn")
+        api.reply(completed)
+        api.reply([TextBlock(type="text", text="Tomorrow too.")])
+        tools = await WebSearchTool().schemas(context)
+        await context.send(ModelRequest([TextInput("Weather today?")]))
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
+            client = _config(http_client, streaming=streaming, thinking=thinking).create()
+            await context.send(await _call(client, context, tools))
+            await context.send(ModelRequest([TextInput("And tomorrow?")]))
+            await _call(client, context, tools)
+
+        _, continuation, next_turn = api.requests
+        assert continuation == IsPartialDict({
+            "messages": [
+                {"role": "user", "content": "Weather today?"},
+                {
+                    "role": "assistant",
+                    "content": [block.model_dump(mode="json", exclude_unset=True) for block in paused],
+                },
+            ]
+        })
+        assert next_turn == IsPartialDict({
+            "messages": [
+                {"role": "user", "content": "Weather today?"},
+                {
+                    "role": "assistant",
+                    "content": [block.model_dump(mode="json", exclude_unset=True) for block in [*paused, *completed]],
+                },
+                {"role": "user", "content": "And tomorrow?"},
+            ]
+        })
+
+    @pytest.mark.parametrize("after_snapshot", [False, True], ids=["during-response", "before-response-event"])
+    async def test_service_view_does_not_split_replay_group(self, context: Context, after_snapshot: bool) -> None:
+        blocks: list[ContentBlock] = [
+            RedactedThinkingBlock(type="redacted_thinking", data="opaque"),
+            ServerToolUseBlock(type="server_tool_use", id="srvtoolu_1", name="web_search", input={"query": "Paris"}),
+            WebSearchToolResultBlock(type="web_search_tool_result", tool_use_id="srvtoolu_1", content=[]),
+            TextBlock(type="text", text="Sunny."),
+        ]
+        api = MessagesStub()
+        api.reply(blocks)
+        api.reply([TextBlock(type="text", text="Tomorrow too.")])
+        tools = await WebSearchTool().schemas(context)
+        await context.send(ModelRequest([TextInput("Weather today?")]))
+        status = observation_request(StatusObservation([TextInput("Status update")], source="test"))
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
+            client = _config(http_client).create()
+            response = await _call(client, context, tools)
+            history = list(await context.stream.history.get_events())
+            insert_at = (
+                len(history)
+                if after_snapshot
+                else next(i + 1 for i, event in enumerate(history) if isinstance(event, BuiltinToolCallEvent))
+            )
+            history.insert(insert_at, status)
+            history.extend([response, ModelRequest([TextInput("And tomorrow?")])])
+            await _call(client, context, tools, history=history)
+
+        _, next_turn = api.requests
+        assert next_turn == IsPartialDict({
+            "messages": [
+                {"role": "user", "content": "Weather today?"},
+                {"role": "user", "content": "Status update"},
+                {
+                    "role": "assistant",
+                    "content": [block.model_dump(mode="json", exclude_unset=True) for block in blocks],
+                },
+                {"role": "user", "content": "And tomorrow?"},
+            ]
+        })
+
+    async def test_unmatched_snapshot_does_not_replace_later_response(self, context: Context) -> None:
+        api = MessagesStub()
+        api.reply([
+            RedactedThinkingBlock(type="redacted_thinking", data="opaque"),
+            ServerToolUseBlock(type="server_tool_use", id="srvtoolu_a", name="web_search", input={"query": "A"}),
+            WebSearchToolResultBlock(type="web_search_tool_result", tool_use_id="srvtoolu_a", content=[]),
+            TextBlock(type="text", text="A"),
+        ])
+        api.reply([TextBlock(type="text", text="Done.")])
+        await context.send(ModelRequest([TextInput("Question")]))
+        tools = await WebSearchTool().schemas(context)
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
+            client = _config(http_client).create()
+            # The earlier request published its snapshot, but its response was not retained.
+            await _call(client, context, tools)
+            await context.send(ModelResponse(message=ModelMessage("B"), response_id="msg_b", provider="anthropic"))
+            await context.send(ModelRequest([TextInput("Follow-up")]))
+            await _call(client, context, tools)
+
+        _, next_turn = api.requests
+        assert next_turn == IsPartialDict({
+            "messages": [
+                {"role": "user", "content": "Question"},
+                {"role": "assistant", "content": [{"type": "text", "text": "B"}]},
+                {"role": "user", "content": "Follow-up"},
+            ]
+        })
+
+    async def test_restores_legacy_thinking_record(
+        self, context: Context, weather: FunctionTool, tool_turn: list[ContentBlock]
+    ) -> None:
+        api = MessagesStub()
+        api.reply([tool_turn[1]], stop="tool_use")
+        api.reply([TextBlock(type="text", text="Done.")])
+        tools = await weather.schemas(context)
+        legacy = deserialize_value({
+            "__event__": "ag2.config.anthropic.events.AnthropicThinkingEvent",
+            "block": {
+                "__pydantic__": "anthropic.types.thinking_block.ThinkingBlock",
+                "data": tool_turn[0].model_dump(mode="json"),
+            },
+        })
+        await context.send(ModelRequest([TextInput("Weather in Paris?")]))
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
+            client = _config(http_client).create()
+            response = await _call(client, context, tools)
+            await context.send(legacy)
+            await context.send(response)
+            [call] = response.tool_calls.calls
+            await context.send(ToolResultsEvent(results=[await weather(call, context)]))
+            await _call(client, context, tools)
+
+        _, follow_up = api.requests
+        assert follow_up == IsPartialDict({"messages": _expected_weather_messages(tool_turn)})
+
+    async def test_compaction_keeps_signed_tool_round_within_budget(
+        self, context: Context, weather: FunctionTool, tool_turn: list[ContentBlock]
+    ) -> None:
+        api = MessagesStub()
+        api.reply(tool_turn, stop="tool_use")
+        api.reply([TextBlock(type="text", text="Done.")])
+        tools = await weather.schemas(context)
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
+            client = _config(http_client).create()
+            await _run_weather_tool(client, context, weather, tools)
+            compacted = await TailWindowCompact(target=3).compact(
+                list(await context.stream.history.get_events()), context, store=None
+            )
+            await _call(client, context, tools, history=compacted)
+
+        _, follow_up = api.requests
+        assert follow_up == IsPartialDict({"messages": _expected_weather_messages(tool_turn)})

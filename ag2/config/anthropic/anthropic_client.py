@@ -197,59 +197,39 @@ class AnthropicClient(LLMClient):
             existing = create_kwargs.get("extra_body") or {}
             create_kwargs["extra_body"] = {**existing, **self._extra_body}
 
-        max_continuations = 5
+        remaining_continuations = 5
+        continued = False
         continuation_usage = Usage()
         assistant_blocks: list[ContentBlock] = []
 
-        if self._streaming:
+        while True:
             if self._cache_diagnostics:
                 create_kwargs["diagnostics"] = {"previous_message_id": self._last_message_id}
-            async with self._client.messages.stream(**create_kwargs) as stream:
-                result = await self._process_stream(stream, context)
-                final_msg = await stream.get_final_message()
-            await self._report_cache_diagnostics(final_msg, create_kwargs, context)
-
-            for _ in range(max_continuations):
-                if result.finish_reason != "pause_turn":
-                    break
-                continuation_usage += result.usage
-                assistant_blocks.extend(final_msg.content)
-                anthropic_messages.append({"role": "assistant", "content": final_msg.content})
-                create_kwargs["messages"] = anthropic_messages
-                if self._cache_diagnostics:
-                    create_kwargs["diagnostics"] = {"previous_message_id": self._last_message_id}
+            if self._streaming:
                 async with self._client.messages.stream(**create_kwargs) as stream:
                     result = await self._process_stream(stream, context)
-                    final_msg = await stream.get_final_message()
-                await self._report_cache_diagnostics(final_msg, create_kwargs, context)
-
-            assistant_blocks.extend(final_msg.content)
-        else:
-            if self._cache_diagnostics:
-                create_kwargs["diagnostics"] = {"previous_message_id": self._last_message_id}
-            response = await self._client.messages.create(**create_kwargs)
-            await self._report_cache_diagnostics(response, create_kwargs, context)
-
-            for _ in range(max_continuations):
-                if response.stop_reason != "pause_turn":
-                    break
-                continuation_usage += _message_usage(response)
-                await self._emit_builtin_tool_events(response.content, context)
-                assistant_blocks.extend(response.content)
-                anthropic_messages.append({"role": "assistant", "content": response.content})
-                create_kwargs["messages"] = anthropic_messages
-                if self._cache_diagnostics:
-                    create_kwargs["diagnostics"] = {"previous_message_id": self._last_message_id}
+                    response = await stream.get_final_message()
+            else:
                 response = await self._client.messages.create(**create_kwargs)
-                await self._report_cache_diagnostics(response, create_kwargs, context)
-
-            result = await self._process_response(response, context)
+            await self._report_cache_diagnostics(response, create_kwargs, context)
             assistant_blocks.extend(response.content)
 
-        if any(isinstance(block, (ThinkingBlock, RedactedThinkingBlock)) for block in assistant_blocks):
+            if response.stop_reason != "pause_turn" or not remaining_continuations:
+                break
+            if not self._streaming:
+                await self._emit_builtin_tool_events(response.content, context)
+            continuation_usage += _message_usage(response)
+            anthropic_messages.append({"role": "assistant", "content": response.content})
+            create_kwargs["messages"] = anthropic_messages
+            continued = True
+            remaining_continuations -= 1
+
+        if not self._streaming:
+            result = await self._process_response(response, context)
+
+        if continued or any(isinstance(block, (ThinkingBlock, RedactedThinkingBlock)) for block in assistant_blocks):
             # The SDK's final stream snapshot already includes thinking text and signature.
-            # Keep completed turns too: models that preserve thinking can reuse it later.
-            await context.send(AnthropicAssistantEvent(blocks=assistant_blocks))
+            await context.send(AnthropicAssistantEvent(blocks=assistant_blocks, response_id=response.id))
         result.usage += continuation_usage
         return result
 

@@ -28,6 +28,7 @@ from anthropic.types import (
     TextEditorCodeExecutionToolResultBlock,
     TextEditorCodeExecutionToolResultError,
     TextEditorCodeExecutionViewResultBlock,
+    ThinkingBlock,
     ToolSearchToolResultBlock,
     ToolSearchToolResultError,
     ToolSearchToolSearchResultBlock,
@@ -69,15 +70,21 @@ AnthropicServerToolResultBlockType: TypeAlias = (
 
 
 class AnthropicAssistantEvent(BaseEvent, ProviderReplay):
-    """Ordered assistant content when Claude supplies signed or redacted thinking.
+    """Ordered assistant content for a signed or continued response."""
 
-    Keep this with its ModelResponse: Anthropic expects thinking and its surrounding
-    blocks in their original order, and a trimmed turn must not replay calls without it.
-    """
-
+    __conversational__ = False
     __replay_role__ = "turn"
 
     blocks: list[ContentBlock] = Field(repr=False)
+    response_id: str | None = None
+
+
+class AnthropicThinkingEvent(BaseEvent, ProviderReplay):
+    """Legacy signed thinking block retained for histories saved by older clients."""
+
+    __replay_role__ = "anchor"
+
+    block: ThinkingBlock = Field(repr=False)
 
 
 class AnthropicRedactedThinkingEvent(BaseEvent, ProviderReplay):
