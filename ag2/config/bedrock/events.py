@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import TYPE_CHECKING
@@ -12,7 +12,16 @@ from ag2.events import BaseEvent, Field, ModelResponse, ProviderReplay
 from ag2.events._serialization import serialize_value
 
 if TYPE_CHECKING:
-    from types_aiobotocore_bedrock_runtime.type_defs import ContentBlockUnionTypeDef, MessageTypeDef, ToolTypeDef
+    from types_aiobotocore_bedrock_runtime.type_defs import (
+        ContentBlockUnionTypeDef,
+        MessageTypeDef,
+        ReasoningContentBlockOutputTypeDef,
+        ToolTypeDef,
+    )
+
+
+def _unsupported_reasoning_content(kinds: Iterable[str]) -> set[str]:
+    return set(kinds) - {"reasoningContent", "text", "toolUse"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,8 +42,7 @@ class BedrockReasoningEvent(BaseEvent, ProviderReplay):
 
     __replay_role__ = "turn"
 
-    blocks: list["ContentBlockUnionTypeDef"] = Field(kw_only=False, repr=False)
-    request_fingerprint: str | None = Field(default=None, repr=False)
+    blocks: list["ReasoningContentBlockOutputTypeDef"] = Field(kw_only=False, repr=False)
 
 
 class BedrockReasoningResponse(ModelResponse):

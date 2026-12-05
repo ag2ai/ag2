@@ -4,9 +4,10 @@
 
 import pytest
 
-from ag2 import Context, ToolResult
+from ag2 import Agent, Context, ToolResult
 from ag2.events import (
     BaseEvent,
+    DrainedModelRequest,
     ModelRequest,
     ModelResponse,
     TextInput,
@@ -16,6 +17,12 @@ from ag2.events import (
     ToolResultsEvent,
 )
 from ag2.policies.sliding_window import SlidingWindowPolicy
+from ag2.testing import TestConfig, TrackingConfig
+
+
+def _queue_user_input(context: Context) -> str:
+    context.enqueue("And tomorrow?", origin="user")
+    return "ok"
 
 
 def _tool_response(call_id: str = "tc_1", name: str = "get") -> ModelResponse:
@@ -77,6 +84,17 @@ class TestTrimming:
 
 class TestOrphanedToolResults:
     """After trimming, leading ToolResultsEvents without a matching tool_use should be dropped."""
+
+    @pytest.mark.asyncio
+    async def test_one_event_window_can_leave_only_drained_user_input(self) -> None:
+        config = TrackingConfig(TestConfig(ToolCallEvent(name="_queue_user_input", id="tc_1"), "done"))
+        agent = Agent("agent", config=config, tools=[_queue_user_input])
+        agent.add_policy(SlidingWindowPolicy(max_events=1))
+
+        await agent.ask("What about today?")
+
+        _, follow_up = config.calls
+        assert follow_up.messages == (DrainedModelRequest([TextInput("And tomorrow?")], origin="user"),)
 
     @pytest.mark.asyncio
     async def test_leading_orphaned_tool_result_is_skipped(self, context: Context) -> None:

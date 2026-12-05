@@ -10,9 +10,20 @@ from aiohttp.test_utils import TestServer
 from dirty_equals import IsPartialDict
 from fast_depends.pydantic import PydanticSerializer
 
-from ag2 import Agent, Context, MemoryStream
+from ag2 import Agent, Context, MemoryStream, ToolResult
 from ag2.config.bedrock import BedrockReasoningEvent, BedrockReasoningResponse
-from ag2.events import BaseEvent, ModelMessage, ModelRequest, ModelResponse, TextInput, ToolResultsEvent
+from ag2.events import (
+    BaseEvent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    StatusObservation,
+    TextInput,
+    ToolCallEvent,
+    ToolCallsEvent,
+    ToolResultEvent,
+    ToolResultsEvent,
+)
 from ag2.policies.sliding_window import SlidingWindowPolicy
 from ag2.tools import tool
 from test.config.bedrock._helpers import FakeBedrock, ask, make_converse_response
@@ -63,8 +74,8 @@ def _script_tool_round(fake: ToolRoundTripBedrock, *, streaming: bool) -> None:
     redacted = [{"redactedContent": "YWJjZA=="}, {"redactedContent": "ZWY="}]
     fake.stream_events = [
         ("messageStart", {"role": "assistant"}),
-        # The first block has no stop event. It must still be replayed first.
         *[("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"reasoningContent": delta}}) for delta in signed],
+        ("contentBlockStop", {"contentBlockIndex": 0}),
         ("contentBlockDelta", {"contentBlockIndex": 1, "delta": {"text": "Let me "}}),
         ("contentBlockDelta", {"contentBlockIndex": 1, "delta": {"text": "check."}}),
         ("contentBlockStop", {"contentBlockIndex": 1}),
@@ -199,6 +210,24 @@ class TestBedrockReasoningReplay:
             ],
         }
 
+    @pytest.mark.parametrize("streaming", [False, True])
+    async def test_window_cannot_turn_an_active_tool_follow_up_into_a_new_request(self, streaming: bool) -> None:
+        fake = ToolRoundTripBedrock()
+        _script_tool_round(fake, streaming=streaming)
+        async with TestServer(fake.app()) as server:
+            fake.url = str(server.make_url("")).rstrip("/")
+            agent = Agent(
+                "weather",
+                config=fake.config(streaming=streaming),
+                tools=[tool(_get_weather_with_queued_input, name="get_weather")],
+            )
+            agent.add_policy(SlidingWindowPolicy(max_events=1))
+
+            with pytest.raises(ValueError, match="Cannot replay the active Bedrock reasoning tool round"):
+                await agent.ask("Weather in Paris?")
+
+        assert len(fake.requests) == 1
+
     async def test_legacy_replay_event_keeps_the_visible_answer(self, bedrock: FakeBedrock) -> None:
         old_event = BedrockReasoningEvent.from_dict({"blocks": [{"reasoningText": {"text": "private"}}]})
         await bedrock.config().create()(
@@ -222,6 +251,91 @@ class TestBedrockReasoningReplay:
             ]
         }
 
+    async def test_legacy_replay_keeps_its_pairing_across_a_status_observation(self, bedrock: FakeBedrock) -> None:
+        stream = MemoryStream()
+        await stream.history.replace([
+            ModelRequest([TextInput("Weather in Paris?")]),
+            BedrockReasoningEvent.from_dict({"blocks": [{"reasoningText": {"text": "private"}}]}),
+            StatusObservation([TextInput("Checking")], source="test"),
+            ModelResponse(
+                message=ModelMessage("Sunny."),
+                tool_calls=ToolCallsEvent([ToolCallEvent(id="tu_1", name="get_weather", arguments="{}")]),
+            ),
+            ToolResultsEvent([ToolResultEvent(result=ToolResult("sunny"), parent_id="tu_1", name="get_weather")]),
+        ])
+        await Agent("weather", config=bedrock.config()).ask("And tomorrow?", stream=stream)
+
+        assert bedrock.body == {
+            "messages": [
+                {"role": "user", "content": [{"text": "Weather in Paris?"}, {"text": "Checking"}]},
+                {"role": "assistant", "content": [{"text": "Sunny."}]},
+                {"role": "user", "content": [{"text": "And tomorrow?"}]},
+            ]
+        }
+
+    async def test_policy_edit_from_number_to_boolean_is_not_replayed(self) -> None:
+        fake = ToolRoundTripBedrock()
+        fake.response = make_converse_response(
+            stop_reason="tool_use",
+            content=[
+                {"reasoningContent": {"reasoningText": {"text": "Check.", "signature": "sig"}}},
+                {"toolUse": {"toolUseId": "tu_1", "name": "check", "input": {"flag": 1}}},
+            ],
+        )
+        async with TestServer(fake.app()) as server:
+            fake.url = str(server.make_url("")).rstrip("/")
+            client = fake.config().create()
+            context = Context(stream=MemoryStream())
+            request = ModelRequest([TextInput("Check the flag")])
+            serializer = PydanticSerializer()
+            response = await client([request], context, tools=[], response_schema=None, serializer=serializer)
+            [call] = response.tool_calls.calls
+            call.arguments = '{"flag": true}'
+            results = ToolResultsEvent([ToolResultEvent(result=ToolResult("ok"), parent_id=call.id, name=call.name)])
+
+            with pytest.raises(ValueError, match="Cannot replay the active Bedrock reasoning tool round"):
+                await client(
+                    [request, response, results], context, tools=[], response_schema=None, serializer=serializer
+                )
+
+        assert len(fake.requests) == 1
+
+    @pytest.mark.parametrize("missing_event", ["messageStop", "reasoning block stop"])
+    async def test_incomplete_stream_does_not_return_calls_to_execute(self, missing_event: str) -> None:
+        fake = ToolRoundTripBedrock()
+        _script_tool_round(fake, streaming=True)
+        if missing_event == "messageStop":
+            fake.stream_events = [(kind, frame) for kind, frame in fake.stream_events if kind != "messageStop"]
+        else:
+            fake.stream_events = [
+                (kind, frame)
+                for kind, frame in fake.stream_events
+                if not (kind == "contentBlockStop" and frame.get("contentBlockIndex") == 0)
+                and frame.get("delta", {}).get("reasoningContent", {}).get("signature") != "abc"
+            ]
+        async with TestServer(fake.app()) as server:
+            fake.url = str(server.make_url("")).rstrip("/")
+            with pytest.raises(ValueError, match="Incomplete Bedrock ConverseStream response"):
+                await ask(fake.config(streaming=True))
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    async def test_reasoning_round_with_unsupported_citations_fails_locally(self, streaming: bool) -> None:
+        fake = ToolRoundTripBedrock()
+        _script_tool_round(fake, streaming=streaming)
+        if streaming:
+            text_stop = fake.stream_events.index(("contentBlockStop", {"contentBlockIndex": 1}))
+            fake.stream_events.insert(
+                text_stop, ("contentBlockDelta", {"contentBlockIndex": 1, "delta": {"citation": {"title": "Forecast"}}})
+            )
+        else:
+            fake.response["output"]["message"]["content"].insert(
+                2, {"citationsContent": {"content": [{"text": "Forecast"}], "citations": []}}
+            )
+        async with TestServer(fake.app()) as server:
+            fake.url = str(server.make_url("")).rstrip("/")
+            with pytest.raises(ValueError, match="Unsupported Bedrock reasoning response content: citation"):
+                await ask(fake.config(streaming=streaming))
+
     async def test_invalid_streamed_tool_json_is_not_parsed_as_a_completed_round(self) -> None:
         fake = ToolRoundTripBedrock()
         _script_tool_round(fake, streaming=True)
@@ -233,12 +347,8 @@ class TestBedrockReasoningReplay:
         ]
         async with TestServer(fake.app()) as server:
             fake.url = str(server.make_url("")).rstrip("/")
-            response, _ = await ask(fake.config(streaming=True))
-
-        assert isinstance(response, BedrockReasoningResponse)
-        assert response.replay_blocks is None
-        [call] = response.tool_calls.calls
-        assert call.arguments == '{"city":'
+            with pytest.raises(ValueError, match="Invalid Bedrock ConverseStream tool input"):
+                await ask(fake.config(streaming=True))
 
     async def test_closed_tool_round_drops_stale_reasoning_and_paired_tool_blocks(self) -> None:
         fake = ToolRoundTripBedrock()

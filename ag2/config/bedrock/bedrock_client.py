@@ -28,13 +28,19 @@ from ag2.events import (
 from ag2.response import ResponseProto
 from ag2.tools.schemas import ToolSchema
 
-from .events import BedrockReasoningResponse, _ConverseReplayScope
-from .mappers import convert_messages, normalize_usage, response_proto_to_output_config, tool_to_api
+from .events import BedrockReasoningResponse, _ConverseReplayScope, _unsupported_reasoning_content
+from .mappers import (
+    _active_reasoning_call_ids,
+    convert_messages,
+    normalize_usage,
+    response_proto_to_output_config,
+    tool_to_api,
+)
 
 if TYPE_CHECKING:
     from aiobotocore.config import AioConfig
     from types_aiobotocore_bedrock_runtime.type_defs import (
-        ContentBlockTypeDef,
+        ContentBlockUnionTypeDef,
         ConverseRequestTypeDef,
         ConverseResponseTypeDef,
         ConverseStreamOutputTypeDef,
@@ -89,6 +95,8 @@ class _ReasoningAccumulator:
 
     def to_block(self) -> "ReasoningContentBlockOutputTypeDef | None":
         if self.redacted_content is not None:
+            if self.text is not None or self.signature is not None:
+                raise ValueError("Invalid Bedrock reasoning block: mixed redacted content and reasoning text")
             return {"redactedContent": self.redacted_content}
         if self.text is None and self.signature is None:
             return None
@@ -104,6 +112,8 @@ class BedrockClient(LLMClient):
     History policies must leave the request that produced a running reasoning
     tool round unchanged until its results are sent. If the prefix, prompt or
     tools change, the client stops locally rather than undoing policy changes.
+    Likewise, a reasoning response with an unsupported content block is rejected
+    rather than replayed with that block missing.
     """
 
     def __init__(
@@ -170,7 +180,15 @@ class BedrockClient(LLMClient):
         tools_list = [tool_to_api(t) for t in tools]
         system_text = "\n".join(prompt)
         replay_scope = _ConverseReplayScope(self._model, system_text, tools_list)
-        bedrock_messages = convert_messages(messages, serializer, replay_scope=replay_scope)
+        # Read the stored round only to validate it: request content always comes
+        # from the policy-shaped messages, even when the policy removed the round.
+        history = list(await context.stream.history.get_events())
+        bedrock_messages = convert_messages(
+            messages,
+            serializer,
+            replay_scope=replay_scope,
+            required_replay_ids=_active_reasoning_call_ids(history or messages),
+        )
         request_fingerprint = replay_scope.fingerprint(bedrock_messages)
         kwargs: ConverseRequestTypeDef = {"modelId": self._model, "messages": bedrock_messages}
 
@@ -232,12 +250,15 @@ class BedrockClient(LLMClient):
         calls: list[ToolCallEvent] = []
         has_reasoning = False
         for block in content_blocks:
-            if reasoning := block.get("reasoningContent"):
+            if "reasoningContent" in block:
+                reasoning = block["reasoningContent"]
+                if set(reasoning) not in ({"reasoningText"}, {"redactedContent"}):
+                    raise ValueError("Invalid Bedrock reasoning block: expected exactly one reasoning variant")
                 if (reasoning_text := reasoning.get("reasoningText")) and reasoning_text["text"]:
                     await context.send(ModelReasoning(reasoning_text["text"]))
                 has_reasoning = True
 
-            if text := block.get("text"):
+            if (text := block.get("text")) is not None:
                 text_parts.append(text)
 
             if tool_use := block.get("toolUse"):
@@ -249,26 +270,24 @@ class BedrockClient(LLMClient):
                     )
                 )
 
-        model_msg: MultipartModelMessage | None = None
-        if text_parts:
-            model_msg = MultipartModelMessage(text_parts)
+        if has_reasoning:
+            _require_supported_reasoning_content(kind for block in content_blocks for kind in block)
+        else:
+            text_parts = [text for text in text_parts if text]
+
+        model_msg = MultipartModelMessage(text_parts) if text_parts else None
+        if model_msg and model_msg.content:
             # Keep the completed ModelMessage event for existing stream observers.
             await context.send(ModelMessage(model_msg.content))
 
-        response_type = BedrockReasoningResponse if has_reasoning else ModelResponse
-        result = response_type(
+        return self._build_response(
             message=model_msg,
-            tool_calls=ToolCallsEvent(calls),
+            calls=calls,
             usage=normalize_usage(response.get("usage")),
-            # Converse does not echo the model back — report the configured id
-            model=self._model,
-            provider="bedrock",
             finish_reason=response.get("stopReason"),
+            request_fingerprint=request_fingerprint,
+            replay_blocks=list(content_blocks) if has_reasoning else None,
         )
-        if isinstance(result, BedrockReasoningResponse):
-            result.replay_blocks = list(content_blocks)
-            result.request_fingerprint = request_fingerprint
-        return result
 
     async def _process_stream(
         self,
@@ -276,45 +295,73 @@ class BedrockClient(LLMClient):
         context: "ConversationContext",
         request_fingerprint: str,
     ) -> ModelResponse:
-        full_content: str = ""
         usage = Usage()
         finish_reason: str | None = None
-        # Converse streams deltas for text, tool input and reasoning independently.
+        open_blocks: set[int] = set()
+        closed_blocks: set[int] = set()
+        content_kinds: set[str] = set()
         tool_accs: dict[int, dict[str, str]] = {}
         reasoning_accs: dict[int, _ReasoningAccumulator] = {}
         text_accs: dict[int, str] = {}
 
         async for event in stream:
             if block_start := event.get("contentBlockStart"):
-                if tool_start := block_start["start"].get("toolUse"):
-                    tool_accs[block_start["contentBlockIndex"]] = {
-                        "id": tool_start["toolUseId"],
-                        "name": tool_start["name"],
-                        "arguments": "",
-                    }
+                index = block_start["contentBlockIndex"]
+                if finish_reason is not None or index in closed_blocks or index in open_blocks:
+                    raise ValueError("Invalid Bedrock ConverseStream response: unexpected contentBlockStart")
+                open_blocks.add(index)
+                start = block_start["start"]
+                content_kinds.update(start)
+                if tool_start := start.get("toolUse"):
+                    tool_accs[index] = {"id": tool_start["toolUseId"], "name": tool_start["name"], "arguments": ""}
 
             elif block_delta := event.get("contentBlockDelta"):
                 index = block_delta["contentBlockIndex"]
+                if finish_reason is not None or index in closed_blocks:
+                    raise ValueError("Invalid Bedrock ConverseStream response: unexpected contentBlockDelta")
+                open_blocks.add(index)
                 delta = block_delta["delta"]
+                content_kinds.update(delta)
                 if (text := delta.get("text")) is not None:
                     text_accs[index] = text_accs.get(index, "") + text
                     if text:
-                        full_content += text
                         await context.send(ModelMessageChunk(text))
-                if reasoning := delta.get("reasoningContent"):
+                elif "reasoningContent" in delta:
+                    reasoning = delta["reasoningContent"]
+                    if not set(reasoning) <= {"text", "signature", "redactedContent"}:
+                        raise ValueError("Unsupported Bedrock reasoning delta")
                     if index not in reasoning_accs:
                         reasoning_accs[index] = _ReasoningAccumulator()
                     reasoning_accs[index].add(reasoning)
                     if reasoning_text := reasoning.get("text"):
                         await context.send(ModelReasoning(reasoning_text))
-                if (tool_delta := delta.get("toolUse")) and (acc := tool_accs.get(index)) is not None:
-                    acc["arguments"] += tool_delta["input"]
+                elif tool_delta := delta.get("toolUse"):
+                    if index not in tool_accs:
+                        raise ValueError("Incomplete Bedrock ConverseStream response: missing toolUse start")
+                    tool_accs[index]["arguments"] += tool_delta["input"]
+
+            elif block_stop := event.get("contentBlockStop"):
+                index = block_stop["contentBlockIndex"]
+                if finish_reason is not None or index in closed_blocks:
+                    raise ValueError("Invalid Bedrock ConverseStream response: unexpected contentBlockStop")
+                open_blocks.discard(index)
+                closed_blocks.add(index)
 
             elif message_stop := event.get("messageStop"):
-                finish_reason = message_stop.get("stopReason")
+                if finish_reason is not None:
+                    raise ValueError("Invalid Bedrock ConverseStream response: duplicate messageStop")
+                if open_blocks:
+                    raise ValueError("Incomplete Bedrock ConverseStream response: missing contentBlockStop")
+                finish_reason = message_stop["stopReason"]
 
             elif metadata := event.get("metadata"):
                 usage = normalize_usage(metadata.get("usage"))
+
+        # Never hand a partially received round to the tool executor.
+        if finish_reason is None:
+            raise ValueError("Incomplete Bedrock ConverseStream response: missing messageStop")
+        if (finish_reason == "tool_use") != bool(tool_accs):
+            raise ValueError("Incomplete Bedrock ConverseStream response: inconsistent tool calls and stopReason")
 
         calls = {
             index: ToolCallEvent(id=acc["id"], name=acc["name"], arguments=acc["arguments"] or "{}")
@@ -323,25 +370,55 @@ class BedrockClient(LLMClient):
         reasoning_blocks = {
             index: block for index, acc in reasoning_accs.items() if (block := acc.to_block()) is not None
         }
-        message: ModelMessage | None = None
-        if full_content:
-            message = ModelMessage(full_content)
-            await context.send(message)
+        has_reasoning = "reasoningContent" in content_kinds
+        if has_reasoning:
+            _require_supported_reasoning_content(content_kinds)
+        if has_reasoning or calls:
+            indexes = reasoning_blocks.keys() | text_accs.keys() | calls.keys()
+            block_count = len(reasoning_blocks) + len(text_accs) + len(calls)
+            if indexes != closed_blocks or len(indexes) != block_count:
+                raise ValueError("Incomplete Bedrock ConverseStream response: missing or mixed content block data")
+        blocks = _stream_replay_blocks(reasoning_blocks, text_accs, calls)
 
-        response_type = BedrockReasoningResponse if reasoning_blocks else ModelResponse
+        message: ModelMessage | MultipartModelMessage | None = None
+        if text_accs:
+            parts = [text for _, text in sorted(text_accs.items())]
+            message = MultipartModelMessage(parts) if reasoning_blocks else ModelMessage("".join(parts))
+            if message.content:
+                await context.send(ModelMessage(message.content))
+
+        return self._build_response(
+            message=message,
+            calls=list(calls.values()),
+            usage=usage,
+            finish_reason=finish_reason,
+            request_fingerprint=request_fingerprint,
+            replay_blocks=blocks if reasoning_blocks else None,
+        )
+
+    def _build_response(
+        self,
+        *,
+        message: ModelMessage | MultipartModelMessage | None,
+        calls: list[ToolCallEvent],
+        usage: Usage,
+        finish_reason: str | None,
+        request_fingerprint: str,
+        replay_blocks: "list[ContentBlockUnionTypeDef] | None",
+    ) -> ModelResponse:
+        response_type = ModelResponse if replay_blocks is None else BedrockReasoningResponse
         result = response_type(
             message=message,
-            tool_calls=ToolCallsEvent(list(calls.values())),
+            tool_calls=ToolCallsEvent(calls),
             usage=usage,
+            # Converse does not echo the model back — report the configured id.
             model=self._model,
             provider="bedrock",
             finish_reason=finish_reason,
         )
         if isinstance(result, BedrockReasoningResponse):
+            result.replay_blocks = replay_blocks
             result.request_fingerprint = request_fingerprint
-            if finish_reason is not None:
-                blocks = _stream_replay_blocks(reasoning_blocks, text_accs, calls)
-                result.replay_blocks = list(blocks) if blocks is not None else None
         return result
 
 
@@ -349,8 +426,8 @@ def _stream_replay_blocks(
     reasoning: "dict[int, ReasoningContentBlockOutputTypeDef]",
     text: dict[int, str],
     calls: dict[int, ToolCallEvent],
-) -> "list[ContentBlockTypeDef] | None":
-    blocks: list[ContentBlockTypeDef] = []
+) -> "list[ContentBlockUnionTypeDef]":
+    blocks: list[ContentBlockUnionTypeDef] = []
     for index in sorted(reasoning.keys() | text.keys() | calls.keys()):
         if index in reasoning:
             blocks.append({"reasoningContent": reasoning[index]})
@@ -360,8 +437,17 @@ def _stream_replay_blocks(
             call = calls[index]
             try:
                 tool_input = json.loads(call.arguments)
-            except json.JSONDecodeError:
-                # Preserve the raw call for the tool executor, but never replay malformed JSON.
-                return None
+                json.dumps(tool_input, allow_nan=False)
+            except ValueError as exc:
+                raise ValueError("Invalid Bedrock ConverseStream tool input: expected JSON") from exc
+            if not isinstance(tool_input, dict):
+                raise ValueError("Invalid Bedrock ConverseStream tool input: expected a JSON object")
             blocks.append({"toolUse": {"toolUseId": call.id, "name": call.name, "input": tool_input}})
     return blocks
+
+
+def _require_supported_reasoning_content(content_kinds: Iterable[str]) -> None:
+    if unsupported := _unsupported_reasoning_content(content_kinds):
+        # Do not silently drop blocks from the assistant message or replay
+        # native content that cannot be checked against the policy's view.
+        raise ValueError(f"Unsupported Bedrock reasoning response content: {', '.join(sorted(unsupported))}")

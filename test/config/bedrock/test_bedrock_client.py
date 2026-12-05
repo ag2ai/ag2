@@ -177,6 +177,7 @@ class TestStreaming:
                 {"contentBlockIndex": 0, "start": {"toolUse": {"toolUseId": "tc_1", "name": "noop"}}},
             ),
             ("contentBlockStop", {"contentBlockIndex": 0}),
+            ("messageStop", {"stopReason": "tool_use"}),
         ]
 
         result, _ = await ask(bedrock.config(streaming=True))
@@ -186,7 +187,9 @@ class TestStreaming:
     async def test_reasoning_delta(self, bedrock: FakeBedrock) -> None:
         bedrock.stream_events = [
             ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "hmm"}}}),
+            ("contentBlockStop", {"contentBlockIndex": 0}),
             ("contentBlockDelta", {"contentBlockIndex": 1, "delta": {"text": "answer"}}),
+            ("contentBlockStop", {"contentBlockIndex": 1}),
             ("messageStop", {"stopReason": "end_turn"}),
         ]
 
@@ -199,6 +202,8 @@ class TestStreaming:
     async def test_missing_metadata_yields_empty_usage(self, bedrock: FakeBedrock) -> None:
         bedrock.stream_events = [
             ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "hi"}}),
+            ("contentBlockStop", {"contentBlockIndex": 0}),
+            ("messageStop", {"stopReason": "end_turn"}),
         ]
 
         result, _ = await ask(bedrock.config(streaming=True))

@@ -26,13 +26,19 @@ from ag2.events import (
     ToolResultEvent,
     ToolResultsEvent,
     Usage,
+    is_conversational,
 )
 from ag2.exceptions import UnsupportedInputError, UnsupportedToolError
 from ag2.response import ResponseProto
 from ag2.tools.final import FunctionToolSchema
 from ag2.tools.schemas import ToolSchema
 
-from .events import BedrockReasoningEvent, BedrockReasoningResponse, _ConverseReplayScope
+from .events import (
+    BedrockReasoningEvent,
+    BedrockReasoningResponse,
+    _ConverseReplayScope,
+    _unsupported_reasoning_content,
+)
 
 if TYPE_CHECKING:
     from types_aiobotocore_bedrock_runtime.literals import (
@@ -272,19 +278,55 @@ def _append_blocks(
 
 
 def _matches_response(blocks: Sequence["ContentBlockUnionTypeDef"], response: ModelResponse) -> bool:
+    # Histories written by earlier versions can contain blocks we cannot check.
+    if (
+        not any("reasoningContent" in block for block in blocks)
+        or any(len(block) != 1 for block in blocks)
+        or _unsupported_reasoning_content(kind for block in blocks for kind in block)
+    ):
+        return False
     # Policies can redact an assistant message as well as messages in its prefix.
-    if "".join(block["text"] for block in blocks if "text" in block) != (response.content or ""):
+    text_parts = [block["text"] for block in blocks if "text" in block]
+    if isinstance(response.message, MultipartModelMessage):
+        if text_parts != response.message.parts:
+            return False
+    elif "".join(text_parts) != (response.content or ""):
         return False
     native_calls = [block["toolUse"] for block in blocks if "toolUse" in block]
     try:
         return len(native_calls) == len(response.tool_calls.calls) and all(
             native["toolUseId"] == call.id
             and native["name"] == call.name
-            and native["input"] == json.loads(call.arguments or "{}")
+            # Compare JSON, not Python values: Python equates true with 1.
+            and json.dumps(native["input"], sort_keys=True, allow_nan=False)
+            == json.dumps(json.loads(call.arguments or "{}"), sort_keys=True, allow_nan=False)
             for native, call in zip(native_calls, response.tool_calls.calls, strict=True)
         )
-    except json.JSONDecodeError:
+    except (KeyError, TypeError, ValueError):
         return False
+
+
+def _starts_model_round(event: BaseEvent) -> bool:
+    # A drain appended before sending tool results is not a new model trigger.
+    return isinstance(event, ModelRequest) and not isinstance(event, DrainedModelRequest) and is_conversational(event)
+
+
+def _active_reasoning_call_ids(events: Iterable[BaseEvent]) -> set[str]:
+    active: set[str] = set()
+    legacy_replay = False
+    for event in events:
+        if _starts_model_round(event):
+            active.clear()
+            legacy_replay = False
+        elif isinstance(event, BedrockReasoningEvent):
+            legacy_replay = True
+        elif isinstance(event, ModelResponse):
+            if isinstance(event, BedrockReasoningResponse) or legacy_replay:
+                active = {call.id for call in event.tool_calls.calls}
+            else:
+                active.clear()
+            legacy_replay = False
+    return active
 
 
 def convert_messages(
@@ -292,24 +334,19 @@ def convert_messages(
     serializer: SerializerProto,
     *,
     replay_scope: "_ConverseReplayScope | None" = None,
+    required_replay_ids: set[str] | None = None,
 ) -> list["MessageTypeDef"]:
     event_list = list(messages)
+    if required_replay_ids is None:
+        required_replay_ids = _active_reasoning_call_ids(event_list)
     emitted_call_ids: set[str] = set()
+    replayed_call_ids: set[str] = set()
 
     # Mirror case: toolUse blocks whose result never persisted are dropped too.
     # Loose ToolResultEvent leaves count as resolving their parent.
     resolved_tool_ids: set[str] = set()
-    active_response: ModelResponse | None = None
     for message in event_list:
-        if isinstance(message, ModelResponse):
-            active_response = message
-        elif (
-            isinstance(message, ModelRequest)
-            and not isinstance(message, DrainedModelRequest)
-            and message.origin == "user"
-        ):
-            active_response = None
-        elif isinstance(message, ToolResultsEvent):
+        if isinstance(message, ToolResultsEvent):
             for r in message.results:
                 if r.parent_id:
                     resolved_tool_ids.add(r.parent_id)
@@ -327,11 +364,11 @@ def convert_messages(
     }
 
     result: list[MessageTypeDef] = []
-    legacy_replay: BedrockReasoningEvent | None = None
+    legacy_replay = False
 
     for message in event_list:
         if isinstance(message, BedrockReasoningEvent):
-            legacy_replay = message
+            legacy_replay = True
         elif isinstance(message, ModelResponse):
             content: list[ContentBlockTypeDef] = []
             if isinstance(message.message, MultipartModelMessage):
@@ -339,31 +376,25 @@ def convert_messages(
             elif message.message:
                 content.append({"text": message.message.content})
 
-            if isinstance(message, BedrockReasoningResponse) or legacy_replay is not None:
-                if isinstance(message, BedrockReasoningResponse):
-                    blocks, fingerprint = message.replay_blocks, message.request_fingerprint
-                elif legacy_replay is not None:
-                    blocks, fingerprint = legacy_replay.blocks, legacy_replay.request_fingerprint
-                legacy_replay = None
+            if isinstance(message, BedrockReasoningResponse) or legacy_replay:
+                # Legacy records lack both the exact block order and the request
+                # fingerprint. Never rebuild a signed tool round from them.
+                legacy_replay = False
                 call_ids = {call.id for call in message.tool_calls.calls}
                 if (
-                    blocks
+                    isinstance(message, BedrockReasoningResponse)
+                    and (blocks := message.replay_blocks)
                     and replay_scope is not None
-                    and fingerprint == replay_scope.fingerprint(result)
+                    and message.request_fingerprint == replay_scope.fingerprint(result)
                     and call_ids <= resolved_tool_ids
                     and _matches_response(blocks, message)
                 ):
                     _append_blocks(result, "assistant", blocks)
                     emitted_call_ids.update(call_ids)
+                    replayed_call_ids.update(call_ids)
                     continue
-                if call_ids and message is active_response:
-                    raise ValueError(
-                        "Cannot replay the active Bedrock reasoning tool round: replay data is incomplete or "
-                        "the original conversation, system prompt, or tools changed. "
-                        "Keep them unchanged until the round completes."
-                    )
-                # Drop an invalid historical reasoning block and both halves of
-                # its tool round, but keep the policy's version of the visible answer.
+                # Drop invalid reasoning and both halves of its tool round, but
+                # keep the policy's version of the visible answer.
                 _append_blocks(result, "assistant", content)
                 continue
 
@@ -404,7 +435,8 @@ def convert_messages(
             _append_blocks(result, "user", tool_results)
 
         elif isinstance(message, ModelRequest):
-            legacy_replay = None
+            if _starts_model_round(message):
+                legacy_replay = False
             _append_blocks(result, "user", [_input_to_block(inp, serializer) for inp in message.parts])
 
         elif isinstance(message, CompactionSummary):
@@ -427,6 +459,16 @@ def convert_messages(
                 loose_result["status"] = "error"
             _append_blocks(result, "user", [{"toolResult": loose_result}])
 
+    if required_replay_ids:
+        sent_result_ids = {
+            block["toolResult"]["toolUseId"] for turn in result for block in turn["content"] if "toolResult" in block
+        }
+        if not required_replay_ids <= replayed_call_ids & sent_result_ids:
+            raise ValueError(
+                "Cannot replay the active Bedrock reasoning tool round: replay data is incomplete or "
+                "the original conversation, system prompt, or tools changed. "
+                "Keep them unchanged until the round completes."
+            )
     return result
 
 
