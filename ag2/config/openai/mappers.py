@@ -145,7 +145,9 @@ def _strictify_schema(schema: dict[str, Any]) -> dict[str, Any]:
     schema = dict(schema)
 
     if schema.get("type") == "object":
-        schema.setdefault("additionalProperties", False)
+        # Unconditional: a dict-typed field arrives with additionalProperties as a
+        # schema (e.g. {"type": "integer"}), which strict mode rejects.
+        schema["additionalProperties"] = False
 
     if "properties" in schema:
         schema["properties"] = {
@@ -162,6 +164,11 @@ def _strictify_schema(schema: dict[str, Any]) -> dict[str, Any]:
 
     if "items" in schema and isinstance(schema["items"], dict):
         schema["items"] = _strictify_schema(schema["items"])
+
+    if "prefixItems" in schema and isinstance(schema["prefixItems"], list):
+        schema["prefixItems"] = [
+            _strictify_schema(item) if isinstance(item, dict) else item for item in schema["prefixItems"]
+        ]
 
     return schema
 

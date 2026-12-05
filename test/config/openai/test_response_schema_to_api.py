@@ -151,6 +151,34 @@ class TestPydanticModelSchemas:
             }),
         }
 
+    def test_model_with_dict_field(self) -> None:
+        """A dict[str, int] field arrives with additionalProperties as a schema;
+        strict mode requires every object to declare additionalProperties: false."""
+
+        class Tallies(BaseModel):
+            counts: dict[str, int]
+
+        schema = ResponseSchema(Tallies)
+
+        result = response_proto_to_schema(schema)
+
+        assert result == {
+            "type": "json_schema",
+            "json_schema": IsPartialDict({
+                "name": "Tallies",
+                "schema": IsPartialDict({
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": IsPartialDict({
+                        "counts": IsPartialDict({
+                            "type": "object",
+                            "additionalProperties": False,
+                        }),
+                    }),
+                }),
+            }),
+        }
+
 
 class TestUnionSchemas:
     def test_union_type(self) -> None:
