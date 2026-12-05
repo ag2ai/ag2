@@ -2,17 +2,12 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exercise the full Anthropic → A2A transport with HTTP fixtures, not a TestConfig.
+"""Exercise how A2A reconciles streamed text with the final model response."""
 
-TestConfig cannot exercise the SDK's pause_turn continuation within one model call.
-"""
-
-from collections import deque
+import asyncio
 from collections.abc import Sequence
 
-import httpx2
 import pytest
-from anthropic.types import Message, TextBlock, ToolUseBlock, Usage
 
 pytest.importorskip("a2a")
 
@@ -26,13 +21,19 @@ from ag2.a2a import A2AConfig, A2AServer, build_card
 from ag2.a2a.executor import AgentExecutor
 from ag2.a2a.mappers.messages import build_user_message
 from ag2.a2a.testing import make_test_client_factory
-from ag2.config import AnthropicConfig
-from ag2.events import BaseEvent, ModelMessage, ModelMessageChunk, ModelResponse, TextInput
+from ag2.events import (
+    BaseEvent,
+    ModelMessage,
+    ModelMessageChunk,
+    ModelResponse,
+    TextInput,
+    ToolCallEvent,
+    ToolCallsEvent,
+)
 from ag2.middleware import BaseMiddleware, Middleware
 from ag2.middleware.base import LLMCall
 from ag2.testing import TestConfig
 from ag2.tools import tool
-from test.config.anthropic._helpers import stream_response
 
 
 class _EditFinal(BaseMiddleware):
@@ -47,7 +48,6 @@ class _EditFinal(BaseMiddleware):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("text_in_start", [False, True], ids=["text-delta", "text-in-start"])
 @pytest.mark.parametrize(
     ("streamed", "edited", "expected"),
     [
@@ -60,45 +60,26 @@ class _EditFinal(BaseMiddleware):
     ],
     ids=["unchanged", "extended", "rewritten", "removed", "textless", "textless-with-middleware"],
 )
-async def test_paused_and_final_text_each_stream_once(
-    streamed: str | None, edited: str | None, expected: str, text_in_start: bool
-) -> None:
-    paused = Message(
-        id="msg_paused",
-        type="message",
-        role="assistant",
-        model="claude-sonnet-5",
-        content=[TextBlock(type="text", text="Paused. ")],
-        stop_reason="pause_turn",
-        usage=Usage(input_tokens=1, output_tokens=1),
+async def test_paused_and_final_text_each_stream_once(streamed: str | None, edited: str | None, expected: str) -> None:
+    script: list[BaseEvent] = [ModelMessageChunk("Paused. "), ModelMessage("Paused. ")]
+    if streamed is not None:
+        script.append(ModelMessageChunk(streamed))
+    script.append(ModelMessage(streamed or ""))
+    upstream = TestConfig(*script, ModelResponse(ModelMessage(streamed) if streamed is not None else None))
+    middleware = [Middleware(_EditFinal, text=edited)] if edited is not None else []
+    server_agent = Agent("server", config=upstream, middleware=middleware)
+    server = A2AServer(server_agent)
+    url = "http://test"
+    client = Agent(
+        "client",
+        config=A2AConfig.from_card(
+            build_card(server_agent, url=url),
+            httpx_client_factory=make_test_client_factory(server, url=url),
+            streaming=True,
+        ),
     )
-    finished = Message(
-        id="msg_final",
-        type="message",
-        role="assistant",
-        model="claude-sonnet-5",
-        content=[TextBlock(type="text", text=streamed)] if streamed is not None else [],
-        stop_reason="end_turn",
-        usage=Usage(input_tokens=1, output_tokens=1),
-    )
-    replies = deque([stream_response(paused, text_in_start=text_in_start), stream_response(finished)])
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: replies.popleft())) as http:
-        upstream = AnthropicConfig("claude-sonnet-5", streaming=True, api_key="test", http_client=http)
-        middleware = [Middleware(_EditFinal, text=edited)] if edited is not None else []
-        server_agent = Agent("server", config=upstream, middleware=middleware)
-        server = A2AServer(server_agent)
-        url = "http://test"
-        client = Agent(
-            "client",
-            config=A2AConfig.from_card(
-                build_card(server_agent, url=url),
-                httpx_client_factory=make_test_client_factory(server, url=url),
-                streaming=True,
-            ),
-        )
-        reply = await client.ask("Question")
+    reply = await client.ask("Question")
 
-    assert not replies
     assert reply.body == expected
 
 
@@ -128,44 +109,30 @@ def _lookup() -> str:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("edited", ["Edited.", ""], ids=["rewrite", "remove"])
 async def test_middleware_edit_is_applied_before_client_tool_handoff(edited: str) -> None:
-    paused = Message(
-        id="msg_paused",
-        type="message",
-        role="assistant",
-        model="claude-sonnet-5",
-        content=[TextBlock(type="text", text="Paused. ")],
-        stop_reason="pause_turn",
-        usage=Usage(input_tokens=1, output_tokens=1),
-    )
-    pending = Message(
-        id="msg_pending",
-        type="message",
-        role="assistant",
-        model=paused.model,
-        content=[
-            TextBlock(type="text", text="Original."),
-            ToolUseBlock(type="tool_use", id="toolu_1", name="lookup", input={}),
-        ],
-        stop_reason="tool_use",
-        usage=paused.usage,
+    upstream = TestConfig(
+        ModelMessageChunk("Paused. "),
+        ModelMessage("Paused. "),
+        ModelMessageChunk("Original."),
+        ModelMessage("Original."),
+        ModelResponse(
+            ModelMessage("Original."),
+            tool_calls=ToolCallsEvent([ToolCallEvent(id="toolu_1", name="lookup", arguments="{}")]),
+        ),
     )
     lookup = tool(name="lookup")(_lookup)
     schemas = await lookup.schemas(Context(stream=MemoryStream()))
     message = build_user_message([TextInput("Question")], tool_schemas=schemas)
     request = RequestContext(ServerCallContext(), request=SendMessageRequest(message=message))
     queue = EventQueueLegacy()
-    replies = deque([stream_response(paused), stream_response(pending)])
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: replies.popleft())) as http:
-        upstream = AnthropicConfig(paused.model, streaming=True, api_key="test", http_client=http)
-        agent = Agent("server", config=upstream, middleware=[Middleware(_EditFinal, text=edited)])
-        await AgentExecutor(agent).execute(request, queue)
+    agent = Agent("server", config=upstream, middleware=[Middleware(_EditFinal, text=edited)])
+    await AgentExecutor(agent).execute(request, queue)
 
     text = ""
     closes = 0
     edits = 0
     states: list[TaskState] = []
-    while not queue.queue.empty():
-        event = await queue.dequeue_event()
+    while TaskState.TASK_STATE_INPUT_REQUIRED not in states:
+        event = await asyncio.wait_for(queue.dequeue_event(), timeout=1)
         queue.task_done()
         if isinstance(event, TaskStatusUpdateEvent):
             states.append(event.status.state)
@@ -176,7 +143,6 @@ async def test_middleware_edit_is_applied_before_client_tool_handoff(edited: str
                 text = (text if event.append else "") + "".join(parts)
                 closes += event.last_chunk
 
-    assert not replies
     assert text == "Paused. " + edited
     assert edits == closes == 1
     assert states == [TaskState.TASK_STATE_WORKING, TaskState.TASK_STATE_INPUT_REQUIRED]

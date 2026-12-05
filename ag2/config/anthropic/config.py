@@ -27,7 +27,7 @@ class AnthropicConfigOverrides(TypedDict, total=False):
     max_retries: int
     default_headers: dict[str, str] | None
     http_client: httpx2.AsyncClient | None
-    metadata: MetadataParam | None
+    metadata: MetadataParam | dict[str, str] | None
     service_tier: str | None
     prompt_caching: bool
     cache_diagnostics: bool
@@ -48,7 +48,7 @@ class AnthropicConfig(ModelConfig):
     max_retries: int = 2
     default_headers: dict[str, str] | None = None
     http_client: httpx2.AsyncClient | None = None
-    metadata: MetadataParam | None = None
+    metadata: MetadataParam | dict[str, str] | None = None
     service_tier: str | None = None
     prompt_caching: bool = True
     cache_diagnostics: bool = False

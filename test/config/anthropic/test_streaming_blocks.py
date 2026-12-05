@@ -24,7 +24,7 @@ from fast_depends.use import SerializerCls
 from ag2 import Context
 from ag2.config.anthropic.events import (
     AnthropicContainerUploadEvent,
-    AnthropicRedactedThinkingEvent,
+    AnthropicRedactedThinkingObservation,
     AnthropicServerToolCallEvent,
 )
 from ag2.config.anthropic.mappers import convert_messages
@@ -51,6 +51,20 @@ def _message(block: ContentBlock) -> Message:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("text_in_start", [False, True], ids=["text-delta", "text-in-start"])
+async def test_text_is_streamed_once_regardless_of_how_it_arrives(context: Context, text_in_start: bool) -> None:
+    message = _message(TextBlock(type="text", text="Answer."))
+    chunks = _Chunks()
+    context.stream.where(ModelMessageChunk).subscribe(chunks.collect)
+    response = await call_with_mocked_response(
+        stream_response(message, text_in_start=text_in_start), context, streaming=True
+    )
+
+    assert chunks == ["Answer."]
+    assert response.content == "Answer."
+
+
+@pytest.mark.asyncio
 async def test_server_tool_use_input_is_accumulated(context: Context) -> None:
     block = ServerToolUseBlock(id="srvtoolu_1", name="web_search", input={}, type="server_tool_use")
     reply = stream_response(_message(block), input_deltas={0: ['{"query": "capital ', 'of Iceland"}']})
@@ -66,7 +80,7 @@ async def test_redacted_thinking_is_recorded(context: Context) -> None:
     block = RedactedThinkingBlock(data="EroBCkYIBBgCKkA...", type="redacted_thinking")
     await call_with_mocked_response(stream_response(_message(block)), context, streaming=True)
 
-    assert AnthropicRedactedThinkingEvent(block=block) in await context.stream.history.get_events()
+    assert AnthropicRedactedThinkingObservation(block=block) in await context.stream.history.get_events()
 
 
 @pytest.mark.asyncio

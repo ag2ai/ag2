@@ -18,7 +18,6 @@ It lives here rather than beside the other AG-UI tests because a top-level
 matrix runs that install one provider at a time.
 """
 
-from collections import deque
 from typing import Any
 
 import httpx2
@@ -34,14 +33,13 @@ from ag_ui.core import (
     TokenUsage,
     UserMessage,
 )
-from anthropic.types import Message, TextBlock  # noqa: E402
-from anthropic.types import Usage as AnthropicUsage  # noqa: E402
 
 from ag2 import Agent  # noqa: E402
 from ag2.ag_ui import AGUIStream  # noqa: E402
 from ag2.config.anthropic import AnthropicConfig  # noqa: E402
+from ag2.events import ModelMessage, ModelMessageChunk, ModelResponse, MultipartModelMessage  # noqa: E402
+from ag2.testing import TestConfig, Turn  # noqa: E402
 from test.ag_ui.harness import dispatch_events, dispatch_run, run_input
-from test.config.anthropic._helpers import stream_response  # noqa: E402
 
 pytestmark = pytest.mark.asyncio
 
@@ -79,40 +77,17 @@ async def _finished(agent: Agent) -> RunFinishedEvent:
 
 @pytest.mark.parametrize("final", [None, "Final.", ""], ids=["no-pause", "pause", "textless-final"])
 async def test_multipart_stream_reaches_ag_ui_once(final: str | None) -> None:
-    message = Message(
-        id="msg_1",
-        type="message",
-        role="assistant",
-        model="claude-haiku-4-5",
-        content=[TextBlock(type="text", text="Part one. "), TextBlock(type="text", text="Part two.")],
-        usage=AnthropicUsage(input_tokens=10, output_tokens=10),
-        stop_reason="pause_turn" if final is not None else "end_turn",
-    )
-    replies = deque([stream_response(message)])
-    if final is not None:
-        finished = Message(
-            id="msg_2",
-            type="message",
-            role="assistant",
-            model=message.model,
-            content=[TextBlock(type="text", text=final)] if final else [],
-            usage=message.usage,
-            stop_reason="end_turn",
-        )
-        replies.append(stream_response(finished))
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: replies.popleft())) as http_client:
-        agent = Agent(
-            "test_agent",
-            config=AnthropicConfig(
-                model="claude-haiku-4-5",
-                api_key="test",
-                streaming=True,
-                http_client=http_client,
-            ),
-        )
-        events = await dispatch_events(AGUIStream(agent), run_input(UserMessage(id="msg_1", content="go")))
+    parts = ["Part one. ", "Part two."]
+    script: list[Turn] = [*(ModelMessageChunk(part) for part in parts), ModelMessage("".join(parts))]
+    if final is None:
+        script.append(ModelResponse(MultipartModelMessage(parts)))
+    else:
+        if final:
+            script.append(ModelMessageChunk(final))
+        script.extend([ModelMessage(final), ModelResponse(ModelMessage(final) if final else None)])
+    agent = Agent("test_agent", config=TestConfig(*script))
+    events = await dispatch_events(AGUIStream(agent), run_input(UserMessage(id="msg_1", content="go")))
 
-    assert not replies
     assert sum(isinstance(event, TextMessageStartEvent) for event in events) == 1 + bool(final)
     assert sum(isinstance(event, TextMessageEndEvent) for event in events) == 1 + bool(final)
     assert "".join(event.delta for event in events if isinstance(event, TextMessageContentEvent)) == (

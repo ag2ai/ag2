@@ -62,6 +62,7 @@ from ag2.config.anthropic.events import (
     AnthropicAssistantEvent,
     AnthropicModelResponse,
     AnthropicRedactedThinkingEvent,
+    AnthropicRedactedThinkingObservation,
     AnthropicServerToolCallEvent,
     AnthropicServerToolResultEvent,
     AnthropicThinkingEvent,
@@ -736,9 +737,9 @@ def _tool_use_block(
 
 
 def _replay_response_blocks(
-    response: AnthropicModelResponse, resolved_tool_ids: set[str], toolset_names: dict[str, str]
+    response: AnthropicModelResponse, resolved_calls: dict[str, ToolCallEvent], toolset_names: dict[str, str]
 ) -> list[ContentBlockParam]:
-    calls = {call.id: call for call in response.tool_calls.calls if call.id in resolved_tool_ids}
+    calls = resolved_calls.copy()
     split = response.replay_pause_block_count
     resolved = set(calls)
     paused = serialize_assistant_blocks(response.replay_blocks[:split], resolved_tool_ids=resolved)
@@ -777,33 +778,49 @@ def _replace_replay_text(blocks: list[ContentBlockParam], text: str | None) -> l
 
 def _is_replay_input(event: BaseEvent) -> bool:
     # Split snapshots from older builds cannot safely be attached by position or provider ID.
-    if isinstance(event, AnthropicAssistantEvent):
+    if isinstance(event, (AnthropicAssistantEvent, AnthropicRedactedThinkingObservation)):
         return False
     if isinstance(
         event, (AnthropicServerToolCallEvent, AnthropicServerToolResultEvent, AnthropicRedactedThinkingEvent)
     ):
-        return not event.observation_only
+        return is_conversational(event) and not event.observation_only
     return True
 
 
-def _following_tool_results(
+def _is_client_tool_handoff(response: ModelResponse) -> bool:
+    return response.response_force and response.message is None and bool(response.tool_calls.calls)
+
+
+def _resolve_tool_round(
     events: Sequence[BaseEvent], start: int, calls: Sequence[ToolCallEvent]
-) -> dict[str, ToolResultEvent | ToolErrorEvent]:
-    ids = {call.id for call in calls}
+) -> tuple[dict[str, ToolCallEvent], dict[str, ToolResultEvent | ToolErrorEvent]]:
+    if not calls:
+        return {}, {}
+    calls_by_id = {call.id: call for call in calls}
     loose: dict[str, ToolResultEvent | ToolErrorEvent] = {}
     bundled: dict[str, ToolResultEvent | ToolErrorEvent] = {}
     for index in range(start, len(events)):
         event = events[index]
-        if isinstance(event, (ModelResponse, CompactionSummary)) or (isinstance(event, ModelRequest) and event.parts):
+        if isinstance(event, ModelResponse):
+            if not _is_client_tool_handoff(event):
+                break
+            handoff = {call.id: call for call in event.tool_calls.calls}
+            if not handoff.keys() <= calls_by_id.keys():
+                break
+            # Use the approved arguments, but keep the calls in the original assistant turn.
+            calls_by_id.update(handoff)
+            continue
+        if isinstance(event, CompactionSummary) or (isinstance(event, ModelRequest) and is_conversational(event)):
             break
         if isinstance(event, ToolResultsEvent):
             for result in event.results:
-                if result.parent_id in ids:
+                if result.parent_id in calls_by_id:
                     bundled.setdefault(result.parent_id, result)
-        elif isinstance(event, (ToolResultEvent, ToolErrorEvent)) and event.parent_id in ids:
+        elif isinstance(event, (ToolResultEvent, ToolErrorEvent)) and event.parent_id in calls_by_id:
             loose.setdefault(event.parent_id, event)
     # Prefer the persisted batch to its loose copies, including its ordering.
-    return bundled | {key: value for key, value in loose.items() if key not in bundled}
+    results = bundled | {key: value for key, value in loose.items() if key not in bundled}
+    return {key: call for key, call in calls_by_id.items() if key in results}, results
 
 
 def convert_messages(
@@ -822,11 +839,12 @@ def convert_messages(
             turns.append(_turn("assistant", legacy_blocks))
             legacy_blocks = []
         if isinstance(message, ModelResponse):
-            calls = message.tool_calls.calls
-            results = _following_tool_results(event_list, index + 1, calls) if calls else {}
+            if _is_client_tool_handoff(message):
+                continue
+            calls, results = _resolve_tool_round(event_list, index + 1, message.tool_calls.calls)
             toolset_names: dict[str, str] = {}
-            for call in calls:
-                if call.id not in results or (name := call.vendor_metadata.get("toolset_name")) is None:
+            for call in calls.values():
+                if (name := call.vendor_metadata.get("toolset_name")) is None:
                     continue
                 if not isinstance(name, str):
                     raise UnsupportedInputError(f"ToolCallEvent(toolset_name={name!r})", "anthropic")
@@ -837,15 +855,13 @@ def convert_messages(
                 # Legacy standalone thinking has no ownership link to a new response.
                 content = []
             if isinstance(message, AnthropicModelResponse) and message.replay_blocks:
-                content = _replay_response_blocks(message, set(results), toolset_names)
+                content = _replay_response_blocks(message, calls, toolset_names)
             else:
                 if isinstance(message.message, MultipartModelMessage):
                     content.extend(_text_block(part) for part in message.message.parts)
                 elif message.message:
                     content.append(_text_block(message.message.content))
-                content.extend(
-                    _tool_use_block(call, toolset_names.get(call.id)) for call in calls if call.id in results
-                )
+                content.extend(_tool_use_block(call, toolset_names.get(call.id)) for call in calls.values())
             if content:
                 turns.append(_turn("assistant", content))
             if results:

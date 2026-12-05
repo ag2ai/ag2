@@ -3,11 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from collections.abc import Sequence
 from typing import Literal
 
 import httpx2
 from anthropic import OpenTelemetryClientOption
 from anthropic.types import (
+    ContentBlock,
     InputJSONDelta,
     Message,
     MessageDeltaUsage,
@@ -30,9 +32,9 @@ from anthropic.types import (
 from anthropic.types.raw_message_delta_event import Delta
 from fast_depends.use import SerializerCls
 
-from ag2 import Context
+from ag2 import Context, MemoryStream
 from ag2.config.anthropic import AnthropicConfig
-from ag2.events import ModelResponse
+from ag2.events import BaseEvent, ModelResponse
 
 
 async def call_with_mocked_response(
@@ -54,6 +56,26 @@ async def call_with_mocked_response(
             open_telemetry=open_telemetry,
         ).create()
         return await client(messages=[], context=context, response_schema=None, serializer=SerializerCls, tools=[])
+
+
+async def call_with_json_blocks(
+    blocks: Sequence[ContentBlock | dict[str, object]],
+) -> tuple[ModelResponse, list[BaseEvent]]:
+    context = Context(stream=MemoryStream())
+    reply = httpx2.Response(
+        200,
+        json={
+            "id": "m1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5",
+            "content": [block if isinstance(block, dict) else block.model_dump(mode="json") for block in blocks],
+            "usage": {"input_tokens": 10, "output_tokens": 20},
+            "stop_reason": "end_turn",
+        },
+    )
+    response = await call_with_mocked_response(reply, context, streaming=False)
+    return response, list(await context.stream.history.get_events())
 
 
 def stream_response(

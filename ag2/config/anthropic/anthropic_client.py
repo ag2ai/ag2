@@ -6,7 +6,7 @@ import json
 import logging
 from collections.abc import Iterable, Sequence
 from itertools import chain
-from typing import Any, Literal, Required, TypedDict
+from typing import Any, Literal, Required, TypedDict, cast
 
 import httpx2
 from anthropic import NOT_GIVEN, AsyncAnthropic, AsyncMessageStream, OpenTelemetryClientOption
@@ -51,10 +51,10 @@ from .events import (
     AnthropicCacheDiagnostics,
     AnthropicContainerUploadEvent,
     AnthropicModelResponse,
-    AnthropicRedactedThinkingEvent,
-    AnthropicServerToolCallEvent,
+    AnthropicRedactedThinkingObservation,
+    AnthropicServerToolCallObservation,
     AnthropicServerToolResultBlockType,
-    AnthropicServerToolResultEvent,
+    AnthropicServerToolResultObservation,
 )
 from .mappers import (
     convert_messages,
@@ -74,14 +74,13 @@ from .mappers import (
 logger = logging.getLogger(__name__)
 
 
-def _tool_use_vendor_metadata(block: ToolUseBlock) -> dict[str, Any]:
-    """Provider fields ``ToolCallEvent`` has no column for but must replay."""
-    meta: dict[str, Any] = {}
+def _tool_call(block: ToolUseBlock, arguments: str) -> ToolCallEvent:
+    metadata: dict[str, Any] = {}
     if block.caller is not None:
-        meta["caller"] = block.caller.model_dump(mode="json")
+        metadata["caller"] = block.caller.model_dump(mode="json")
     if block.toolset_name is not None:
-        meta["toolset_name"] = block.toolset_name
-    return meta
+        metadata["toolset_name"] = block.toolset_name
+    return ToolCallEvent(id=block.id, name=block.name, arguments=arguments, vendor_metadata=metadata)
 
 
 def _message_usage(message: Message) -> Usage:
@@ -123,7 +122,7 @@ class CreateOptions(TypedDict, total=False):
     max_tokens: int
     stop_sequences: list[str] | None
     stream: bool
-    metadata: MetadataParam | None
+    metadata: MetadataParam | dict[str, str] | None
     service_tier: str | None
     speed: Speed | None
 
@@ -222,7 +221,8 @@ class AnthropicClient(LLMClient):
         if (stops := options.get("stop_sequences")) is not None:
             create_kwargs["stop_sequences"] = stops
         if (metadata := options.get("metadata")) is not None:
-            create_kwargs["metadata"] = metadata
+            # Keep accepting legacy dictionaries; the SDK passes them through on the wire.
+            create_kwargs["metadata"] = cast(MetadataParam, metadata)
         if (speed := options.get("speed")) is not None:
             create_kwargs["speed"] = speed
         if (service_tier := options.get("service_tier")) is not None:
@@ -340,7 +340,7 @@ class AnthropicClient(LLMClient):
         if isinstance(block, (ServerToolUseBlock, AnthropicServerToolResultBlockType)):
             await self._emit_builtin_tool_block(block, context)
         elif isinstance(block, RedactedThinkingBlock):
-            await context.send(AnthropicRedactedThinkingEvent(block=block, observation_only=True))
+            await context.send(AnthropicRedactedThinkingObservation(block=block))
         elif isinstance(block, ContainerUploadBlock):
             await context.send(AnthropicContainerUploadEvent(block=block))
         else:
@@ -353,10 +353,10 @@ class AnthropicClient(LLMClient):
         if isinstance(block, ServerToolUseBlock):
             if not isinstance(block.input, dict):
                 block = block.model_copy(update={"input": {}})
-            if call := AnthropicServerToolCallEvent.from_block(block, observation_only=True):
+            if call := AnthropicServerToolCallObservation.from_block(block, observation_only=True):
                 await context.send(call)
         else:
-            await context.send(AnthropicServerToolResultEvent.from_block(block, observation_only=True))
+            await context.send(AnthropicServerToolResultObservation.from_block(block, observation_only=True))
 
     def _build_system(self, prompt: Iterable[str]) -> str | list[TextBlockParam]:
         text = "\n".join(prompt)
@@ -383,14 +383,7 @@ class AnthropicClient(LLMClient):
                     await context.send(ModelReasoning(block.thinking))
 
             elif isinstance(block, ToolUseBlock) and isinstance(raw_block, ToolUseBlock):
-                calls.append(
-                    ToolCallEvent(
-                        id=block.id,
-                        name=block.name,
-                        arguments=json.dumps(getattr(raw_block, "input", None)),
-                        vendor_metadata=_tool_use_vendor_metadata(block),
-                    )
-                )
+                calls.append(_tool_call(block, json.dumps(getattr(raw_block, "input", None))))
 
             elif not isinstance(block, TextBlock) and not await self._emit_provider_observation(block, context):
                 # Without this the next block type Anthropic adds disappears with
@@ -457,14 +450,7 @@ class AnthropicClient(LLMClient):
                 if (validated := _accepted_block(block)) is None:
                     continue
                 if isinstance(validated, ToolUseBlock):
-                    calls.append(
-                        ToolCallEvent(
-                            id=validated.id,
-                            name=validated.name,
-                            arguments=raw,
-                            vendor_metadata=_tool_use_vendor_metadata(validated),
-                        )
-                    )
+                    calls.append(_tool_call(validated, raw))
                 else:
                     await self._emit_provider_observation(validated, context)
                 blocks.append(validated)

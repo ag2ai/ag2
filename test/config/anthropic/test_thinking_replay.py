@@ -37,6 +37,7 @@ from ag2.events import (
     ModelResponse,
     TextInput,
     ToolCallEvent,
+    ToolCallsEvent,
     ToolResult,
     ToolResultEvent,
     ToolResultsEvent,
@@ -169,8 +170,9 @@ def _expected_weather_messages(turn: list[ContentBlock]) -> list[dict[str, objec
 @pytest.mark.asyncio
 class TestAnthropicThinkingReplay:
     @pytest.mark.parametrize("streaming", [False, True], ids=["json", "sse"])
+    @pytest.mark.parametrize("with_status", [False, True], ids=["without-status", "with-status"])
     async def test_returns_signed_thinking_with_tool_result(
-        self, context: Context, weather: FunctionTool, tool_turn: list[ContentBlock], streaming: bool
+        self, context: Context, weather: FunctionTool, tool_turn: list[ContentBlock], streaming: bool, with_status: bool
     ) -> None:
         api = MessagesStub()
         api.reply(tool_turn, stop="tool_use")
@@ -180,11 +182,69 @@ class TestAnthropicThinkingReplay:
         async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
             client = _config(http_client, streaming=streaming).create()
             await _run_weather_tool(client, context, weather, tools)
-            reply = await _call(client, context, tools)
+            history = list(await context.stream.history.get_events())
+            if with_status:
+                before_results = next(i for i, event in enumerate(history) if isinstance(event, ToolResultsEvent))
+                history.insert(before_results, ServiceRequest([TextInput("Status update")], origin="service"))
+            reply = await _call(client, context, tools, history=history)
 
         _, follow_up = api.requests
-        assert follow_up == IsPartialDict({"messages": _expected_weather_messages(tool_turn)})
+        expected = _expected_weather_messages(tool_turn)
+        if with_status:
+            expected.append({"role": "user", "content": "Status update"})
+        assert follow_up == IsPartialDict({"messages": expected})
         assert reply.content == "Sunny."
+
+    @pytest.mark.parametrize("mixed", [False, True], ids=["client-only", "mixed-tools"])
+    async def test_resumes_signed_client_tool_handoff(
+        self, context: Context, weather: FunctionTool, tool_turn: list[ContentBlock], mixed: bool
+    ) -> None:
+        api = MessagesStub()
+        client_tool = ToolUseBlock(type="tool_use", id="client_1", name="lookup", input={"city": "Paris"})
+        thinking, local_tool = tool_turn
+        api.reply([thinking, *([local_tool] if mixed else []), client_tool], stop="tool_use")
+        api.reply([TextBlock(type="text", text="Done.")])
+        tools = await weather.schemas(context)
+        await context.send(ModelRequest([TextInput("Weather in Paris?")]))
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
+            client = _config(http_client).create()
+            response = await _call(client, context, tools)
+            await context.send(response)
+            if mixed:
+                await context.send(await weather(response.tool_calls.calls[0], context))
+            # The executor's handoff repeats the pending call with the arguments
+            # approved by tool middleware; it is not a second model response.
+            await context.send(
+                ModelResponse(
+                    tool_calls=ToolCallsEvent([
+                        ToolCallEvent(id="client_1", name="lookup", arguments='{"city":"Lyon"}')
+                    ]),
+                    response_force=True,
+                )
+            )
+            await context.send(
+                ToolResultsEvent([
+                    ToolResultEvent(parent_id="client_1", name="lookup", result=ToolResult(TextInput("Found."))),
+                ])
+            )
+            log = EventLogWriter(MemoryKnowledgeStore())
+            await log.persist(context.stream.id, list(await context.stream.history.get_events()))
+            await _call(client, context, tools, history=await log.load(context.stream.id))
+
+        assistant_blocks = [
+            block.model_dump(mode="json", exclude_unset=True) for block in (tool_turn if mixed else [thinking])
+        ]
+        assistant_blocks.append({"type": "tool_use", "id": "client_1", "name": "lookup", "input": {"city": "Lyon"}})
+        client_result = {"type": "tool_result", "tool_use_id": "client_1", "content": "Found."}
+        local_result = {"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny in Paris."}
+        assert api.requests[-1] == IsPartialDict({
+            "messages": [
+                {"role": "user", "content": "Weather in Paris?"},
+                {"role": "assistant", "content": assistant_blocks},
+                {"role": "user", "content": [client_result, *([local_result] if mixed else [])]},
+            ]
+        })
 
     @pytest.mark.parametrize("streaming", [False, True], ids=["json", "sse"])
     @pytest.mark.parametrize("thinking", [False, True], ids=["unsigned", "signed"])
@@ -455,7 +515,10 @@ class TestAnthropicThinkingReplay:
         api = MessagesStub()
         api.first_stream_interruption = interruption
         api.reply([
-            ServerToolUseBlock(type="server_tool_use", id="srvtoolu_1", name="web_search", input={"query": "A"})
+            RedactedThinkingBlock(type="redacted_thinking", data="opaque"),
+            ServerToolUseBlock(type="server_tool_use", id="srvtoolu_1", name="web_search", input={"query": "A"}),
+            WebSearchToolResultBlock(type="web_search_tool_result", tool_use_id="srvtoolu_1", content=[]),
+            ContainerUploadBlock(type="container_upload", file_id="file_1"),
         ])
         api.reply([TextBlock(type="text", text="Done.")])
         tools = await WebSearchTool().schemas(context)
@@ -470,15 +533,15 @@ class TestAnthropicThinkingReplay:
                 await _call(client, context, tools)
             history = list(await context.stream.history.get_events())
             assert any(isinstance(event, BuiltinToolCallEvent) for event in history)
-            await context.send(ModelRequest([TextInput("Follow-up")]))
-            await _call(client, context, tools)
+            # No completed assistant turn exists. Even after reload, a window
+            # on its observations must widen to the request that started the call.
+            log = EventLogWriter(MemoryKnowledgeStore())
+            await log.persist(context.stream.id, history)
+            policy = SlidingWindowPolicy(max_events=1)
+            _, trimmed = await policy.apply([], await log.load(context.stream.id), context)
+            await _call(client, context, tools, history=trimmed)
 
-        assert api.requests[-1] == IsPartialDict({
-            "messages": [
-                {"role": "user", "content": "First question"},
-                {"role": "user", "content": "Follow-up"},
-            ]
-        })
+        assert api.requests[-1] == IsPartialDict({"messages": [{"role": "user", "content": "First question"}]})
 
     @pytest.mark.parametrize("signed_b", [False, True], ids=["plain-b", "signed-b"])
     async def test_lost_response_does_not_replay_its_observations_after_reload(

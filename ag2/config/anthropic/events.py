@@ -118,6 +118,8 @@ class AnthropicContainerUploadEvent(BaseEvent):
     "'container_upload' blocks are not permitted within assistant turns".
     """
 
+    __conversational__ = False
+
     block: ContainerUploadBlock = Field(repr=False)
 
     @property
@@ -279,6 +281,26 @@ class AnthropicServerToolResultEvent(BuiltinToolResultEvent):
             block=block,
             observation_only=observation_only,
         )
+
+
+class AnthropicRedactedThinkingObservation(BaseEvent):
+    """Live redacted thinking; unlike legacy blocks, it cannot anchor replay."""
+
+    __conversational__ = False
+
+    block: RedactedThinkingBlock = Field(repr=False)
+
+
+class AnthropicServerToolCallObservation(AnthropicServerToolCallEvent):
+    """Live server-tool call; the completed response owns its replay block."""
+
+    __conversational__ = False
+
+
+class AnthropicServerToolResultObservation(AnthropicServerToolResultEvent):
+    """Live server-tool result; the completed response owns its replay block."""
+
+    __conversational__ = False
 
 
 class AnthropicCacheDiagnostics(BaseEvent):
