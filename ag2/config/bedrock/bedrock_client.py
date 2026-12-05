@@ -2,9 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-import base64
 import json
-from collections.abc import AsyncIterator, Iterable, Sequence
+from collections.abc import AsyncIterable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Required, TypedDict, cast
 
@@ -32,16 +32,17 @@ from .events import BedrockReasoningEvent
 from .mappers import convert_messages, normalize_usage, response_proto_to_output_config, tool_to_api
 
 if TYPE_CHECKING:
-    from types_aiobotocore_bedrock_runtime.client import BedrockRuntimeClient
+    from aiobotocore.config import AioConfig
     from types_aiobotocore_bedrock_runtime.type_defs import (
-        ConverseRequestTypeDef,
+        ConverseResponseTypeDef,
+        ConverseStreamOutputTypeDef,
         ConverseStreamRequestTypeDef,
-        GuardrailConfigurationTypeDef,
+        GuardrailStreamConfigurationTypeDef,
         InferenceConfigurationTypeDef,
-        MessageTypeDef,
-        OutputConfigTypeDef,
         PerformanceConfigurationTypeDef,
-        ToolTypeDef,
+        ReasoningContentBlockDeltaTypeDef,
+        ReasoningContentBlockOutputTypeDef,
+        ReasoningTextBlockTypeDef,
     )
 
 
@@ -53,27 +54,45 @@ class CreateOptions(TypedDict, total=False):
     temperature: float
     top_p: float
     stop_sequences: list[str]
-    additional_model_request_fields: dict[str, Any]
+    additional_model_request_fields: Mapping[str, object]
     additional_model_response_field_paths: list[str]
-    guardrail_config: dict[str, Any]
-    performance_config: dict[str, Any]
+    guardrail_config: "GuardrailStreamConfigurationTypeDef"
+    performance_config: "PerformanceConfigurationTypeDef"
     request_metadata: dict[str, str]
 
 
-def _as_bytes(value: bytes | str) -> bytes:
-    """Normalize a Converse blob to bytes (base64 str if not already decoded)."""
-    return value if isinstance(value, bytes) else base64.b64decode(value)
+class _ClientOptions(TypedDict, total=False):
+    aws_access_key_id: str
+    aws_secret_access_key: str
+    aws_session_token: str
+    region_name: str
+    endpoint_url: str
+    config: "AioConfig"
 
 
-def _reasoning_event(acc: dict[str, Any]) -> BedrockReasoningEvent | None:
-    """Build the replay event from one reasoning block's accumulator, or None if empty."""
-    if not acc["text"] and acc["signature"] is None and acc["redacted_content"] is None:
-        return None
-    return BedrockReasoningEvent(
-        text=acc["text"],
-        signature=acc["signature"],
-        redacted_content=acc["redacted_content"],
-    )
+@dataclass(slots=True)
+class _ReasoningAccumulator:
+    text: str | None = None
+    signature: str | None = None
+    redacted_content: bytes | None = None
+
+    def add(self, delta: "ReasoningContentBlockDeltaTypeDef") -> None:
+        if (text := delta.get("text")) is not None:
+            self.text = (self.text or "") + text
+        if (signature := delta.get("signature")) is not None:
+            self.signature = (self.signature or "") + signature
+        if (redacted := delta.get("redactedContent")) is not None:
+            self.redacted_content = (self.redacted_content or b"") + redacted
+
+    def to_block(self) -> "ReasoningContentBlockOutputTypeDef | None":
+        if self.redacted_content is not None:
+            return {"redactedContent": self.redacted_content}
+        if self.text is None and self.signature is None:
+            return None
+        reasoning: ReasoningTextBlockTypeDef = {"text": self.text or ""}
+        if self.signature is not None:
+            reasoning["signature"] = self.signature
+        return {"reasoningText": reasoning}
 
 
 class BedrockClient(LLMClient):
@@ -89,23 +108,23 @@ class BedrockClient(LLMClient):
         endpoint_url: str | None = None,
         timeout: float | None = None,
         max_retries: int | None = None,
-        botocore_config: Any | None = None,
+        botocore_config: BotocoreConfig | None = None,
         session: AioSession | None = None,
         create_options: CreateOptions | None = None,
     ) -> None:
+        if create_options is None:
+            raise TypeError("BedrockClient requires create_options with a model")
         self._session = session or AioSession(profile=profile_name)
 
         config = botocore_config
-        if config is None and (timeout is not None or max_retries is not None):
-            config_kwargs: dict[str, Any] = {}
+        if config is None:
             if timeout is not None:
-                config_kwargs["connect_timeout"] = timeout
-                config_kwargs["read_timeout"] = timeout
+                config = BotocoreConfig(connect_timeout=timeout, read_timeout=timeout)
             if max_retries is not None:
-                config_kwargs["retries"] = {"max_attempts": max_retries, "mode": "standard"}
-            config = BotocoreConfig(**config_kwargs)
+                retries_config = BotocoreConfig(retries={"max_attempts": max_retries, "mode": "standard"})
+                config = config.merge(retries_config) if config is not None else retries_config
 
-        self._client_kwargs: dict[str, Any] = {}
+        self._client_kwargs: _ClientOptions = {}
         if aws_access_key_id is not None:
             self._client_kwargs["aws_access_key_id"] = aws_access_key_id
         if aws_secret_access_key is not None:
@@ -117,9 +136,10 @@ class BedrockClient(LLMClient):
         if endpoint_url is not None:
             self._client_kwargs["endpoint_url"] = endpoint_url
         if config is not None:
-            self._client_kwargs["config"] = config
+            # aiobotocore accepts botocore.Config at runtime, but its overloads only list AioConfig.
+            self._client_kwargs["config"] = cast("AioConfig", config)
 
-        self._create_options: CreateOptions = cast("CreateOptions", create_options or {})
+        self._create_options = create_options
         self._streaming = self._create_options.get("stream", False)
         self._model: str = self._create_options["model"]
 
@@ -140,10 +160,8 @@ class BedrockClient(LLMClient):
         bedrock_messages = convert_messages(messages, serializer)
         tools_list = [tool_to_api(t) for t in tools]
 
-        kwargs: ConverseRequestTypeDef = {
-            "modelId": self._model,
-            "messages": cast("list[MessageTypeDef]", bedrock_messages),
-        }
+        # The streaming request has the same fields, with an extra guardrail option.
+        kwargs: ConverseStreamRequestTypeDef = {"modelId": self._model, "messages": bedrock_messages}
 
         system_text = "\n".join(prompt)
         if system_text:
@@ -163,55 +181,46 @@ class BedrockClient(LLMClient):
 
         # Converse rejects an empty tools list
         if tools_list:
-            kwargs["toolConfig"] = {"tools": cast("list[ToolTypeDef]", tools_list)}
+            kwargs["toolConfig"] = {"tools": tools_list}
 
         if output_config := response_proto_to_output_config(response_schema):
-            kwargs["outputConfig"] = cast("OutputConfigTypeDef", output_config)
+            kwargs["outputConfig"] = output_config
 
         if (request_fields := self._create_options.get("additional_model_request_fields")) is not None:
-            kwargs["additionalModelRequestFields"] = request_fields
+            kwargs["additionalModelRequestFields"] = dict(request_fields)
         if (response_paths := self._create_options.get("additional_model_response_field_paths")) is not None:
             kwargs["additionalModelResponseFieldPaths"] = response_paths
         if (guardrail := self._create_options.get("guardrail_config")) is not None:
-            kwargs["guardrailConfig"] = cast("GuardrailConfigurationTypeDef", guardrail)
+            kwargs["guardrailConfig"] = guardrail
         if (performance := self._create_options.get("performance_config")) is not None:
-            kwargs["performanceConfig"] = cast("PerformanceConfigurationTypeDef", performance)
+            kwargs["performanceConfig"] = performance
         if (request_metadata := self._create_options.get("request_metadata")) is not None:
             kwargs["requestMetadata"] = request_metadata
 
-        async with cast(
-            "BedrockRuntimeClient",
-            self._session.create_client("bedrock-runtime", **self._client_kwargs),
-        ) as client:
+        async with self._session.create_client("bedrock-runtime", **self._client_kwargs) as client:
             if self._streaming:
-                stream_kwargs = cast("ConverseStreamRequestTypeDef", kwargs)
-                stream_response = await client.converse_stream(**stream_kwargs)
-                return await self._process_stream(
-                    cast("AsyncIterator[dict[str, Any]]", stream_response["stream"]), context
-                )
+                stream_response = await client.converse_stream(**kwargs)
+                return await self._process_stream(stream_response["stream"], context)
 
-            response = await client.converse(**kwargs)
-            return await self._process_completion(cast("dict[str, Any]", response), context)
+            return await self._process_completion(await client.converse(**kwargs), context)
 
     async def _process_completion(
         self,
-        response: dict[str, Any],
+        response: "ConverseResponseTypeDef",
         context: "ConversationContext",
     ) -> ModelResponse:
-        content_blocks = ((response.get("output") or {}).get("message") or {}).get("content") or []
+        output = response.get("output")
+        message = output.get("message") if output is not None else None
+        content_blocks = message["content"] if message is not None else []
 
         text_parts: list[str] = []
         calls: list[ToolCallEvent] = []
+        reasoning_blocks: list[ReasoningContentBlockOutputTypeDef] = []
         for block in content_blocks:
             if reasoning := block.get("reasoningContent"):
-                reasoning_text = reasoning.get("reasoningText") or {}
-                text = reasoning_text.get("text") or ""
-                signature = reasoning_text.get("signature")
-                redacted = reasoning.get("redactedContent")
-                if text:
-                    await context.send(ModelReasoning(text))
-                if text or signature or redacted is not None:
-                    await context.send(BedrockReasoningEvent(text=text, signature=signature, redacted_content=redacted))
+                if (reasoning_text := reasoning.get("reasoningText")) and reasoning_text["text"]:
+                    await context.send(ModelReasoning(reasoning_text["text"]))
+                reasoning_blocks.append(reasoning)
 
             if text := block.get("text"):
                 text_parts.append(text)
@@ -225,6 +234,9 @@ class BedrockClient(LLMClient):
                     )
                 )
 
+        if reasoning_blocks:
+            await context.send(BedrockReasoningEvent(reasoning_blocks))
+
         model_msg: MultipartModelMessage | None = None
         if text_parts:
             model_msg = MultipartModelMessage(text_parts)
@@ -234,7 +246,7 @@ class BedrockClient(LLMClient):
         return ModelResponse(
             message=model_msg,
             tool_calls=ToolCallsEvent(calls),
-            usage=normalize_usage(response.get("usage") or {}),
+            usage=normalize_usage(response.get("usage")),
             # Converse does not echo the model back — report the configured id
             model=self._model,
             provider="bedrock",
@@ -243,7 +255,7 @@ class BedrockClient(LLMClient):
 
     async def _process_stream(
         self,
-        stream: AsyncIterator[dict[str, Any]],
+        stream: AsyncIterable["ConverseStreamOutputTypeDef"],
         context: "ConversationContext",
     ) -> ModelResponse:
         full_content: str = ""
@@ -253,64 +265,50 @@ class BedrockClient(LLMClient):
 
         # toolUse input arrives as partial JSON strings, accumulated by contentBlockIndex
         tool_accs: dict[int, dict[str, str]] = {}
-
-        # reasoningContent arrives the same way: text, signature and redactedContent
-        # accumulate per contentBlockIndex and are sent as one event at contentBlockStop
-        reasoning_accs: dict[int, dict[str, Any]] = {}
+        reasoning_accs: dict[int, _ReasoningAccumulator] = {}
 
         async for event in stream:
             if block_start := event.get("contentBlockStart"):
-                if tool_use := (block_start.get("start") or {}).get("toolUse"):
+                if tool_start := block_start["start"].get("toolUse"):
                     tool_accs[block_start["contentBlockIndex"]] = {
-                        "id": tool_use["toolUseId"],
-                        "name": tool_use["name"],
+                        "id": tool_start["toolUseId"],
+                        "name": tool_start["name"],
                         "arguments": "",
                     }
 
             elif block_delta := event.get("contentBlockDelta"):
-                delta = block_delta.get("delta") or {}
+                delta = block_delta["delta"]
                 if text := delta.get("text"):
                     full_content += text
                     await context.send(ModelMessageChunk(text))
                 if reasoning := delta.get("reasoningContent"):
-                    reasoning_acc = reasoning_accs.setdefault(
-                        block_delta["contentBlockIndex"],
-                        {"text": "", "signature": None, "redacted_content": None},
-                    )
+                    reasoning_accs.setdefault(block_delta["contentBlockIndex"], _ReasoningAccumulator()).add(reasoning)
                     if reasoning_text := reasoning.get("text"):
-                        reasoning_acc["text"] += reasoning_text
                         await context.send(ModelReasoning(reasoning_text))
-                    if signature := reasoning.get("signature"):
-                        reasoning_acc["signature"] = (reasoning_acc["signature"] or "") + signature
-                    if redacted := reasoning.get("redactedContent"):
-                        reasoning_acc["redacted_content"] = (reasoning_acc["redacted_content"] or b"") + _as_bytes(
-                            redacted
-                        )
-                if (tool_use := delta.get("toolUse")) and (
+                if (tool_delta := delta.get("toolUse")) and (
                     acc := tool_accs.get(block_delta["contentBlockIndex"])
                 ) is not None:
-                    acc["arguments"] += tool_use.get("input") or ""
+                    acc["arguments"] += tool_delta["input"]
 
             elif block_stop := event.get("contentBlockStop"):
                 if (acc := tool_accs.pop(block_stop["contentBlockIndex"], None)) is not None:
                     calls.append(ToolCallEvent(id=acc["id"], name=acc["name"], arguments=acc["arguments"] or "{}"))
-                if (closed_acc := reasoning_accs.pop(block_stop["contentBlockIndex"], None)) is not None and (
-                    reasoning_event := _reasoning_event(closed_acc)
-                ) is not None:
-                    await context.send(reasoning_event)
 
             elif message_stop := event.get("messageStop"):
                 finish_reason = message_stop.get("stopReason")
 
             elif metadata := event.get("metadata"):
-                usage = normalize_usage(metadata.get("usage") or {})
+                usage = normalize_usage(metadata.get("usage"))
 
-        # Flush accumulators whose contentBlockStop never arrived
+        # Flush tool calls whose contentBlockStop never arrived.
         for acc in tool_accs.values():
             calls.append(ToolCallEvent(id=acc["id"], name=acc["name"], arguments=acc["arguments"] or "{}"))
-        for reasoning_acc in reasoning_accs.values():
-            if (reasoning_event := _reasoning_event(reasoning_acc)) is not None:
-                await context.send(reasoning_event)
+        # Publish one replay event, ordered by index even if a stop event is missing.
+        reasoning_blocks = [
+            block for index in sorted(reasoning_accs) if (block := reasoning_accs[index].to_block()) is not None
+        ]
+        if reasoning_blocks:
+            await context.send(BedrockReasoningEvent(reasoning_blocks))
 
         message: ModelMessage | None = None
         if full_content:

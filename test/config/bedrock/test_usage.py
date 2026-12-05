@@ -7,8 +7,13 @@
 ``prompt_tokens`` is the whole input: ``inputTokens`` plus both cache counts (ADR 0036).
 """
 
+from typing import TYPE_CHECKING, cast
+
 from ag2.config.bedrock.mappers import normalize_usage
 from ag2.events import Usage
+
+if TYPE_CHECKING:
+    from types_aiobotocore_bedrock_runtime.type_defs import TokenUsageTypeDef
 
 
 def test_a_total_that_leaves_out_the_cache_is_recomputed() -> None:
@@ -47,7 +52,9 @@ def test_a_total_that_already_counts_the_cache_is_kept() -> None:
 
 
 def test_total_computed_when_missing() -> None:
-    usage = normalize_usage({"inputTokens": 3, "outputTokens": 7})
+    # The SDK requires totalTokens, but normalization tolerates a partial response.
+    raw = cast("TokenUsageTypeDef", {"inputTokens": 3, "outputTokens": 7})
+    usage = normalize_usage(raw)
 
     assert usage == Usage(prompt_tokens=3, completion_tokens=7, total_tokens=10)
     assert usage.cache_read_input_tokens is None
@@ -59,6 +66,7 @@ def test_a_reported_zero_cache_count_is_kept_apart_from_an_absent_one() -> None:
     usage = normalize_usage({
         "inputTokens": 3,
         "outputTokens": 7,
+        "totalTokens": 10,
         "cacheReadInputTokens": 0,
         "cacheWriteInputTokens": 0,
     })
@@ -72,8 +80,8 @@ def test_a_reported_zero_cache_count_is_kept_apart_from_an_absent_one() -> None:
     )
 
 
-def test_empty_usage_is_falsy() -> None:
-    usage = normalize_usage({})
+def test_absent_usage_is_falsy() -> None:
+    usage = normalize_usage(None)
 
     assert usage == Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
     assert not usage

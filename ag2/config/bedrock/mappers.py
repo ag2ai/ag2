@@ -47,6 +47,7 @@ if TYPE_CHECKING:
         JsonSchemaDefinitionTypeDef,
         MessageTypeDef,
         OutputConfigTypeDef,
+        TokenUsageTypeDef,
         ToolResultBlockTypeDef,
         ToolResultContentBlockTypeDef,
         ToolSpecificationTypeDef,
@@ -124,7 +125,7 @@ def _ensure_additional_properties_false(schema: dict[str, Any]) -> dict[str, Any
     return schema
 
 
-def response_proto_to_output_config(response: ResponseProto | None) -> dict[str, Any] | None:
+def response_proto_to_output_config(response: ResponseProto | None) -> "OutputConfigTypeDef | None":
     """Convert a ResponseProto to Converse outputConfig (native structured output).
 
     Converse expects the JSON schema as a serialized string inside
@@ -141,13 +142,12 @@ def response_proto_to_output_config(response: ResponseProto | None) -> dict[str,
     if response.description:
         json_schema["description"] = response.description
 
-    output_config: OutputConfigTypeDef = {
+    return {
         "textFormat": {
             "type": "json_schema",
             "structure": {"jsonSchema": json_schema},
         },
     }
-    return dict(output_config)
 
 
 def _ensure_object_schema(params: dict[str, Any]) -> dict[str, Any]:
@@ -158,7 +158,7 @@ def _ensure_object_schema(params: dict[str, Any]) -> dict[str, Any]:
     return schema
 
 
-def tool_to_api(t: ToolSchema) -> dict[str, Any]:
+def tool_to_api(t: ToolSchema) -> "ToolTypeDef":
     if isinstance(t, FunctionToolSchema):
         spec: ToolSpecificationTypeDef = {
             "name": t.function.name,
@@ -167,8 +167,7 @@ def tool_to_api(t: ToolSchema) -> dict[str, Any]:
         # Converse rejects empty description strings
         if t.function.description:
             spec["description"] = t.function.description
-        tool: ToolTypeDef = {"toolSpec": spec}
-        return dict(tool)
+        return {"toolSpec": spec}
 
     raise UnsupportedToolError(t.type, "bedrock")
 
@@ -273,7 +272,7 @@ def _append_blocks(
 def convert_messages(
     messages: Iterable[BaseEvent],
     serializer: SerializerProto,
-) -> list[dict[str, Any]]:
+) -> list["MessageTypeDef"]:
     event_list = list(messages)
 
     # toolUse ids present in the conversation — toolResults without a match are dropped
@@ -331,10 +330,9 @@ def convert_messages(
             _append_blocks(result, "assistant", content)
 
         elif isinstance(message, BedrockReasoningEvent):
-            # Converse requires the reasoningContent block echoed back unchanged at
-            # the head of the assistant turn that carries the toolUse blocks; the
-            # event precedes its ModelResponse, so the same-role merge puts it there.
-            _append_blocks(result, "assistant", [message.to_block()])
+            # The replay event precedes the ModelResponse, so the reasoning block
+            # is emitted before that response's text and toolUse blocks.
+            _append_blocks(result, "assistant", [{"reasoningContent": block} for block in message.blocks])
 
         elif isinstance(message, ToolResultsEvent):
             tool_results: list[ContentBlockTypeDef] = []
@@ -369,18 +367,18 @@ def convert_messages(
                 and message.parent_id not in emitted_result_ids
             ):
                 emitted_result_ids.add(message.parent_id)
-                tool_result = {
+                loose_result: ToolResultBlockTypeDef = {
                     "toolUseId": message.parent_id,
                     "content": [_input_to_tool_result_block(part, serializer) for part in message.result.parts],
                 }
                 if isinstance(message, ToolErrorEvent):
-                    tool_result["status"] = "error"
-                _append_blocks(result, "user", [{"toolResult": tool_result}])
+                    loose_result["status"] = "error"
+                _append_blocks(result, "user", [{"toolResult": loose_result}])
 
-    return [dict(turn) for turn in result]
+    return result
 
 
-def normalize_usage(raw: dict[str, Any]) -> Usage:
+def normalize_usage(raw: "TokenUsageTypeDef | None") -> Usage:
     """Normalize Converse usage keys to standard format.
 
     With prompt caching, Converse's ``inputTokens`` counts only the uncached input;
@@ -389,6 +387,9 @@ def normalize_usage(raw: dict[str, Any]) -> Usage:
     whole input in ``prompt_tokens`` (ADR 0036), so the cache counts are added here.
     A reported ``totalTokens`` below the whole input plus output is not believed.
     """
+    if raw is None:
+        return Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
+
     cache_read = raw.get("cacheReadInputTokens")
     cache_write = raw.get("cacheWriteInputTokens")
     prompt = float(raw.get("inputTokens", 0)) + float(cache_read or 0) + float(cache_write or 0)

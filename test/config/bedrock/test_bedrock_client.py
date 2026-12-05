@@ -113,7 +113,7 @@ async def test_non_streaming_reasoning_content(bedrock: FakeBedrock) -> None:
 
     assert events == [
         ModelReasoning("thinking..."),
-        BedrockReasoningEvent(text="thinking..."),
+        BedrockReasoningEvent([{"reasoningText": {"text": "thinking..."}}]),
         ModelMessage("done"),
     ]
 
@@ -193,7 +193,7 @@ class TestStreaming:
         assert events == [
             ModelReasoning("hmm"),
             ModelMessageChunk("answer"),
-            BedrockReasoningEvent(text="hmm"),
+            BedrockReasoningEvent([{"reasoningText": {"text": "hmm"}}]),
             ModelMessage("answer"),
         ]
 

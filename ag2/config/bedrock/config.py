@@ -2,15 +2,23 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Any, TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 from aiobotocore.session import AioSession
+from botocore.config import Config as BotocoreConfig
 from typing_extensions import Unpack
 
 from ag2.config.config import ModelConfig, ModelProvider
 
 from .bedrock_client import BedrockClient, CreateOptions
+
+if TYPE_CHECKING:
+    from types_aiobotocore_bedrock_runtime.type_defs import (
+        GuardrailStreamConfigurationTypeDef,
+        PerformanceConfigurationTypeDef,
+    )
 
 
 class BedrockConfigOverrides(TypedDict, total=False):
@@ -26,14 +34,14 @@ class BedrockConfigOverrides(TypedDict, total=False):
     top_p: float | None
     stop_sequences: list[str] | None
     streaming: bool
-    additional_model_request_fields: dict[str, Any] | None
+    additional_model_request_fields: Mapping[str, object] | None
     additional_model_response_field_paths: list[str] | None
-    guardrail_config: dict[str, Any] | None
-    performance_config: dict[str, Any] | None
+    guardrail_config: "GuardrailStreamConfigurationTypeDef | None"
+    performance_config: "PerformanceConfigurationTypeDef | None"
     request_metadata: dict[str, str] | None
     timeout: float | None
     max_retries: int | None
-    botocore_config: Any | None
+    botocore_config: BotocoreConfig | None
     session: AioSession | None
 
 
@@ -58,14 +66,14 @@ class BedrockConfig(ModelConfig):
     top_p: float | None = None
     stop_sequences: list[str] | None = None
     streaming: bool = False
-    additional_model_request_fields: dict[str, Any] | None = None
+    additional_model_request_fields: Mapping[str, object] | None = None
     additional_model_response_field_paths: list[str] | None = None
-    guardrail_config: dict[str, Any] | None = None
-    performance_config: dict[str, Any] | None = None
+    guardrail_config: "GuardrailStreamConfigurationTypeDef | None" = None
+    performance_config: "PerformanceConfigurationTypeDef | None" = None
     request_metadata: dict[str, str] | None = None
     timeout: float | None = None
     max_retries: int | None = None
-    botocore_config: Any | None = None
+    botocore_config: BotocoreConfig | None = None
     session: AioSession | None = None
 
     @property

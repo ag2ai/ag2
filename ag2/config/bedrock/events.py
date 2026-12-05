@@ -2,9 +2,12 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Any
+from typing import TYPE_CHECKING
 
 from ag2.events import BaseEvent, Field, ProviderReplay
+
+if TYPE_CHECKING:
+    from types_aiobotocore_bedrock_runtime.type_defs import ReasoningContentBlockOutputTypeDef
 
 
 class BedrockReasoningEvent(BaseEvent, ProviderReplay):
@@ -13,21 +16,11 @@ class BedrockReasoningEvent(BaseEvent, ProviderReplay):
     Converse rejects a follow-up request whose assistant turn carries ``toolUse``
     blocks without the ``reasoningContent`` block that preceded them
     (``ValidationException: Expected thinking or redacted_thinking, but found
-    tool_use``), so the block is a replay anchor rather than a transient
-    reasoning event. ``ModelReasoning`` is still sent for display.
+    tool_use``), so the block is persisted as part of the assistant turn.
+    ``ModelReasoning`` is still sent for display.
     """
 
-    __replay_role__ = "anchor"
+    __replay_role__ = "turn"
 
-    text: str = Field(default="", kw_only=False)
-    signature: str | None = Field(default=None, repr=False)
-    redacted_content: bytes | None = Field(default=None, repr=False)
-
-    def to_block(self) -> dict[str, Any]:
-        """Return the Converse ``reasoningContent`` block, unmodified."""
-        if self.redacted_content is not None:
-            return {"reasoningContent": {"redactedContent": self.redacted_content}}
-        reasoning_text: dict[str, Any] = {"text": self.text}
-        if self.signature is not None:
-            reasoning_text["signature"] = self.signature
-        return {"reasoningContent": {"reasoningText": reasoning_text}}
+    # Keep a response's blocks together so history trimming cannot split them.
+    blocks: list["ReasoningContentBlockOutputTypeDef"] = Field(kw_only=False, repr=False)
