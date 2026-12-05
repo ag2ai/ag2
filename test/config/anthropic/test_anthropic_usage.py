@@ -7,113 +7,51 @@
 ``prompt_tokens`` is the whole input: ``input_tokens`` plus both cache counts (ADR 0036).
 """
 
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock
-
+import httpx2
 import pytest
 from anthropic.types import Message, TextBlock
 from anthropic.types import Usage as AnthropicUsage
 
 from ag2 import Context
-from ag2.config.anthropic import AnthropicClient
-from ag2.events import ModelResponse, Usage
+from ag2.events import Usage
 from test.config.anthropic._helpers import call_with_mocked_response, stream_response
 
 
-def _make_usage(
-    input_tokens: int = 0,
-    output_tokens: int = 0,
-    cache_creation_input_tokens: int | None = None,
-    cache_read_input_tokens: int | None = None,
-) -> MagicMock:
-    """Create a mock Anthropic Usage object with model_dump().
-
-    A cache key is omitted unless asked for, because the mapper distinguishes a
-    count the provider measured from one it never reported, and a mock that always
-    emits the key can only ever exercise the first case. Payload-shaped assertions
-    live in ``test_usage_from_provider_json.py``, where the SDK parses real JSON.
-    """
-    usage = MagicMock()
-    usage.model_dump.return_value = {
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        **({} if cache_creation_input_tokens is None else {"cache_creation_input_tokens": cache_creation_input_tokens}),
-        **({} if cache_read_input_tokens is None else {"cache_read_input_tokens": cache_read_input_tokens}),
+@pytest.mark.asyncio()
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        pytest.param(
+            {"input_tokens": 100, "output_tokens": 25},
+            Usage(prompt_tokens=100, completion_tokens=25, total_tokens=125),
+            id="no-cache-counts",
+        ),
+        pytest.param(
+            {"input_tokens": 3, "output_tokens": 10, "cache_creation_input_tokens": 5058},
+            Usage(prompt_tokens=5061, completion_tokens=10, total_tokens=5071, cache_creation_input_tokens=5058),
+            id="cache-creation-only",
+        ),
+        pytest.param(
+            {"input_tokens": 3, "output_tokens": 14, "cache_read_input_tokens": 5043},
+            Usage(prompt_tokens=5046, completion_tokens=14, total_tokens=5060, cache_read_input_tokens=5043),
+            id="cache-read-only",
+        ),
+        pytest.param(None, Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0), id="no-usage"),
+    ],
+)
+async def test_json_response_usage(context: Context, usage: dict[str, int] | None, expected: Usage) -> None:
+    payload = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-5",
+        "content": [{"type": "text", "text": "Hello"}],
+        "stop_reason": "end_turn",
+        **({"usage": usage} if usage is not None else {}),
     }
-    return usage
+    result = await call_with_mocked_response(httpx2.Response(200, json=payload), context, streaming=False)
 
-
-def _make_response(usage: Any, content_text: str = "Hello") -> MagicMock:
-    """Create a mock Anthropic Message response."""
-    response = MagicMock()
-    response.content = [TextBlock(type="text", text=content_text)]
-    response.usage = usage
-    response.model = "claude-sonnet-5"
-    response.stop_reason = "end_turn"
-    return response
-
-
-def _make_context() -> AsyncMock:
-    ctx = AsyncMock()
-    ctx.send = AsyncMock()
-    return ctx
-
-
-@pytest.mark.asyncio()
-async def test_process_response_normalizes_usage():
-    client = AnthropicClient(api_key="test", prompt_caching=False)
-    usage = _make_usage(input_tokens=100, output_tokens=25)
-    response = _make_response(usage)
-
-    result = await client._process_response(response, _make_context())
-
-    assert isinstance(result, ModelResponse)
-    assert result.usage == Usage(prompt_tokens=100, completion_tokens=25, total_tokens=125)
-
-
-@pytest.mark.asyncio()
-async def test_process_response_includes_cache_creation_tokens():
-    client = AnthropicClient(api_key="test", prompt_caching=False)
-    usage = _make_usage(input_tokens=3, output_tokens=10, cache_creation_input_tokens=5058)
-    response = _make_response(usage)
-
-    result = await client._process_response(response, _make_context())
-
-    assert result.usage == Usage(
-        prompt_tokens=5061,
-        completion_tokens=10,
-        total_tokens=5071,
-        cache_creation_input_tokens=5058,
-    )
-    assert result.usage.cache_read_input_tokens is None
-
-
-@pytest.mark.asyncio()
-async def test_process_response_includes_cache_read_tokens():
-    client = AnthropicClient(api_key="test", prompt_caching=False)
-    usage = _make_usage(input_tokens=3, output_tokens=14, cache_read_input_tokens=5043)
-    response = _make_response(usage)
-
-    result = await client._process_response(response, _make_context())
-
-    assert result.usage == Usage(
-        prompt_tokens=5046,
-        completion_tokens=14,
-        total_tokens=5060,
-        cache_read_input_tokens=5043,
-    )
-    assert result.usage.cache_creation_input_tokens is None
-
-
-@pytest.mark.asyncio()
-async def test_process_response_no_usage():
-    client = AnthropicClient(api_key="test", prompt_caching=False)
-    response = _make_response(usage=None)
-    response.usage = None
-
-    result = await client._process_response(response, _make_context())
-
-    assert result.usage == Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
+    assert result.usage == expected
 
 
 @pytest.mark.asyncio()

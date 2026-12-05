@@ -72,6 +72,7 @@ from ag2.events import (
     BinaryInput,
     BinaryType,
     DataInput,
+    DrainedModelRequest,
     FileIdInput,
     ModelRequest,
     ModelResponse,
@@ -715,9 +716,9 @@ def _tool_use_block(
 ) -> ToolUseBlockParam:
     arguments = decode_tool_input(call.arguments)
     if arguments is None:
-        # A truncated streaming call still needs a replayable block for its error result.
-        previous: object = native["input"] if native is not None else None
-        arguments = previous if isinstance(previous, dict) else {}
+        # The error result needs a replayable block, but falling back to native
+        # input would reintroduce arguments that middleware may have removed.
+        arguments = {}
     block: ToolUseBlockParam = (
         native.copy()
         if native is not None
@@ -791,6 +792,36 @@ def _is_client_tool_handoff(response: ModelResponse) -> bool:
     return response.response_force and response.message is None and bool(response.tool_calls.calls)
 
 
+def _ends_tool_round(event: BaseEvent) -> bool:
+    if isinstance(event, ModelResponse):
+        return not _is_client_tool_handoff(event)
+    return isinstance(event, CompactionSummary) or (isinstance(event, ModelRequest) and is_conversational(event))
+
+
+def has_orphaned_handoff(events: Sequence[BaseEvent]) -> bool:
+    """Check whether an answered handoff in the active round lacks its response."""
+    for index in range(len(events) - 1, -1, -1):
+        handoff = events[index]
+        # Queued input drained just before the model call still accompanies this round.
+        if isinstance(handoff, DrainedModelRequest):
+            continue
+        if _ends_tool_round(handoff):
+            break
+        if not isinstance(handoff, ModelResponse):
+            continue
+        _, results = _resolve_tool_round(events, index + 1, handoff.tool_calls.calls)
+        if not results:
+            continue
+        ids = {call.id for call in handoff.tool_calls.calls}
+        for previous in reversed(events[:index]):
+            if _ends_tool_round(previous):
+                return not isinstance(previous, ModelResponse) or not ids <= {
+                    call.id for call in previous.tool_calls.calls
+                }
+        return True
+    return False
+
+
 def _resolve_tool_round(
     events: Sequence[BaseEvent], start: int, calls: Sequence[ToolCallEvent]
 ) -> tuple[dict[str, ToolCallEvent], dict[str, ToolResultEvent | ToolErrorEvent]]:
@@ -801,17 +832,15 @@ def _resolve_tool_round(
     bundled: dict[str, ToolResultEvent | ToolErrorEvent] = {}
     for index in range(start, len(events)):
         event = events[index]
+        if _ends_tool_round(event):
+            break
         if isinstance(event, ModelResponse):
-            if not _is_client_tool_handoff(event):
-                break
             handoff = {call.id: call for call in event.tool_calls.calls}
             if not handoff.keys() <= calls_by_id.keys():
                 break
             # Use the approved arguments, but keep the calls in the original assistant turn.
             calls_by_id.update(handoff)
             continue
-        if isinstance(event, CompactionSummary) or (isinstance(event, ModelRequest) and is_conversational(event)):
-            break
         if isinstance(event, ToolResultsEvent):
             for result in event.results:
                 if result.parent_id in calls_by_id:

@@ -40,7 +40,10 @@ from ag2.events import (
     MultipartModelMessage,
     ToolCallEvent,
     ToolCallsEvent,
+    ToolResultEvent,
+    ToolResultsEvent,
     Usage,
+    is_conversational,
 )
 from ag2.response import ResponseProto
 from ag2.tools.builtin.code_execution import CodeExecutionToolSchema
@@ -61,6 +64,7 @@ from .mappers import (
     decode_tool_input,
     extract_mcp_servers,
     extract_skills_for_container,
+    has_orphaned_handoff,
     inject_cache_breakpoint,
     is_assistant_block,
     is_mcp_toolset,
@@ -188,7 +192,15 @@ class AnthropicClient(LLMClient):
         response_schema: ResponseProto[Any] | None,
         serializer: SerializerProto,
     ) -> ModelResponse:
+        if has_orphaned_handoff(messages):
+            raise ValueError(
+                "Cannot resume Anthropic client tools without the original assistant response in the assembled history"
+            )
         anthropic_messages = convert_messages(messages, serializer, allow_isolated_results=False)
+        if not anthropic_messages and any(
+            isinstance(event, (ToolResultEvent, ToolResultsEvent)) and is_conversational(event) for event in messages
+        ):
+            raise ValueError("Cannot send Anthropic tool results without a replayable conversation")
 
         if response_schema and response_schema.system_prompt:
             prompt: Iterable[str] = chain(context.prompt, (response_schema.system_prompt,))

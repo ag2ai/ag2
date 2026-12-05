@@ -32,12 +32,14 @@ from ag2.config.anthropic.events import AnthropicContainerUploadEvent
 from ag2.events import (
     BaseEvent,
     BuiltinToolCallEvent,
+    DrainedModelRequest,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     TextInput,
     ToolCallEvent,
     ToolCallsEvent,
+    ToolErrorEvent,
     ToolResult,
     ToolResultEvent,
     ToolResultsEvent,
@@ -196,8 +198,16 @@ class TestAnthropicThinkingReplay:
         assert reply.content == "Sunny."
 
     @pytest.mark.parametrize("mixed", [False, True], ids=["client-only", "mixed-tools"])
+    @pytest.mark.parametrize("trimmed", [False, True], ids=["full", "trimmed"])
+    @pytest.mark.parametrize("queued", [False, True], ids=["no-queue", "queued-input"])
     async def test_resumes_signed_client_tool_handoff(
-        self, context: Context, weather: FunctionTool, tool_turn: list[ContentBlock], mixed: bool
+        self,
+        context: Context,
+        weather: FunctionTool,
+        tool_turn: list[ContentBlock],
+        mixed: bool,
+        trimmed: bool,
+        queued: bool,
     ) -> None:
         api = MessagesStub()
         client_tool = ToolUseBlock(type="tool_use", id="client_1", name="lookup", input={"city": "Paris"})
@@ -228,9 +238,24 @@ class TestAnthropicThinkingReplay:
                     ToolResultEvent(parent_id="client_1", name="lookup", result=ToolResult(TextInput("Found."))),
                 ])
             )
+            if queued:
+                await context.send(DrainedModelRequest([TextInput("Queued follow-up")], origin="user"))
             log = EventLogWriter(MemoryKnowledgeStore())
             await log.persist(context.stream.id, list(await context.stream.history.get_events()))
-            await _call(client, context, tools, history=await log.load(context.stream.id))
+            reloaded = await log.load(context.stream.id)
+            await context.stream.history.replace(reloaded)
+            if trimmed:
+                _, history = await SlidingWindowPolicy(max_events=3 if queued else 2).apply([], reloaded, context)
+                handoff, results = history[:2]
+                assert isinstance(handoff, ModelResponse) and handoff.response_force
+                assert isinstance(results, ToolResultsEvent)
+                # Even if the unfiltered stream still holds the response, the
+                # client must not bypass the assembled history to retrieve it.
+                with pytest.raises(ValueError, match="without the original assistant response"):
+                    await _call(client, context, tools, history=history)
+                assert len(api.requests) == 1
+                return
+            await _call(client, context, tools, history=reloaded)
 
         assistant_blocks = [
             block.model_dump(mode="json", exclude_unset=True) for block in (tool_turn if mixed else [thinking])
@@ -243,6 +268,7 @@ class TestAnthropicThinkingReplay:
                 {"role": "user", "content": "Weather in Paris?"},
                 {"role": "assistant", "content": assistant_blocks},
                 {"role": "user", "content": [client_result, *([local_result] if mixed else [])]},
+                *([{"role": "user", "content": "Queued follow-up"}] if queued else []),
             ]
         })
 
@@ -638,9 +664,10 @@ class TestAnthropicThinkingReplay:
             results=[ToolResultEvent(parent_id="missing", name="weather", result=ToolResult("Orphan"))]
         )
         async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
-            await _call(_config(http_client).create(), context, [], history=[results])
+            with pytest.raises(ValueError, match="without a replayable conversation"):
+                await _call(_config(http_client).create(), context, [], history=[results])
 
-        assert api.requests[0]["messages"] == []
+        assert not api.requests
 
     @pytest.mark.parametrize("status", [False, True], ids=["ordinary", "with-status"])
     async def test_restores_legacy_thinking_record(
@@ -828,6 +855,34 @@ class TestAnthropicThinkingReplay:
                 },
             ]
         })
+
+    async def test_invalid_edited_arguments_do_not_restore_native_input(
+        self, context: Context, weather: FunctionTool, tool_turn: list[ContentBlock]
+    ) -> None:
+        api = MessagesStub()
+        api.reply(tool_turn, stop="tool_use")
+        api.reply([TextBlock(type="text", text="Done.")])
+        tools = await weather.schemas(context)
+        await context.send(ModelRequest([TextInput("Check the weather.")]))
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
+            client = _config(http_client).create()
+            response = await _call(client, context, tools)
+            [call] = response.tool_calls.calls
+            call.arguments = "null"
+            await context.send(response)
+            await context.send(ToolResultsEvent([ToolErrorEvent.from_call(call, ValueError("Invalid arguments"))]))
+            await _call(client, context, tools)
+
+        _, assistant, result = api.requests[-1]["messages"]
+        assert assistant == {
+            "role": "assistant",
+            "content": [
+                tool_turn[0].model_dump(mode="json"),
+                {"type": "tool_use", "id": call.id, "name": "weather", "input": {}},
+            ],
+        }
+        assert result["content"][0]["is_error"] is True
 
     async def test_compaction_keeps_signed_tool_round_within_budget(
         self, context: Context, weather: FunctionTool, tool_turn: list[ContentBlock]
