@@ -198,7 +198,7 @@ def events_to_responses_input(
 
     for message in messages:
         if isinstance(message, ModelResponse):
-            if message.message:
+            if message.message and message.message.content:
                 result.append(_easy_message("assistant", message.message.content))
             # Add function call items from the response
             for call in message.tool_calls.calls:

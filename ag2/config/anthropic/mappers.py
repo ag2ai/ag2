@@ -55,6 +55,7 @@ from ag2.events import (
     FileIdInput,
     ModelRequest,
     ModelResponse,
+    MultipartModelMessage,
     TextInput,
     ToolCallEvent,
     ToolErrorEvent,
@@ -686,7 +687,9 @@ def convert_messages(
     for message in event_list:
         if isinstance(message, ModelResponse):
             content: list[ContentBlockParam] = []
-            if message.message:
+            if isinstance(message.message, MultipartModelMessage):
+                content.extend(_text_block(part) for part in message.message.parts if part)
+            elif message.message:
                 content.append(_text_block(message.message.content))
             # Skip tool_use blocks whose matching tool_result is missing
             # from the event list. See the `resolved_tool_ids` block above

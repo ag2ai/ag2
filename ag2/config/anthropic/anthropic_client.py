@@ -29,6 +29,7 @@ from ag2.events import (
     ModelMessageChunk,
     ModelReasoning,
     ModelResponse,
+    MultipartModelMessage,
     ToolCallEvent,
     ToolCallsEvent,
     Usage,
@@ -73,6 +74,14 @@ from .mappers import (
 
 def _message_usage(message: Message) -> Usage:
     return normalize_usage(message.usage.model_dump() if message.usage else {})
+
+
+def _build_model_message(parts: list[str]) -> ModelMessage | MultipartModelMessage | None:
+    if not parts:
+        return None
+    if len(parts) == 1:
+        return ModelMessage(parts[0])
+    return MultipartModelMessage(parts)
 
 
 Speed = Literal["standard", "fast"]
@@ -288,7 +297,7 @@ class AnthropicClient(LLMClient):
         response: Message,
         context: "ConversationContext",
     ) -> ModelResponse:
-        model_msg: ModelMessage | None = None
+        text_parts: list[str] = []
         calls: list[ToolCallEvent] = []
 
         for block in response.content:
@@ -297,8 +306,8 @@ class AnthropicClient(LLMClient):
                     await context.send(ModelReasoning(block.thinking))
 
             elif isinstance(block, TextBlock):
-                model_msg = ModelMessage(block.text)
-                await context.send(model_msg)
+                if block.text:
+                    text_parts.append(block.text)
 
             elif isinstance(block, ToolUseBlock):
                 calls.append(
@@ -334,6 +343,11 @@ class AnthropicClient(LLMClient):
                     type(block).__name__,
                 )
 
+        model_msg = _build_model_message(text_parts)
+        if model_msg is not None:
+            # Keep the completed ModelMessage event for existing stream observers.
+            await context.send(ModelMessage(model_msg.content))
+
         return ModelResponse(
             message=model_msg,
             tool_calls=ToolCallsEvent(calls),
@@ -349,7 +363,8 @@ class AnthropicClient(LLMClient):
         stream: Any,
         context: "ConversationContext",
     ) -> ModelResponse:
-        full_content: str = ""
+        text_parts: list[str] = []
+        current_text: list[str] | None = None
         calls: list[ToolCallEvent] = []
 
         current_tool: dict[str, Any] | None = None
@@ -361,7 +376,10 @@ class AnthropicClient(LLMClient):
             if event_type == "content_block_start":
                 block = event.content_block
                 block_type = block.type
-                if block_type == "tool_use":
+                if block_type == "text":
+                    initial_text = getattr(block, "text", "")
+                    current_text = [initial_text] if isinstance(initial_text, str) and initial_text else []
+                elif block_type == "tool_use":
                     current_tool = {
                         "id": block.id,
                         "name": block.name,
@@ -380,7 +398,7 @@ class AnthropicClient(LLMClient):
                 elif isinstance(block, AnthropicServerToolResultBlockType):
                     if result_event := AnthropicServerToolResultEvent.from_block(block):
                         await context.send(result_event)
-                elif block_type not in ("text", "thinking"):
+                elif block_type != "thinking":
                     logger.warning(
                         "Dropping unhandled Anthropic content block type=%r (%s)",
                         block_type,
@@ -392,7 +410,9 @@ class AnthropicClient(LLMClient):
                 delta_type = delta.type
 
                 if delta_type == "text_delta":
-                    full_content += delta.text
+                    if current_text is None:
+                        current_text = []
+                    current_text.append(delta.text)
                     await context.send(ModelMessageChunk(delta.text))
 
                 elif delta_type == "thinking_delta":
@@ -405,7 +425,11 @@ class AnthropicClient(LLMClient):
                         current_server["arguments"] += delta.partial_json
 
             elif event_type == "content_block_stop":
-                if current_tool is not None:
+                if current_text is not None:
+                    if part := "".join(current_text):
+                        text_parts.append(part)
+                    current_text = None
+                elif current_tool is not None:
                     calls.append(
                         ToolCallEvent(
                             id=current_tool["id"],
@@ -432,10 +456,12 @@ class AnthropicClient(LLMClient):
                         await context.send(call_event)
                     current_server = None
 
-        message: ModelMessage | None = None
-        if full_content:
-            message = ModelMessage(full_content)
-            await context.send(message)
+        if current_text is not None and (part := "".join(current_text)):
+            text_parts.append(part)
+
+        message = _build_model_message(text_parts)
+        if message is not None:
+            await context.send(ModelMessage(message.content))
 
         final_message = await stream.get_final_message()
         # Mapped to our usage keys

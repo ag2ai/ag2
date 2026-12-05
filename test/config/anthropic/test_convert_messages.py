@@ -34,6 +34,7 @@ from ag2.events import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    MultipartModelMessage,
     TextInput,
     ToolCallEvent,
     ToolCallsEvent,
@@ -1197,6 +1198,35 @@ class TestToolUseVendorMetadata:
             {"role": "assistant", "content": [{"type": "tool_use", "id": "tc_1", "name": "navigate", "input": {}}]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tc_1", "content": "ok"}]},
         ]
+
+
+class TestMultipartModelMessage:
+    """``MultipartModelMessage`` replays each non-empty text part as its own Anthropic text block."""
+
+    def test_replays_each_text_part_and_matching_tool_use(self) -> None:
+        response = ModelResponse(
+            MultipartModelMessage(["Let me check. ", "", "One moment."]),
+            tool_calls=ToolCallsEvent([ToolCallEvent(id="tc_1", name="list_items", arguments='{"category": "books"}')]),
+        )
+        events = [ModelRequest([TextInput("List books")]), response, _matching_tool_result()]
+
+        assert convert_messages(events, SerializerCls) == [
+            {"role": "user", "content": "List books"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Let me check. "},
+                    {"type": "text", "text": "One moment."},
+                    {"type": "tool_use", "id": "tc_1", "name": "list_items", "input": {"category": "books"}},
+                ],
+            },
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tc_1", "content": "ok"}]},
+        ]
+
+    def test_all_empty_parts_emit_no_assistant_turn(self) -> None:
+        events = [ModelRequest([TextInput("Hello")]), ModelResponse(MultipartModelMessage(["", ""]))]
+
+        assert convert_messages(events, SerializerCls) == [{"role": "user", "content": "Hello"}]
 
 
 def test_final_tool_history_replays_each_result_once(final_turn_history: list[BaseEvent]) -> None:
