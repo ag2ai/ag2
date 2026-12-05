@@ -5,13 +5,16 @@
 import pytest
 from dirty_equals import IsPartialDict
 
+from ag2 import Agent
 from ag2.events import (
     ModelMessage,
     ModelMessageChunk,
     ModelReasoning,
+    MultipartModelMessage,
     ToolCallEvent,
     Usage,
 )
+from ag2.testing import TestConfig
 from test.config._helpers import make_tool
 from test.config.bedrock._helpers import FakeBedrock, ask, make_converse_response
 
@@ -39,6 +42,7 @@ async def test_tools_serialized_as_tool_spec(bedrock: FakeBedrock) -> None:
                         "inputSchema": {
                             "json": {
                                 "type": "object",
+                                "additionalProperties": False,
                                 "properties": {
                                     "query": {"type": "string"},
                                     "limit": {"type": "integer", "minimum": 1},
@@ -80,6 +84,20 @@ async def test_non_streaming_response(bedrock: FakeBedrock) -> None:
     assert result.provider == "bedrock"
     assert result.finish_reason == "tool_use"
     assert events == [ModelMessage("The answer is 42.")]
+
+
+@pytest.mark.asyncio
+async def test_non_streaming_reply_preserves_text_parts(bedrock: FakeBedrock) -> None:
+    bedrock.response = make_converse_response(
+        content=[{"text": "First paragraph."}, {"text": ""}, {"text": "\n\nSecond paragraph."}],
+    )
+    response, events = await ask(bedrock.config())
+
+    assert events == [ModelMessage("First paragraph.\n\nSecond paragraph.")]
+    assert response.message == MultipartModelMessage(["First paragraph.", "\n\nSecond paragraph."])
+
+    reply = await Agent("bedrock", config=TestConfig(response)).ask("hello")
+    assert reply.body == "First paragraph.\n\nSecond paragraph."
 
 
 @pytest.mark.asyncio
