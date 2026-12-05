@@ -676,7 +676,7 @@ def serialize_assistant_blocks(
 def decode_tool_input(raw: str) -> dict[str, object] | None:
     try:
         value: object = json.loads(raw or "{}")
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
     # JSON object keys are always strings; arrays and primitives are not tool input.
     return value if isinstance(value, dict) else None

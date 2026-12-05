@@ -4,12 +4,12 @@
 
 import json
 import logging
-from collections.abc import AsyncIterable, Iterable, Sequence
+from collections.abc import Iterable, Sequence
 from itertools import chain
 from typing import Any, Literal, Required, TypedDict, cast
 
 import httpx2
-from anthropic import NOT_GIVEN, AsyncAnthropic, OpenTelemetryClientOption
+from anthropic import NOT_GIVEN, AsyncAnthropic, AsyncMessageStream, OpenTelemetryClientOption
 from anthropic.types import (
     ContainerUploadBlock,
     ContentBlock,
@@ -19,8 +19,6 @@ from anthropic.types import (
     MessageParam,
     MetadataParam,
     OutputConfigParam,
-    RawMessageDeltaEvent,
-    RawMessageStreamEvent,
     RedactedThinkingBlock,
     ServerToolUseBlock,
     SkillParams,
@@ -88,29 +86,6 @@ def _tool_use_vendor_metadata(block: ToolUseBlock) -> dict[str, Any]:
 
 def _message_usage(message: Message) -> Usage:
     return normalize_usage(message.usage.model_dump() if message.usage else {})
-
-
-def _apply_message_delta(message: Message, event: RawMessageDeltaEvent) -> None:
-    delta = event.delta
-    message.stop_reason = delta.stop_reason
-    message.stop_sequence = delta.stop_sequence
-    message.stop_details = delta.stop_details
-    if delta.container is not None:
-        message.container = delta.container
-
-    # Delta counts are cumulative. Absent fields keep their message_start value.
-    usage = event.usage
-    message.usage.output_tokens = usage.output_tokens
-    if usage.input_tokens is not None:
-        message.usage.input_tokens = usage.input_tokens
-    if usage.cache_creation_input_tokens is not None:
-        message.usage.cache_creation_input_tokens = usage.cache_creation_input_tokens
-    if usage.cache_read_input_tokens is not None:
-        message.usage.cache_read_input_tokens = usage.cache_read_input_tokens
-    if usage.server_tool_use is not None:
-        message.usage.server_tool_use = usage.server_tool_use
-    if usage.output_tokens_details is not None:
-        message.usage.output_tokens_details = usage.output_tokens_details
 
 
 async def _normalize_response(
@@ -292,9 +267,7 @@ class AnthropicClient(LLMClient):
             if self._cache_diagnostics:
                 create_kwargs["diagnostics"] = {"previous_message_id": self._last_message_id}
             if self._streaming:
-                # The SDK's higher-level stream parses partial tool JSON before
-                # yielding it and aborts on malformed fragments. Decode only at block stop.
-                async with await self._client.messages.create(**create_kwargs, stream=True) as stream:
+                async with self._client.messages.stream(**create_kwargs) as stream:
                     result, response = await self._process_stream(stream, context)
             else:
                 response = await self._client.messages.create(**create_kwargs)
@@ -431,61 +404,62 @@ class AnthropicClient(LLMClient):
         return await _normalize_response(response, calls, context)
 
     async def _process_stream(
-        self, stream: AsyncIterable[RawMessageStreamEvent], context: ConversationContext
+        self, stream: AsyncMessageStream[None], context: ConversationContext
     ) -> tuple[AnthropicModelResponse, Message]:
-        message: Message | None = None
-        message_stopped = False
+        # The SDK owns the stream snapshot. Keep only the blocks validated for
+        # AG2 history and the exact tool arguments, not the SDK's partial JSON.
+        blocks: list[ContentBlock] = []
         calls: list[ToolCallEvent] = []
-        active: dict[int, ContentBlock] = {}
-        completed: dict[int, ContentBlock] = {}
-        arguments: dict[int, list[str]] = {}
+        arguments: list[str] = []
+        initial_tool_input: dict[str, object] = {}
+        block_open = False
+        message: Message | None = None
 
         async for event in stream:
             if event.type == "message_start":
-                message = event.message
-            elif event.type == "message_stop":
-                message_stopped = True
-            elif event.type == "message_delta" and message is not None:
-                _apply_message_delta(message, event)
+                if event.message.content:
+                    raise httpx2.RemoteProtocolError("Invalid Anthropic SSE message_start")
+            elif event.type == "text" and isinstance(event.text, str):
+                await context.send(ModelMessageChunk(event.text))
+            elif event.type == "thinking" and isinstance(event.thinking, str):
+                await context.send(ModelReasoning(event.thinking))
+            elif event.type == "input_json":
+                arguments.append(event.partial_json)
             elif event.type == "content_block_start":
+                if block_open:
+                    raise httpx2.RemoteProtocolError("Anthropic SSE started a block before the previous block closed")
+                block_open = True
                 start = event.content_block
-                if is_assistant_block(start):
-                    active[event.index] = start
-                else:
+                # The SDK types both tool blocks' input as a dict, but its
+                # permissive decoder can leave it null or non-object on the wire.
+                initial_tool_input = (
+                    start.input
+                    if isinstance(start, (ToolUseBlock, ServerToolUseBlock)) and isinstance(start.input, dict)
+                    else {}
+                )
+                if not is_assistant_block(start):
                     logger.warning("Dropping unhandled Anthropic content block type=%r", start.type)
-            elif event.type == "content_block_delta":
-                block = active.get(event.index)
-                delta = event.delta
-                if isinstance(block, TextBlock):
-                    if delta.type == "text_delta" and isinstance(getattr(delta, "text", None), str):
-                        block.text += delta.text
-                        await context.send(ModelMessageChunk(delta.text))
-                    elif delta.type == "citations_delta":
-                        block.citations = [*(block.citations or []), delta.citation]
-                elif isinstance(block, ThinkingBlock):
-                    if (
-                        delta.type == "thinking_delta"
-                        and isinstance(getattr(delta, "thinking", None), str)
-                        and isinstance(previous := getattr(block, "thinking", ""), str)
-                    ):
-                        block.thinking = previous + delta.thinking
-                        await context.send(ModelReasoning(delta.thinking))
-                    elif delta.type == "signature_delta":
-                        block.signature = delta.signature
-                elif (
-                    isinstance(block, (ToolUseBlock, ServerToolUseBlock))
-                    and delta.type == "input_json_delta"
-                    and isinstance(fragment := getattr(delta, "partial_json", None), str)
-                ):
-                    arguments.setdefault(event.index, []).append(fragment)
-            elif event.type == "content_block_stop" and (block := active.pop(event.index, None)) is not None:
-                fragments = arguments.pop(event.index, [])
-                raw = "".join(fragments)
-                if isinstance(block, (ToolUseBlock, ServerToolUseBlock)) and fragments:
-                    if (inputs := decode_tool_input(raw)) is not None:
-                        block.input = inputs
-                    elif isinstance(block, ServerToolUseBlock):
-                        logger.warning("Invalid server_tool_use input for id=%s", getattr(block, "id", None))
+                elif isinstance(start, TextBlock) and start.text:
+                    await context.send(ModelMessageChunk(start.text))
+            elif event.type == "content_block_stop":
+                block_open = False
+                block = event.content_block
+                raw = "".join(arguments)
+                if arguments and isinstance(block, (ToolUseBlock, ServerToolUseBlock)):
+                    inputs = decode_tool_input(raw)
+                    if inputs is None:
+                        inputs = initial_tool_input
+                        if isinstance(block, ServerToolUseBlock):
+                            logger.warning("Invalid server_tool_use input for id=%s", getattr(block, "id", None))
+                    block = block.model_copy(update={"input": inputs})
+                elif isinstance(block, ToolUseBlock):
+                    raw = json.dumps(getattr(block, "input", None))
+                arguments.clear()
+                if isinstance(block, TextBlock) and (citations := block.citations):
+                    # The permissive parser can append None for a citation delta without a citation.
+                    block = block.model_copy(
+                        update={"citations": [citation for citation in citations if citation is not None]}
+                    )
                 if (validated := normalize_assistant_block(block)) is None:
                     continue
                 if isinstance(validated, ToolUseBlock):
@@ -493,19 +467,22 @@ class AnthropicClient(LLMClient):
                         ToolCallEvent(
                             id=validated.id,
                             name=validated.name,
-                            arguments=raw if fragments else json.dumps(validated.input),
+                            arguments=raw,
                             vendor_metadata=_tool_use_vendor_metadata(validated),
                         )
                     )
                 else:
                     await self._emit_provider_observation(validated, context)
-                completed[event.index] = validated
+                blocks.append(validated)
+            elif event.type == "message_stop":
+                if block_open:
+                    raise httpx2.RemoteProtocolError("Anthropic SSE message_stop before all blocks closed")
+                message = event.message
 
-        if message is None or not message_stopped:
+        if message is None:
             raise httpx2.RemoteProtocolError("Anthropic SSE stream ended before message_stop")
-
-        message.content.extend(completed[index] for index in sorted(completed))
-        return await _normalize_response(message, calls, context), message
+        result = message.model_copy(update={"content": blocks})
+        return await _normalize_response(result, calls, context), result
 
 
 def _default_betas(default_headers: dict[str, str] | None) -> frozenset[str]:

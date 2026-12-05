@@ -6,6 +6,7 @@ import json
 from typing import Literal
 
 import httpx2
+from anthropic import OpenTelemetryClientOption
 from anthropic.types import (
     InputJSONDelta,
     Message,
@@ -34,7 +35,13 @@ from ag2.config.anthropic import AnthropicConfig
 from ag2.events import ModelResponse
 
 
-async def call_with_mocked_response(response: httpx2.Response, context: Context, *, streaming: bool) -> ModelResponse:
+async def call_with_mocked_response(
+    response: httpx2.Response,
+    context: Context,
+    *,
+    streaming: bool,
+    open_telemetry: OpenTelemetryClientOption = None,
+) -> ModelResponse:
     assert SerializerCls is not None
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda request: response)) as http_client:
         client = AnthropicConfig(
@@ -44,6 +51,7 @@ async def call_with_mocked_response(response: httpx2.Response, context: Context,
             http_client=http_client,
             prompt_caching=False,
             max_retries=0,
+            open_telemetry=open_telemetry,
         ).create()
         return await client(messages=[], context=context, response_schema=None, serializer=SerializerCls, tools=[])
 
@@ -53,6 +61,7 @@ def stream_response(
     *,
     interruption: Literal["error", "eof"] | None = None,
     input_deltas: dict[int, list[str]] | None = None,
+    text_in_start: bool = False,
 ) -> httpx2.Response:
     events: list[RawMessageStreamEvent] = [
         RawMessageStartEvent(
@@ -75,7 +84,7 @@ def stream_response(
                 input_deltas[index] if input_deltas is not None and index in input_deltas else [json.dumps(block.input)]
             )
             deltas = [InputJSONDelta(type="input_json_delta", partial_json=fragment) for fragment in fragments]
-        elif isinstance(block, TextBlock):
+        elif isinstance(block, TextBlock) and not text_in_start:
             start = block.model_copy(update={"text": ""})
             deltas = [TextDelta(type="text_delta", text=block.text)]
         events.append(RawContentBlockStartEvent(type="content_block_start", index=index, content_block=start))

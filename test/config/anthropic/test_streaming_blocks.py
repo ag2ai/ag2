@@ -4,6 +4,8 @@
 
 """Check events emitted from Anthropic's real SSE parser with a mocked HTTP response."""
 
+import json
+
 import httpx2
 import pytest
 from anthropic.types import (
@@ -135,7 +137,41 @@ async def test_unsigned_thinking_is_not_saved_for_replay(context: Context, strea
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("raw", ['{"query": "capi', "[]", "null", "!"], ids=["truncated", "array", "null", "invalid"])
+async def test_missing_citation_does_not_discard_valid_text(context: Context) -> None:
+    body = stream_response(_message(TextBlock(type="text", text="Answer"))).text.replace(
+        "event: content_block_stop\n",
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,'
+        '"delta":{"type":"citations_delta"}}\n\nevent: content_block_stop\n',
+    )
+    reply = httpx2.Response(200, text=body, headers={"content-type": "text/event-stream"})
+
+    response = await call_with_mocked_response(reply, context, streaming=True)
+
+    assert response.content == "Answer"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nonempty_start", [True, False], ids=["nonempty-start", "unclosed-block"])
+async def test_stream_rejects_invalid_message_framing(context: Context, nonempty_start: bool) -> None:
+    frames = stream_response(_message(TextBlock(type="text", text="Answer"))).text.strip().split("\n\n")
+    if nonempty_start:
+        event, data = frames[0].split("\ndata: ", 1)
+        start = json.loads(data)
+        start["message"]["content"] = [{"type": "text", "text": "Unexpected"}]
+        frames[0] = f"{event}\ndata: {json.dumps(start)}"
+    else:
+        frames = [frame for frame in frames if not frame.startswith("event: content_block_stop")]
+    reply = httpx2.Response(200, text="\n\n".join(frames) + "\n\n", headers={"content-type": "text/event-stream"})
+    chunks = _Chunks()
+    context.stream.where(ModelMessageChunk).subscribe(chunks.collect)
+
+    with pytest.raises(httpx2.RemoteProtocolError, match="message_start" if nonempty_start else "blocks closed"):
+        await call_with_mocked_response(reply, context, streaming=True)
+    assert chunks == ([] if nonempty_start else ["Answer"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", ['{"query": "capi', "[]", "null"], ids=["truncated", "array", "null"])
 async def test_invalid_server_tool_input_does_not_fail_the_turn(
     context: Context, caplog: pytest.LogCaptureFixture, raw: str
 ) -> None:
@@ -157,3 +193,21 @@ async def test_invalid_server_tool_input_does_not_fail_the_turn(
             "content": [{"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}}],
         }
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw",
+    ["!", '{"n": ' + "1" * 5000 + "}", '{"n": ' + "[" * 2000 + "0" + "]" * 2000 + "}"],
+    ids=["invalid-token", "overlong-integer", "deeply-nested"],
+)
+async def test_sdk_json_parse_failure_does_not_publish_a_tool_call(context: Context, raw: str) -> None:
+    block = ServerToolUseBlock(id="srvtoolu_1", name="web_search", input={}, type="server_tool_use")
+    reply = stream_response(_message(block), input_deltas={0: [raw]})
+
+    with pytest.raises(ValueError, match="Unable to parse tool parameter JSON"):
+        await call_with_mocked_response(reply, context, streaming=True)
+
+    assert not any(
+        isinstance(event, AnthropicServerToolCallEvent) for event in await context.stream.history.get_events()
+    )
