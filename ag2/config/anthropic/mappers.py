@@ -616,22 +616,6 @@ def _text_block(text: str) -> TextBlockParam:
     return {"type": "text", "text": text}
 
 
-def has_file_id_references(messages: Iterable[BaseEvent]) -> bool:
-    """True if any message (user turn or tool result) references a file_id.
-
-    Used by the client to auto-inject the `files-api-2025-04-14` beta header.
-    """
-    for msg in messages:
-        if isinstance(msg, ModelRequest):
-            if any(isinstance(p, FileIdInput) for p in msg.parts):
-                return True
-        elif isinstance(msg, ToolResultsEvent):
-            for r in msg.results:
-                if any(isinstance(p, FileIdInput) for p in r.result.parts):
-                    return True
-    return False
-
-
 def convert_messages(
     messages: Iterable[BaseEvent],
     serializer: SerializerProto,
@@ -836,7 +820,7 @@ def convert_messages(
 
 
 def _turn(role: Literal["user", "assistant"], content: str | Iterable[ContentBlockParam]) -> MessageParam:
-    """Build a message turn; `anthropic` 1.x and 2.x name the per-role param types differently."""
+    """Build a message turn typed as the SDK's `MessageParam`."""
     return cast(MessageParam, {"role": role, "content": content})
 
 
@@ -881,18 +865,25 @@ def normalize_usage(raw: dict[str, Any]) -> Usage:
     counts only. From ``cache_creation``'s per-lifetime breakdown, the 1-hour
     writes become ``cache_creation_extended_input_tokens``; the 5-minute rest is
     ``cache_creation_input_tokens`` minus them.
+
+    Anthropic's ``input_tokens`` counts only the input after the last cache
+    breakpoint; reads from and writes to the cache are reported beside it. ``Usage``
+    counts the whole input in ``prompt_tokens`` (ADR 0036), so both cache counts are
+    added to it here, and ``input_tokens`` is ``prompt_tokens`` minus them.
     """
     details = raw.get("output_tokens_details") or {}
     cache_creation = raw.get("cache_creation") or {}
-    prompt = float(raw.get("input_tokens", 0))
+    cache_read = _count_or_absent(raw.get("cache_read_input_tokens"))
+    cache_write = _count_or_absent(raw.get("cache_creation_input_tokens"))
+    prompt = float(raw.get("input_tokens", 0)) + (cache_read or 0) + (cache_write or 0)
     completion = float(raw.get("output_tokens", 0))
     return Usage(
         prompt_tokens=prompt,
         completion_tokens=completion,
         total_tokens=prompt + completion,
-        cache_creation_input_tokens=_count_or_absent(raw.get("cache_creation_input_tokens")),
+        cache_creation_input_tokens=cache_write,
         cache_creation_extended_input_tokens=_count_or_absent(cache_creation.get("ephemeral_1h_input_tokens")),
-        cache_read_input_tokens=_count_or_absent(raw.get("cache_read_input_tokens")),
+        cache_read_input_tokens=cache_read,
         # Output tokens spent on internal reasoning — a decomposition of
         # ``output_tokens``, not an addition to it, matching the OpenAI mapper.
         thinking_tokens=_count_or_absent(details.get("thinking_tokens")),

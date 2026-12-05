@@ -14,11 +14,12 @@ Key behaviors preserved from the old system:
 - FATAL handling: emits HaltEvent for observers to halt execution
 """
 
+from ag2.assembly import AssemblyPolicy
 from ag2.context import ConversationContext as Context
 from ag2.events import BaseEvent, HaltEvent, ObserverAlert, Severity
 
 
-class AlertPolicy:
+class AlertPolicy(AssemblyPolicy):
     """Injects observer alerts into the LLM prompt.
 
     Reads ObserverAlert events from the event list, formats them as
@@ -28,9 +29,9 @@ class AlertPolicy:
     Deduplication keys on ``(source, severity, message)`` — the semantic
     content of the alert, not the Python object identity — so dedup
     survives history replay, compaction (which rewrites history into
-    fresh event objects), and serialization round-trips. Observers that
-    need to re-alert with identical wording can vary the ``data`` dict
-    or the ``message`` string.
+    fresh event objects), and serialization round-trips. ``data`` is not
+    part of the key, so an observer that needs a separate delivery must
+    vary the ``message`` string.
 
     For FATAL alerts, emits a HaltEvent on the stream and adds a halt
     note to the prompt.

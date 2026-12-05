@@ -16,8 +16,9 @@ from typing import TYPE_CHECKING, Any
 
 import acp
 from acp import schema
+from acp.meta import CLIENT_METHODS
 
-from ag2.events.types import BinaryResult
+from ag2.events.types import BinaryResult, ModelMessage
 from ag2.exceptions import HumanInputError
 
 from .dispatch import InOrderUpdates
@@ -154,7 +155,9 @@ class BridgeState:
     def __init__(self, config: "ACPConfig") -> None:
         self.config = config
         self.context: ConversationContext | None = None  # updated by ACPClient before each turn
-        self._turn_parts: list[str] = []
+        # One entry per message the agent sent, each reassembled from its own chunks.
+        self._turn_messages: list[str] = []
+        self._current_message_id: str | None = None
         self._turn_files: list[BinaryResult] = []
         self._turn_worked = False
         # Set when a tool served over the gateway asked a human and could not
@@ -169,7 +172,8 @@ class BridgeState:
         self.updates = InOrderUpdates()
 
     def begin_turn(self) -> None:
-        self._turn_parts = []
+        self._turn_messages = []
+        self._current_message_id = None
         self._turn_files = []
         self._turn_worked = False
         self.channel_failure = None
@@ -189,8 +193,8 @@ class BridgeState:
         self.channel_failed.set()
 
     @property
-    def turn_text(self) -> str:
-        return "".join(self._turn_parts)
+    def turn_messages(self) -> list[str]:
+        return list(self._turn_messages)
 
     @property
     def turn_files(self) -> list[BinaryResult]:
@@ -210,7 +214,11 @@ class BridgeState:
     async def handle_update(self, update: SessionUpdate) -> None:
         """Route one ``session/update`` to the stream + accumulate agent output."""
         if isinstance(update, schema.AgentMessageChunk):
-            self._turn_parts.append(block_text(update.content))
+            closed = self._add_message_text(block_text(update.content), update.message_id)
+            if closed is not None and self.context is not None:
+                # Close the previous message before its successor's chunks go out:
+                # consumers read a `ModelMessage` as the end of the chunks before it.
+                await self.context.send(ModelMessage(closed))
             self._turn_files.extend(block_to_files(update.content))
         if isinstance(
             update,
@@ -224,6 +232,27 @@ class BridgeState:
         event = map_session_update(update)
         if event is not None and self.context is not None:
             await self.context.send(event)
+
+    def _add_message_text(self, text: str, message_id: str | None) -> str | None:
+        """File a chunk's text under the message it belongs to.
+
+        Chunks are the pieces of one message, so they are put back together; a chunk
+        that names a different message starts the next one rather than being run into
+        it. An agent that names no message gets all of a turn's chunks as one message.
+
+        Returns the text of the message this chunk closes, if it starts a new one
+        after an earlier message of the turn. The turn's last message is never
+        closed here: the client closes it once the turn is over.
+        """
+        if not text:
+            return None
+        if self._turn_messages and message_id == self._current_message_id:
+            self._turn_messages[-1] += text
+            return None
+        closed = self._turn_messages[-1] if self._turn_messages else None
+        self._turn_messages.append(text)
+        self._current_message_id = message_id
+        return closed
 
     @property
     def _fs_root(self) -> str:
@@ -329,6 +358,7 @@ class ACPBridge(acp.Client):
         output_byte_limit: int | None = None,
         **kwargs: Any,
     ) -> schema.CreateTerminalResponse:
+        self._require_terminal("terminal/create")
         env_map = {e.name: e.value for e in env} if env else None
         terminal_id = await self.state.terminals.create(
             command, args=args, cwd=cwd, env=env_map, output_byte_limit=output_byte_limit
@@ -336,24 +366,55 @@ class ACPBridge(acp.Client):
         return schema.CreateTerminalResponse(terminal_id=terminal_id)
 
     async def terminal_output(self, session_id: str, terminal_id: str, **kwargs: Any) -> schema.TerminalOutputResponse:
+        self._require_terminal("terminal/output")
         output, truncated, status = self.state.terminals.output(terminal_id)
         return schema.TerminalOutputResponse(output=output, truncated=truncated, exit_status=status)
 
     async def wait_for_terminal_exit(
         self, session_id: str, terminal_id: str, **kwargs: Any
     ) -> schema.WaitForTerminalExitResponse:
+        self._require_terminal("terminal/wait_for_exit")
         status = await self.state.terminals.wait(terminal_id)
         return schema.WaitForTerminalExitResponse(exit_code=status.exit_code, signal=status.signal)
 
     async def kill_terminal(self, session_id: str, terminal_id: str, **kwargs: Any) -> schema.KillTerminalResponse:
+        self._require_terminal("terminal/kill")
         await self.state.terminals.kill(terminal_id)
         return schema.KillTerminalResponse()
 
     async def release_terminal(
         self, session_id: str, terminal_id: str, **kwargs: Any
     ) -> schema.ReleaseTerminalResponse:
+        self._require_terminal("terminal/release")
         await self.state.terminals.release(terminal_id)
         return schema.ReleaseTerminalResponse()
+
+    def _require_terminal(self, method: str) -> None:
+        """Refuse ``method`` unless the terminal capability is allowed.
+
+        Not advertising the capability is not enough: the ``acp`` router
+        dispatches terminal requests whatever the client advertised, so an agent
+        that ignores ``terminal: false`` would otherwise still run commands here.
+        """
+        if not self.state.config.allow_terminal:
+            raise acp.RequestError.method_not_found(method)
+
+    async def mcp_message(
+        self,
+        server_id: str,
+        request_id: str,
+        method: str,
+        params: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        tool_call_id: str | None = None,
+        **kwargs: Any,
+    ) -> schema.MessageMcpResponse:
+        raise acp.RequestError.method_not_found(CLIENT_METHODS["mcp_message"])
+
+    async def auth_status_update(
+        self, state: str, accounts: list[schema.AuthAccount] | None = None, **kwargs: Any
+    ) -> None:
+        """Ignore the notification: the bridge does not track the Agent's auth status."""
 
     def on_connect(self, conn: "acp.Agent") -> None:
         """No-op: the bridge does not need the reverse agent handle."""

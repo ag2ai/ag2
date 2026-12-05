@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Generator
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Generator
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, overload
@@ -15,7 +15,7 @@ from fast_depends.core import CallModel
 from ag2.types import ClassInfo, RequestOrigin, SendableMessage
 
 from .annotations import Context as AnnotatedContext
-from .context import ConversationContext, Stream, StreamId, SubId, drop_background_task
+from .context import ConversationContext, Stream, StreamId, SubId, _EventT, drop_background_task
 from .events import BaseEvent, Input, ModelRequest
 from .events.conditions import Condition, TypeCondition
 from .events.delegation import delivery_of
@@ -28,23 +28,55 @@ __all__ = ("MemoryStream", "Stream")
 @dataclass(slots=True)
 class _Subscription:
     condition: Condition | None
-    model: CallModel
+    run: Callable[[BaseEvent, ConversationContext], Awaitable[Any]]
     timeout: float | None
 
     async def __call__(self, event: BaseEvent, context: ConversationContext) -> Any:
         if self.timeout is None:
-            return await self._execute(event, context)
-        return await asyncio.wait_for(self._execute(event, context), timeout=self.timeout)
+            return await self.run(event, context)
+        return await asyncio.wait_for(self.run(event, context), timeout=self.timeout)
 
-    async def _execute(self, event: BaseEvent, context: ConversationContext) -> Any:
+
+@dataclass(slots=True)
+class _InjectedCall:
+    """Run a subscriber through dependency injection."""
+
+    model: CallModel
+
+    async def __call__(self, event: BaseEvent, context: ConversationContext) -> Any:
+        # `asolve` annotates each positional as a tuple and each keyword as a dict; the values are arbitrary.
+        args: tuple[Any, ...] = (event,)
+        options: dict[str, Any] = {CONTEXT_OPTION_NAME: context}
         async with AsyncExitStack() as stack:
             return await self.model.asolve(
-                event,
+                *args,
                 cache_dependencies={},
                 stack=stack,
                 dependency_provider=context.dependency_provider,
-                **{CONTEXT_OPTION_NAME: context},
+                **options,
             )
+
+
+class EventHandler:
+    """A framework handler called as ``func(event, context)``, without dependency injection.
+
+    Internal: agent-loop handlers (tool dispatch, model call, HITL bridge, …) are
+    closures recreated every turn, and their arguments are the event and the
+    context — nothing to resolve or validate. Building a fast_depends model for
+    each of them every turn is pure overhead, so ``MemoryStream`` calls these
+    directly. User subscribers keep going through dependency injection.
+
+    Another ``Stream`` implementation that does not know this type still works:
+    the instance is an ordinary ``(event, context)`` callable.
+    """
+
+    __slots__ = ("func",)
+
+    def __init__(self, func: Callable[[Any, ConversationContext], Awaitable[Any]]) -> None:
+        self.func = func
+
+    async def __call__(self, event: BaseEvent, context: AnnotatedContext) -> Any:
+        return await self.func(event, context)
 
 
 class ABCStream(Stream):
@@ -99,18 +131,31 @@ class ABCStream(Stream):
             condition = TypeCondition(condition)
         return SubStream(self, condition)
 
+    @overload
+    def get(
+        self,
+        condition: type[_EventT],
+    ) -> AbstractAsyncContextManager[asyncio.Future[_EventT]]: ...
+
+    @overload
+    def get(
+        self,
+        condition: ClassInfo | Condition,
+    ) -> AbstractAsyncContextManager[asyncio.Future[BaseEvent]]: ...
+
     @asynccontextmanager
     async def get(
         self,
         condition: ClassInfo | Condition,
-    ) -> AsyncGenerator[asyncio.Future[BaseEvent]]:
-        result = asyncio.Future[BaseEvent]()
+    ) -> AsyncGenerator[asyncio.Future[Any]]:
+        # Typed per overload: a class condition yields only instances of it.
+        result = asyncio.Future[Any]()
 
-        async def wait_result(event: BaseEvent) -> None:
+        async def wait_result(event: BaseEvent, context: ConversationContext) -> None:
             if not result.done():
                 result.set_result(event)
 
-        with self.where(condition).sub_scope(wait_result):
+        with self.where(condition).sub_scope(EventHandler(wait_result)):
             yield result
 
 
@@ -173,7 +218,7 @@ class MemoryStream(ABCStream):
         # Agent._execute populates this lazily on first turn — setting it
         # to None here so `getattr(..., None)` returns None instead of
         # hitting a slot-uninitialized AttributeError.
-        self._ag2_turn_lock = None  # type: ignore[assignment]
+        self._ag2_turn_lock = None
 
         if persist_all:
             # Persist every event including transient ones (streaming chunks, lifecycle, etc.)
@@ -181,7 +226,7 @@ class MemoryStream(ABCStream):
         else:
             # Default: skip events marked __transient__ (ModelMessageChunk, TaskProgress, etc.)
             # These are real-time streaming artifacts superseded by their final counterparts.
-            self.subscribe(_FilteredStorage(storage).save_event)
+            self.subscribe(EventHandler(_FilteredStorage(storage).save_event))
 
     def enqueue(self, *content: "SendableMessage | Input", origin: RequestOrigin = "service") -> None:
         if not content:
@@ -237,11 +282,16 @@ class MemoryStream(ABCStream):
 
         def sub(s: Callable[..., Any]) -> SubId:
             sub_id = uuid4()
-            model = build_model(s, sync_to_thread=sync_to_thread, serialize_result=False)
-            if interrupt:
-                self._interrupters[sub_id] = _Subscription(condition, model, timeout)
+            run: Callable[[BaseEvent, ConversationContext], Awaitable[Any]]
+            if isinstance(s, EventHandler):
+                run = s.func
             else:
-                self._subscribers[sub_id] = _Subscription(condition, model, timeout)
+                run = _InjectedCall(build_model(s, sync_to_thread=sync_to_thread, serialize_result=False))
+            subscription = _Subscription(condition, run, timeout)
+            if interrupt:
+                self._interrupters[sub_id] = subscription
+            else:
+                self._subscribers[sub_id] = subscription
             return sub_id
 
         if func:

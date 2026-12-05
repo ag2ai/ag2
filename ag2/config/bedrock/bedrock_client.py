@@ -19,6 +19,7 @@ from ag2.events import (
     ModelMessageChunk,
     ModelReasoning,
     ModelResponse,
+    MultipartModelMessage,
     ToolCallEvent,
     ToolCallsEvent,
     Usage,
@@ -110,7 +111,7 @@ class BedrockClient(LLMClient):
         context: "ConversationContext",
         *,
         tools: Iterable[ToolSchema],
-        response_schema: ResponseProto | None,
+        response_schema: ResponseProto[Any] | None,
         serializer: SerializerProto,
     ) -> ModelResponse:
         if response_schema and response_schema.system_prompt:
@@ -201,10 +202,11 @@ class BedrockClient(LLMClient):
                     )
                 )
 
-        model_msg: ModelMessage | None = None
+        model_msg: MultipartModelMessage | None = None
         if text_parts:
-            model_msg = ModelMessage("".join(text_parts))
-            await context.send(model_msg)
+            model_msg = MultipartModelMessage(text_parts)
+            # Keep the completed ModelMessage event for existing stream observers.
+            await context.send(ModelMessage(model_msg.content))
 
         return ModelResponse(
             message=model_msg,

@@ -10,7 +10,7 @@ reference**, so every control-plane call (register, open a channel,
 send, discovery, task ops) crosses the wire as a ``RequestFrame`` RPC
 and every delivery arrives as a ``NotifyFrame`` — the genuinely
 distributed path the cross-process work added. The agents are backed by
-different providers in the same network (Anthropic ``claude-haiku-4-5``,
+different providers in the same network (Anthropic ``claude-haiku-5-5``,
 OpenAI ``gpt-5.4-mini``, Gemini ``gemini-3.6-flash``), mirroring the
 common real-world setting where one hub coordinates heterogeneous
 agents.
@@ -47,7 +47,7 @@ pytest.importorskip("openai")
 pytest.importorskip("google.genai")
 
 from ag2 import Agent
-from ag2.config import AnthropicConfig, GeminiConfig, OpenAIConfig
+from ag2.config import AnthropicConfig, GeminiConfig, OpenAICompletionsConfig
 from ag2.knowledge import MemoryKnowledgeStore
 from ag2.network import (
     EV_PACKET,
@@ -86,7 +86,7 @@ except ImportError:
     pass
 
 
-ANTHROPIC_MODEL = "claude-haiku-4-5"
+ANTHROPIC_MODEL = "claude-haiku-5-5"
 OPENAI_MODEL = "gpt-5.4-mini"
 GEMINI_MODEL = "gemini-3.6-flash"
 
@@ -104,8 +104,8 @@ def _anthropic(keys: dict[str, str]) -> AnthropicConfig:
     return AnthropicConfig(model=ANTHROPIC_MODEL, api_key=keys["ANTHROPIC_API_KEY"])
 
 
-def _openai(keys: dict[str, str]) -> OpenAIConfig:
-    return OpenAIConfig(model=OPENAI_MODEL, api_key=keys["OPENAI_API_KEY"], temperature=0)
+def _openai(keys: dict[str, str]) -> OpenAICompletionsConfig:
+    return OpenAICompletionsConfig(model=OPENAI_MODEL, api_key=keys["OPENAI_API_KEY"], temperature=0)
 
 
 def _gemini(keys: dict[str, str]) -> GeminiConfig:

@@ -12,7 +12,8 @@ Lifecycle: the framework calls ``config.create()`` once per ``AgentRun``, so the
 live ACP session is keyed by ``context.stream.id`` in a per-config registry and
 reused across the run's internal model-turns. A ``weakref.finalize`` on the
 stream terminates the subprocess if the run is dropped without an explicit
-``config.aclose()``. When the run's tools include function tools, a per-session
+``config.aclose()``, and the subprocess of a session still open when the event loop shuts
+down exits with it. When the run's tools include function tools, a per-session
 :class:`~.tool_gateway.ToolGateway` serves them to the agent over HTTP MCP; it
 lives and dies with the session.
 """
@@ -22,6 +23,7 @@ import logging
 import weakref
 from asyncio.subprocess import Process
 from collections.abc import Awaitable, Callable, Iterable, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import acp
@@ -34,9 +36,10 @@ from ag2.events.types import ModelMessage, ModelResponse
 from ag2.response import ResponseProto
 from ag2.tools.final import FunctionToolSchema
 from ag2.tools.schemas import ToolSchema
+from ag2.utils import CONFIGURED_PROMPT_CONTEXT_KEY
 
 from .bridge import make_bridge
-from .mappers import map_usage
+from .mappers import map_usage, text_block
 from .session import ACPSession, new_prompt_blocks
 from .tool_gateway import GATEWAY_SERVER_NAME, ToolGateway, partition_tools
 from .transport import ACPTransportError
@@ -63,6 +66,26 @@ def _elicitation_capabilities(policy: "ElicitationPolicy") -> schema.Elicitation
         form=schema.ElicitationFormCapabilities(),
         url=schema.ElicitationUrlCapabilities(),
     )
+
+
+def _session_instructions(context: ConversationContext, agent_label: str) -> list[str]:
+    """The instructions an ACP session may be created with: the agent's own prompt.
+
+    ACP fixes ``systemPrompt`` at ``session/new``, and the session outlives the
+    invocation that created it. What was supplied for a single invocation (an
+    ``ask(..., plugins=[...])`` prompt, invocation middleware rewriting the
+    prompt) lives only as long as that invocation, so it is left out: the CLI
+    agent would otherwise keep following it on every later turn, after AG2 had
+    already dropped it. A warning says it was not delivered.
+    """
+    configured = context.dependencies.get(CONFIGURED_PROMPT_CONTEXT_KEY, ())
+    if list(configured) != list(context.prompt):
+        logger.warning(
+            "Instructions supplied for this invocation only are not sent to ACP agent %r: ACP fixes the"
+            " system prompt for the whole session, and they apply to this invocation only.",
+            agent_label,
+        )
+    return list(configured)
 
 
 def _terminate_proc(proc: Process | None) -> None:
@@ -93,6 +116,9 @@ class ACPClient:
         )
 
     async def _session_for(self, context: ConversationContext, tools: Sequence[ToolSchema]) -> ACPSession:
+        # Every turn, not only the one that creates the session: a later
+        # invocation's own instructions never reach the agent either.
+        instructions = _session_instructions(context, self.config._agent_label)
         key = context.stream.id
         session = self.config._sessions.get(key)
         if session is not None and session.started:
@@ -140,11 +166,12 @@ class ACPClient:
             await session.ensure(
                 session.bridge,
                 connect=self.config._open_connection,
-                cwd=self.config.cwd,
+                cwd=str(Path(self.config.cwd).resolve()),
                 protocol_version=acp.PROTOCOL_VERSION,
                 client_capabilities=self._client_capabilities(),
-                additional_directories=self.config.additional_directories,
+                additional_directories=[str(Path(d).resolve()) for d in self.config.additional_directories],
                 model=self.config.model,
+                system_prompt=instructions,
                 mcp_servers=mcp_servers or None,
                 agent_label=self.config._agent_label,
             )
@@ -188,7 +215,7 @@ class ACPClient:
                 # ACP 0.11 dropped PromptRequest.message_id; extra kwargs would only
                 # end up in the request's `_meta`, so send none.
                 return await conn.prompt(
-                    prompt=blocks or [acp.text_block("")],
+                    prompt=blocks or [text_block("")],
                     session_id=session_id,
                 )
             except self.config._transport_errors as e:
@@ -233,7 +260,14 @@ class ACPClient:
         # that cannot answer at all — exactly the case the warning below is for.
         model = session.model or self.config.model
 
-        if finish_reason == "end_turn" and not state.turn_text and not state.turn_files and not state.turn_worked:
+        # The bridge closed every earlier message as its successor began; only the
+        # last one is still open, and the turn being over is what closes it.
+        texts = state.turn_messages
+        reply = ModelMessage(texts[-1]) if texts else None
+        if reply is not None:
+            await context.send(reply)
+
+        if finish_reason == "end_turn" and reply is None and not state.turn_files and not state.turn_worked:
             # The agent reported a clean finish yet emitted nothing at all. Some
             # CLI agents end a turn this way when the provider call failed on
             # their side (an unauthorized model, or one that cannot do text) —
@@ -248,7 +282,7 @@ class ACPClient:
             )
 
         return ModelResponse(
-            message=ModelMessage(state.turn_text),
+            message=reply,
             usage=map_usage(response.usage if response is not None else None),
             files=state.turn_files,
             finish_reason=finish_reason,

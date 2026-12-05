@@ -16,12 +16,13 @@ from .input_events import (
     BinaryType,
     DataInput,
     FileIdInput,
+    Input,
     ModelRequest,
     StatusObservation,
     TextInput,
     UrlInput,
 )
-from .tool_events import ToolResultsEvent
+from .tool_events import BuiltinToolCallEvent, BuiltinToolResultEvent, ToolResultsEvent
 from .types import ModelResponse
 
 # One flat per-modality token budget for all providers. A rough heuristic: real
@@ -38,18 +39,22 @@ _MODALITY_TOKENS = {
 # (payload is a modality key into _MODALITY_TOKENS).
 _Piece = tuple[str, str]
 
-_LABELS = ((ModelRequest, "User: "), (ModelResponse, "Assistant: "), (ToolResultsEvent, "Tool: "))
+_LABELS = (
+    (ModelRequest, "User: "),
+    ((ModelResponse, BuiltinToolCallEvent), "Assistant: "),
+    ((ToolResultsEvent, BuiltinToolResultEvent), "Tool: "),
+)
 
 
 def _modality(kind: BinaryType | str | None, media_type: str | None) -> str:
     if isinstance(kind, BinaryType) and kind != BinaryType.BINARY:
-        return kind.value
+        return str(kind.value)
     if media_type:
         return media_type.split("/", 1)[0]
     return "binary"
 
 
-def _part_pieces(parts: list) -> Iterator[_Piece]:
+def _part_pieces(parts: list[Input]) -> Iterator[_Piece]:
     for p in parts:
         if isinstance(p, TextInput):
             yield ("text", p.content)
@@ -71,6 +76,10 @@ def _content_pieces(event: BaseEvent) -> Iterator[_Piece]:
     elif isinstance(event, ToolResultsEvent):
         for r in event.results:
             yield from _part_pieces(r.result.parts)
+    elif isinstance(event, BuiltinToolResultEvent):
+        yield from _part_pieces(event.result.parts)
+    elif isinstance(event, BuiltinToolCallEvent):
+        yield ("text", f"{event.name}({event.arguments})")
     elif isinstance(event, ModelResponse):
         if event.message and event.message.content:
             yield ("text", event.message.content)

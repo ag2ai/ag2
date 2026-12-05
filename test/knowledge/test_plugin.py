@@ -6,14 +6,12 @@ import asyncio
 import gc
 import json
 import warnings
-from pathlib import Path
 from weakref import ref
 
 import pytest
 from dirty_equals import AnyThing, IsPartialDataclass, IsPartialDict
 
-from ag2 import Agent, Context, KnowledgeConfig, MemoryStream, observer, tool
-from ag2.agent import TaskConfig
+from ag2 import Agent, Context, MemoryStream, observer, tool
 from ag2.aggregate import AggregateTrigger
 from ag2.compact import CompactTrigger, TailWindowCompact
 from ag2.events import (
@@ -22,6 +20,7 @@ from ag2.events import (
     ModelMessage,
     ModelRequest,
     ObserverCompleted,
+    TextInput,
     ToolCallEvent,
     ToolResultEvent,
     ToolResultsEvent,
@@ -102,14 +101,23 @@ async def test_plugin_uses_effective_store_for_tool_bootstrap_and_logging(invoca
     assert await effective.read("/note") == "hello"
     assert await effective.read("/remembered") == "Remember hello"
     assert await effective.read(f"/log/{reply.context.stream.id}.dropped-1.jsonl") is not None
-    assert "writer" in await effective.read("/SKILL.md")
+    skill = await effective.read("/SKILL.md")
+    assert skill is not None
+    assert "writer" in skill
     assert await effective.read(f"/log/{reply.context.stream.id}.jsonl") is not None
     assert await default.list("/") == []
 
 
 class RememberHistory:
     async def aggregate(self, events: list[BaseEvent], context: Context, store: KnowledgeStore) -> None:
-        await store.write("/remembered", "|".join(e.parts[0].content for e in events if isinstance(e, ModelRequest)))
+        texts = [
+            part.content
+            for event in events
+            if isinstance(event, ModelRequest)
+            for part in event.parts
+            if isinstance(part, TextInput)
+        ]
+        await store.write("/remembered", "|".join(texts))
 
 
 @observer(ObserverCompleted)
@@ -138,43 +146,10 @@ async def test_aggregation_sees_history_before_compaction_and_log_includes_obser
 
     assert await store.read("/remembered") == "remember this"
     history = await reply.context.stream.history.get_events()
-    assert not any(isinstance(e, ModelRequest) and e.parts[0].content == "remember this" for e in history)
+    assert not any(isinstance(e, ModelRequest) and e.parts == [TextInput("remember this")] for e in history)
     log = await EventLogWriter(store).load(reply.context.stream.id)
     assert any(isinstance(e, ObserverCompleted) for e in log)
     assert any(isinstance(e, ModelMessage) and e.content == "observer finished" for e in log)
-
-
-@pytest.mark.asyncio
-async def test_legacy_warning_reports_constructor_callsite_once() -> None:
-    store = MemoryKnowledgeStore()
-    with pytest.warns(DeprecationWarning) as records:
-        agent = Agent("legacy", config=TestConfig("ok", "again"), knowledge=KnowledgeConfig(store))
-    [record] = records
-    assert Path(record.filename) == Path(__file__)
-    assert all(text in str(record.message) for text in ("Agent(knowledge=...)", "KnowledgePlugin", "plugins", "1.4.0"))
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecationWarning)
-        reply = await agent.ask("one")
-        assert (await reply.ask("two")).body == "again"
-    assert await store.exists("/.initialized")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("invocation", [False, True])
-async def test_mixed_legacy_and_plugin_rejected_before_store_io(invocation: bool) -> None:
-    legacy = MemoryKnowledgeStore()
-    new = MemoryKnowledgeStore()
-    plugin = KnowledgePlugin(new)
-    with pytest.warns(DeprecationWarning), pytest.raises(ValueError, match="knowledge.*KnowledgePlugin"):
-        agent = Agent(
-            "mixed",
-            config=TestConfig("ok"),
-            knowledge=KnowledgeConfig(legacy),
-            plugins=[] if invocation else [plugin],
-        )
-        await agent.ask("hello", plugins=[plugin])
-    assert await legacy.list("/") == []
-    assert await new.list("/") == []
 
 
 async def write_during_prompt(ctx: Context) -> str:
@@ -184,17 +159,16 @@ async def write_during_prompt(ctx: Context) -> str:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invocation_prompt", [False, True])
-async def test_mixed_configuration_rejected_before_dynamic_prompts(invocation_prompt: bool) -> None:
-    legacy = MemoryKnowledgeStore()
-    new = MemoryKnowledgeStore()
-    plugin = KnowledgePlugin(new)
-    with pytest.warns(DeprecationWarning):
-        agent = Agent("mixed", config=TestConfig("unreachable"), knowledge=KnowledgeConfig(legacy))
+async def test_second_plugin_rejected_before_dynamic_prompts(invocation_prompt: bool) -> None:
+    first = MemoryKnowledgeStore()
+    second = MemoryKnowledgeStore()
+    plugin = KnowledgePlugin(second)
+    agent = Agent("doubled", config=TestConfig("unreachable"), plugins=[KnowledgePlugin(first)])
     (plugin if invocation_prompt else agent).prompt(write_during_prompt)
-    with pytest.raises(ValueError, match="knowledge.*KnowledgePlugin"):
+    with pytest.raises(ValueError, match="Only one KnowledgePlugin"):
         await agent.ask("hello", plugins=[plugin])
-    assert await legacy.list("/") == []
-    assert await new.list("/") == []
+    assert await first.list("/") == []
+    assert await second.list("/") == []
 
 
 @pytest.mark.asyncio
@@ -202,19 +176,6 @@ async def test_mixed_configuration_rejected_before_dynamic_prompts(invocation_pr
 async def test_agent_without_knowledge_gets_no_store_or_tool() -> None:
     config = TrackingConfig(TestConfig("ok"))
     agent = Agent("bare", config=config)
-
-    await agent.ask("hi")
-
-    [call] = config.calls
-    assert call == IsPartialDataclass(tools=())
-    assert KnowledgeStore not in call.dependencies
-
-
-@pytest.mark.asyncio
-@pytest.mark.filterwarnings("error::DeprecationWarning")
-async def test_knowledge_none_does_not_warn_or_add_store() -> None:
-    config = TrackingConfig(TestConfig("ok"))
-    agent = Agent("bare", config=config, knowledge=None)
 
     await agent.ask("hi")
 
@@ -413,51 +374,6 @@ async def test_failed_run_still_writes_event_log() -> None:
     assert await store.read(f"/log/{stream.id}.jsonl") is not None
 
 
-@pytest.mark.asyncio
-@pytest.mark.filterwarnings(r"ignore:Agent\(knowledge=:DeprecationWarning")
-async def test_legacy_knowledge_failed_run_still_writes_event_log() -> None:
-    store = MemoryKnowledgeStore()
-    stream = MemoryStream()
-    agent = Agent("failing", config=TestConfig(RuntimeError("failed")), knowledge=KnowledgeConfig(store))
-
-    with pytest.raises(RuntimeError, match="failed"):
-        async with agent.run("failed attempt", stream=stream) as run:
-            await run.result()
-
-    assert await store.read(f"/log/{stream.id}.jsonl") is not None
-
-
-@pytest.mark.asyncio
-@pytest.mark.filterwarnings("ignore:TaskConfig, Agent:DeprecationWarning")
-async def test_legacy_precedence_and_hidden_tool_are_preserved() -> None:
-    configured = MemoryKnowledgeStore()
-    constructor_override = MemoryKnowledgeStore()
-    invocation_override = MemoryKnowledgeStore()
-    worker_config = TrackingConfig(TestConfig("worker done"))
-    config = TrackingConfig(
-        TestConfig(
-            ToolCallEvent(name="knowledge", arguments='{"action":"write","path":"/note","content":"legacy"}'),
-            ToolCallEvent(name="run_subtask", arguments='{"task":"work"}'),
-            "done",
-        )
-    )
-    with pytest.warns(DeprecationWarning, match=r"Agent\(knowledge="):
-        agent = Agent(
-            "legacy",
-            config=config,
-            knowledge=KnowledgeConfig(configured),
-            dependencies={KnowledgeStore: constructor_override},
-            tasks=TaskConfig(config=worker_config),
-        )
-    assert agent.dependencies == IsPartialDict({KnowledgeStore: configured})
-    await agent.ask("use legacy", dependencies={KnowledgeStore: invocation_override})
-    assert config.calls[0] == IsPartialDataclass(dependencies=IsPartialDict({KnowledgeStore: invocation_override}))
-    assert await configured.read("/note") == "legacy"
-    assert await constructor_override.list("/") == []
-    assert await invocation_override.list("/") == []
-    assert worker_config.calls[0] == IsPartialDataclass(tools=())
-
-
 async def broken_approval(request: object) -> str:
     raise OSError("approval channel unavailable")
 
@@ -527,16 +443,14 @@ async def test_second_plugin_rejected_before_store_io(invocation: bool) -> None:
     assert await second.list("/") == []
 
 
-@pytest.mark.parametrize(
-    "options",
-    [
-        {"compact": TailWindowCompact(1)},
-        {"aggregate_trigger": AggregateTrigger(on_end=True)},
-    ],
-)
-def test_strategy_without_its_counterpart_is_rejected(options: dict[str, object]) -> None:
-    with pytest.raises(ValueError, match="requires"):
-        KnowledgePlugin(MemoryKnowledgeStore(), **options)  # type: ignore[arg-type]
+def test_compact_without_a_trigger_is_rejected() -> None:
+    with pytest.raises(ValueError, match="requires compact_trigger"):
+        KnowledgePlugin(MemoryKnowledgeStore(), compact=TailWindowCompact(1))
+
+
+def test_aggregate_trigger_without_a_strategy_is_rejected() -> None:
+    with pytest.raises(ValueError, match="requires an aggregate strategy"):
+        KnowledgePlugin(MemoryKnowledgeStore(), aggregate_trigger=AggregateTrigger(on_end=True))
 
 
 @pytest.mark.asyncio
@@ -561,7 +475,9 @@ async def test_worker_plugin_store_wins_over_inherited_parent_store() -> None:
     await parent.ask("delegate")
 
     assert await worker_store.read("/note") == "worker"
-    assert "worker" in await worker_store.read("/SKILL.md")
+    skill = await worker_store.read("/SKILL.md")
+    assert skill is not None
+    assert "worker" in skill
     assert await parent_store.read("/note") is None
 
 

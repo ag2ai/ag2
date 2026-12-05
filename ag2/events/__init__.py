@@ -57,6 +57,8 @@ from .tool_events import (
     ToolResultsEvent,
 )
 from .types import (
+    ApprovalChoice,
+    ApprovalChoiceMessage,
     BinaryResult,
     HumanInputRequest,
     HumanMessage,
@@ -64,6 +66,7 @@ from .types import (
     ModelMessageChunk,
     ModelReasoning,
     ModelResponse,
+    MultipartModelMessage,
     ToolApprovalRequest,
     Usage,
     UsageEvent,
@@ -82,6 +85,8 @@ __all__ = (
     "AggregationCompleted",
     "AggregationFailed",
     "AggregationStarted",
+    "ApprovalChoice",
+    "ApprovalChoiceMessage",
     "AudioInput",
     "AudioInterruptedEvent",
     "AudioPlaybackCompletedEvent",
@@ -118,6 +123,7 @@ __all__ = (
     "ModelReasoning",
     "ModelRequest",
     "ModelResponse",
+    "MultipartModelMessage",
     "ObserverAlert",
     "ObserverCompleted",
     "ObserverStarted",

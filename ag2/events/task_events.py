@@ -41,8 +41,7 @@ class TaskProgress(TaskEvent):
 
     Two distinct uses on one event:
 
-    * ``content`` carries streamed sub-agent output (``run_subtask`` /
-      ``subagent_tool``). Marked transient — superseded by the final
+    * ``content`` carries streamed sub-agent output (``subagent_tool``). Marked transient — superseded by the final
       ``TaskCompleted``.
     * ``payload`` carries structured checkpoint data emitted by the task
       owner via ``Task.progress({...})``. Persistent within the parent
@@ -51,7 +50,7 @@ class TaskProgress(TaskEvent):
 
     __transient__ = True
 
-    content: str = Field("")
+    content: str = Field(default="")
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -113,4 +112,4 @@ class TaskCancelled(TaskEvent):
     the cancellation alongside the other terminal events.
     """
 
-    reason: str = Field("")
+    reason: str = Field(default="")

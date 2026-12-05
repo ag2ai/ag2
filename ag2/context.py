@@ -7,7 +7,7 @@ import logging
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, MutableMapping
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, suppress
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast, overload, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, TypeVar, cast, overload, runtime_checkable
 from uuid import UUID
 
 import anyio.from_thread
@@ -27,6 +27,8 @@ logger = logging.getLogger(__name__)
 
 StreamId: TypeAlias = UUID
 SubId: TypeAlias = UUID
+
+_EventT = TypeVar("_EventT", bound=BaseEvent)
 
 
 @runtime_checkable
@@ -64,9 +66,10 @@ class Stream(Protocol):
 
         The task is not awaited by the agent loop. Tasks deliver their results
         via ``self.enqueue(...)`` — anything enqueued while an ``ask`` is live
-        feeds the next model call; anything enqueued after ``ask`` returned
-        sits in ``pending_messages`` and is consumed by the next ``ask`` on
-        the same stream.
+        feeds the next model call; anything enqueued after ``ask`` returned,
+        or while a turn ends without another model call (a ``final`` tool
+        result or a client-tool handoff), sits in ``pending_messages`` and is
+        consumed by the next ``ask`` on the same stream.
         """
         ...
 
@@ -121,6 +124,13 @@ class Stream(Protocol):
         timeout: float | None = None,
     ) -> AbstractContextManager[None]: ...
 
+    @overload
+    def get(
+        self,
+        condition: type[_EventT],
+    ) -> AbstractAsyncContextManager[asyncio.Future[_EventT]]: ...
+
+    @overload
     def get(
         self,
         condition: ClassInfo | Condition,
@@ -220,6 +230,18 @@ class ConversationContext:
         Raises:
             HumanInputError: every way this fails to produce an answer.
         """
+        return (await self.ask_message(request)).content
+
+    async def ask_message(self, request: HumanInputRequest) -> HumanMessage:
+        """What :meth:`ask` does, returning the whole reply rather than its text.
+
+        For an asker that tells kinds of answer apart by type, such as an
+        :class:`~ag2.events.ApprovalChoiceMessage` picking one of a
+        :class:`~ag2.events.ToolApprovalRequest`'s choices.
+
+        Raises:
+            HumanInputError: every way this fails to produce an answer.
+        """
         async with self.stream.get(HumanMessage.parent_id == request.id) as response:
             try:
                 # The hook runs inline inside ``send``, so the timeout has to
@@ -237,7 +259,7 @@ class ConversationContext:
                 # timeouts included, left _ask_human as a HumanInputError.
                 raise HumanInputTimeoutError(request.timeout) from exc  # type: ignore[arg-type]
 
-        return result.content
+        return result
 
     async def send(self, event: BaseEvent) -> None:
         if isinstance(event, InertEvent):

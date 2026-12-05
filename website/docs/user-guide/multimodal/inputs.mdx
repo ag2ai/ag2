@@ -93,6 +93,8 @@ If you pass an unsupported input type to a provider, an `#!python UnsupportedInp
 
 ## Provider-Specific Details
 
+Some providers read extra settings from `#!python vendor_metadata` on a binary input — one built from `data=` or `path=`. Set keys on the returned input's `#!python vendor_metadata` dict rather than replacing it, since `path=` already stores the filename there. The per-provider sections below list the keys each one reads.
+
 ### Gemini
 
 Gemini has the broadest multimodal support — it accepts images, audio, video, and documents in all forms (URL, binary, and local file path).
@@ -127,7 +129,7 @@ reply = await agent.ask("Describe this video.", video)
 
 #### Vendor Metadata
 
-Gemini supports provider-specific settings via `#!python vendor_metadata` on binary inputs. These map to Gemini Part fields:
+Gemini maps these `#!python vendor_metadata` keys to Gemini Part fields:
 
 | Key | Type | Description |
 | :--- | :--- | :--- |
@@ -144,8 +146,8 @@ from ag2.events import ImageInput
 image = ImageInput(
     data=raw_bytes,
     media_type="image/jpeg",
-    vendor_metadata={"media_resolution": "MEDIA_RESOLUTION_LOW"},
 )
+image.vendor_metadata["media_resolution"] = "MEDIA_RESOLUTION_LOW"
 ```
 
 Available values: `MEDIA_RESOLUTION_LOW`, `MEDIA_RESOLUTION_MEDIUM`, `MEDIA_RESOLUTION_HIGH`, `MEDIA_RESOLUTION_ULTRA_HIGH`.
@@ -158,8 +160,8 @@ from ag2.events import ImageInput
 image = ImageInput(
     data=raw_bytes,
     media_type="image/jpeg",
-    vendor_metadata={"media_resolution": {"level": "MEDIA_RESOLUTION_MEDIUM"}},
 )
+image.vendor_metadata["media_resolution"] = {"level": "MEDIA_RESOLUTION_MEDIUM"}
 ```
 
 !!! warning "Setting both keys is rejected"
@@ -171,16 +173,12 @@ image = ImageInput(
 ```python linenums="1"
 from ag2.events import VideoInput
 
-video = VideoInput(
-    path="lecture.mp4",
-    vendor_metadata={
-        "video_metadata": {
-            "start_offset": "60s",
-            "end_offset": "120s",
-            "fps": 0.5,
-        },
-    },
-)
+video = VideoInput(path="lecture.mp4")
+video.vendor_metadata["video_metadata"] = {
+    "start_offset": "60s",
+    "end_offset": "120s",
+    "fps": 0.5,
+}
 reply = await agent.ask("Summarize this section of the video.", video)
 ```
 
@@ -189,10 +187,8 @@ reply = await agent.ask("Summarize this section of the video.", video)
 ```python linenums="1"
 from ag2.events import DocumentInput
 
-doc = DocumentInput(
-    path="report.pdf",
-    vendor_metadata={"display_name": "Q4 Financial Report"},
-)
+doc = DocumentInput(path="report.pdf")
+doc.vendor_metadata["display_name"] = "Q4 Financial Report"
 ```
 
 ### OpenAI
@@ -209,30 +205,29 @@ from ag2.events import ImageInput
 image = ImageInput(
     data=raw_bytes,
     media_type="image/png",
-    vendor_metadata={"detail": "low"},  # "low", "high", or "auto"
 )
+image.vendor_metadata["detail"] = "low"  # "low", "high", or "auto"
 ```
 
 ### Anthropic
 
 Anthropic supports images (JPEG, PNG, GIF, WebP) and documents (PDF) via URL, base64, or File ID. Audio and video are not supported.
 
-**File ID** — upload files via the Anthropic Files API (beta) and reference by ID:
+**File ID** — upload an image or PDF with the [Files API](/docs/user-guide/advanced/files), then pass the uploaded file to an agent using the same Anthropic config:
 
 ```python linenums="1"
-import anthropic
-from ag2.events import ImageInput, DocumentInput
+from ag2 import Agent, FilesAPI
+from ag2.config import AnthropicConfig
 
-client = anthropic.Anthropic()
+config = AnthropicConfig(model="claude-haiku-4-5")
+agent = Agent(name="image_reader", config=config)
+files = FilesAPI(config)
 
-# Upload an image
-uploaded = client.beta.files.upload(
-    file=("photo.jpg", open("photo.jpg", "rb"), "image/jpeg"),
-)
-
-# Reference by file_id — filename determines block type (image vs document)
-image = ImageInput(file_id=uploaded.id, filename="photo.jpg")
-reply = await agent.ask("Describe this image.", image)
+uploaded = await files.upload(path="photo.jpg")
+try:
+    reply = await agent.ask("Describe this image.", uploaded)
+finally:
+    await files.delete(uploaded.file_id)
 ```
 
 #### Vendor Metadata
@@ -242,10 +237,8 @@ Anthropic supports `#!python vendor_metadata` for prompt caching on content bloc
 ```python linenums="1"
 from ag2.events import DocumentInput
 
-doc = DocumentInput(
-    path="report.pdf",
-    vendor_metadata={"cache_control": {"type": "ephemeral"}},
-)
+doc = DocumentInput(path="report.pdf")
+doc.vendor_metadata["cache_control"] = {"type": "ephemeral"}
 ```
 
 ### xAI

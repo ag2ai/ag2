@@ -7,22 +7,16 @@
 AlertPolicy is the assembly-chain replacement for the old Signal delivery
 system. HaltCheckMiddleware catches HaltEvent and short-circuits LLM calls.
 
-Most tests wire both through the deprecated ``Agent(assembly=...)``, which
-stays covered until its removal in 1.4.0.
-
 These tests isolate both components from the full Agent stack to verify
 edge cases not covered by Agent integration tests.
 """
 
-from collections.abc import Sequence
-from typing import Any, Self
 from unittest.mock import MagicMock
 
 import pytest
 
 from ag2 import Agent, Context
-from ag2.assembly import AssemblerMiddleware
-from ag2.config import LLMClient, ModelConfig
+from ag2.assembly import AssemblerMiddleware, AssemblyPolicy
 from ag2.events import (
     BaseEvent,
     HaltEvent,
@@ -31,16 +25,20 @@ from ag2.events import (
     ObserverAlert,
     Severity,
     ToolCallEvent,
-    ToolCallsEvent,
 )
 from ag2.middleware import HaltCheckMiddleware, Middleware
+from ag2.middleware.base import MiddlewareFactory
 from ag2.observers import BaseObserver
-from ag2.policies import AlertPolicy
+from ag2.policies import AlertPolicy, SlidingWindowPolicy
 from ag2.stream import MemoryStream
+from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools.final import tool
 from ag2.watch import EventWatch
 
-pytestmark = pytest.mark.filterwarnings("ignore:Agent\\(assembly=:DeprecationWarning")
+
+def assembled(*policies: AssemblyPolicy) -> list[MiddlewareFactory]:
+    """Policies wired the way the removed ``Agent(assembly=...)`` wired them."""
+    return [Middleware(AssemblerMiddleware, policies=list(policies)), Middleware(HaltCheckMiddleware)]
 
 
 @tool
@@ -49,49 +47,10 @@ def echo_tool(value: str) -> str:
     return f"echo: {value}"
 
 
-class _RecordingClient(LLMClient):
-    """LLM client that records calls and returns canned responses."""
-
-    def __init__(self, *responses: ModelResponse | ToolCallEvent | str) -> None:
-        self._responses = list(responses)
-        self._call_count = 0
-        self.calls: list[tuple[list[BaseEvent], list[str]]] = []
-
-    async def __call__(
-        self,
-        messages: Sequence[BaseEvent],
-        context: Context,
-        **kwargs: Any,
-    ) -> ModelResponse:
-        self.calls.append((list(messages), list(context.prompt)))
-        resp = self._responses[self._call_count] if self._call_count < len(self._responses) else "done"
-        self._call_count += 1
-        if isinstance(resp, str):
-            return ModelResponse(message=ModelMessage(content=resp))
-        if isinstance(resp, ToolCallEvent):
-            return ModelResponse(tool_calls=ToolCallsEvent(calls=[resp]))
-        return resp
-
-
-class _RecordingConfig(ModelConfig):
-    __test__ = False
-
-    def __init__(self, *responses: ModelResponse | ToolCallEvent | str) -> None:
-        self._responses = responses
-        self.client: _RecordingClient | None = None
-
-    def copy(self) -> Self:
-        return self
-
-    def create(self) -> _RecordingClient:
-        self.client = _RecordingClient(*self._responses)
-        return self.client
-
-
+@pytest.mark.asyncio
 class TestAlertPolicyUnit:
     """AlertPolicy in isolation (no Agent, no middleware)."""
 
-    @pytest.mark.asyncio
     async def test_no_alerts_is_noop(self) -> None:
         """When no ObserverAlert events are present, policy is a no-op."""
         policy = AlertPolicy()
@@ -106,7 +65,6 @@ class TestAlertPolicyUnit:
         assert result_events == events
         ctx.send.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_single_warning_injected(self) -> None:
         """A single non-fatal alert is injected as prompt text."""
         policy = AlertPolicy()
@@ -124,7 +82,6 @@ class TestAlertPolicyUnit:
         assert "WARNING" in result_prompts[1]
         ctx.send.assert_not_called()  # No HaltEvent for non-fatal
 
-    @pytest.mark.asyncio
     async def test_multiple_severities_formatted(self) -> None:
         """Multiple alerts with different severities are all included."""
         policy = AlertPolicy()
@@ -145,7 +102,6 @@ class TestAlertPolicyUnit:
         assert "Warn msg" in alert_text
         assert "Critical msg" in alert_text
 
-    @pytest.mark.asyncio
     async def test_fatal_emits_halt_event(self) -> None:
         """FATAL alert emits HaltEvent on the stream via context.send()."""
         policy = AlertPolicy()
@@ -172,7 +128,6 @@ class TestAlertPolicyUnit:
         # Halt note should be in prompts
         assert any("[FATAL ALERT]" in p for p in result_prompts)
 
-    @pytest.mark.asyncio
     async def test_mixed_fatal_and_nonfatal(self) -> None:
         """Both fatal and non-fatal alerts are handled correctly together."""
         policy = AlertPolicy()
@@ -200,7 +155,6 @@ class TestAlertPolicyUnit:
         # Fatal note should be in prompts
         assert any("[FATAL ALERT]" in p for p in result_prompts)
 
-    @pytest.mark.asyncio
     async def test_dedup_across_calls(self) -> None:
         """Same alerts are not re-injected on subsequent apply() calls."""
         policy = AlertPolicy()
@@ -218,7 +172,6 @@ class TestAlertPolicyUnit:
         result_prompts_2, _ = await policy.apply(prompts, events, ctx)
         assert len(result_prompts_2) == 1  # Only original prompt, no alerts
 
-    @pytest.mark.asyncio
     async def test_new_alerts_delivered_after_dedup(self) -> None:
         """New alerts are delivered even after previous ones were deduped."""
         policy = AlertPolicy()
@@ -237,7 +190,18 @@ class TestAlertPolicyUnit:
         assert "Second" in prompts2[1]
         assert "First" not in prompts2[1]
 
-    @pytest.mark.asyncio
+    async def test_dedup_ignores_alert_data(self, context: Context) -> None:
+        policy = AlertPolicy()
+        original = ObserverAlert(source="mon", severity=Severity.WARNING, message="watch out", data={"task_id": "a"})
+        updated = ObserverAlert(source="mon", severity=Severity.WARNING, message="watch out", data={"task_id": "b"})
+
+        first_prompts, _ = await policy.apply([], [original], context)
+        second_prompts, _ = await policy.apply([], [original, updated], context)
+
+        [first_prompt] = first_prompts
+        assert "watch out" in first_prompt
+        assert second_prompts == []
+
     async def test_dedup_survives_history_replacement(self) -> None:
         """A re-constructed alert with identical content is still treated as a duplicate.
 
@@ -257,7 +221,6 @@ class TestAlertPolicyUnit:
         prompts, _ = await policy.apply(["System"], [replaced], ctx)
         assert all("watch out" not in p for p in prompts)
 
-    @pytest.mark.asyncio
     async def test_multiple_fatals_uses_first_for_halt(self) -> None:
         """When multiple FATAL alerts arrive, the first one drives the HaltEvent."""
         policy = AlertPolicy()
@@ -291,14 +254,13 @@ class TestHaltCheckMiddleware:
     @pytest.mark.asyncio
     async def test_no_halt_passes_through(self) -> None:
         """Without any FATAL alert, LLM is called normally."""
-        config = _RecordingConfig("normal response")
+        config = TrackingConfig(TestConfig("normal response"))
 
-        agent = Agent("test", config=config, assembly=[AlertPolicy()])
+        agent = Agent("test", config=config, middleware=assembled(AlertPolicy()))
         reply = await agent.ask("Hi")
 
         assert reply.body == "normal response"
-        assert config.client is not None
-        assert config.client._call_count == 1
+        assert len(config.calls) == 1
 
     @pytest.mark.asyncio
     async def test_halt_short_circuits_second_llm_call(self) -> None:
@@ -307,9 +269,11 @@ class TestHaltCheckMiddleware:
         Flow: LLM call 1 returns tool call -> ModelResponse fires FATAL observer
         -> tool executes -> LLM call 2 intercepted by HaltCheckMiddleware.
         """
-        config = _RecordingConfig(
-            ToolCallEvent(name="echo_tool", arguments='{"value": "test"}'),
-            "should-not-reach",
+        config = TrackingConfig(
+            TestConfig(
+                ToolCallEvent(name="echo_tool", arguments='{"value": "test"}'),
+                "should-not-reach",
+            )
         )
 
         class _FatalOnFirst(BaseObserver):
@@ -333,7 +297,7 @@ class TestHaltCheckMiddleware:
             config=config,
             observers=[observer],
             tools=[echo_tool],
-            assembly=[AlertPolicy()],
+            middleware=assembled(AlertPolicy()),
         )
         reply = await agent.ask("Hi")
 
@@ -341,15 +305,16 @@ class TestHaltCheckMiddleware:
         assert reply.body is not None
         assert "HALTED" in reply.body
         # Second LLM call was short-circuited
-        assert config.client is not None
-        assert config.client._call_count == 1
+        assert len(config.calls) == 1
 
     @pytest.mark.asyncio
     async def test_registered_as_middleware_halts_the_same_way(self) -> None:
-        """The middleware= replacement for assembly= stops the second LLM call."""
-        config = _RecordingConfig(
-            ToolCallEvent(name="echo_tool", arguments='{"value": "test"}'),
-            "should-not-reach",
+        """Registered inline, the assembler and halt check stop the second LLM call."""
+        config = TrackingConfig(
+            TestConfig(
+                ToolCallEvent(name="echo_tool", arguments='{"value": "test"}'),
+                "should-not-reach",
+            )
         )
 
         class _Fatal(BaseObserver):
@@ -372,15 +337,16 @@ class TestHaltCheckMiddleware:
         reply = await agent.ask("Hi")
 
         assert reply.body == "HALTED: FATAL: Stop now"
-        assert config.client is not None
-        assert config.client._call_count == 1
+        assert len(config.calls) == 1
 
     @pytest.mark.asyncio
     async def test_halt_event_on_stream(self) -> None:
         """HaltEvent is observable on the stream."""
-        config = _RecordingConfig(
-            ToolCallEvent(name="echo_tool", arguments='{"value": "x"}'),
-            "after",
+        config = TrackingConfig(
+            TestConfig(
+                ToolCallEvent(name="echo_tool", arguments='{"value": "x"}'),
+                "after",
+            )
         )
 
         class _Fatal(BaseObserver):
@@ -403,7 +369,7 @@ class TestHaltCheckMiddleware:
             config=config,
             observers=[_Fatal()],
             tools=[echo_tool],
-            assembly=[AlertPolicy()],
+            middleware=assembled(AlertPolicy()),
         )
         await agent.ask("Hi", stream=stream)
 
@@ -414,9 +380,11 @@ class TestHaltCheckMiddleware:
     @pytest.mark.asyncio
     async def test_nonfatal_does_not_halt(self) -> None:
         """Non-fatal alerts don't trigger HaltCheckMiddleware."""
-        config = _RecordingConfig(
-            ToolCallEvent(name="echo_tool", arguments='{"value": "x"}'),
-            "final result",
+        config = TrackingConfig(
+            TestConfig(
+                ToolCallEvent(name="echo_tool", arguments='{"value": "x"}'),
+                "final result",
+            )
         )
 
         class _Warning(BaseObserver):
@@ -435,21 +403,22 @@ class TestHaltCheckMiddleware:
             config=config,
             observers=[_Warning()],
             tools=[echo_tool],
-            assembly=[AlertPolicy()],
+            middleware=assembled(AlertPolicy()),
         )
         reply = await agent.ask("Hi")
 
         # Should complete normally — second LLM call happens
         assert reply.body == "final result"
-        assert config.client is not None
-        assert config.client._call_count == 2
+        assert len(config.calls) == 2
 
     @pytest.mark.asyncio
     async def test_concurrent_fatal_from_two_observers(self) -> None:
         """Two observers both emit FATAL in the same turn — handled gracefully."""
-        config = _RecordingConfig(
-            ToolCallEvent(name="echo_tool", arguments='{"value": "x"}'),
-            "should-not-reach",
+        config = TrackingConfig(
+            TestConfig(
+                ToolCallEvent(name="echo_tool", arguments='{"value": "x"}'),
+                "should-not-reach",
+            )
         )
 
         class _FatalObs(BaseObserver):
@@ -469,7 +438,7 @@ class TestHaltCheckMiddleware:
             config=config,
             observers=[_FatalObs("obs-a", "crash-a"), _FatalObs("obs-b", "crash-b")],
             tools=[echo_tool],
-            assembly=[AlertPolicy()],
+            middleware=assembled(AlertPolicy()),
         )
         reply = await agent.ask("Hi")
 
@@ -482,18 +451,12 @@ class TestAlertPolicyOrdering:
 
     def test_alert_before_reduction_no_warning(self) -> None:
         """AlertPolicy before SlidingWindowPolicy produces no warnings."""
-        from ag2.assembly import AssemblerMiddleware
-        from ag2.policies import SlidingWindowPolicy
-
         policies = [AlertPolicy(), SlidingWindowPolicy(50)]
         warnings = AssemblerMiddleware.validate_order(policies)
         assert warnings == []
 
     def test_reduction_before_alert_warns(self) -> None:
         """SlidingWindowPolicy before AlertPolicy produces a warning."""
-        from ag2.assembly import AssemblerMiddleware
-        from ag2.policies import SlidingWindowPolicy
-
         policies = [SlidingWindowPolicy(50), AlertPolicy()]
         warnings = AssemblerMiddleware.validate_order(policies)
         assert len(warnings) == 1

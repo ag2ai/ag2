@@ -15,6 +15,10 @@ from watchdog.observers.polling import PollingObserver
 from .base import ChangeCallback, ChangeSubscription, NoopChangeSubscription, _normalize
 
 
+async def _deliver(callback: ChangeCallback, path: str) -> None:
+    await callback(path)
+
+
 class _DiskChangeHandler:
     """watchdog ``FileSystemEventHandler`` that bridges to an async callback.
 
@@ -58,7 +62,7 @@ class _DiskChangeHandler:
         virtual = self._virtual_path_for(src_path)
         if virtual is None:
             return
-        coro = self._callback(virtual)
+        coro = _deliver(self._callback, virtual)
         try:
             asyncio.run_coroutine_threadsafe(coro, self._loop)
         except RuntimeError:
@@ -158,12 +162,12 @@ class DiskKnowledgeStore:
         target = self._resolve(path)
         if not target.is_file():
             return None
-        return target.read_text(encoding="utf-8")
+        return target.read_bytes().decode("utf-8")
 
     async def write(self, path: str, content: str) -> None:
         target = self._resolve(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        target.write_bytes(content.encode("utf-8"))
 
     async def list(self, path: str = "/") -> list[str]:
         target = self._resolve(path)

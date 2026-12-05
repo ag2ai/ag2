@@ -17,10 +17,11 @@ from openai.types.chat.completion_create_params import PromptCacheOptions, WebSe
 from openai.types.responses import ServiceTier as ResponseServiceTier
 from openai.types.responses.response_create_params import PromptCacheOptions as ResponsePromptCacheOptions
 from openai.types.shared_params import DecisionQuestionInputPart, Reasoning
-from typing_extensions import Unpack, deprecated
+from typing_extensions import Unpack
 
 from ag2.config.config import ModelConfig, ModelProvider
 from ag2.events import Input
+from ag2.exceptions import FilesAPIUnsupportedError
 
 from .files import OpenAIFilesClient
 from .openai_client import CreateOptions, Modality, OpenAIClient, ReasoningEffort, ServiceTier, Verbosity
@@ -32,7 +33,7 @@ if TYPE_CHECKING:
     from ag2.files.protocol import FilesClient
 
 
-class OpenAIConfigOverrides(TypedDict, total=False):
+class OpenAICompletionsConfigOverrides(TypedDict, total=False):
     model: ChatModel | str
     api_key: str | None
     base_url: str | None
@@ -129,7 +130,7 @@ class OpenAICompletionsConfig(ModelConfig):
     def provider(self) -> ModelProvider:
         return ModelProvider.OPENAI
 
-    def copy(self, /, **overrides: Unpack[OpenAIConfigOverrides]) -> Self:
+    def copy(self, /, **overrides: Unpack[OpenAICompletionsConfigOverrides]) -> Self:
         return replace(self, **overrides)
 
     def create(self) -> OpenAIClient:
@@ -183,24 +184,6 @@ class OpenAICompletionsConfig(ModelConfig):
 
     def create_files_client(self) -> OpenAIFilesClient:
         return OpenAIFilesClient(self)
-
-
-OPENAI_CONFIG_DEPRECATION = (
-    "OpenAIConfig as a Chat Completions config is deprecated and will be removed in 1.4.0. "
-    "Use OpenAICompletionsConfig explicitly to keep Chat Completions, or OpenAIResponsesConfig for the Responses API. "
-    "In 1.4.0, OpenAIConfig will become an alias for OpenAIResponsesConfig."
-)
-
-
-@deprecated(OPENAI_CONFIG_DEPRECATION, category=None)
-class OpenAIConfig(OpenAICompletionsConfig):
-    """Compatibility name for Chat Completions until the Responses alias switch in 1.4.0."""
-
-    __slots__ = ()
-
-    @deprecated(OPENAI_CONFIG_DEPRECATION)
-    def create(self) -> OpenAIClient:
-        return super().create()
 
 
 class OpenAIResponsesConfigOverrides(TypedDict, total=False):
@@ -325,6 +308,10 @@ class OpenAIResponsesConfig(ModelConfig):
         return OpenAIFilesClient(self)
 
 
+OpenAIConfig = OpenAIResponsesConfig
+"""The default OpenAI config: the Responses API. Use `OpenAICompletionsConfig` for Chat Completions."""
+
+
 class OpenAIDecisionsConfigOverrides(TypedDict, total=False):
     model: str
     api_key: str | None
@@ -345,7 +332,10 @@ class OpenAIDecisionsConfigOverrides(TypedDict, total=False):
 
 @dataclass(slots=True)
 class OpenAIDecisionsConfig(ModelConfig):
-    """OpenAI's Decisions API: one typed question per call, taken from the agent's ``response_schema``."""
+    """OpenAI's Decisions API: typed questions taken from the agent's ``response_schema``, sent in one request.
+
+    A scalar schema is one question; a flat class is one question per field.
+    """
 
     model: str = "gpt-6-luna"
     api_key: str | None = None
@@ -361,7 +351,7 @@ class OpenAIDecisionsConfig(ModelConfig):
     # A ``bool`` schema is ``True`` once the predicate's probability reaches this.
     boolean_threshold: float = 0.5
     # Option descriptions keyed by choice value or score level as a string; they
-    # outrank the docstrings under ``Enum`` members.
+    # outrank the docstrings under ``Enum`` members. Single-question schemas only.
     descriptions: Mapping[str, str] | None = None
     # What the question carries after the agent prompt: a string, or a sequence of
     # strings, inputs (``ImageInput``, ``DataInput``, ...) and SDK parts
@@ -398,4 +388,4 @@ class OpenAIDecisionsConfig(ModelConfig):
 
     def create_files_client(self) -> "FilesClient":
         # The endpoint takes inline data URLs only; an uploaded ``file_id`` is rejected.
-        raise NotImplementedError(f"{type(self).__name__} does not support Files API.")
+        raise FilesAPIUnsupportedError(type(self).__name__)
