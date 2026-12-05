@@ -118,7 +118,9 @@ class MistralClient(LLMClient):
         create_options: CreateOptions | None = None,
     ) -> None:
         self._model = model
-        self._api_key = api_key
+        # An empty string is the same as "not provided": the SDK only falls
+        # back to the environment variable when api_key is None.
+        self._api_key = api_key or None
         self._server_url = server_url
         self._timeout_ms = timeout_ms
         self._async_client = async_client

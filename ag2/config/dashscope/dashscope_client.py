@@ -19,6 +19,7 @@ from ag2.events import (
     ModelMessageChunk,
     ModelReasoning,
     ModelResponse,
+    MultipartModelMessage,
     ToolCallEvent,
     ToolCallsEvent,
     Usage,
@@ -26,7 +27,7 @@ from ag2.events import (
 from ag2.response import ResponseProto
 from ag2.tools.schemas import ToolSchema
 
-from .mappers import convert_messages, response_proto_to_format, tool_to_api
+from .mappers import convert_messages, normalize_usage, response_proto_to_format, tool_to_api
 
 if TYPE_CHECKING:
     from dashscope import MultiModalConversationResponse
@@ -54,7 +55,9 @@ class DashScopeClient(LLMClient):
         create_options: CreateOptions | None = None,
     ) -> None:
         self._model = model
-        self._api_key = api_key
+        # An empty string is the same as "not provided": the SDK only falls
+        # back to the environment variable when api_key is None.
+        self._api_key = api_key or None
         self._base_url = base_url
         self._streaming = streaming
         self._create_options = {k: v for k, v in (create_options or {}).items() if v is not None}
@@ -120,16 +123,19 @@ class DashScopeClient(LLMClient):
         if reasoning := msg.get("reasoning_content"):
             await context.send(ModelReasoning(reasoning))
 
-        model_msg: ModelMessage | None = None
+        model_msg: ModelMessage | MultipartModelMessage | None = None
         content = msg.get("content")
         if isinstance(content, str) and content:
             model_msg = ModelMessage(content)
             await context.send(model_msg)
         elif isinstance(content, list):
+            parts: list[str] = []
             for block in content:
-                if isinstance(block, dict) and (text := block.get("text")):
-                    model_msg = ModelMessage(text)
-                    await context.send(model_msg)
+                if isinstance(block, dict) and isinstance(text := block.get("text"), str) and text:
+                    parts.append(text)
+                    await context.send(ModelMessageChunk(text))
+            if parts:
+                model_msg = MultipartModelMessage(parts)
 
         calls = []
         for tc in msg.get("tool_calls") or []:
@@ -142,17 +148,10 @@ class DashScopeClient(LLMClient):
                 )
             )
 
-        u = response.usage or {}
-        usage = Usage(
-            prompt_tokens=float(u.get("input_tokens", 0)),
-            completion_tokens=float(u.get("output_tokens", 0)),
-            total_tokens=float(u.get("total_tokens", 0)),
-        )
-
         return ModelResponse(
             message=model_msg,
             tool_calls=ToolCallsEvent(calls),
-            usage=usage,
+            usage=normalize_usage(response.usage),
             model=self._model,
             provider="dashscope",
             finish_reason=choice.get("finish_reason"),
@@ -187,12 +186,7 @@ class DashScopeClient(LLMClient):
                 raise RuntimeError(f"DashScope error: {chunk.code} - {chunk.message}")
 
             if chunk.usage:
-                u = chunk.usage
-                usage = Usage(
-                    prompt_tokens=float(u.get("input_tokens", 0)),
-                    completion_tokens=float(u.get("output_tokens", 0)),
-                    total_tokens=float(u.get("total_tokens", 0)),
-                )
+                usage = normalize_usage(chunk.usage)
 
             for choice in chunk.output.choices:
                 if fr := choice.get("finish_reason"):
