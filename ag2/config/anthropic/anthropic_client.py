@@ -6,7 +6,7 @@ import json
 import logging
 from collections.abc import Iterable, Sequence
 from itertools import chain
-from typing import Any, Literal, Required, TypedDict, cast
+from typing import Any, Literal, Required, TypedDict
 
 import httpx2
 from anthropic import NOT_GIVEN, AsyncAnthropic, AsyncMessageStream, OpenTelemetryClientOption
@@ -21,7 +21,6 @@ from anthropic.types import (
     OutputConfigParam,
     RedactedThinkingBlock,
     ServerToolUseBlock,
-    SkillParams,
     TextBlock,
     TextBlockParam,
     ThinkingBlock,
@@ -64,6 +63,7 @@ from .mappers import (
     extract_skills_for_container,
     inject_cache_breakpoint,
     is_assistant_block,
+    is_mcp_toolset,
     normalize_assistant_block,
     normalize_usage,
     response_proto_to_output_config,
@@ -120,7 +120,7 @@ class CreateOptions(TypedDict, total=False):
     max_tokens: int
     stop_sequences: list[str] | None
     stream: bool
-    metadata: dict[str, str] | None
+    metadata: MetadataParam | None
     service_tier: str | None
     speed: Speed | None
 
@@ -219,7 +219,7 @@ class AnthropicClient(LLMClient):
         if (stops := options.get("stop_sequences")) is not None:
             create_kwargs["stop_sequences"] = stops
         if (metadata := options.get("metadata")) is not None:
-            create_kwargs["metadata"] = cast(MetadataParam, metadata)
+            create_kwargs["metadata"] = metadata
         if (speed := options.get("speed")) is not None:
             create_kwargs["speed"] = speed
         if (service_tier := options.get("service_tier")) is not None:
@@ -229,20 +229,18 @@ class AnthropicClient(LLMClient):
                 create_kwargs["service_tier"] = "standard_only"
             else:
                 raise ValueError(f"Unsupported Anthropic service tier: {service_tier!r}")
-        if r := response_proto_to_output_config(response_schema):
-            create_kwargs["output_config"] = cast(OutputConfigParam, r)
-        if tools_list:
-            # This mapper also emits provider beta tools not modeled by the SDK.
-            create_kwargs["tools"] = cast(list[ToolUnionParam], tools_list)
-
+        if output_config := response_proto_to_output_config(response_schema):
+            create_kwargs["output_config"] = output_config
         betas: set[str] = set()
-
         if mcp_servers:
+            # The stable Messages signature does not take the SDK's beta toolset param.
             betas.add("mcp-client-2025-11-20")
-            create_kwargs["extra_body"] = {"mcp_servers": mcp_servers}
+            create_kwargs["extra_body"] = {"mcp_servers": mcp_servers, "tools": tools_list}
+        elif tools_list:
+            create_kwargs["tools"] = [tool for tool in tools_list if not is_mcp_toolset(tool)]
 
         if anthropic_skills:
-            create_kwargs["container"] = {"skills": cast(list[SkillParams], anthropic_skills)}
+            create_kwargs["container"] = {"skills": anthropic_skills}
             # Skills require both the code-execution and the skills beta.
             betas.update(("code-execution-2025-08-25", "skills-2025-10-02"))
 

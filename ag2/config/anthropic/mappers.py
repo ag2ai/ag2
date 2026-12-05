@@ -11,6 +11,8 @@ from typing import Any, Literal, TypeAlias, cast
 from anthropic.types import (
     CacheControlEphemeralParam,
     CitationsConfigParam,
+    CodeExecutionTool20250825Param,
+    CodeExecutionTool20260120Param,
     CodeExecutionTool20260521Param,
     ContentBlock,
     ContentBlockParam,
@@ -19,8 +21,10 @@ from anthropic.types import (
     ImageBlockParam,
     MemoryTool20250818Param,
     MessageParam,
+    OutputConfigParam,
     ServerToolCaller20260120Param,
     ServerToolCallerParam,
+    SkillParams,
     TextBlock,
     TextBlockParam,
     ThinkingBlock,
@@ -29,8 +33,12 @@ from anthropic.types import (
     ToolResultBlockParam,
     ToolSearchToolBm25_20251119Param,
     ToolSearchToolRegex20251119Param,
+    ToolUnionParam,
     ToolUseBlockParam,
     UserLocationParam,
+    WebFetchTool20250910Param,
+    WebFetchTool20260209Param,
+    WebFetchTool20260309Param,
     WebFetchTool20260318Param,
     WebFetchURLSourceAllParam,
     WebFetchURLSourceExceptParam,
@@ -38,12 +46,16 @@ from anthropic.types import (
     WebFetchURLSourceOnlyParam,
     WebFetchURLSourceToolReferenceParam,
     WebFetchURLSourcesParam,
+    WebSearchTool20250305Param,
+    WebSearchTool20260209Param,
     WebSearchTool20260318Param,
 )
+from anthropic.types.beta import BetaMCPToolsetParam, BetaRequestMCPServerURLDefinitionParam
 from anthropic.types.tool_result_block_param import Content as ToolResultContent
 from anthropic.types.tool_use_block_param import Caller
 from fast_depends.library.serializer import SerializerProto
 from pydantic import BaseModel, ValidationError
+from typing_extensions import TypeIs
 
 from ag2.compact import CompactionSummary
 from ag2.config.anthropic.events import (
@@ -112,6 +124,8 @@ UrlSourceParam: TypeAlias = UnfilteredUrlSourceParam | WebFetchURLSourceOnlyPara
 #: The two tool search variants, each carrying its own ``name``/``type`` pairing.
 ToolSearchParam: TypeAlias = ToolSearchToolRegex20251119Param | ToolSearchToolBm25_20251119Param
 
+AnthropicToolParam: TypeAlias = ToolUnionParam | BetaMCPToolsetParam
+
 WEB_FETCH_USE_CACHE_SINCE: WebFetchVersions = "web_fetch_20260309"
 WEB_FETCH_RESPONSE_INCLUSION_SINCE: WebFetchVersions = "web_fetch_20260318"
 
@@ -149,7 +163,7 @@ def _ensure_additional_properties_false(schema: dict[str, Any]) -> dict[str, Any
     return schema
 
 
-def response_proto_to_output_config(response: ResponseProto | None) -> dict[str, Any] | None:
+def response_proto_to_output_config(response: ResponseProto[Any] | None) -> OutputConfigParam | None:
     """Convert a ResponseProto to Anthropic output_config."""
     if not response or not response.json_schema:
         return None
@@ -231,17 +245,20 @@ def _url_sources_to_api(url_sources: UrlSources) -> WebFetchURLSourcesParam:
     return result
 
 
-def _web_fetch_tool_to_api(t: WebFetchToolSchema) -> dict[str, Any]:
-    """Build the web fetch entry, checking its fields against the newest version's param.
-
-    Its fields are a superset of every older one's, and the gate above has already refused any
-    option the selected version predates. The params differ only in the `type` literal, so the
-    selected version replaces the newest one's on the way out.
-    """
-    result: WebFetchTool20260318Param = {
-        "type": "web_fetch_20260318",
-        "name": WEB_FETCH_TOOL_NAME,
-    }
+def _web_fetch_tool_to_api(t: WebFetchToolSchema) -> ToolUnionParam:
+    """Build the selected version's schema and set the options it supports."""
+    version = t.web_fetch_version
+    result: (
+        WebFetchTool20250910Param | WebFetchTool20260209Param | WebFetchTool20260309Param | WebFetchTool20260318Param
+    )
+    if version == "web_fetch_20250910":
+        result = WebFetchTool20250910Param(type=version, name=WEB_FETCH_TOOL_NAME)
+    elif version == "web_fetch_20260209":
+        result = WebFetchTool20260209Param(type=version, name=WEB_FETCH_TOOL_NAME)
+    elif version == "web_fetch_20260309":
+        result = WebFetchTool20260309Param(type=version, name=WEB_FETCH_TOOL_NAME)
+    else:
+        result = WebFetchTool20260318Param(type=version, name=WEB_FETCH_TOOL_NAME)
     if t.max_uses is not None:
         result["max_uses"] = t.max_uses
     if t.allowed_domains is not None:
@@ -254,13 +271,13 @@ def _web_fetch_tool_to_api(t: WebFetchToolSchema) -> dict[str, Any]:
         result["max_content_tokens"] = t.max_content_tokens
     if t.strict is not None:
         result["strict"] = t.strict
-    if t.use_cache is not None:
-        result["use_cache"] = t.use_cache
-    if t.response_inclusion is not None:
-        result["response_inclusion"] = t.response_inclusion
     if t.url_sources is not None and (sources := _url_sources_to_api(t.url_sources)):
         result["url_sources"] = sources
-    return {**result, "type": t.web_fetch_version}
+    if t.use_cache is not None and (result["type"] == "web_fetch_20260309" or result["type"] == "web_fetch_20260318"):
+        result["use_cache"] = t.use_cache
+    if t.response_inclusion is not None and result["type"] == "web_fetch_20260318":
+        result["response_inclusion"] = t.response_inclusion
+    return result
 
 
 def _user_location_to_api(location: UserLocation) -> UserLocationParam:
@@ -277,16 +294,15 @@ def _user_location_to_api(location: UserLocation) -> UserLocationParam:
     return result
 
 
-def _web_search_tool_to_api(t: WebSearchToolSchema) -> dict[str, Any]:
-    """Build the web search entry, checking its fields against the newest version's param.
-
-    The params differ only in the `type` literal, so the selected version replaces the newest
-    one's on the way out.
-    """
-    result: WebSearchTool20260318Param = {
-        "type": "web_search_20260318",
-        "name": "web_search",
-    }
+def _web_search_tool_to_api(t: WebSearchToolSchema) -> ToolUnionParam:
+    version = t.web_search_version
+    result: WebSearchTool20250305Param | WebSearchTool20260209Param | WebSearchTool20260318Param
+    if version == "web_search_20250305":
+        result = WebSearchTool20250305Param(type=version, name="web_search")
+    elif version == "web_search_20260209":
+        result = WebSearchTool20260209Param(type=version, name="web_search")
+    else:
+        result = WebSearchTool20260318Param(type=version, name="web_search")
     if t.max_uses is not None:
         result["max_uses"] = t.max_uses
     if t.user_location is not None:
@@ -295,7 +311,7 @@ def _web_search_tool_to_api(t: WebSearchToolSchema) -> dict[str, Any]:
         result["allowed_domains"] = t.allowed_domains
     if t.blocked_domains is not None:
         result["blocked_domains"] = t.blocked_domains
-    return {**result, "type": t.web_search_version}
+    return result
 
 
 def _tool_search_tool_to_api(t: ToolSearchToolSchema) -> ToolSearchParam:
@@ -319,7 +335,7 @@ def _tool_search_tool_to_api(t: ToolSearchToolSchema) -> ToolSearchParam:
     return regex
 
 
-def tool_to_api(t: ToolSchema) -> dict[str, Any]:
+def tool_to_api(t: ToolSchema) -> AnthropicToolParam:
     if isinstance(t, FunctionToolSchema):
         fn_tool: ToolParam = {
             "name": t.function.name,
@@ -328,17 +344,19 @@ def tool_to_api(t: ToolSchema) -> dict[str, Any]:
         }
         if t.defer_loading:
             fn_tool["defer_loading"] = True
-        return dict(fn_tool)
+        return fn_tool
 
     elif isinstance(t, WebSearchToolSchema):
         return _web_search_tool_to_api(t)
 
     elif isinstance(t, CodeExecutionToolSchema):
         # https://platform.claude.com/docs/en/agents-and-tools/tool-use/code-execution-tool
-        # The versioned params differ only in the `type` literal, so the selected version
-        # replaces the newest one's.
-        code_execution: CodeExecutionTool20260521Param = {"type": "code_execution_20260521", "name": "code_execution"}
-        return {**code_execution, "type": t.version}
+        version = t.version
+        if version == "code_execution_20250825":
+            return CodeExecutionTool20250825Param(type=version, name="code_execution")
+        if version == "code_execution_20260120":
+            return CodeExecutionTool20260120Param(type=version, name="code_execution")
+        return CodeExecutionTool20260521Param(type=version, name="code_execution")
 
     elif isinstance(t, WebFetchToolSchema):
         _reject_unsupported_web_fetch_options(t)
@@ -347,7 +365,7 @@ def tool_to_api(t: ToolSchema) -> dict[str, Any]:
     elif isinstance(t, MemoryToolSchema):
         # https://platform.claude.com/docs/en/agents-and-tools/tool-use/memory-tool
         memory: MemoryTool20250818Param = {"type": t.version, "name": "memory"}
-        return dict(memory)
+        return memory
 
     elif isinstance(t, AnthropicBashToolSchema):
         # https://platform.claude.com/docs/en/agents-and-tools/tool-use/bash-tool
@@ -355,7 +373,7 @@ def tool_to_api(t: ToolSchema) -> dict[str, Any]:
         # a tool_result. AnthropicBashTool registers the executor under the same
         # name, so the call is answered instead of raising ToolNotFound.
         bash: ToolBash20250124Param = {"type": t.version, "name": ANTHROPIC_BASH_TOOL_NAME}
-        return dict(bash)
+        return bash
 
     elif isinstance(t, ShellToolSchema):
         # Anthropic's bash tool is client-side — it ships a typed schema but the
@@ -372,24 +390,23 @@ def tool_to_api(t: ToolSchema) -> dict[str, Any]:
 
     elif isinstance(t, MCPServerToolSchema):
         # https://platform.claude.com/docs/en/docs/agents-and-tools/mcp-connector
-        # The one entry built by hand: `anthropic` ships no param type for an
-        # mcp_toolset, so there is nothing to check this shape against.
-        result: dict[str, Any] = {
+        toolset: BetaMCPToolsetParam = {
             "type": "mcp_toolset",
             "mcp_server_name": t.server_label,
         }
         if t.allowed_tools is not None:
-            result["default_config"] = {"enabled": False}
-            result["configs"] = {name: {"enabled": True} for name in t.allowed_tools}
+            toolset["default_config"] = {"enabled": False}
+            toolset["configs"] = {name: {"enabled": True} for name in t.allowed_tools}
         if t.blocked_tools is not None:
-            configs: dict[str, Any] = result.get("configs", {})
-            configs.update({name: {"enabled": False} for name in t.blocked_tools})
-            result["configs"] = configs
-        return result
+            configs = toolset.get("configs") or {}
+            for name in t.blocked_tools:
+                configs[name] = {"enabled": False}
+            toolset["configs"] = configs
+        return toolset
 
     elif isinstance(t, ToolSearchToolSchema):
         # https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool
-        return dict(_tool_search_tool_to_api(t))
+        return _tool_search_tool_to_api(t)
 
     raise UnsupportedToolError(t.type, "anthropic")
 
@@ -402,7 +419,11 @@ def _url_source_tool_names(source: ToolResultSources | None) -> tuple[str, ...]:
     return ()
 
 
-def _declared_tool_names(mapped: Sequence[dict[str, Any]]) -> set[str]:
+def is_mcp_toolset(tool: AnthropicToolParam) -> TypeIs[BetaMCPToolsetParam]:
+    return tool.get("type") == "mcp_toolset"
+
+
+def _declared_tool_names(mapped: Sequence[AnthropicToolParam]) -> set[str]:
     """Every tool name this request puts on the wire, for a ``url_sources`` filter to resolve against.
 
     An MCP toolset carries no ``name`` of its own; the tools it enables are the ``configs`` entries
@@ -411,17 +432,16 @@ def _declared_tool_names(mapped: Sequence[dict[str, Any]]) -> set[str]:
     names: set[str] = set()
 
     for entry in mapped:
-        if isinstance(name := entry.get("name"), str):
+        if is_mcp_toolset(entry):
+            if configs := entry.get("configs"):
+                names.update(n for n, config in configs.items() if config.get("enabled"))
+        elif isinstance(name := entry.get("name"), str):
             names.add(name)
-
-        configs = entry.get("configs")
-        if isinstance(configs, dict):
-            names.update(n for n, config in configs.items() if config.get("enabled"))
 
     return names
 
 
-def _reject_unknown_url_source_tools(tools: Sequence[ToolSchema], mapped: Sequence[dict[str, Any]]) -> None:
+def _reject_unknown_url_source_tools(tools: Sequence[ToolSchema], mapped: Sequence[AnthropicToolParam]) -> None:
     """Refuse a ``url_sources`` filter naming a tool this request does not declare.
 
     Checked against the mapped entries rather than the schemas, so what counts as declared is
@@ -441,19 +461,19 @@ def _reject_unknown_url_source_tools(tools: Sequence[ToolSchema], mapped: Sequen
                     raise WebFetchUrlSourceToolNotFoundError(tool_name, sorted(declared))
 
 
-def tools_to_api(tools: Sequence[ToolSchema]) -> list[dict[str, Any]]:
+def tools_to_api(tools: Sequence[ToolSchema]) -> list[AnthropicToolParam]:
     """Map a whole request's tools, enforcing what only the whole request can be checked against."""
     mapped = [tool_to_api(t) for t in tools]
     _reject_unknown_url_source_tools(tools, mapped)
     return mapped
 
 
-def extract_mcp_servers(tools: Iterable[ToolSchema]) -> list[dict[str, Any]]:
+def extract_mcp_servers(tools: Iterable[ToolSchema]) -> list[BetaRequestMCPServerURLDefinitionParam]:
     """Extract Anthropic mcp_servers definitions from MCPServerToolSchema instances."""
-    servers: list[dict[str, Any]] = []
+    servers: list[BetaRequestMCPServerURLDefinitionParam] = []
     for t in tools:
         if isinstance(t, MCPServerToolSchema):
-            server: dict[str, Any] = {
+            server: BetaRequestMCPServerURLDefinitionParam = {
                 "type": "url",
                 "url": t.server_url,
                 "name": t.server_label,
@@ -464,19 +484,18 @@ def extract_mcp_servers(tools: Iterable[ToolSchema]) -> list[dict[str, Any]]:
     return servers
 
 
-def extract_skills_for_container(tools: Iterable[ToolSchema]) -> list[dict[str, Any]]:
+def extract_skills_for_container(tools: Iterable[ToolSchema]) -> list[SkillParams]:
     """Extract Anthropic skills from SkillsToolSchema instances for the container parameter."""
-    skills: list[dict[str, Any]] = []
-    for t in tools:
-        if isinstance(t, SkillsToolSchema):
-            for s in t.skills:
-                entry: dict[str, Any] = {
-                    "type": "anthropic",
-                    "skill_id": s.id,
-                    "version": str(s.version) if s.version is not None else "latest",
-                }
-                skills.append(entry)
-    return skills
+    return [
+        {
+            "type": "anthropic",
+            "skill_id": skill.id,
+            "version": str(skill.version) if skill.version is not None else "latest",
+        }
+        for tool in tools
+        if isinstance(tool, SkillsToolSchema)
+        for skill in tool.skills
+    ]
 
 
 _IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".gif", ".webp"})
@@ -667,7 +686,8 @@ def serialize_assistant_blocks(
             continue
         if block.type == "tool_use" and resolved_tool_ids is not None and block.id not in resolved_tool_ids:
             continue
-        # The SDK models carry the wire payload plus response-only fields.
+        # SDK response models do not expose a typed conversion to their request
+        # params. Preserve the validated payload, including provider extensions.
         payload = block.model_dump(exclude={"parsed_output"}, exclude_none=True, mode="json")
         wire.append(cast(ContentBlockParam, payload))
     return wire
@@ -977,7 +997,9 @@ def convert_messages(
 
 def _turn(role: Literal["user", "assistant"], content: str | Iterable[ContentBlockParam]) -> MessageParam:
     """Build a message turn typed as the SDK's `MessageParam`."""
-    return cast(MessageParam, {"role": role, "content": content})
+    if role == "user":
+        return {"role": "user", "content": content}
+    return {"role": "assistant", "content": content}
 
 
 def inject_cache_breakpoint(messages: list[MessageParam]) -> None:
