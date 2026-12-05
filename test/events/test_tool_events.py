@@ -92,3 +92,28 @@ class TestSerializedArgumentsEmptyInput:
             assert tc.serialized_arguments == {"b": 2}
 
             assert mock_loads.call_count == 1
+
+
+class TestReplayArgumentsMalformedJson:
+    """replay_arguments must not re-raise on malformed JSON.
+
+    The execution side already turned the bad call into a ToolErrorEvent;
+    replaying the raw string keeps the conversation alive instead of
+    crashing on every subsequent turn.
+    """
+
+    def test_replay_arguments_returns_raw_string(self) -> None:
+        tc = ToolCallEvent(name="tool", arguments='{"a": ')
+        assert tc.replay_arguments() == '{"a": '
+
+    def test_to_api_returns_raw_string(self) -> None:
+        tc = ToolCallEvent(id="c1", name="tool", arguments='{"a": ')
+        assert tc.to_api() == {
+            "id": "c1",
+            "type": "function",
+            "function": {"arguments": '{"a": ', "name": "tool"},
+        }
+
+    def test_replay_arguments_round_trips_valid_json(self) -> None:
+        tc = ToolCallEvent(name="tool", arguments='{"a": 1}')
+        assert tc.replay_arguments() == '{"a": 1}'
