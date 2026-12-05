@@ -137,6 +137,51 @@ async def test_argument_fragments_without_index_join_the_last_call() -> None:
     ]
 
 
+@pytest.mark.asyncio
+async def test_first_delta_at_index_one_does_not_emit_empty_placeholder() -> None:
+    # A server that starts numbering tool calls at 1 leaves the index-0
+    # placeholder unfilled; it must not surface as an empty tool call.
+    result = await _complete([
+        _tool_delta("", index=1, call_id="call_b", name="get_time"),
+        _tool_delta('{"tz": "UTC"}', index=1),
+        completion_chunk({}, "tool_calls"),
+    ])
+
+    assert result.tool_calls.calls == [
+        ToolCallEvent(id="call_b", name="get_time", arguments='{"tz": "UTC"}'),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_missing_middle_index_does_not_emit_empty_placeholder() -> None:
+    # A gap in the middle (index 1 never arrives) leaves a placeholder
+    # unfilled; only the real calls are emitted, in index order.
+    result = await _complete([
+        _tool_delta("", index=0, call_id="call_a", name="get_weather"),
+        _tool_delta('{"city": "Paris"}', index=0),
+        _tool_delta("", index=2, call_id="call_c", name="get_time"),
+        _tool_delta('{"tz": "UTC"}', index=2),
+        completion_chunk({}, "tool_calls"),
+    ])
+
+    assert result.tool_calls.calls == [
+        ToolCallEvent(id="call_a", name="get_weather", arguments='{"city": "Paris"}'),
+        ToolCallEvent(id="call_c", name="get_time", arguments='{"tz": "UTC"}'),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_bare_index_delta_emits_no_tool_call() -> None:
+    # A delta carrying only an index (no id, no function) fills nothing;
+    # it must not surface as an empty tool call.
+    result = await _complete([
+        completion_chunk({"tool_calls": [{"index": 0}]}),
+        completion_chunk({}, "tool_calls"),
+    ])
+
+    assert result.tool_calls.calls == []
+
+
 def get_weather(city: str) -> str:
     return f"Sunny in {city}"
 
