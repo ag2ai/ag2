@@ -49,6 +49,7 @@ from ag2.events import (
     Field,
     FileIdInput,
     Input,
+    ModelResponse,
     ProviderReplay,
     TextInput,
     ToolResult,
@@ -69,14 +70,21 @@ AnthropicServerToolResultBlockType: TypeAlias = (
 )
 
 
-class AnthropicAssistantEvent(BaseEvent, ProviderReplay):
-    """Ordered assistant content that cannot be rebuilt from the normalized response."""
+class AnthropicModelResponse(ModelResponse):
+    """Anthropic response that owns its ordered, provider-native replay blocks."""
+
+    replay_blocks: list[ContentBlock] = Field(default_factory=list, compare=False, repr=False)
+    replay_text: str | None = Field(default=None, compare=False, repr=False)
+
+
+class AnthropicAssistantEvent(BaseEvent):
+    """Decode old split snapshots without letting them anchor another response."""
 
     __conversational__ = False
-    __replay_role__ = "turn"
 
     blocks: list[ContentBlock] = Field(repr=False)
     response_id: str | None = None
+    replay_id: str | None = Field(default=None, compare=False, repr=False)
 
 
 class AnthropicThinkingEvent(BaseEvent, ProviderReplay):

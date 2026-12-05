@@ -54,7 +54,10 @@ async def _streaming() -> ModelResponse:
         ),
         SimpleNamespace(type="content_block_stop"),
     ]
-    return await client._process_stream(FakeStream(events, stop_reason="tool_use"), Context(stream=MemoryStream()))
+    response, _ = await client._process_stream(
+        FakeStream(events, stop_reason="tool_use"), Context(stream=MemoryStream())
+    )
+    return response
 
 
 @pytest.mark.asyncio

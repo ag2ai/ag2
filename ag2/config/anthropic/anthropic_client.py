@@ -40,13 +40,23 @@ from ag2.tools.builtin.skills import SkillsToolSchema
 from ag2.tools.schemas import ToolSchema
 
 from .events import (
-    AnthropicAssistantEvent,
     AnthropicCacheDiagnostics,
     AnthropicContainerUploadEvent,
+    AnthropicModelResponse,
     AnthropicRedactedThinkingEvent,
     AnthropicServerToolCallEvent,
     AnthropicServerToolResultBlockType,
     AnthropicServerToolResultEvent,
+)
+from .mappers import (
+    convert_messages,
+    extract_mcp_servers,
+    extract_skills_for_container,
+    inject_cache_breakpoint,
+    normalize_usage,
+    response_proto_to_output_config,
+    serialize_assistant_blocks,
+    tools_to_api,
 )
 
 logger = logging.getLogger(__name__)
@@ -60,18 +70,6 @@ def _tool_use_vendor_metadata(block: ToolUseBlock) -> dict[str, Any]:
     if block.toolset_name is not None:
         meta["toolset_name"] = block.toolset_name
     return meta
-
-
-from .mappers import (
-    convert_messages,
-    extract_mcp_servers,
-    extract_skills_for_container,
-    inject_cache_breakpoint,
-    normalize_usage,
-    response_proto_to_output_config,
-    serialize_assistant_blocks,
-    tools_to_api,
-)
 
 
 def _message_usage(message: Message) -> Usage:
@@ -208,8 +206,7 @@ class AnthropicClient(LLMClient):
                 create_kwargs["diagnostics"] = {"previous_message_id": self._last_message_id}
             if self._streaming:
                 async with self._client.messages.stream(**create_kwargs) as stream:
-                    result = await self._process_stream(stream, context)
-                    response = await stream.get_final_message()
+                    result, response = await self._process_stream(stream, context, require_message_stop=True)
             else:
                 response = await self._client.messages.create(**create_kwargs)
             await self._report_cache_diagnostics(response, create_kwargs, context)
@@ -241,7 +238,8 @@ class AnthropicClient(LLMClient):
             )
         ):
             # The SDK's final stream snapshot already includes thinking text and signature.
-            await context.send(AnthropicAssistantEvent(blocks=assistant_blocks, response_id=response.id))
+            result.replay_blocks = assistant_blocks
+            result.replay_text = result.content
         result.usage += continuation_usage
         return result
 
@@ -273,11 +271,17 @@ class AnthropicClient(LLMClient):
     ) -> None:
         """Emit typed server-tool events for server-side tool blocks."""
         for block in content_blocks:
-            if isinstance(block, ServerToolUseBlock):
-                if call_event := AnthropicServerToolCallEvent.from_block(block, observation_only=True):
-                    await context.send(call_event)
-            elif isinstance(block, AnthropicServerToolResultBlockType):
-                await context.send(AnthropicServerToolResultEvent.from_block(block, observation_only=True))
+            if isinstance(block, (ServerToolUseBlock, AnthropicServerToolResultBlockType)):
+                await self._emit_builtin_tool_block(block, context)
+
+    async def _emit_builtin_tool_block(
+        self, block: ServerToolUseBlock | AnthropicServerToolResultBlockType, context: ConversationContext
+    ) -> None:
+        if isinstance(block, ServerToolUseBlock):
+            if call := AnthropicServerToolCallEvent.from_block(block, observation_only=True):
+                await context.send(call)
+        else:
+            await context.send(AnthropicServerToolResultEvent.from_block(block, observation_only=True))
 
     def _build_system(self, prompt: Iterable[str]) -> Any:
         text = "\n".join(prompt)
@@ -289,7 +293,7 @@ class AnthropicClient(LLMClient):
         self,
         response: Message,
         context: "ConversationContext",
-    ) -> ModelResponse:
+    ) -> AnthropicModelResponse:
         model_msg: ModelMessage | None = None
         calls: list[ToolCallEvent] = []
 
@@ -312,18 +316,14 @@ class AnthropicClient(LLMClient):
                     )
                 )
 
-            elif isinstance(block, ServerToolUseBlock):
-                if call_event := AnthropicServerToolCallEvent.from_block(block, observation_only=True):
-                    await context.send(call_event)
+            elif isinstance(block, (ServerToolUseBlock, AnthropicServerToolResultBlockType)):
+                await self._emit_builtin_tool_block(block, context)
 
             elif isinstance(block, RedactedThinkingBlock):
                 await context.send(AnthropicRedactedThinkingEvent(block=block, observation_only=True))
 
             elif isinstance(block, ContainerUploadBlock):
                 await context.send(AnthropicContainerUploadEvent(block=block))
-
-            elif isinstance(block, AnthropicServerToolResultBlockType):
-                await context.send(AnthropicServerToolResultEvent.from_block(block, observation_only=True))
 
             else:
                 # Without this the next block type Anthropic adds disappears with
@@ -334,7 +334,7 @@ class AnthropicClient(LLMClient):
                     type(block).__name__,
                 )
 
-        return ModelResponse(
+        return AnthropicModelResponse(
             message=model_msg,
             tool_calls=ToolCallsEvent(calls),
             usage=_message_usage(response),
@@ -348,8 +348,11 @@ class AnthropicClient(LLMClient):
         self,
         stream: Any,
         context: "ConversationContext",
-    ) -> ModelResponse:
+        *,
+        require_message_stop: bool = False,
+    ) -> tuple[AnthropicModelResponse, Message]:
         full_content: str = ""
+        message_stopped = False
         calls: list[ToolCallEvent] = []
 
         current_tool: dict[str, Any] | None = None
@@ -358,7 +361,9 @@ class AnthropicClient(LLMClient):
         async for event in stream:
             event_type = event.type
 
-            if event_type == "content_block_start":
+            if event_type == "message_stop":
+                message_stopped = True
+            elif event_type == "content_block_start":
                 block = event.content_block
                 block_type = block.type
                 if block_type == "tool_use":
@@ -378,7 +383,7 @@ class AnthropicClient(LLMClient):
                 elif isinstance(block, ContainerUploadBlock):
                     await context.send(AnthropicContainerUploadEvent(block=block))
                 elif isinstance(block, AnthropicServerToolResultBlockType):
-                    await context.send(AnthropicServerToolResultEvent.from_block(block, observation_only=True))
+                    await self._emit_builtin_tool_block(block, context)
                 elif block_type not in ("text", "thinking"):
                     logger.warning(
                         "Dropping unhandled Anthropic content block type=%r (%s)",
@@ -427,9 +432,11 @@ class AnthropicClient(LLMClient):
                             block.id,
                             block.input,
                         )
-                    if call_event := AnthropicServerToolCallEvent.from_block(block, observation_only=True):
-                        await context.send(call_event)
+                    await self._emit_builtin_tool_block(block, context)
                     current_server = None
+
+        if require_message_stop and not message_stopped:
+            raise httpx2.RemoteProtocolError("Anthropic SSE stream ended before message_stop")
 
         message: ModelMessage | None = None
         if full_content:
@@ -437,8 +444,7 @@ class AnthropicClient(LLMClient):
             await context.send(message)
 
         final_message = await stream.get_final_message()
-        # Mapped to our usage keys
-        return ModelResponse(
+        result = AnthropicModelResponse(
             message=message,
             tool_calls=ToolCallsEvent(calls),
             usage=_message_usage(final_message),
@@ -447,6 +453,7 @@ class AnthropicClient(LLMClient):
             finish_reason=final_message.stop_reason,
             response_id=final_message.id,
         )
+        return result, final_message
 
 
 def _default_betas(default_headers: dict[str, str] | None) -> frozenset[str]:

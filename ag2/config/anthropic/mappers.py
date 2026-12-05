@@ -5,7 +5,6 @@
 import base64
 import json
 import logging
-from collections import Counter
 from collections.abc import Iterable, Sequence
 from typing import Any, Literal, TypeAlias, cast
 
@@ -20,10 +19,8 @@ from anthropic.types import (
     ImageBlockParam,
     MemoryTool20250818Param,
     MessageParam,
-    RedactedThinkingBlock,
     ServerToolCaller20260120Param,
     ServerToolCallerParam,
-    ServerToolUseBlock,
     TextBlockParam,
     ToolBash20250124Param,
     ToolParam,
@@ -48,9 +45,9 @@ from fast_depends.library.serializer import SerializerProto
 from ag2.compact import CompactionSummary
 from ag2.config.anthropic.events import (
     AnthropicAssistantEvent,
+    AnthropicModelResponse,
     AnthropicRedactedThinkingEvent,
     AnthropicServerToolCallEvent,
-    AnthropicServerToolResultBlockType,
     AnthropicServerToolResultEvent,
     AnthropicThinkingEvent,
 )
@@ -62,6 +59,7 @@ from ag2.events import (
     FileIdInput,
     ModelRequest,
     ModelResponse,
+    MultipartModelMessage,
     TextInput,
     ToolCallEvent,
     ToolErrorEvent,
@@ -624,16 +622,6 @@ def _text_block(text: str) -> TextBlockParam:
     return {"type": "text", "text": text}
 
 
-def _observation_key(block: ContentBlock) -> tuple[str, str] | None:
-    if isinstance(block, ServerToolUseBlock):
-        return block.type, block.id
-    if isinstance(block, AnthropicServerToolResultBlockType):
-        return block.type, block.tool_use_id
-    if isinstance(block, RedactedThinkingBlock):
-        return block.type, block.data
-    return None
-
-
 def _ends_replay_group(event: BaseEvent) -> bool:
     return isinstance(event, (ToolResultsEvent, CompactionSummary)) or (
         isinstance(event, ModelRequest) and is_conversational(event)
@@ -652,47 +640,46 @@ def serialize_assistant_blocks(
     ]
 
 
-def _replay_events(messages: Iterable[BaseEvent]) -> tuple[list[BaseEvent], dict[int, AnthropicAssistantEvent]]:
-    # A snapshot can only replay with its own response. Its block observations
-    # never replay separately, even if the snapshot's response was lost. Service
-    # views do not end a replay group.
-    events: list[BaseEvent] = []
-    snapshots: dict[int, AnthropicAssistantEvent] = {}
-    response_id: str | None = None
-    response_index = -1
-    covered: Counter[tuple[str, str]] = Counter()
-    for event in reversed(list(messages)):
-        if isinstance(event, ModelResponse):
-            response_id = event.response_id
-            response_index = len(events)
-            covered.clear()
-        elif _ends_replay_group(event):
-            response_id = None
-            covered.clear()
-        elif isinstance(event, AnthropicAssistantEvent):
-            if response_id is not None and event.response_id == response_id and response_index not in snapshots:
-                snapshots[response_index] = event
-            covered.update(key for block in event.blocks if (key := _observation_key(block)) is not None)
-            continue
-        elif isinstance(
-            event, (AnthropicServerToolCallEvent, AnthropicServerToolResultEvent, AnthropicRedactedThinkingEvent)
-        ):
-            key = _observation_key(event.block)
-            if key is not None and covered[key]:
-                covered[key] -= 1
-                continue
-            if event.observation_only:
-                continue
-        events.append(event)
-    events.reverse()
-    return events, {len(events) - 1 - index: snapshot for index, snapshot in snapshots.items()}
+def _replay_response_blocks(response: AnthropicModelResponse, resolved_tool_ids: set[str]) -> list[ContentBlockParam]:
+    resolved = {call.id for call in response.tool_calls.calls} & resolved_tool_ids
+    blocks = serialize_assistant_blocks(response.replay_blocks, resolved_tool_ids=resolved)
+    text = response.content
+    if text == response.replay_text:
+        return blocks
+
+    # A middleware may rewrite the durable text after the client returns.
+    # Replace the original text at its first position; leave signed blocks untouched.
+    content: list[ContentBlockParam] = []
+    replacement_at: int | None = None
+    for block in blocks:
+        if block["type"] == "text":
+            if replacement_at is None:
+                replacement_at = len(content)
+        else:
+            content.append(block)
+    if text:
+        if replacement_at is None:
+            replacement_at = next((i for i, block in enumerate(content) if block["type"] == "tool_use"), len(content))
+        content.insert(replacement_at, _text_block(text))
+    return content
+
+
+def _is_replay_input(event: BaseEvent) -> bool:
+    # Split snapshots from older builds cannot safely be attached by position or provider ID.
+    if isinstance(event, AnthropicAssistantEvent):
+        return False
+    if isinstance(
+        event, (AnthropicServerToolCallEvent, AnthropicServerToolResultEvent, AnthropicRedactedThinkingEvent)
+    ):
+        return not event.observation_only
+    return True
 
 
 def convert_messages(
     messages: Iterable[BaseEvent],
     serializer: SerializerProto,
 ) -> list[MessageParam]:
-    event_list, snapshots = _replay_events(messages)
+    event_list = [event for event in messages if _is_replay_input(event)]
 
     # Collect all tool_use IDs present in the conversation so we can
     # drop orphaned tool_result blocks whose matching tool_use was
@@ -756,20 +743,23 @@ def convert_messages(
                     emitted_result_ids.add(r.parent_id)
 
     legacy_blocks: list[ContentBlockParam] = []
-    for index, message in enumerate(event_list):
+    for message in event_list:
         if legacy_blocks and _ends_replay_group(message):
             turns.append(_turn("assistant", legacy_blocks))
             legacy_blocks = []
         if isinstance(message, ModelResponse):
-            if (native_turn := snapshots.get(index)) is not None:
-                resolved = {call.id for call in message.tool_calls.calls} & resolved_tool_ids
-                if native_blocks := serialize_assistant_blocks(native_turn.blocks, resolved_tool_ids=resolved):
-                    turns.append(_turn("assistant", [*legacy_blocks, *native_blocks]))
+            if isinstance(message, AnthropicModelResponse):
+                # Legacy standalone thinking has no ownership link to a new response.
                 legacy_blocks = []
-                continue
+                if message.replay_blocks:
+                    if native_blocks := _replay_response_blocks(message, resolved_tool_ids):
+                        turns.append(_turn("assistant", native_blocks))
+                    continue
 
             content, legacy_blocks = legacy_blocks, []
-            if message.message:
+            if isinstance(message.message, MultipartModelMessage):
+                content.extend(_text_block(part) for part in message.message.parts)
+            elif message.message:
                 content.append(_text_block(message.message.content))
             # Skip tool_use blocks whose matching tool_result is missing
             # from the event list. See the `resolved_tool_ids` block above

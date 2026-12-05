@@ -142,7 +142,7 @@ async def test_process_stream_normalizes_usage():
     stream.__aiter__ = lambda self: _async_iter([text_delta])
     stream.get_final_message = AsyncMock(return_value=final_message)
 
-    result = await client._process_stream(stream, _make_context())
+    result, _ = await client._process_stream(stream, _make_context())
 
     assert isinstance(result, ModelResponse)
     assert result.usage == Usage(
