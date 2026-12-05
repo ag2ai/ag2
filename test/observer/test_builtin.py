@@ -439,9 +439,10 @@ class TestLoopDetector:
         for _ in range(3):
             await ctx.send(ToolCallEvent(name="search", arguments="q"))
 
-        assert len(signals) == 1
-        assert signals[0].severity is Severity.WARNING
-        assert "loop" in signals[0].message.lower()
+        [alert] = signals
+        assert alert.severity is Severity.WARNING
+        assert "loop" in alert.message.lower()
+        assert "subtask" not in alert.message
 
     async def test_different_calls_no_signal(self) -> None:
         stream = MemoryStream()
