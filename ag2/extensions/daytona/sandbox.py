@@ -5,6 +5,7 @@
 import asyncio
 import atexit
 import logging
+import re
 import shlex
 from contextlib import suppress
 from pathlib import Path, PurePosixPath
@@ -22,6 +23,8 @@ from ag2.annotations import Variable
 from ag2.tools.sandbox import ExecResult, SandboxBase
 
 logger = logging.getLogger(__name__)
+
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
 
 class DaytonaSandbox(SandboxBase):
@@ -106,12 +109,22 @@ class DaytonaSandbox(SandboxBase):
         env: dict[str, str] | None = None,
         timeout: float | None = None,
     ) -> ExecResult:
-        del env  # Daytona's process.exec does not accept per-call env.
         if not argv:
             return ExecResult(output="", exit_code=2)
 
         sandbox = await self._ensure_sandbox()
         cmd = shlex.join(argv)
+        if env:
+            # Daytona's process.exec takes a single shell command and has no
+            # per-call env parameter, so prefix the command with `env`
+            # assignments instead of silently dropping them (the other
+            # backends pass env through, and the Sandbox protocol requires
+            # it to be merged into the process environment).
+            for key in env:
+                if not _ENV_NAME.match(key):
+                    raise ValueError(f"Invalid environment variable name for a Daytona sandbox: {key!r}")
+            assignments = " ".join(f"{key}={shlex.quote(value)}" for key, value in env.items())
+            cmd = f"env {assignments} {cmd}"
         exec_timeout = int(timeout) if timeout is not None else self._default_timeout
         try:
             response = await sandbox.process.exec(cmd, timeout=exec_timeout)
