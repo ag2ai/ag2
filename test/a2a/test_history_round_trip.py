@@ -2,10 +2,13 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from ag2.a2a.mappers.history import events_to_payload, payload_to_events
+import pytest
+
+from ag2.a2a.mappers import build_tool_result_message, events_to_payload, parse_message, payload_to_events
 from ag2.events import (
     ToolCallEvent,
     ToolCallsEvent,
+    ToolErrorEvent,
     ToolResult,
     ToolResultEvent,
     ToolResultsEvent,
@@ -44,3 +47,29 @@ def test_wrapper_and_leaves_serialize_independently() -> None:
     restored = payload_to_events(events_to_payload([wrapper, leaf]))
 
     assert restored == [wrapper, leaf]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(TimeoutError(), id="empty-timeout"),
+        pytest.param(AssertionError(), id="empty-assertion"),
+        pytest.param(ValueError("out of range"), id="nonempty-value-error"),
+    ],
+)
+def test_tool_error_round_trip_preserves_error_and_message(error: Exception) -> None:
+    # ``str(TimeoutError())`` is ``""``; it must still come back as an error,
+    # or the model receives the failure as a successful tool result.
+    call = ToolCallEvent(id="call-1", name="get_weather", arguments="{}")
+    sent = ToolErrorEvent.from_call(call, error)
+
+    message = build_tool_result_message([sent], history_events=[sent], task_id="task-1")
+    parsed = parse_message(message)
+    [from_tool_results] = parsed.tool_results
+    [from_history] = parsed.history_events
+
+    for restored in (from_tool_results, from_history):
+        assert isinstance(restored, ToolErrorEvent)
+        assert restored.parent_id == "call-1"
+        assert restored.name == "get_weather"
+        assert str(restored.error) == str(error)
