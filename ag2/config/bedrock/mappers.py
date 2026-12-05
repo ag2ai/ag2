@@ -5,7 +5,7 @@
 import json
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from fast_depends.library.serializer import SerializerProto
@@ -16,6 +16,7 @@ from ag2.events import (
     BinaryInput,
     BinaryType,
     DataInput,
+    DrainedModelRequest,
     Input,
     ModelRequest,
     ModelResponse,
@@ -31,7 +32,7 @@ from ag2.response import ResponseProto
 from ag2.tools.final import FunctionToolSchema
 from ag2.tools.schemas import ToolSchema
 
-from .events import BedrockReasoningEvent
+from .events import BedrockReasoningEvent, BedrockReasoningResponse, _ConverseReplayScope
 
 if TYPE_CHECKING:
     from types_aiobotocore_bedrock_runtime.literals import (
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
     )
     from types_aiobotocore_bedrock_runtime.type_defs import (
         ContentBlockTypeDef,
+        ContentBlockUnionTypeDef,
         DocumentBlockTypeDef,
         ImageBlockTypeDef,
         JsonSchemaDefinitionTypeDef,
@@ -252,7 +254,7 @@ def _input_to_tool_result_block(inp: Input, serializer: SerializerProto) -> "Too
 def _append_blocks(
     result: list["MessageTypeDef"],
     role: "ConversationRoleType",
-    blocks: list["ContentBlockTypeDef"],
+    blocks: Sequence["ContentBlockUnionTypeDef"],
 ) -> None:
     """Append blocks, merging same-role runs (Converse requires user-first, alternating roles)."""
     if not blocks:
@@ -260,33 +262,54 @@ def _append_blocks(
 
     if result and result[-1]["role"] == role:
         # MessageTypeDef declares content as a Sequence; every run here was built as a list
-        cast("list[ContentBlockTypeDef]", result[-1]["content"]).extend(blocks)
+        cast("list[ContentBlockUnionTypeDef]", result[-1]["content"]).extend(blocks)
         return
 
     if not result and role == "assistant":
         result.append({"role": "user", "content": [{"text": _CONTINUATION_TEXT}]})
 
-    result.append({"role": role, "content": blocks})
+    result.append({"role": role, "content": list(blocks)})
+
+
+def _matches_response(blocks: Sequence["ContentBlockUnionTypeDef"], response: ModelResponse) -> bool:
+    # Policies can redact an assistant message as well as messages in its prefix.
+    if "".join(block["text"] for block in blocks if "text" in block) != (response.content or ""):
+        return False
+    native_calls = [block["toolUse"] for block in blocks if "toolUse" in block]
+    try:
+        return len(native_calls) == len(response.tool_calls.calls) and all(
+            native["toolUseId"] == call.id
+            and native["name"] == call.name
+            and native["input"] == json.loads(call.arguments or "{}")
+            for native, call in zip(native_calls, response.tool_calls.calls, strict=True)
+        )
+    except json.JSONDecodeError:
+        return False
 
 
 def convert_messages(
     messages: Iterable[BaseEvent],
     serializer: SerializerProto,
+    *,
+    replay_scope: "_ConverseReplayScope | None" = None,
 ) -> list["MessageTypeDef"]:
     event_list = list(messages)
-
-    # toolUse ids present in the conversation — toolResults without a match are dropped
-    valid_tool_ids: set[str] = set()
-    for message in event_list:
-        if isinstance(message, ModelResponse):
-            for call in message.tool_calls.calls:
-                valid_tool_ids.add(call.id)
+    emitted_call_ids: set[str] = set()
 
     # Mirror case: toolUse blocks whose result never persisted are dropped too.
     # Loose ToolResultEvent leaves count as resolving their parent.
     resolved_tool_ids: set[str] = set()
+    active_response: ModelResponse | None = None
     for message in event_list:
-        if isinstance(message, ToolResultsEvent):
+        if isinstance(message, ModelResponse):
+            active_response = message
+        elif (
+            isinstance(message, ModelRequest)
+            and not isinstance(message, DrainedModelRequest)
+            and message.origin == "user"
+        ):
+            active_response = None
+        elif isinstance(message, ToolResultsEvent):
             for r in message.results:
                 if r.parent_id:
                     resolved_tool_ids.add(r.parent_id)
@@ -295,22 +318,55 @@ def convert_messages(
 
     # Pre-populate from wrappers so the loose-leaf fallback below doesn't
     # double-emit a toolResult that a later ToolResultsEvent also carries.
-    emitted_result_ids: set[str] = set()
-    for message in event_list:
-        if isinstance(message, ToolResultsEvent):
-            for r in message.results:
-                if r.parent_id in valid_tool_ids:
-                    emitted_result_ids.add(r.parent_id)
+    emitted_result_ids = {
+        r.parent_id
+        for message in event_list
+        if isinstance(message, ToolResultsEvent)
+        for r in message.results
+        if r.parent_id is not None
+    }
 
     result: list[MessageTypeDef] = []
+    legacy_replay: BedrockReasoningEvent | None = None
 
     for message in event_list:
-        if isinstance(message, ModelResponse):
+        if isinstance(message, BedrockReasoningEvent):
+            legacy_replay = message
+        elif isinstance(message, ModelResponse):
             content: list[ContentBlockTypeDef] = []
             if isinstance(message.message, MultipartModelMessage):
                 content.extend({"text": part} for part in message.message.parts)
             elif message.message:
                 content.append({"text": message.message.content})
+
+            if isinstance(message, BedrockReasoningResponse) or legacy_replay is not None:
+                if isinstance(message, BedrockReasoningResponse):
+                    blocks, fingerprint = message.replay_blocks, message.request_fingerprint
+                elif legacy_replay is not None:
+                    blocks, fingerprint = legacy_replay.blocks, legacy_replay.request_fingerprint
+                legacy_replay = None
+                call_ids = {call.id for call in message.tool_calls.calls}
+                if (
+                    blocks
+                    and replay_scope is not None
+                    and fingerprint == replay_scope.fingerprint(result)
+                    and call_ids <= resolved_tool_ids
+                    and _matches_response(blocks, message)
+                ):
+                    _append_blocks(result, "assistant", blocks)
+                    emitted_call_ids.update(call_ids)
+                    continue
+                if call_ids and message is active_response:
+                    raise ValueError(
+                        "Cannot replay the active Bedrock reasoning tool round: replay data is incomplete or "
+                        "the original conversation, system prompt, or tools changed. "
+                        "Keep them unchanged until the round completes."
+                    )
+                # Drop an invalid historical reasoning block and both halves of
+                # its tool round, but keep the policy's version of the visible answer.
+                _append_blocks(result, "assistant", content)
+                continue
+
             # Orphan toolUse blocks are dropped; assistant text is kept.
             for call in message.tool_calls.calls:
                 if call.id not in resolved_tool_ids:
@@ -327,12 +383,8 @@ def convert_messages(
                     "input": json.loads(call.arguments or "{}"),
                 }
                 content.append({"toolUse": tool_use})
+                emitted_call_ids.add(call.id)
             _append_blocks(result, "assistant", content)
-
-        elif isinstance(message, BedrockReasoningEvent):
-            # The replay event precedes the ModelResponse, so the reasoning block
-            # is emitted before that response's text and toolUse blocks.
-            _append_blocks(result, "assistant", [{"reasoningContent": block} for block in message.blocks])
 
         elif isinstance(message, ToolResultsEvent):
             tool_results: list[ContentBlockTypeDef] = []
@@ -340,7 +392,7 @@ def convert_messages(
                 # Converse rejects a toolResult with no toolUse in the prior
                 # turn — applies even when compaction removed every toolUse.
                 # (A None parent_id never matches; spelling it out is what narrows toolUseId to str.)
-                if r.parent_id is None or r.parent_id not in valid_tool_ids:
+                if r.parent_id is None or r.parent_id not in emitted_call_ids:
                     continue
                 tool_result: ToolResultBlockTypeDef = {
                     "toolUseId": r.parent_id,
@@ -352,28 +404,28 @@ def convert_messages(
             _append_blocks(result, "user", tool_results)
 
         elif isinstance(message, ModelRequest):
-            blocks = [_input_to_block(inp, serializer) for inp in message.parts]
-            _append_blocks(result, "user", blocks)
+            legacy_replay = None
+            _append_blocks(result, "user", [_input_to_block(inp, serializer) for inp in message.parts])
 
         elif isinstance(message, CompactionSummary):
             # Surface the summary as a user turn so it stays visible and gives a valid opening turn
             _append_blocks(result, "user", [{"text": f"[Summary of earlier conversation]\n{message.summary}"}])
 
-        elif isinstance(message, (ToolResultEvent, ToolErrorEvent)):
-            # Loose result whose ToolResultsEvent wrapper never persisted.
-            if (
-                message.parent_id is not None
-                and message.parent_id in valid_tool_ids
-                and message.parent_id not in emitted_result_ids
-            ):
-                emitted_result_ids.add(message.parent_id)
-                loose_result: ToolResultBlockTypeDef = {
-                    "toolUseId": message.parent_id,
-                    "content": [_input_to_tool_result_block(part, serializer) for part in message.result.parts],
-                }
-                if isinstance(message, ToolErrorEvent):
-                    loose_result["status"] = "error"
-                _append_blocks(result, "user", [{"toolResult": loose_result}])
+        # Loose result whose ToolResultsEvent wrapper never persisted.
+        elif (
+            isinstance(message, (ToolResultEvent, ToolErrorEvent))
+            and message.parent_id is not None
+            and message.parent_id in emitted_call_ids
+            and message.parent_id not in emitted_result_ids
+        ):
+            emitted_result_ids.add(message.parent_id)
+            loose_result: ToolResultBlockTypeDef = {
+                "toolUseId": message.parent_id,
+                "content": [_input_to_tool_result_block(part, serializer) for part in message.result.parts],
+            }
+            if isinstance(message, ToolErrorEvent):
+                loose_result["status"] = "error"
+            _append_blocks(result, "user", [{"toolResult": loose_result}])
 
     return result
 

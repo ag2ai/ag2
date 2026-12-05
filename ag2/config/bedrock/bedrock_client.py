@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
-from collections.abc import AsyncIterable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterable, Iterable, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Required, TypedDict, cast
@@ -28,15 +28,18 @@ from ag2.events import (
 from ag2.response import ResponseProto
 from ag2.tools.schemas import ToolSchema
 
-from .events import BedrockReasoningEvent
+from .events import BedrockReasoningResponse, _ConverseReplayScope
 from .mappers import convert_messages, normalize_usage, response_proto_to_output_config, tool_to_api
 
 if TYPE_CHECKING:
     from aiobotocore.config import AioConfig
     from types_aiobotocore_bedrock_runtime.type_defs import (
+        ContentBlockTypeDef,
+        ConverseRequestTypeDef,
         ConverseResponseTypeDef,
         ConverseStreamOutputTypeDef,
         ConverseStreamRequestTypeDef,
+        GuardrailConfigurationTypeDef,
         GuardrailStreamConfigurationTypeDef,
         InferenceConfigurationTypeDef,
         PerformanceConfigurationTypeDef,
@@ -54,10 +57,10 @@ class CreateOptions(TypedDict, total=False):
     temperature: float
     top_p: float
     stop_sequences: list[str]
-    additional_model_request_fields: Mapping[str, object]
+    additional_model_request_fields: dict[str, Any]
     additional_model_response_field_paths: list[str]
-    guardrail_config: "GuardrailStreamConfigurationTypeDef"
-    performance_config: "PerformanceConfigurationTypeDef"
+    guardrail_config: dict[str, Any]
+    performance_config: dict[str, Any]
     request_metadata: dict[str, str]
 
 
@@ -96,7 +99,12 @@ class _ReasoningAccumulator:
 
 
 class BedrockClient(LLMClient):
-    """Amazon Bedrock client for the Converse API (aiobotocore)."""
+    """Amazon Bedrock client for the Converse API (aiobotocore).
+
+    History policies must leave the request that produced a running reasoning
+    tool round unchanged until its results are sent. If the prefix, prompt or
+    tools change, the client stops locally rather than undoing policy changes.
+    """
 
     def __init__(
         self,
@@ -117,12 +125,14 @@ class BedrockClient(LLMClient):
         self._session = session or AioSession(profile=profile_name)
 
         config = botocore_config
-        if config is None:
+        if config is None and (timeout is not None or max_retries is not None):
+            config_kwargs: dict[str, Any] = {}
             if timeout is not None:
-                config = BotocoreConfig(connect_timeout=timeout, read_timeout=timeout)
+                config_kwargs["connect_timeout"] = timeout
+                config_kwargs["read_timeout"] = timeout
             if max_retries is not None:
-                retries_config = BotocoreConfig(retries={"max_attempts": max_retries, "mode": "standard"})
-                config = config.merge(retries_config) if config is not None else retries_config
+                config_kwargs["retries"] = {"max_attempts": max_retries, "mode": "standard"}
+            config = BotocoreConfig(**config_kwargs)
 
         self._client_kwargs: _ClientOptions = {}
         if aws_access_key_id is not None:
@@ -157,13 +167,13 @@ class BedrockClient(LLMClient):
         else:
             prompt = context.prompt
 
-        bedrock_messages = convert_messages(messages, serializer)
         tools_list = [tool_to_api(t) for t in tools]
-
-        # The streaming request has the same fields, with an extra guardrail option.
-        kwargs: ConverseStreamRequestTypeDef = {"modelId": self._model, "messages": bedrock_messages}
-
         system_text = "\n".join(prompt)
+        replay_scope = _ConverseReplayScope(self._model, system_text, tools_list)
+        bedrock_messages = convert_messages(messages, serializer, replay_scope=replay_scope)
+        request_fingerprint = replay_scope.fingerprint(bedrock_messages)
+        kwargs: ConverseRequestTypeDef = {"modelId": self._model, "messages": bedrock_messages}
+
         if system_text:
             kwargs["system"] = [{"text": system_text}]
 
@@ -190,24 +200,29 @@ class BedrockClient(LLMClient):
             kwargs["additionalModelRequestFields"] = dict(request_fields)
         if (response_paths := self._create_options.get("additional_model_response_field_paths")) is not None:
             kwargs["additionalModelResponseFieldPaths"] = response_paths
-        if (guardrail := self._create_options.get("guardrail_config")) is not None:
-            kwargs["guardrailConfig"] = guardrail
+        guardrail = self._create_options.get("guardrail_config")
+        if not self._streaming and guardrail is not None:
+            kwargs["guardrailConfig"] = cast("GuardrailConfigurationTypeDef", guardrail)
         if (performance := self._create_options.get("performance_config")) is not None:
-            kwargs["performanceConfig"] = performance
+            kwargs["performanceConfig"] = cast("PerformanceConfigurationTypeDef", performance)
         if (request_metadata := self._create_options.get("request_metadata")) is not None:
             kwargs["requestMetadata"] = request_metadata
 
         async with self._session.create_client("bedrock-runtime", **self._client_kwargs) as client:
             if self._streaming:
-                stream_response = await client.converse_stream(**kwargs)
-                return await self._process_stream(stream_response["stream"], context)
+                stream_kwargs = cast("ConverseStreamRequestTypeDef", kwargs)
+                if guardrail is not None:
+                    stream_kwargs["guardrailConfig"] = cast("GuardrailStreamConfigurationTypeDef", guardrail)
+                stream_response = await client.converse_stream(**stream_kwargs)
+                return await self._process_stream(stream_response["stream"], context, request_fingerprint)
 
-            return await self._process_completion(await client.converse(**kwargs), context)
+            return await self._process_completion(await client.converse(**kwargs), context, request_fingerprint)
 
     async def _process_completion(
         self,
         response: "ConverseResponseTypeDef",
         context: "ConversationContext",
+        request_fingerprint: str,
     ) -> ModelResponse:
         output = response.get("output")
         message = output.get("message") if output is not None else None
@@ -215,12 +230,12 @@ class BedrockClient(LLMClient):
 
         text_parts: list[str] = []
         calls: list[ToolCallEvent] = []
-        reasoning_blocks: list[ReasoningContentBlockOutputTypeDef] = []
+        has_reasoning = False
         for block in content_blocks:
             if reasoning := block.get("reasoningContent"):
                 if (reasoning_text := reasoning.get("reasoningText")) and reasoning_text["text"]:
                     await context.send(ModelReasoning(reasoning_text["text"]))
-                reasoning_blocks.append(reasoning)
+                has_reasoning = True
 
             if text := block.get("text"):
                 text_parts.append(text)
@@ -234,16 +249,14 @@ class BedrockClient(LLMClient):
                     )
                 )
 
-        if reasoning_blocks:
-            await context.send(BedrockReasoningEvent(reasoning_blocks))
-
         model_msg: MultipartModelMessage | None = None
         if text_parts:
             model_msg = MultipartModelMessage(text_parts)
             # Keep the completed ModelMessage event for existing stream observers.
             await context.send(ModelMessage(model_msg.content))
 
-        return ModelResponse(
+        response_type = BedrockReasoningResponse if has_reasoning else ModelResponse
+        result = response_type(
             message=model_msg,
             tool_calls=ToolCallsEvent(calls),
             usage=normalize_usage(response.get("usage")),
@@ -252,20 +265,24 @@ class BedrockClient(LLMClient):
             provider="bedrock",
             finish_reason=response.get("stopReason"),
         )
+        if isinstance(result, BedrockReasoningResponse):
+            result.replay_blocks = list(content_blocks)
+            result.request_fingerprint = request_fingerprint
+        return result
 
     async def _process_stream(
         self,
         stream: AsyncIterable["ConverseStreamOutputTypeDef"],
         context: "ConversationContext",
+        request_fingerprint: str,
     ) -> ModelResponse:
         full_content: str = ""
         usage = Usage()
         finish_reason: str | None = None
-        calls: list[ToolCallEvent] = []
-
-        # toolUse input arrives as partial JSON strings, accumulated by contentBlockIndex
+        # Converse streams deltas for text, tool input and reasoning independently.
         tool_accs: dict[int, dict[str, str]] = {}
         reasoning_accs: dict[int, _ReasoningAccumulator] = {}
+        text_accs: dict[int, str] = {}
 
         async for event in stream:
             if block_start := event.get("contentBlockStart"):
@@ -277,22 +294,21 @@ class BedrockClient(LLMClient):
                     }
 
             elif block_delta := event.get("contentBlockDelta"):
+                index = block_delta["contentBlockIndex"]
                 delta = block_delta["delta"]
-                if text := delta.get("text"):
-                    full_content += text
-                    await context.send(ModelMessageChunk(text))
+                if (text := delta.get("text")) is not None:
+                    text_accs[index] = text_accs.get(index, "") + text
+                    if text:
+                        full_content += text
+                        await context.send(ModelMessageChunk(text))
                 if reasoning := delta.get("reasoningContent"):
-                    reasoning_accs.setdefault(block_delta["contentBlockIndex"], _ReasoningAccumulator()).add(reasoning)
+                    if index not in reasoning_accs:
+                        reasoning_accs[index] = _ReasoningAccumulator()
+                    reasoning_accs[index].add(reasoning)
                     if reasoning_text := reasoning.get("text"):
                         await context.send(ModelReasoning(reasoning_text))
-                if (tool_delta := delta.get("toolUse")) and (
-                    acc := tool_accs.get(block_delta["contentBlockIndex"])
-                ) is not None:
+                if (tool_delta := delta.get("toolUse")) and (acc := tool_accs.get(index)) is not None:
                     acc["arguments"] += tool_delta["input"]
-
-            elif block_stop := event.get("contentBlockStop"):
-                if (acc := tool_accs.pop(block_stop["contentBlockIndex"], None)) is not None:
-                    calls.append(ToolCallEvent(id=acc["id"], name=acc["name"], arguments=acc["arguments"] or "{}"))
 
             elif message_stop := event.get("messageStop"):
                 finish_reason = message_stop.get("stopReason")
@@ -300,26 +316,52 @@ class BedrockClient(LLMClient):
             elif metadata := event.get("metadata"):
                 usage = normalize_usage(metadata.get("usage"))
 
-        # Flush tool calls whose contentBlockStop never arrived.
-        for acc in tool_accs.values():
-            calls.append(ToolCallEvent(id=acc["id"], name=acc["name"], arguments=acc["arguments"] or "{}"))
-        # Publish one replay event, ordered by index even if a stop event is missing.
-        reasoning_blocks = [
-            block for index in sorted(reasoning_accs) if (block := reasoning_accs[index].to_block()) is not None
-        ]
-        if reasoning_blocks:
-            await context.send(BedrockReasoningEvent(reasoning_blocks))
-
+        calls = {
+            index: ToolCallEvent(id=acc["id"], name=acc["name"], arguments=acc["arguments"] or "{}")
+            for index, acc in sorted(tool_accs.items())
+        }
+        reasoning_blocks = {
+            index: block for index, acc in reasoning_accs.items() if (block := acc.to_block()) is not None
+        }
         message: ModelMessage | None = None
         if full_content:
             message = ModelMessage(full_content)
             await context.send(message)
 
-        return ModelResponse(
+        response_type = BedrockReasoningResponse if reasoning_blocks else ModelResponse
+        result = response_type(
             message=message,
-            tool_calls=ToolCallsEvent(calls),
+            tool_calls=ToolCallsEvent(list(calls.values())),
             usage=usage,
             model=self._model,
             provider="bedrock",
             finish_reason=finish_reason,
         )
+        if isinstance(result, BedrockReasoningResponse):
+            result.request_fingerprint = request_fingerprint
+            if finish_reason is not None:
+                blocks = _stream_replay_blocks(reasoning_blocks, text_accs, calls)
+                result.replay_blocks = list(blocks) if blocks is not None else None
+        return result
+
+
+def _stream_replay_blocks(
+    reasoning: "dict[int, ReasoningContentBlockOutputTypeDef]",
+    text: dict[int, str],
+    calls: dict[int, ToolCallEvent],
+) -> "list[ContentBlockTypeDef] | None":
+    blocks: list[ContentBlockTypeDef] = []
+    for index in sorted(reasoning.keys() | text.keys() | calls.keys()):
+        if index in reasoning:
+            blocks.append({"reasoningContent": reasoning[index]})
+        elif index in text:
+            blocks.append({"text": text[index]})
+        else:
+            call = calls[index]
+            try:
+                tool_input = json.loads(call.arguments)
+            except json.JSONDecodeError:
+                # Preserve the raw call for the tool executor, but never replay malformed JSON.
+                return None
+            blocks.append({"toolUse": {"toolUseId": call.id, "name": call.name, "input": tool_input}})
+    return blocks

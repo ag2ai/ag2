@@ -6,7 +6,7 @@ import pytest
 from dirty_equals import IsPartialDict
 
 from ag2 import Agent
-from ag2.config.bedrock.events import BedrockReasoningEvent
+from ag2.config.bedrock import BedrockReasoningResponse
 from ag2.events import (
     ModelMessage,
     ModelMessageChunk,
@@ -109,12 +109,13 @@ async def test_non_streaming_reasoning_content(bedrock: FakeBedrock) -> None:
         ],
     )
 
-    _, events = await ask(bedrock.config())
+    response, events = await ask(bedrock.config())
 
-    assert events == [
-        ModelReasoning("thinking..."),
-        BedrockReasoningEvent([{"reasoningText": {"text": "thinking..."}}]),
-        ModelMessage("done"),
+    assert events == [ModelReasoning("thinking..."), ModelMessage("done")]
+    assert isinstance(response, BedrockReasoningResponse)
+    assert response.replay_blocks == [
+        {"reasoningContent": {"reasoningText": {"text": "thinking..."}}},
+        {"text": "done"},
     ]
 
 
@@ -186,16 +187,14 @@ class TestStreaming:
         bedrock.stream_events = [
             ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "hmm"}}}),
             ("contentBlockDelta", {"contentBlockIndex": 1, "delta": {"text": "answer"}}),
+            ("messageStop", {"stopReason": "end_turn"}),
         ]
 
-        _, events = await ask(bedrock.config(streaming=True))
+        response, events = await ask(bedrock.config(streaming=True))
 
-        assert events == [
-            ModelReasoning("hmm"),
-            ModelMessageChunk("answer"),
-            BedrockReasoningEvent([{"reasoningText": {"text": "hmm"}}]),
-            ModelMessage("answer"),
-        ]
+        assert events == [ModelReasoning("hmm"), ModelMessageChunk("answer"), ModelMessage("answer")]
+        assert isinstance(response, BedrockReasoningResponse)
+        assert response.replay_blocks == [{"reasoningContent": {"reasoningText": {"text": "hmm"}}}, {"text": "answer"}]
 
     async def test_missing_metadata_yields_empty_usage(self, bedrock: FakeBedrock) -> None:
         bedrock.stream_events = [
