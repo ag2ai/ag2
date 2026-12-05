@@ -4,30 +4,41 @@
 
 import base64
 import json
-import logging
 from collections.abc import Iterable, Sequence
+from functools import cache
 from typing import Any, Literal, TypeAlias, cast
 
 from anthropic.types import (
     CacheControlEphemeralParam,
     CitationsConfigParam,
+    CodeExecutionTool20250825Param,
+    CodeExecutionTool20260120Param,
     CodeExecutionTool20260521Param,
+    ContentBlock,
     ContentBlockParam,
     DirectCallerParam,
     DocumentBlockParam,
     ImageBlockParam,
     MemoryTool20250818Param,
     MessageParam,
+    OutputConfigParam,
     ServerToolCaller20260120Param,
     ServerToolCallerParam,
+    SkillParams,
+    TextBlock,
     TextBlockParam,
+    ThinkingBlock,
     ToolBash20250124Param,
     ToolParam,
     ToolResultBlockParam,
     ToolSearchToolBm25_20251119Param,
     ToolSearchToolRegex20251119Param,
+    ToolUnionParam,
     ToolUseBlockParam,
     UserLocationParam,
+    WebFetchTool20250910Param,
+    WebFetchTool20260209Param,
+    WebFetchTool20260309Param,
     WebFetchTool20260318Param,
     WebFetchURLSourceAllParam,
     WebFetchURLSourceExceptParam,
@@ -35,17 +46,25 @@ from anthropic.types import (
     WebFetchURLSourceOnlyParam,
     WebFetchURLSourceToolReferenceParam,
     WebFetchURLSourcesParam,
+    WebSearchTool20250305Param,
+    WebSearchTool20260209Param,
     WebSearchTool20260318Param,
 )
+from anthropic.types.beta import BetaMCPToolsetParam, BetaRequestMCPServerURLDefinitionParam
 from anthropic.types.tool_result_block_param import Content as ToolResultContent
 from anthropic.types.tool_use_block_param import Caller
 from fast_depends.library.serializer import SerializerProto
+from pydantic import BaseModel, TypeAdapter, ValidationError
+from typing_extensions import TypeIs
 
 from ag2.compact import CompactionSummary
 from ag2.config.anthropic.events import (
+    AnthropicAssistantEvent,
+    AnthropicModelResponse,
     AnthropicRedactedThinkingEvent,
     AnthropicServerToolCallEvent,
     AnthropicServerToolResultEvent,
+    AnthropicThinkingEvent,
 )
 from ag2.events import (
     BaseEvent,
@@ -55,6 +74,7 @@ from ag2.events import (
     FileIdInput,
     ModelRequest,
     ModelResponse,
+    MultipartModelMessage,
     TextInput,
     ToolCallEvent,
     ToolErrorEvent,
@@ -62,10 +82,8 @@ from ag2.events import (
     ToolResultsEvent,
     UrlInput,
     Usage,
+    is_conversational,
 )
-
-logger = logging.getLogger(__name__)
-
 from ag2.exceptions import (
     UnsupportedInputError,
     UnsupportedToolError,
@@ -102,6 +120,8 @@ UrlSourceParam: TypeAlias = UnfilteredUrlSourceParam | WebFetchURLSourceOnlyPara
 
 #: The two tool search variants, each carrying its own ``name``/``type`` pairing.
 ToolSearchParam: TypeAlias = ToolSearchToolRegex20251119Param | ToolSearchToolBm25_20251119Param
+
+AnthropicToolParam: TypeAlias = ToolUnionParam | BetaMCPToolsetParam
 
 WEB_FETCH_USE_CACHE_SINCE: WebFetchVersions = "web_fetch_20260309"
 WEB_FETCH_RESPONSE_INCLUSION_SINCE: WebFetchVersions = "web_fetch_20260318"
@@ -140,7 +160,7 @@ def _ensure_additional_properties_false(schema: dict[str, Any]) -> dict[str, Any
     return schema
 
 
-def response_proto_to_output_config(response: ResponseProto | None) -> dict[str, Any] | None:
+def response_proto_to_output_config(response: ResponseProto[Any] | None) -> OutputConfigParam | None:
     """Convert a ResponseProto to Anthropic output_config."""
     if not response or not response.json_schema:
         return None
@@ -222,17 +242,20 @@ def _url_sources_to_api(url_sources: UrlSources) -> WebFetchURLSourcesParam:
     return result
 
 
-def _web_fetch_tool_to_api(t: WebFetchToolSchema) -> dict[str, Any]:
-    """Build the web fetch entry, checking its fields against the newest version's param.
-
-    Its fields are a superset of every older one's, and the gate above has already refused any
-    option the selected version predates. The params differ only in the `type` literal, so the
-    selected version replaces the newest one's on the way out.
-    """
-    result: WebFetchTool20260318Param = {
-        "type": "web_fetch_20260318",
-        "name": WEB_FETCH_TOOL_NAME,
-    }
+def _web_fetch_tool_to_api(t: WebFetchToolSchema) -> ToolUnionParam:
+    """Build the selected version's schema and set the options it supports."""
+    version = t.web_fetch_version
+    result: (
+        WebFetchTool20250910Param | WebFetchTool20260209Param | WebFetchTool20260309Param | WebFetchTool20260318Param
+    )
+    if version == "web_fetch_20250910":
+        result = WebFetchTool20250910Param(type=version, name=WEB_FETCH_TOOL_NAME)
+    elif version == "web_fetch_20260209":
+        result = WebFetchTool20260209Param(type=version, name=WEB_FETCH_TOOL_NAME)
+    elif version == "web_fetch_20260309":
+        result = WebFetchTool20260309Param(type=version, name=WEB_FETCH_TOOL_NAME)
+    else:
+        result = WebFetchTool20260318Param(type=version, name=WEB_FETCH_TOOL_NAME)
     if t.max_uses is not None:
         result["max_uses"] = t.max_uses
     if t.allowed_domains is not None:
@@ -245,13 +268,13 @@ def _web_fetch_tool_to_api(t: WebFetchToolSchema) -> dict[str, Any]:
         result["max_content_tokens"] = t.max_content_tokens
     if t.strict is not None:
         result["strict"] = t.strict
-    if t.use_cache is not None:
-        result["use_cache"] = t.use_cache
-    if t.response_inclusion is not None:
-        result["response_inclusion"] = t.response_inclusion
     if t.url_sources is not None and (sources := _url_sources_to_api(t.url_sources)):
         result["url_sources"] = sources
-    return {**result, "type": t.web_fetch_version}
+    if t.use_cache is not None and (result["type"] == "web_fetch_20260309" or result["type"] == "web_fetch_20260318"):
+        result["use_cache"] = t.use_cache
+    if t.response_inclusion is not None and result["type"] == "web_fetch_20260318":
+        result["response_inclusion"] = t.response_inclusion
+    return result
 
 
 def _user_location_to_api(location: UserLocation) -> UserLocationParam:
@@ -268,16 +291,15 @@ def _user_location_to_api(location: UserLocation) -> UserLocationParam:
     return result
 
 
-def _web_search_tool_to_api(t: WebSearchToolSchema) -> dict[str, Any]:
-    """Build the web search entry, checking its fields against the newest version's param.
-
-    The params differ only in the `type` literal, so the selected version replaces the newest
-    one's on the way out.
-    """
-    result: WebSearchTool20260318Param = {
-        "type": "web_search_20260318",
-        "name": "web_search",
-    }
+def _web_search_tool_to_api(t: WebSearchToolSchema) -> ToolUnionParam:
+    version = t.web_search_version
+    result: WebSearchTool20250305Param | WebSearchTool20260209Param | WebSearchTool20260318Param
+    if version == "web_search_20250305":
+        result = WebSearchTool20250305Param(type=version, name="web_search")
+    elif version == "web_search_20260209":
+        result = WebSearchTool20260209Param(type=version, name="web_search")
+    else:
+        result = WebSearchTool20260318Param(type=version, name="web_search")
     if t.max_uses is not None:
         result["max_uses"] = t.max_uses
     if t.user_location is not None:
@@ -286,7 +308,7 @@ def _web_search_tool_to_api(t: WebSearchToolSchema) -> dict[str, Any]:
         result["allowed_domains"] = t.allowed_domains
     if t.blocked_domains is not None:
         result["blocked_domains"] = t.blocked_domains
-    return {**result, "type": t.web_search_version}
+    return result
 
 
 def _tool_search_tool_to_api(t: ToolSearchToolSchema) -> ToolSearchParam:
@@ -310,7 +332,7 @@ def _tool_search_tool_to_api(t: ToolSearchToolSchema) -> ToolSearchParam:
     return regex
 
 
-def tool_to_api(t: ToolSchema) -> dict[str, Any]:
+def tool_to_api(t: ToolSchema) -> AnthropicToolParam:
     if isinstance(t, FunctionToolSchema):
         fn_tool: ToolParam = {
             "name": t.function.name,
@@ -319,17 +341,19 @@ def tool_to_api(t: ToolSchema) -> dict[str, Any]:
         }
         if t.defer_loading:
             fn_tool["defer_loading"] = True
-        return dict(fn_tool)
+        return fn_tool
 
     elif isinstance(t, WebSearchToolSchema):
         return _web_search_tool_to_api(t)
 
     elif isinstance(t, CodeExecutionToolSchema):
         # https://platform.claude.com/docs/en/agents-and-tools/tool-use/code-execution-tool
-        # The versioned params differ only in the `type` literal, so the selected version
-        # replaces the newest one's.
-        code_execution: CodeExecutionTool20260521Param = {"type": "code_execution_20260521", "name": "code_execution"}
-        return {**code_execution, "type": t.version}
+        version = t.version
+        if version == "code_execution_20250825":
+            return CodeExecutionTool20250825Param(type=version, name="code_execution")
+        if version == "code_execution_20260120":
+            return CodeExecutionTool20260120Param(type=version, name="code_execution")
+        return CodeExecutionTool20260521Param(type=version, name="code_execution")
 
     elif isinstance(t, WebFetchToolSchema):
         _reject_unsupported_web_fetch_options(t)
@@ -338,7 +362,7 @@ def tool_to_api(t: ToolSchema) -> dict[str, Any]:
     elif isinstance(t, MemoryToolSchema):
         # https://platform.claude.com/docs/en/agents-and-tools/tool-use/memory-tool
         memory: MemoryTool20250818Param = {"type": t.version, "name": "memory"}
-        return dict(memory)
+        return memory
 
     elif isinstance(t, AnthropicBashToolSchema):
         # https://platform.claude.com/docs/en/agents-and-tools/tool-use/bash-tool
@@ -346,7 +370,7 @@ def tool_to_api(t: ToolSchema) -> dict[str, Any]:
         # a tool_result. AnthropicBashTool registers the executor under the same
         # name, so the call is answered instead of raising ToolNotFound.
         bash: ToolBash20250124Param = {"type": t.version, "name": ANTHROPIC_BASH_TOOL_NAME}
-        return dict(bash)
+        return bash
 
     elif isinstance(t, ShellToolSchema):
         # Anthropic's bash tool is client-side — it ships a typed schema but the
@@ -363,24 +387,23 @@ def tool_to_api(t: ToolSchema) -> dict[str, Any]:
 
     elif isinstance(t, MCPServerToolSchema):
         # https://platform.claude.com/docs/en/docs/agents-and-tools/mcp-connector
-        # The one entry built by hand: `anthropic` ships no param type for an
-        # mcp_toolset, so there is nothing to check this shape against.
-        result: dict[str, Any] = {
+        toolset: BetaMCPToolsetParam = {
             "type": "mcp_toolset",
             "mcp_server_name": t.server_label,
         }
         if t.allowed_tools is not None:
-            result["default_config"] = {"enabled": False}
-            result["configs"] = {name: {"enabled": True} for name in t.allowed_tools}
+            toolset["default_config"] = {"enabled": False}
+            toolset["configs"] = {name: {"enabled": True} for name in t.allowed_tools}
         if t.blocked_tools is not None:
-            configs: dict[str, Any] = result.get("configs", {})
-            configs.update({name: {"enabled": False} for name in t.blocked_tools})
-            result["configs"] = configs
-        return result
+            configs = toolset.get("configs") or {}
+            for name in t.blocked_tools:
+                configs[name] = {"enabled": False}
+            toolset["configs"] = configs
+        return toolset
 
     elif isinstance(t, ToolSearchToolSchema):
         # https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool
-        return dict(_tool_search_tool_to_api(t))
+        return _tool_search_tool_to_api(t)
 
     raise UnsupportedToolError(t.type, "anthropic")
 
@@ -393,7 +416,11 @@ def _url_source_tool_names(source: ToolResultSources | None) -> tuple[str, ...]:
     return ()
 
 
-def _declared_tool_names(mapped: Sequence[dict[str, Any]]) -> set[str]:
+def is_mcp_toolset(tool: AnthropicToolParam) -> TypeIs[BetaMCPToolsetParam]:
+    return tool.get("type") == "mcp_toolset"
+
+
+def _declared_tool_names(mapped: Sequence[AnthropicToolParam]) -> set[str]:
     """Every tool name this request puts on the wire, for a ``url_sources`` filter to resolve against.
 
     An MCP toolset carries no ``name`` of its own; the tools it enables are the ``configs`` entries
@@ -402,17 +429,16 @@ def _declared_tool_names(mapped: Sequence[dict[str, Any]]) -> set[str]:
     names: set[str] = set()
 
     for entry in mapped:
-        if isinstance(name := entry.get("name"), str):
+        if is_mcp_toolset(entry):
+            if configs := entry.get("configs"):
+                names.update(n for n, config in configs.items() if config.get("enabled"))
+        elif isinstance(name := entry.get("name"), str):
             names.add(name)
-
-        configs = entry.get("configs")
-        if isinstance(configs, dict):
-            names.update(n for n, config in configs.items() if config.get("enabled"))
 
     return names
 
 
-def _reject_unknown_url_source_tools(tools: Sequence[ToolSchema], mapped: Sequence[dict[str, Any]]) -> None:
+def _reject_unknown_url_source_tools(tools: Sequence[ToolSchema], mapped: Sequence[AnthropicToolParam]) -> None:
     """Refuse a ``url_sources`` filter naming a tool this request does not declare.
 
     Checked against the mapped entries rather than the schemas, so what counts as declared is
@@ -432,19 +458,19 @@ def _reject_unknown_url_source_tools(tools: Sequence[ToolSchema], mapped: Sequen
                     raise WebFetchUrlSourceToolNotFoundError(tool_name, sorted(declared))
 
 
-def tools_to_api(tools: Sequence[ToolSchema]) -> list[dict[str, Any]]:
+def tools_to_api(tools: Sequence[ToolSchema]) -> list[AnthropicToolParam]:
     """Map a whole request's tools, enforcing what only the whole request can be checked against."""
     mapped = [tool_to_api(t) for t in tools]
     _reject_unknown_url_source_tools(tools, mapped)
     return mapped
 
 
-def extract_mcp_servers(tools: Iterable[ToolSchema]) -> list[dict[str, Any]]:
+def extract_mcp_servers(tools: Iterable[ToolSchema]) -> list[BetaRequestMCPServerURLDefinitionParam]:
     """Extract Anthropic mcp_servers definitions from MCPServerToolSchema instances."""
-    servers: list[dict[str, Any]] = []
+    servers: list[BetaRequestMCPServerURLDefinitionParam] = []
     for t in tools:
         if isinstance(t, MCPServerToolSchema):
-            server: dict[str, Any] = {
+            server: BetaRequestMCPServerURLDefinitionParam = {
                 "type": "url",
                 "url": t.server_url,
                 "name": t.server_label,
@@ -455,19 +481,18 @@ def extract_mcp_servers(tools: Iterable[ToolSchema]) -> list[dict[str, Any]]:
     return servers
 
 
-def extract_skills_for_container(tools: Iterable[ToolSchema]) -> list[dict[str, Any]]:
+def extract_skills_for_container(tools: Iterable[ToolSchema]) -> list[SkillParams]:
     """Extract Anthropic skills from SkillsToolSchema instances for the container parameter."""
-    skills: list[dict[str, Any]] = []
-    for t in tools:
-        if isinstance(t, SkillsToolSchema):
-            for s in t.skills:
-                entry: dict[str, Any] = {
-                    "type": "anthropic",
-                    "skill_id": s.id,
-                    "version": str(s.version) if s.version is not None else "latest",
-                }
-                skills.append(entry)
-    return skills
+    return [
+        {
+            "type": "anthropic",
+            "skill_id": skill.id,
+            "version": str(skill.version) if skill.version is not None else "latest",
+        }
+        for tool in tools
+        if isinstance(tool, SkillsToolSchema)
+        for skill in tool.skills
+    ]
 
 
 _IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".gif", ".webp"})
@@ -616,135 +641,241 @@ def _text_block(text: str) -> TextBlockParam:
     return {"type": "text", "text": text}
 
 
+def _ends_replay_group(event: BaseEvent) -> bool:
+    return isinstance(event, (ToolResultsEvent, CompactionSummary)) or (
+        isinstance(event, ModelRequest) and is_conversational(event)
+    )
+
+
+def is_assistant_block(block: object) -> bool:
+    # The SDK's permissive decoder can use TextBlock for an unknown discriminator.
+    return isinstance(block, BaseModel) and (
+        not isinstance(block, TextBlock) or (block.type == "text" and isinstance(getattr(block, "text", None), str))
+    )
+
+
+def normalize_assistant_block(block: ContentBlock) -> ContentBlock | None:
+    if not is_assistant_block(block):
+        return None
+    # The SDK can construct models without validating the wire payload. Validate
+    # a dict, not the existing instance (Pydantic may trust the latter as-is).
+    payload = block.model_dump(warnings=False)
+    if block.type in ("tool_use", "server_tool_use") and not isinstance(payload.get("input"), dict):
+        payload["input"] = {}
+    try:
+        validated = type(block).model_validate(payload, strict=True)
+    except ValidationError:
+        return None
+    if isinstance(validated, ThinkingBlock) and not validated.signature:
+        return None
+    return validated
+
+
+@cache
+def _assistant_block_adapter() -> TypeAdapter[ContentBlockParam]:
+    return TypeAdapter(ContentBlockParam)
+
+
+def serialize_assistant_blocks(
+    blocks: Iterable[ContentBlock], *, resolved_tool_ids: set[str] | None = None
+) -> list[ContentBlockParam]:
+    adapter = _assistant_block_adapter()
+    wire: list[ContentBlockParam] = []
+    for block in blocks:
+        if block.type == "container_upload" or (isinstance(block, ThinkingBlock) and not block.signature):
+            continue
+        if block.type == "tool_use" and resolved_tool_ids is not None and block.id not in resolved_tool_ids:
+            continue
+        payload = block.model_dump(exclude_none=True, mode="json")
+        if isinstance(block, TextBlock) and block.citations:
+            # Citation request params require nullable titles. Don't strip those keys.
+            payload["citations"] = [citation.model_dump(mode="json") for citation in block.citations]
+        try:
+            param = adapter.validate_python(payload, strict=True)
+            # Materialize SDK Iterable fields after validation. The adapter has
+            # already removed response-only fields and checked the request shape.
+            wire.append(cast(ContentBlockParam, adapter.dump_python(param, mode="json", warnings="error")))
+        except ValueError as exc:
+            raise UnsupportedInputError(f"assistant block ({block.type})", "anthropic") from exc
+    return wire
+
+
+def decode_tool_input(raw: str) -> dict[str, object] | None:
+    try:
+        value: object = json.loads(raw or "{}")
+    except (ValueError, RecursionError):
+        return None
+    # JSON object keys are always strings; arrays and primitives are not tool input.
+    return value if isinstance(value, dict) else None
+
+
+def _tool_use_block(
+    call: ToolCallEvent, toolset_name: str | None, *, native: ToolUseBlockParam | None = None
+) -> ToolUseBlockParam:
+    arguments = decode_tool_input(call.arguments)
+    if arguments is None:
+        # A truncated streaming call still needs a replayable block for its error result.
+        previous: object = native["input"] if native is not None else None
+        arguments = previous if isinstance(previous, dict) else {}
+    block: ToolUseBlockParam = (
+        native.copy()
+        if native is not None
+        else {"type": "tool_use", "id": call.id, "name": call.name, "input": arguments}
+    )
+    block["name"] = call.name
+    block["input"] = arguments
+    if (caller := _caller(call)) is None:
+        block.pop("caller", None)
+    else:
+        block["caller"] = caller
+    if toolset_name is None:
+        block.pop("toolset_name", None)
+    else:
+        block["toolset_name"] = toolset_name
+    return block
+
+
+def _replay_response_blocks(
+    response: AnthropicModelResponse, resolved_tool_ids: set[str], toolset_names: dict[str, str]
+) -> list[ContentBlockParam]:
+    calls = {call.id: call for call in response.tool_calls.calls if call.id in resolved_tool_ids}
+    split = response.replay_pause_block_count
+    resolved = set(calls)
+    paused = serialize_assistant_blocks(response.replay_blocks[:split], resolved_tool_ids=resolved)
+    final = serialize_assistant_blocks(response.replay_blocks[split:], resolved_tool_ids=resolved)
+    if (text := response.content) != response.replay_text:
+        final = _replace_replay_text(final, text)
+
+    blocks: list[ContentBlockParam] = []
+    for block in (*paused, *final):
+        if block["type"] == "tool_use":
+            if (call := calls.pop(block["id"], None)) is not None:
+                blocks.append(_tool_use_block(call, toolset_names.get(call.id), native=block))
+        else:
+            blocks.append(block)
+    blocks.extend(_tool_use_block(call, toolset_names.get(call.id)) for call in calls.values())
+    return blocks
+
+
+def _replace_replay_text(blocks: list[ContentBlockParam], text: str | None) -> list[ContentBlockParam]:
+    # Middleware edits the final provider reply, not the preceding pause slices.
+    # Replace its original text at its first position without touching signed blocks.
+    content: list[ContentBlockParam] = []
+    replacement_at: int | None = None
+    for block in blocks:
+        if block["type"] == "text":
+            if replacement_at is None:
+                replacement_at = len(content)
+        else:
+            content.append(block)
+    if text:
+        if replacement_at is None:
+            replacement_at = next((i for i, block in enumerate(content) if block["type"] == "tool_use"), len(content))
+        content.insert(replacement_at, _text_block(text))
+    return content
+
+
+def _is_replay_input(event: BaseEvent) -> bool:
+    # Split snapshots from older builds cannot safely be attached by position or provider ID.
+    if isinstance(event, AnthropicAssistantEvent):
+        return False
+    if isinstance(
+        event, (AnthropicServerToolCallEvent, AnthropicServerToolResultEvent, AnthropicRedactedThinkingEvent)
+    ):
+        return not event.observation_only
+    return True
+
+
+def _following_tool_results(
+    events: Sequence[BaseEvent], start: int, calls: Sequence[ToolCallEvent]
+) -> dict[str, ToolResultEvent | ToolErrorEvent]:
+    ids = {call.id for call in calls}
+    loose: dict[str, ToolResultEvent | ToolErrorEvent] = {}
+    bundled: dict[str, ToolResultEvent | ToolErrorEvent] = {}
+    for index in range(start, len(events)):
+        event = events[index]
+        if isinstance(event, (ModelResponse, CompactionSummary)) or (isinstance(event, ModelRequest) and event.parts):
+            break
+        if isinstance(event, ToolResultsEvent):
+            for result in event.results:
+                if result.parent_id in ids:
+                    bundled.setdefault(result.parent_id, result)
+        elif isinstance(event, (ToolResultEvent, ToolErrorEvent)) and event.parent_id in ids:
+            loose.setdefault(event.parent_id, event)
+    # Prefer the persisted batch to its loose copies, including its ordering.
+    return bundled | {key: value for key, value in loose.items() if key not in bundled}
+
+
 def convert_messages(
     messages: Iterable[BaseEvent],
     serializer: SerializerProto,
+    *,
+    allow_isolated_results: bool = True,
 ) -> list[MessageParam]:
-    event_list = list(messages)
+    event_list = [event for event in messages if _is_replay_input(event)]
+    inspect_results = allow_isolated_results and all(isinstance(event, ToolResultsEvent) for event in event_list)
 
-    # Collect all tool_use IDs present in the conversation so we can
-    # drop orphaned tool_result blocks whose matching tool_use was
-    # trimmed by a reduction policy (SlidingWindow, TokenBudget, etc.).
-    valid_tool_ids: set[str] = set()
-    for message in event_list:
+    turns: list[MessageParam] = []
+    legacy_blocks: list[ContentBlockParam] = []
+    for index, message in enumerate(event_list):
+        if legacy_blocks and _ends_replay_group(message):
+            turns.append(_turn("assistant", legacy_blocks))
+            legacy_blocks = []
         if isinstance(message, ModelResponse):
-            for call in message.tool_calls.calls:
-                valid_tool_ids.add(call.id)
-
-    # Collect all parent_ids referenced by ToolResultsEvent blocks so we
-    # can also drop orphaned tool_use blocks — the mirror case of the
-    # above. An orphan tool_use with no matching tool_result makes the
-    # payload invalid under Anthropic's API contract ("`tool_use` ids
-    # were found without `tool_result` blocks immediately after"). This
-    # happens when:
-    #   - A ToolResultsEvent failed to persist (crash mid-turn, storage
-    #     failure, concurrent write on a shared stream).
-    #   - Compaction/reduction kept the ModelResponse(tool_use) but
-    #     dropped the following ToolResultsEvent.
-    # Rather than fail the whole conversation, skip unresolved tool_use
-    # blocks. Any accompanying assistant text is still delivered.
-    resolved_tool_ids: set[str] = set()
-    for message in event_list:
-        if isinstance(message, ToolResultsEvent):
-            for r in message.results:
-                if r.parent_id:
-                    resolved_tool_ids.add(r.parent_id)
-        # Loose ToolResultEvent / ToolErrorEvent entries appear when the
-        # ToolResultsEvent wrapper failed to save. Treat them as
-        # resolving their parent so the tool_use stays valid.
-        elif isinstance(message, (ToolResultEvent, ToolErrorEvent)) and message.parent_id:
-            resolved_tool_ids.add(message.parent_id)
-
-    # A member tool_use's toolset_name has to be repeated on its tool_result. Read only for
-    # the tool_use blocks that are emitted, so an orphan is still dropped rather than refused.
-    toolset_names: dict[str, str] = {}
-    for message in event_list:
-        if isinstance(message, ModelResponse):
-            for call in message.tool_calls.calls:
-                if call.id not in resolved_tool_ids or (name := call.vendor_metadata.get("toolset_name")) is None:
+            calls = message.tool_calls.calls
+            results = _following_tool_results(event_list, index + 1, calls) if calls else {}
+            toolset_names: dict[str, str] = {}
+            for call in calls:
+                if call.id not in results or (name := call.vendor_metadata.get("toolset_name")) is None:
                     continue
                 if not isinstance(name, str):
                     raise UnsupportedInputError(f"ToolCallEvent(toolset_name={name!r})", "anthropic")
                 toolset_names[call.id] = name
 
-    turns: list[MessageParam] = []
-    # Track tool_use_ids we've emitted tool_result blocks for, so the
-    # individual-ToolResultEvent fallback below doesn't double-emit when
-    # both the wrapper and the leaves are present. Pre-populate from any
-    # ToolResultsEvent wrappers we'll encounter — individuals arrive in
-    # event_list BEFORE the wrapper that aggregates them, so without this
-    # pre-scan the fallback branch would emit first and the wrapper would
-    # emit again, yielding duplicate tool_result blocks for the same
-    # tool_use_id.
-    emitted_result_ids: set[str] = set()
-    for message in event_list:
-        if isinstance(message, ToolResultsEvent):
-            for r in message.results:
-                if r.parent_id in valid_tool_ids:
-                    emitted_result_ids.add(r.parent_id)
-
-    for message in event_list:
-        if isinstance(message, ModelResponse):
-            content: list[ContentBlockParam] = []
-            if message.message:
-                content.append(_text_block(message.message.content))
-            # Skip tool_use blocks whose matching tool_result is missing
-            # from the event list. See the `resolved_tool_ids` block above
-            # for why this asymmetry exists. Keeping the assistant's text
-            # (if any) means the model's reasoning is preserved even when
-            # the tool execution record is lost.
-            for call in message.tool_calls.calls:
-                if call.id not in resolved_tool_ids:
-                    logger.warning(
-                        "Dropping orphan tool_use id=%s name=%s (no matching tool_result). "
-                        "See mappers.py comment for context.",
-                        call.id,
-                        call.name,
-                    )
-                    continue
-                use_block: ToolUseBlockParam = {
-                    "type": "tool_use",
-                    "id": call.id,
-                    "name": call.name,
-                    "input": json.loads(call.arguments or "{}"),
-                }
-                if (caller := _caller(call)) is not None:
-                    use_block["caller"] = caller
-                if (toolset_name := toolset_names.get(call.id)) is not None:
-                    use_block["toolset_name"] = toolset_name
-                content.append(use_block)
+            content, legacy_blocks = legacy_blocks, []
+            if isinstance(message, AnthropicModelResponse):
+                # Legacy standalone thinking has no ownership link to a new response.
+                content = []
+            if isinstance(message, AnthropicModelResponse) and message.replay_blocks:
+                content = _replay_response_blocks(message, set(results), toolset_names)
+            else:
+                if isinstance(message.message, MultipartModelMessage):
+                    content.extend(_text_block(part) for part in message.message.parts)
+                elif message.message:
+                    content.append(_text_block(message.message.content))
+                content.extend(
+                    _tool_use_block(call, toolset_names.get(call.id)) for call in calls if call.id in results
+                )
             if content:
                 turns.append(_turn("assistant", content))
+            if results:
+                turns.append(
+                    _turn("user", [_tool_result_block(r, serializer, toolset_names.get(k)) for k, r in results.items()])
+                )
 
-        # AnthropicRedactedThinkingEvent rides along: Anthropic requires the block
-        # echoed back unchanged. AnthropicContainerUploadEvent deliberately has no
-        # branch — the API refuses container_upload inside an assistant turn.
+        # Older histories and ordinary unsigned responses replay these individually.
         elif isinstance(
             message,
-            (AnthropicServerToolCallEvent, AnthropicServerToolResultEvent, AnthropicRedactedThinkingEvent),
+            (
+                AnthropicServerToolCallEvent,
+                AnthropicServerToolResultEvent,
+                AnthropicRedactedThinkingEvent,
+                AnthropicThinkingEvent,
+            ),
         ):
-            # The one untyped boundary: the dump of the SDK's own response block, which
-            # pydantic validated on the way in, is the param block of the same kind.
-            block = cast(ContentBlockParam, message.block.model_dump(exclude_none=True, mode="json"))
-            if turns and turns[-1]["role"] == "assistant" and isinstance(open_turn := turns[-1]["content"], list):
-                open_turn.append(block)
+            blocks = serialize_assistant_blocks([message.block])
+            if legacy_blocks or isinstance(message, (AnthropicThinkingEvent, AnthropicRedactedThinkingEvent)):
+                # Wait for the response so an interleaved status view cannot
+                # separate the signed block from its tool calls.
+                legacy_blocks.extend(blocks)
+            elif turns and turns[-1]["role"] == "assistant" and isinstance(open_turn := turns[-1]["content"], list):
+                open_turn.extend(blocks)
             else:
-                turns.append(_turn("assistant", [block]))
+                turns.append(_turn("assistant", blocks))
 
-        elif isinstance(message, ToolResultsEvent):
-            tool_results: list[ContentBlockParam] = []
-            for r in message.results:
-                # Drop orphan tool_result whose matching tool_use was
-                # trimmed by a reduction policy (SlidingWindow, etc.).
-                # If the conversation has no tool_use blocks at all,
-                # skip the filter — caller passed only tool_results
-                # (e.g. unit-testing the rendering in isolation).
-                if valid_tool_ids and r.parent_id not in valid_tool_ids:
-                    continue
-                tool_results.append(_tool_result_block(r, serializer, toolset_names.get(r.parent_id)))
-                emitted_result_ids.add(r.parent_id)
-            if tool_results:
-                turns.append(_turn("user", tool_results))
+        elif inspect_results and isinstance(message, ToolResultsEvent) and message.results:
+            # A batch supplied in isolation can be rendered for inspection, not sent to Anthropic.
+            turns.append(_turn("user", [_tool_result_block(r, serializer) for r in message.results]))
 
         elif isinstance(message, ModelRequest):
             content_parts: list[ContentBlockParam] = []
@@ -804,24 +935,16 @@ def convert_messages(
             # Surface the summary as a user turn so it stays visible and gives a valid opening turn
             turns.append(_turn("user", f"[Summary of earlier conversation]\n{message.summary}"))
 
-        elif isinstance(message, (ToolResultEvent, ToolErrorEvent)):
-            # Fallback path — an individual result event without a
-            # ToolResultsEvent wrapper. This happens when the wrapper
-            # fails to persist (the exact failure mode that motivated
-            # `resolved_tool_ids` above). Emit as its own user turn so
-            # the conversation stays consistent.
-            parent = message.parent_id
-            if parent and parent in valid_tool_ids and parent not in emitted_result_ids:
-                emitted_result_ids.add(parent)
-                result_block = _tool_result_block(message, serializer, toolset_names.get(parent))
-                turns.append(_turn("user", [result_block]))
-
+    if legacy_blocks:
+        turns.append(_turn("assistant", legacy_blocks))
     return turns
 
 
 def _turn(role: Literal["user", "assistant"], content: str | Iterable[ContentBlockParam]) -> MessageParam:
     """Build a message turn typed as the SDK's `MessageParam`."""
-    return cast(MessageParam, {"role": role, "content": content})
+    if role == "user":
+        return {"role": "user", "content": content}
+    return {"role": "assistant", "content": content}
 
 
 def inject_cache_breakpoint(messages: list[MessageParam]) -> None:

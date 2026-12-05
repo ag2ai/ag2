@@ -11,10 +11,14 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from anthropic.types import Message, TextBlock
+from anthropic.types import Usage as AnthropicUsage
 from fast_depends.pydantic import PydanticSerializer
 
+from ag2 import Context
 from ag2.config.anthropic import AnthropicClient
 from ag2.events import ModelResponse, Usage
+from test.config.anthropic._helpers import call_with_mocked_response, stream_response
 
 
 def _make_usage(
@@ -42,16 +46,8 @@ def _make_usage(
 
 def _make_response(usage: Any, content_text: str = "Hello") -> MagicMock:
     """Create a mock Anthropic Message response."""
-    text_block = MagicMock()
-    text_block.__class__ = type("TextBlock", (), {})
-    # Match isinstance checks by using real types
-    from anthropic.types import TextBlock
-
-    text_block = MagicMock(spec=TextBlock)
-    text_block.text = content_text
-
     response = MagicMock()
-    response.content = [text_block]
+    response.content = [TextBlock(type="text", text=content_text)]
     response.usage = usage
     response.model = "claude-sonnet-5"
     response.stop_reason = "end_turn"
@@ -122,29 +118,19 @@ async def test_process_response_no_usage():
 
 
 @pytest.mark.asyncio()
-async def test_process_stream_normalizes_usage():
-    client = AnthropicClient(api_key="test", prompt_caching=False)
-    usage = _make_usage(input_tokens=50, output_tokens=12, cache_read_input_tokens=4000)
+async def test_process_stream_normalizes_usage(context: Context) -> None:
+    message = Message(
+        id="msg_1",
+        type="message",
+        role="assistant",
+        model="claude-sonnet-5",
+        content=[TextBlock(type="text", text="Hi")],
+        stop_reason="end_turn",
+        usage=AnthropicUsage(input_tokens=50, output_tokens=12, cache_read_input_tokens=4000),
+    )
+    result = await call_with_mocked_response(stream_response(message), context, streaming=True)
 
-    final_message = MagicMock()
-    final_message.usage = usage
-    final_message.model = "claude-sonnet-5"
-    final_message.stop_reason = "end_turn"
-
-    # Mock stream: emits one text_delta then stops
-    text_delta = MagicMock()
-    text_delta.type = "content_block_delta"
-    text_delta.delta = MagicMock()
-    text_delta.delta.type = "text_delta"
-    text_delta.delta.text = "Hi"
-
-    stream = AsyncMock()
-    stream.__aiter__ = lambda self: _async_iter([text_delta])
-    stream.get_final_message = AsyncMock(return_value=final_message)
-
-    result = await client._process_stream(stream, _make_context())
-
-    assert isinstance(result, ModelResponse)
+    assert result.content == "Hi"
     assert result.usage == Usage(
         prompt_tokens=4050,
         completion_tokens=12,
@@ -152,11 +138,6 @@ async def test_process_stream_normalizes_usage():
         cache_read_input_tokens=4000,
     )
     assert result.usage.cache_creation_input_tokens is None
-
-
-async def _async_iter(items):
-    for item in items:
-        yield item
 
 
 def _call_context() -> AsyncMock:
@@ -176,7 +157,12 @@ def _serializer() -> PydanticSerializer:
 @pytest.mark.asyncio()
 async def test_extra_body_lands_in_messages_create_kwargs() -> None:
     extra = {"tool_choice": {"type": "auto", "disable_parallel_tool_use": True}}
-    client = AnthropicClient(api_key="test", prompt_caching=False, extra_body=extra)
+    client = AnthropicClient(
+        api_key="test",
+        prompt_caching=False,
+        extra_body=extra,
+        create_options={"model": "claude-sonnet-5", "max_tokens": 16},
+    )
 
     captured: dict[str, Any] = {}
 
@@ -199,7 +185,9 @@ async def test_extra_body_lands_in_messages_create_kwargs() -> None:
 
 @pytest.mark.asyncio()
 async def test_no_extra_body_means_no_extra_body_kwarg() -> None:
-    client = AnthropicClient(api_key="test", prompt_caching=False)
+    client = AnthropicClient(
+        api_key="test", prompt_caching=False, create_options={"model": "claude-sonnet-5", "max_tokens": 16}
+    )
 
     captured: dict[str, Any] = {}
 

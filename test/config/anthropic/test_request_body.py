@@ -124,14 +124,25 @@ async def test_speed_preserves_the_users_beta_header_with_mcp(
         api_key="test",
         speed=speed,
         streaming=streaming,
+        metadata={"user_id": "user_demo"},
         default_headers={"Anthropic-Beta": "fast-mode-2026-02-01"},
         http_client=_capturing_client(captured, stream=streaming),
     )
-    schemas = await MCPServerTool(server_url="https://mcp.example.com/x", server_label="x").schemas(context)
+    mcp = MCPServerTool(server_url="https://mcp.example.com/x", server_label="x")
+    web_search = WebSearchTool(version="web_search_20250305")
+    schemas = [*await mcp.schemas(context), *await web_search.schemas(context)]
 
     await _ask(config, tools=schemas)
 
-    assert captured["body"] == IsPartialDict({"speed": speed})
+    assert captured["body"] == IsPartialDict({
+        "speed": speed,
+        "metadata": {"user_id": "user_demo"},
+        "mcp_servers": [{"type": "url", "name": "x", "url": "https://mcp.example.com/x"}],
+        "tools": [
+            {"type": "mcp_toolset", "mcp_server_name": "x"},
+            {"type": "web_search_20250305", "name": "web_search"},
+        ],
+    })
     headers = captured["headers"]
     assert headers.get_list("anthropic-beta") == ["fast-mode-2026-02-01,mcp-client-2025-11-20"]
 
