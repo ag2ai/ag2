@@ -58,8 +58,6 @@ async def test_total_computed_when_missing(bedrock: FakeBedrock) -> None:
     response, _ = await ask(bedrock.config())
 
     assert response.usage == Usage(prompt_tokens=3, completion_tokens=7, total_tokens=10)
-    assert response.usage.cache_read_input_tokens is None
-    assert response.usage.cache_creation_input_tokens is None
 
 
 @pytest.mark.asyncio

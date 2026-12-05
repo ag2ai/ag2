@@ -5,7 +5,7 @@
 import pytest
 from dirty_equals import IsPartialDict
 
-from ag2 import Agent
+from ag2 import Agent, MemoryStream, ToolResult
 from ag2.config.bedrock import BedrockReasoningResponse
 from ag2.events import (
     ModelMessage,
@@ -13,6 +13,7 @@ from ag2.events import (
     ModelReasoning,
     MultipartModelMessage,
     ToolCallEvent,
+    ToolResultEvent,
     Usage,
 )
 from ag2.testing import TestConfig
@@ -84,6 +85,27 @@ async def test_non_streaming_response(bedrock: FakeBedrock) -> None:
     assert result.provider == "bedrock"
     assert result.finish_reason == "tool_use"
     assert events == [ModelMessage("The answer is 42.")]
+
+
+def _finish_without_arguments() -> ToolResult:
+    return ToolResult("executed", final=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_input", [False, 0, [], "", None])
+async def test_non_streaming_tool_input_must_be_an_object(bedrock: FakeBedrock, tool_input: object) -> None:
+    bedrock.response = make_converse_response(
+        stop_reason="tool_use",
+        content=[{"toolUse": {"toolUseId": "tc_1", "name": "finish", "input": tool_input}}],
+    )
+    agent = Agent("bedrock", config=bedrock.config())
+    agent.tool(_finish_without_arguments, name="finish")
+    stream = MemoryStream()
+
+    with pytest.raises(ValueError, match="Invalid Bedrock Converse tool input: expected a JSON object"):
+        await agent.ask("Finish.", stream=stream)
+
+    assert await stream.history.where(ToolResultEvent).all() == []
 
 
 @pytest.mark.asyncio

@@ -5,7 +5,7 @@
 import json
 import logging
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from fast_depends.library.serializer import SerializerProto
@@ -36,7 +36,9 @@ from ag2.tools.schemas import ToolSchema
 from .events import (
     BedrockReasoningEvent,
     BedrockReasoningResponse,
+    _BedrockReplayGuard,
     _ConverseReplayScope,
+    _replay_fingerprint,
     _unsupported_reasoning_content,
 )
 
@@ -277,7 +279,7 @@ def _append_blocks(
     result.append({"role": role, "content": list(blocks)})
 
 
-def _matches_response(blocks: Sequence["ContentBlockUnionTypeDef"], response: ModelResponse) -> bool:
+def _matches_response(blocks: Sequence["ContentBlockUnionTypeDef"], response: BedrockReasoningResponse) -> bool:
     # Histories written by earlier versions can contain blocks we cannot check.
     if (
         not any("reasoningContent" in block for block in blocks)
@@ -294,13 +296,18 @@ def _matches_response(blocks: Sequence["ContentBlockUnionTypeDef"], response: Mo
         return False
     native_calls = [block["toolUse"] for block in blocks if "toolUse" in block]
     try:
-        return len(native_calls) == len(response.tool_calls.calls) and all(
-            native["toolUseId"] == call.id
-            and native["name"] == call.name
-            # Compare JSON, not Python values: Python equates true with 1.
-            and json.dumps(native["input"], sort_keys=True, allow_nan=False)
-            == json.dumps(json.loads(call.arguments or "{}"), sort_keys=True, allow_nan=False)
-            for native, call in zip(native_calls, response.tool_calls.calls, strict=True)
+        return (
+            response.replay_fingerprint == _replay_fingerprint(blocks)
+            and len(native_calls) == len(response.tool_calls.calls)
+            and all(
+                native["toolUseId"] == call.id
+                and native["name"] == call.name
+                # Compare JSON, not Python values: Python equates true with 1.
+                and json.dumps(native["input"], sort_keys=True, allow_nan=False)
+                == json.dumps(json.loads(call.arguments or "{}"), sort_keys=True, allow_nan=False)
+                == json.dumps(call.serialized_arguments, sort_keys=True, allow_nan=False)
+                for native, call in zip(native_calls, response.tool_calls.calls, strict=True)
+            )
         )
     except (KeyError, TypeError, ValueError):
         return False
@@ -311,22 +318,82 @@ def _starts_model_round(event: BaseEvent) -> bool:
     return isinstance(event, ModelRequest) and not isinstance(event, DrainedModelRequest) and is_conversational(event)
 
 
-def _active_reasoning_call_ids(events: Iterable[BaseEvent]) -> set[str]:
-    active: set[str] = set()
-    legacy_replay = False
+def _is_client_handoff(response: ModelResponse, ids: set[str], previous_ids: set[str]) -> bool:
+    # A handoff repeats pending calls from the preceding response. A forced
+    # response with no preceding owner may itself have come from middleware.
+    return (
+        response.response_force
+        and response.provider is None
+        and response.message is None
+        and bool(ids)
+        and ids <= previous_ids
+    )
+
+
+def _replay_events(events: Iterable[BaseEvent]) -> Iterator[tuple[BaseEvent, set[str] | None]]:
+    """Classify assistant turns consistently in both stored and policy-shaped history.
+
+    ``None`` means an ordinary event; a set marks a reasoning response (possibly
+    with no tool calls). The executor's handoff is not a new assistant turn.
+    """
+    guarded_ids: set[str] = set()
+    previous_ids: set[str] = set()
+    has_legacy_reasoning = False
     for event in events:
         if _starts_model_round(event):
-            active.clear()
-            legacy_replay = False
+            guarded_ids = set()
+            previous_ids = set()
+            has_legacy_reasoning = False
+        elif isinstance(event, _BedrockReplayGuard):
+            guarded_ids = set(event.call_ids)
+            yield event, guarded_ids
+            continue
         elif isinstance(event, BedrockReasoningEvent):
-            legacy_replay = True
+            has_legacy_reasoning = True
+            continue
         elif isinstance(event, ModelResponse):
-            if isinstance(event, BedrockReasoningResponse) or legacy_replay:
-                active = {call.id for call in event.tool_calls.calls}
-            else:
-                active.clear()
-            legacy_replay = False
-    return active
+            call_ids = {call.id for call in event.tool_calls.calls}
+            if not guarded_ids and _is_client_handoff(event, call_ids, previous_ids):
+                continue
+            previous_ids = call_ids
+            if guarded_ids or has_legacy_reasoning or isinstance(event, BedrockReasoningResponse):
+                yield event, call_ids | guarded_ids
+                guarded_ids = set()
+                has_legacy_reasoning = False
+                continue
+        yield event, None
+
+
+def _replay_call_ids(events: Iterable[tuple[BaseEvent, set[str] | None]]) -> tuple[set[str], set[str]]:
+    active: set[str] = set()
+    known: set[str] = set()
+    for event, ids in events:
+        if _starts_model_round(event):
+            active = set()
+        elif isinstance(event, (ModelResponse, _BedrockReplayGuard)):
+            active = ids or set()
+            known.update(active)
+    return active, known
+
+
+def _next_tool_result_ids(
+    events: Sequence[tuple[BaseEvent, set[str] | None]], wrapped_ids: set[str]
+) -> dict[int, set[str]]:
+    """Find results emitted after each replay response, before the next assistant turn."""
+    result_ids: set[str] = set()
+    by_response: dict[int, set[str]] = {}
+    for index in reversed(range(len(events))):
+        event, replay_ids = events[index]
+        if isinstance(event, ToolResultsEvent):
+            result_ids.update(r.parent_id for r in event.results if r.parent_id is not None)
+        elif isinstance(event, (ToolResultEvent, ToolErrorEvent)):
+            if event.parent_id is not None and event.parent_id not in wrapped_ids:
+                result_ids.add(event.parent_id)
+        elif isinstance(event, ModelResponse):
+            if replay_ids:
+                by_response[index] = result_ids
+            result_ids = set()
+    return by_response
 
 
 def convert_messages(
@@ -334,18 +401,17 @@ def convert_messages(
     serializer: SerializerProto,
     *,
     replay_scope: "_ConverseReplayScope | None" = None,
-    required_replay_ids: set[str] | None = None,
+    stored_events: Iterable[BaseEvent] = (),
 ) -> list["MessageTypeDef"]:
-    event_list = list(messages)
-    if required_replay_ids is None:
-        required_replay_ids = _active_reasoning_call_ids(event_list)
+    events = list(_replay_events(messages))
+    required_replay_ids, known_replay_ids = _replay_call_ids(list(_replay_events(stored_events)) or events)
     emitted_call_ids: set[str] = set()
     replayed_call_ids: set[str] = set()
 
     # Mirror case: toolUse blocks whose result never persisted are dropped too.
     # Loose ToolResultEvent leaves count as resolving their parent.
     resolved_tool_ids: set[str] = set()
-    for message in event_list:
+    for message, _ in events:
         if isinstance(message, ToolResultsEvent):
             for r in message.results:
                 if r.parent_id:
@@ -357,36 +423,33 @@ def convert_messages(
     # double-emit a toolResult that a later ToolResultsEvent also carries.
     emitted_result_ids = {
         r.parent_id
-        for message in event_list
+        for message, _ in events
         if isinstance(message, ToolResultsEvent)
         for r in message.results
         if r.parent_id is not None
     }
 
+    following_results = _next_tool_result_ids(events, emitted_result_ids)
     result: list[MessageTypeDef] = []
-    legacy_replay = False
 
-    for message in event_list:
-        if isinstance(message, BedrockReasoningEvent):
-            legacy_replay = True
-        elif isinstance(message, ModelResponse):
+    for index, (message, replay_ids) in enumerate(events):
+        if isinstance(message, ModelResponse):
             content: list[ContentBlockTypeDef] = []
             if isinstance(message.message, MultipartModelMessage):
                 content.extend({"text": part} for part in message.message.parts)
             elif message.message:
                 content.append({"text": message.message.content})
 
-            if isinstance(message, BedrockReasoningResponse) or legacy_replay:
-                # Legacy records lack both the exact block order and the request
-                # fingerprint. Never rebuild a signed tool round from them.
-                legacy_replay = False
+            if replay_ids is not None:
+                # A legacy, replaced or invalid response may contribute visible
+                # text, but cannot supply either half of a signed tool round.
                 call_ids = {call.id for call in message.tool_calls.calls}
                 if (
                     isinstance(message, BedrockReasoningResponse)
                     and (blocks := message.replay_blocks)
                     and replay_scope is not None
                     and message.request_fingerprint == replay_scope.fingerprint(result)
-                    and call_ids <= resolved_tool_ids
+                    and (not call_ids or call_ids <= following_results[index])
                     and _matches_response(blocks, message)
                 ):
                     _append_blocks(result, "assistant", blocks)
@@ -400,6 +463,8 @@ def convert_messages(
 
             # Orphan toolUse blocks are dropped; assistant text is kept.
             for call in message.tool_calls.calls:
+                if call.id in known_replay_ids:
+                    continue
                 if call.id not in resolved_tool_ids:
                     logger.warning(
                         "Dropping orphan toolUse id=%s name=%s (no matching toolResult). "
@@ -435,8 +500,6 @@ def convert_messages(
             _append_blocks(result, "user", tool_results)
 
         elif isinstance(message, ModelRequest):
-            if _starts_model_round(message):
-                legacy_replay = False
             _append_blocks(result, "user", [_input_to_block(inp, serializer) for inp in message.parts])
 
         elif isinstance(message, CompactionSummary):

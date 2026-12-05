@@ -24,6 +24,11 @@ def _unsupported_reasoning_content(kinds: Iterable[str]) -> set[str]:
     return set(kinds) - {"reasoningContent", "text", "toolUse"}
 
 
+def _replay_fingerprint(value: object) -> str:
+    # Persisted format: serialize_value preserves binary blocks before JSON canonicalization.
+    return sha256(json.dumps(serialize_value(value), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class _ConverseReplayScope:
     model: str
@@ -31,10 +36,12 @@ class _ConverseReplayScope:
     tools: Sequence["ToolTypeDef"]
 
     def fingerprint(self, messages: Sequence["MessageTypeDef"]) -> str:
-        # The replay can be bound to the model, system prompt, tools and prior messages.
-        # serialize_value preserves binary blocks before canonicalizing JSON.
-        request = {"model": self.model, "system": self.system, "tools": self.tools, "messages": messages}
-        return sha256(json.dumps(serialize_value(request), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        return _replay_fingerprint({
+            "model": self.model,
+            "system": self.system,
+            "tools": self.tools,
+            "messages": messages,
+        })
 
 
 class BedrockReasoningEvent(BaseEvent, ProviderReplay):
@@ -45,12 +52,21 @@ class BedrockReasoningEvent(BaseEvent, ProviderReplay):
     blocks: list["ReasoningContentBlockOutputTypeDef"] = Field(kw_only=False, repr=False)
 
 
+class _BedrockReplayGuard(BaseEvent):
+    """Record that a tool round required replay before middleware saw the response."""
+
+    __conversational__ = False
+
+    call_ids: list[str] = Field(kw_only=False)
+
+
 class BedrockReasoningResponse(ModelResponse):
     """Keep Converse replay blocks and their tool calls in a single history event.
 
-    Only the original request's fingerprint is persisted, not a second copy of
-    its messages. ``ModelReasoning`` remains a separate display event.
+    Fingerprints bind the ordered blocks to the original request without storing
+    another copy of that request. ``ModelReasoning`` remains a separate display event.
     """
 
     replay_blocks: list["ContentBlockUnionTypeDef"] | None = Field(default=None, repr=False)
     request_fingerprint: str | None = Field(default=None, repr=False)
+    replay_fingerprint: str | None = Field(default=None, repr=False)
