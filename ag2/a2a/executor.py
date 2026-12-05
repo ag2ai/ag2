@@ -185,7 +185,9 @@ class _TaskWriter:
 
     async def finish_text(self, response: ModelResponse, *, only_if_streamed: bool = False) -> None:
         """Reconcile the final answer without repeating the text already streamed."""
-        text = self._reply_text if _is_tool_handoff(response) else response.content or ""
+        text = response.content
+        if _is_tool_handoff(response) or text is None:
+            text = self._reply_text
         if (only_if_streamed and not self._text_pieces) or text == self.answer_text:
             return
         if text.startswith(self.answer_text):

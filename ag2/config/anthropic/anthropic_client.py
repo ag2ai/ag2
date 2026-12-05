@@ -89,9 +89,12 @@ def _message_usage(message: Message) -> Usage:
 
 
 async def _normalize_response(
-    response: Message, calls: list[ToolCallEvent], context: ConversationContext
+    response: Message,
+    blocks: Iterable[ContentBlock | None],
+    calls: list[ToolCallEvent],
+    context: ConversationContext,
 ) -> AnthropicModelResponse:
-    parts = [block.text for block in response.content if isinstance(block, TextBlock) and is_assistant_block(block)]
+    parts = [block.text for block in blocks if isinstance(block, TextBlock)]
     message: ModelMessage | MultipartModelMessage | None = None
     if len(parts) > 1:
         message = MultipartModelMessage(parts)
@@ -266,31 +269,30 @@ class AnthropicClient(LLMClient):
                 create_kwargs["diagnostics"] = {"previous_message_id": self._last_message_id}
             if self._streaming:
                 async with self._client.messages.stream(**create_kwargs) as stream:
-                    result, response = await self._process_stream(stream, context)
+                    result, response, blocks = await self._process_stream(stream, context)
             else:
                 response = await self._client.messages.create(**create_kwargs)
+                normalized = [_accepted_block(raw) for raw in response.content]
+                blocks = [block for block in normalized if block is not None]
             await self._report_cache_diagnostics(response, create_kwargs, context)
             pause_block_count = len(assistant_blocks)
-            assistant_blocks.extend(
-                block for raw in response.content if (block := normalize_assistant_block(raw)) is not None
-            )
+            assistant_blocks.extend(blocks)
 
             if response.stop_reason != "pause_turn" or not remaining_continuations:
+                if not self._streaming:
+                    result = await self._process_response(response, context, blocks=normalized)
                 break
             if not self._streaming:
-                for raw_block in response.content:
-                    if (block := normalize_assistant_block(raw_block)) is not None:
-                        await self._emit_provider_observation(block, context)
+                for block in blocks:
+                    await self._emit_provider_observation(block, context)
             continuation_usage += _message_usage(response)
-            if content := serialize_assistant_blocks(response.content):
+            if content := serialize_assistant_blocks(blocks):
                 anthropic_messages.append({"role": "assistant", "content": content})
             create_kwargs["messages"] = anthropic_messages
             continued = True
             remaining_continuations -= 1
 
-        if not self._streaming:
-            result = await self._process_response(response, context)
-        elif continued and result.message is None:
+        if self._streaming and continued and result.message is None:
             # Close the final slice even when it has no text, so transports do
             # not treat a previous pause slice as the final streamed answer.
             await context.send(ModelMessage(""))
@@ -299,7 +301,8 @@ class AnthropicClient(LLMClient):
             continued
             or len(assistant_blocks) > 1
             or any(
-                isinstance(
+                (isinstance(block, TextBlock) and bool(block.citations))
+                or isinstance(
                     block,
                     (ThinkingBlock, RedactedThinkingBlock, ServerToolUseBlock, AnthropicServerToolResultBlockType),
                 )
@@ -367,14 +370,15 @@ class AnthropicClient(LLMClient):
         self,
         response: Message,
         context: "ConversationContext",
+        *,
+        blocks: list[ContentBlock | None] | None = None,
     ) -> AnthropicModelResponse:
         calls: list[ToolCallEvent] = []
+        if blocks is None:
+            blocks = [_accepted_block(raw) for raw in response.content]
 
-        for raw_block in response.content:
-            block = normalize_assistant_block(raw_block)
+        for raw_block, block in zip(response.content, blocks, strict=True):
             if block is None:
-                if not is_assistant_block(raw_block):
-                    logger.warning("Dropping unhandled Anthropic content block type=%r", raw_block.type)
                 continue
             if isinstance(block, ThinkingBlock):
                 if block.thinking:
@@ -399,11 +403,11 @@ class AnthropicClient(LLMClient):
                     type(block).__name__,
                 )
 
-        return await _normalize_response(response, calls, context)
+        return await _normalize_response(response, blocks, calls, context)
 
     async def _process_stream(
         self, stream: AsyncMessageStream[None], context: ConversationContext
-    ) -> tuple[AnthropicModelResponse, Message]:
+    ) -> tuple[AnthropicModelResponse, Message, list[ContentBlock]]:
         # The SDK owns the stream snapshot. Keep only the blocks validated for
         # AG2 history and the exact tool arguments, not the SDK's partial JSON.
         blocks: list[ContentBlock] = []
@@ -428,37 +432,31 @@ class AnthropicClient(LLMClient):
                     raise httpx2.RemoteProtocolError("Anthropic SSE started a block before the previous block closed")
                 block_open = True
                 start = event.content_block
-                # The SDK types both tool blocks' input as a dict, but its
-                # permissive decoder can leave it null or non-object on the wire.
                 initial_tool_input = (
                     start.input
                     if isinstance(start, (ToolUseBlock, ServerToolUseBlock)) and isinstance(start.input, dict)
                     else {}
                 )
-                if not is_assistant_block(start):
-                    logger.warning("Dropping unhandled Anthropic content block type=%r", start.type)
-                elif isinstance(start, TextBlock) and start.text:
+                if isinstance(start, TextBlock) and is_assistant_block(start) and start.text:
                     await context.send(ModelMessageChunk(start.text))
             elif event.type == "content_block_stop":
                 block_open = False
                 block = event.content_block
                 raw = "".join(arguments)
-                if arguments and isinstance(block, (ToolUseBlock, ServerToolUseBlock)):
-                    inputs = decode_tool_input(raw)
-                    if inputs is None:
-                        inputs = initial_tool_input
-                        if isinstance(block, ServerToolUseBlock):
-                            logger.warning("Invalid server_tool_use input for id=%s", getattr(block, "id", None))
-                    block = block.model_copy(update={"input": inputs})
-                elif isinstance(block, ToolUseBlock):
+                if isinstance(block, ToolUseBlock) and not arguments:
                     raw = json.dumps(getattr(block, "input", None))
+                elif (
+                    isinstance(block, (ToolUseBlock, ServerToolUseBlock))
+                    and arguments
+                    and decode_tool_input(raw) is None
+                ):
+                    # Validate completeness, but retain the SDK's parsed input for
+                    # valid objects. Its partial parse alone cannot detect truncation.
+                    if isinstance(block, ServerToolUseBlock):
+                        logger.warning("Invalid server_tool_use input for id=%s", getattr(block, "id", None))
+                    block = block.model_copy(update={"input": initial_tool_input})
                 arguments.clear()
-                if isinstance(block, TextBlock) and (citations := block.citations):
-                    # The permissive parser can append None for a citation delta without a citation.
-                    block = block.model_copy(
-                        update={"citations": [citation for citation in citations if citation is not None]}
-                    )
-                if (validated := normalize_assistant_block(block)) is None:
+                if (validated := _accepted_block(block)) is None:
                     continue
                 if isinstance(validated, ToolUseBlock):
                     calls.append(
@@ -479,8 +477,18 @@ class AnthropicClient(LLMClient):
 
         if message is None:
             raise httpx2.RemoteProtocolError("Anthropic SSE stream ended before message_stop")
-        result = message.model_copy(update={"content": blocks})
-        return await _normalize_response(result, calls, context), result
+        result = await _normalize_response(message, blocks, calls, context)
+        return result, message, blocks
+
+
+def _accepted_block(block: ContentBlock) -> ContentBlock | None:
+    # The permissive SDK parser can append None for a missing citation delta.
+    if isinstance(block, TextBlock) and (citations := block.citations) and any(c is None for c in citations):
+        block = block.model_copy(update={"citations": [c for c in citations if c is not None]})
+    accepted = normalize_assistant_block(block)
+    if accepted is None:
+        logger.warning("Dropping unhandled or malformed Anthropic content block type=%r", block.type)
+    return accepted
 
 
 def _default_betas(default_headers: dict[str, str] | None) -> frozenset[str]:

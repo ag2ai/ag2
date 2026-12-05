@@ -9,6 +9,7 @@ import json
 import httpx2
 import pytest
 from anthropic.types import (
+    CitationCharLocation,
     ContainerUploadBlock,
     ContentBlock,
     Message,
@@ -133,6 +134,48 @@ async def test_unsigned_thinking_is_not_saved_for_replay(context: Context, strea
     assert SerializerCls is not None
     assert convert_messages(restored, SerializerCls) == [
         {"role": "assistant", "content": [{"type": "text", "text": "Real "}, {"type": "text", "text": "answer"}]}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["json", "sse"])
+async def test_single_text_citation_replays_as_request_param_after_reload(context: Context, streaming: bool) -> None:
+    citation = CitationCharLocation(
+        type="char_location",
+        cited_text="Source",
+        document_index=0,
+        start_char_index=0,
+        end_char_index=6,
+        file_id="file_response_only",
+    )
+    message = _message(TextBlock(type="text", text="Answer", citations=[citation]))
+    reply = stream_response(message) if streaming else httpx2.Response(200, json=message.model_dump(mode="json"))
+    response = await call_with_mocked_response(reply, context, streaming=streaming)
+    log = EventLogWriter(MemoryKnowledgeStore())
+    await log.persist(context.stream.id, [response])
+    restored = await log.load(context.stream.id)
+
+    assert SerializerCls is not None
+    assert convert_messages(restored, SerializerCls) == [
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "text",
+                    "text": "Answer",
+                    "citations": [
+                        {
+                            "type": "char_location",
+                            "cited_text": "Source",
+                            "document_index": 0,
+                            "document_title": None,
+                            "start_char_index": 0,
+                            "end_char_index": 6,
+                        }
+                    ],
+                }
+            ],
+        }
     ]
 
 

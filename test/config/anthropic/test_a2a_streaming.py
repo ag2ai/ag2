@@ -21,16 +21,17 @@ from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueueLegacy
 from a2a.types import SendMessageRequest, TaskArtifactUpdateEvent, TaskState, TaskStatusUpdateEvent
 
-from ag2 import Agent, Context
+from ag2 import Agent, Context, MemoryStream
 from ag2.a2a import A2AConfig, A2AServer, build_card
 from ag2.a2a.executor import AgentExecutor
 from ag2.a2a.mappers.messages import build_user_message
 from ag2.a2a.testing import make_test_client_factory
 from ag2.config import AnthropicConfig
-from ag2.events import BaseEvent, ModelMessage, ModelResponse, TextInput
+from ag2.events import BaseEvent, ModelMessage, ModelMessageChunk, ModelResponse, TextInput
 from ag2.middleware import BaseMiddleware, Middleware
 from ag2.middleware.base import LLMCall
-from ag2.tools.final.function_tool import FunctionDefinition, FunctionToolSchema
+from ag2.testing import TestConfig
+from ag2.tools import tool
 from test.config.anthropic._helpers import stream_response
 
 
@@ -102,6 +103,29 @@ async def test_paused_and_final_text_each_stream_once(
 
 
 @pytest.mark.asyncio
+async def test_a2a_keeps_chunks_when_provider_returns_no_final_message() -> None:
+    server_agent = Agent("server", config=TestConfig(ModelMessageChunk("Streamed answer"), ModelResponse()))
+    server = A2AServer(server_agent)
+    url = "http://test"
+    client = Agent(
+        "client",
+        config=A2AConfig.from_card(
+            build_card(server_agent, url=url),
+            httpx_client_factory=make_test_client_factory(server, url=url),
+            streaming=True,
+        ),
+    )
+
+    reply = await client.ask("Question")
+
+    assert reply.body == "Streamed answer"
+
+
+def _lookup() -> str:
+    return "Found."
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("edited", ["Edited.", ""], ids=["rewrite", "remove"])
 async def test_middleware_edit_is_applied_before_client_tool_handoff(edited: str) -> None:
     paused = Message(
@@ -125,10 +149,9 @@ async def test_middleware_edit_is_applied_before_client_tool_handoff(edited: str
         stop_reason="tool_use",
         usage=paused.usage,
     )
-    message = build_user_message(
-        [TextInput("Question")],
-        tool_schemas=[FunctionToolSchema(function=FunctionDefinition(name="lookup"))],
-    )
+    lookup = tool(name="lookup")(_lookup)
+    schemas = await lookup.schemas(Context(stream=MemoryStream()))
+    message = build_user_message([TextInput("Question")], tool_schemas=schemas)
     request = RequestContext(ServerCallContext(), request=SendMessageRequest(message=message))
     queue = EventQueueLegacy()
     replies = deque([stream_response(paused), stream_response(pending)])

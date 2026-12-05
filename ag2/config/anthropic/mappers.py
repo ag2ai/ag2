@@ -4,8 +4,8 @@
 
 import base64
 import json
-import logging
 from collections.abc import Iterable, Sequence
+from functools import cache
 from typing import Any, Literal, TypeAlias, cast
 
 from anthropic.types import (
@@ -54,7 +54,7 @@ from anthropic.types.beta import BetaMCPToolsetParam, BetaRequestMCPServerURLDef
 from anthropic.types.tool_result_block_param import Content as ToolResultContent
 from anthropic.types.tool_use_block_param import Caller
 from fast_depends.library.serializer import SerializerProto
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import TypeIs
 
 from ag2.compact import CompactionSummary
@@ -84,9 +84,6 @@ from ag2.events import (
     Usage,
     is_conversational,
 )
-
-logger = logging.getLogger(__name__)
-
 from ag2.exceptions import (
     UnsupportedInputError,
     UnsupportedToolError,
@@ -668,28 +665,38 @@ def normalize_assistant_block(block: ContentBlock) -> ContentBlock | None:
     try:
         validated = type(block).model_validate(payload, strict=True)
     except ValidationError:
-        logger.warning("Dropping malformed Anthropic content block type=%r", block.type)
         return None
     if isinstance(validated, ThinkingBlock) and not validated.signature:
-        logger.warning("Dropping unsigned Anthropic thinking block")
         return None
     return validated
+
+
+@cache
+def _assistant_block_adapter() -> TypeAdapter[ContentBlockParam]:
+    return TypeAdapter(ContentBlockParam)
 
 
 def serialize_assistant_blocks(
     blocks: Iterable[ContentBlock], *, resolved_tool_ids: set[str] | None = None
 ) -> list[ContentBlockParam]:
+    adapter = _assistant_block_adapter()
     wire: list[ContentBlockParam] = []
-    for raw in blocks:
-        block = normalize_assistant_block(raw)
-        if block is None or block.type == "container_upload":
+    for block in blocks:
+        if block.type == "container_upload" or (isinstance(block, ThinkingBlock) and not block.signature):
             continue
         if block.type == "tool_use" and resolved_tool_ids is not None and block.id not in resolved_tool_ids:
             continue
-        # SDK response models do not expose a typed conversion to their request
-        # params. Preserve the validated payload, including provider extensions.
-        payload = block.model_dump(exclude={"parsed_output"}, exclude_none=True, mode="json")
-        wire.append(cast(ContentBlockParam, payload))
+        payload = block.model_dump(exclude_none=True, mode="json")
+        if isinstance(block, TextBlock) and block.citations:
+            # Citation request params require nullable titles. Don't strip those keys.
+            payload["citations"] = [citation.model_dump(mode="json") for citation in block.citations]
+        try:
+            param = adapter.validate_python(payload, strict=True)
+            # Materialize SDK Iterable fields after validation. The adapter has
+            # already removed response-only fields and checked the request shape.
+            wire.append(cast(ContentBlockParam, adapter.dump_python(param, mode="json", warnings="error")))
+        except ValueError as exc:
+            raise UnsupportedInputError(f"assistant block ({block.type})", "anthropic") from exc
     return wire
 
 
@@ -710,7 +717,6 @@ def _tool_use_block(
         # A truncated streaming call still needs a replayable block for its error result.
         previous: object = native["input"] if native is not None else None
         arguments = previous if isinstance(previous, dict) else {}
-        logger.warning("Replaying tool_use id=%s with fallback input after invalid JSON object", call.id)
     block: ToolUseBlockParam = (
         native.copy()
         if native is not None
@@ -780,6 +786,26 @@ def _is_replay_input(event: BaseEvent) -> bool:
     return True
 
 
+def _following_tool_results(
+    events: Sequence[BaseEvent], start: int, calls: Sequence[ToolCallEvent]
+) -> dict[str, ToolResultEvent | ToolErrorEvent]:
+    ids = {call.id for call in calls}
+    loose: dict[str, ToolResultEvent | ToolErrorEvent] = {}
+    bundled: dict[str, ToolResultEvent | ToolErrorEvent] = {}
+    for index in range(start, len(events)):
+        event = events[index]
+        if isinstance(event, (ModelResponse, CompactionSummary)) or (isinstance(event, ModelRequest) and event.parts):
+            break
+        if isinstance(event, ToolResultsEvent):
+            for result in event.results:
+                if result.parent_id in ids:
+                    bundled.setdefault(result.parent_id, result)
+        elif isinstance(event, (ToolResultEvent, ToolErrorEvent)) and event.parent_id in ids:
+            loose.setdefault(event.parent_id, event)
+    # Prefer the persisted batch to its loose copies, including its ordering.
+    return bundled | {key: value for key, value in loose.items() if key not in bundled}
+
+
 def convert_messages(
     messages: Iterable[BaseEvent],
     serializer: SerializerProto,
@@ -789,103 +815,43 @@ def convert_messages(
     event_list = [event for event in messages if _is_replay_input(event)]
     inspect_results = allow_isolated_results and all(isinstance(event, ToolResultsEvent) for event in event_list)
 
-    # Collect all tool_use IDs present in the conversation so we can
-    # drop orphaned tool_result blocks whose matching tool_use was
-    # trimmed by a reduction policy (SlidingWindow, TokenBudget, etc.).
-    valid_tool_ids: set[str] = set()
-    for message in event_list:
+    turns: list[MessageParam] = []
+    legacy_blocks: list[ContentBlockParam] = []
+    for index, message in enumerate(event_list):
+        if legacy_blocks and _ends_replay_group(message):
+            turns.append(_turn("assistant", legacy_blocks))
+            legacy_blocks = []
         if isinstance(message, ModelResponse):
-            for call in message.tool_calls.calls:
-                valid_tool_ids.add(call.id)
-
-    # Collect all parent_ids referenced by ToolResultsEvent blocks so we
-    # can also drop orphaned tool_use blocks — the mirror case of the
-    # above. An orphan tool_use with no matching tool_result makes the
-    # payload invalid under Anthropic's API contract ("`tool_use` ids
-    # were found without `tool_result` blocks immediately after"). This
-    # happens when:
-    #   - A ToolResultsEvent failed to persist (crash mid-turn, storage
-    #     failure, concurrent write on a shared stream).
-    #   - Compaction/reduction kept the ModelResponse(tool_use) but
-    #     dropped the following ToolResultsEvent.
-    # Rather than fail the whole conversation, skip unresolved tool_use
-    # blocks. Any accompanying assistant text is still delivered.
-    resolved_tool_ids: set[str] = set()
-    for message in event_list:
-        if isinstance(message, ToolResultsEvent):
-            for r in message.results:
-                if r.parent_id:
-                    resolved_tool_ids.add(r.parent_id)
-        # Loose ToolResultEvent / ToolErrorEvent entries appear when the
-        # ToolResultsEvent wrapper failed to save. Treat them as
-        # resolving their parent so the tool_use stays valid.
-        elif isinstance(message, (ToolResultEvent, ToolErrorEvent)) and message.parent_id:
-            resolved_tool_ids.add(message.parent_id)
-
-    # A member tool_use's toolset_name has to be repeated on its tool_result. Read only for
-    # the tool_use blocks that are emitted, so an orphan is still dropped rather than refused.
-    toolset_names: dict[str, str] = {}
-    for message in event_list:
-        if isinstance(message, ModelResponse):
-            for call in message.tool_calls.calls:
-                if call.id not in resolved_tool_ids or (name := call.vendor_metadata.get("toolset_name")) is None:
+            calls = message.tool_calls.calls
+            results = _following_tool_results(event_list, index + 1, calls) if calls else {}
+            toolset_names: dict[str, str] = {}
+            for call in calls:
+                if call.id not in results or (name := call.vendor_metadata.get("toolset_name")) is None:
                     continue
                 if not isinstance(name, str):
                     raise UnsupportedInputError(f"ToolCallEvent(toolset_name={name!r})", "anthropic")
                 toolset_names[call.id] = name
 
-    turns: list[MessageParam] = []
-    # Track tool_use_ids we've emitted tool_result blocks for, so the
-    # individual-ToolResultEvent fallback below doesn't double-emit when
-    # both the wrapper and the leaves are present. Pre-populate from any
-    # ToolResultsEvent wrappers we'll encounter — individuals arrive in
-    # event_list BEFORE the wrapper that aggregates them, so without this
-    # pre-scan the fallback branch would emit first and the wrapper would
-    # emit again, yielding duplicate tool_result blocks for the same
-    # tool_use_id.
-    emitted_result_ids: set[str] = set()
-    for message in event_list:
-        if isinstance(message, ToolResultsEvent):
-            for r in message.results:
-                if r.parent_id in valid_tool_ids:
-                    emitted_result_ids.add(r.parent_id)
-
-    legacy_blocks: list[ContentBlockParam] = []
-    for message in event_list:
-        if legacy_blocks and _ends_replay_group(message):
-            turns.append(_turn("assistant", legacy_blocks))
-            legacy_blocks = []
-        if isinstance(message, ModelResponse):
+            content, legacy_blocks = legacy_blocks, []
             if isinstance(message, AnthropicModelResponse):
                 # Legacy standalone thinking has no ownership link to a new response.
-                legacy_blocks = []
-                if message.replay_blocks:
-                    if native_blocks := _replay_response_blocks(message, resolved_tool_ids, toolset_names):
-                        turns.append(_turn("assistant", native_blocks))
-                    continue
-
-            content, legacy_blocks = legacy_blocks, []
-            if isinstance(message.message, MultipartModelMessage):
-                content.extend(_text_block(part) for part in message.message.parts)
-            elif message.message:
-                content.append(_text_block(message.message.content))
-            # Skip tool_use blocks whose matching tool_result is missing
-            # from the event list. See the `resolved_tool_ids` block above
-            # for why this asymmetry exists. Keeping the assistant's text
-            # (if any) means the model's reasoning is preserved even when
-            # the tool execution record is lost.
-            for call in message.tool_calls.calls:
-                if call.id not in resolved_tool_ids:
-                    logger.warning(
-                        "Dropping orphan tool_use id=%s name=%s (no matching tool_result). "
-                        "See mappers.py comment for context.",
-                        call.id,
-                        call.name,
-                    )
-                    continue
-                content.append(_tool_use_block(call, toolset_names.get(call.id)))
+                content = []
+            if isinstance(message, AnthropicModelResponse) and message.replay_blocks:
+                content = _replay_response_blocks(message, set(results), toolset_names)
+            else:
+                if isinstance(message.message, MultipartModelMessage):
+                    content.extend(_text_block(part) for part in message.message.parts)
+                elif message.message:
+                    content.append(_text_block(message.message.content))
+                content.extend(
+                    _tool_use_block(call, toolset_names.get(call.id)) for call in calls if call.id in results
+                )
             if content:
                 turns.append(_turn("assistant", content))
+            if results:
+                turns.append(
+                    _turn("user", [_tool_result_block(r, serializer, toolset_names.get(k)) for k, r in results.items()])
+                )
 
         # Older histories and ordinary unsigned responses replay these individually.
         elif isinstance(
@@ -907,18 +873,9 @@ def convert_messages(
             else:
                 turns.append(_turn("assistant", blocks))
 
-        elif isinstance(message, ToolResultsEvent):
-            tool_results: list[ContentBlockParam] = []
-            for r in message.results:
-                # Drop orphan tool_result whose matching tool_use was
-                # trimmed by a reduction policy (SlidingWindow, etc.).
-                # A batch supplied in isolation can also be rendered for inspection.
-                if not inspect_results and r.parent_id not in valid_tool_ids:
-                    continue
-                tool_results.append(_tool_result_block(r, serializer, toolset_names.get(r.parent_id)))
-                emitted_result_ids.add(r.parent_id)
-            if tool_results:
-                turns.append(_turn("user", tool_results))
+        elif inspect_results and isinstance(message, ToolResultsEvent) and message.results:
+            # A batch supplied in isolation can be rendered for inspection, not sent to Anthropic.
+            turns.append(_turn("user", [_tool_result_block(r, serializer) for r in message.results]))
 
         elif isinstance(message, ModelRequest):
             content_parts: list[ContentBlockParam] = []
@@ -977,18 +934,6 @@ def convert_messages(
         elif isinstance(message, CompactionSummary):
             # Surface the summary as a user turn so it stays visible and gives a valid opening turn
             turns.append(_turn("user", f"[Summary of earlier conversation]\n{message.summary}"))
-
-        elif isinstance(message, (ToolResultEvent, ToolErrorEvent)):
-            # Fallback path — an individual result event without a
-            # ToolResultsEvent wrapper. This happens when the wrapper
-            # fails to persist (the exact failure mode that motivated
-            # `resolved_tool_ids` above). Emit as its own user turn so
-            # the conversation stays consistent.
-            parent = message.parent_id
-            if parent and parent in valid_tool_ids and parent not in emitted_result_ids:
-                emitted_result_ids.add(parent)
-                result_block = _tool_result_block(message, serializer, toolset_names.get(parent))
-                turns.append(_turn("user", [result_block]))
 
     if legacy_blocks:
         turns.append(_turn("assistant", legacy_blocks))
