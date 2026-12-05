@@ -105,6 +105,9 @@ class AnthropicClient(LLMClient):
         extra_body: dict[str, Any] | None = None,
         open_telemetry: OpenTelemetryClientOption = None,
     ) -> None:
+        # An empty string is the same as "not provided": the SDK only falls
+        # back to the environment variable when api_key is None.
+        api_key = api_key or None
         self._client = AsyncAnthropic(
             api_key=api_key,
             base_url=base_url,

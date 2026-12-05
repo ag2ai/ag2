@@ -94,6 +94,9 @@ class OpenAIClient(LLMClient):
         http_client: httpx2.AsyncClient | None = None,
         create_options: CreateOptions | None = None,
     ) -> None:
+        # An empty string is the same as "not provided": the SDK only falls
+        # back to the environment variable when api_key is None.
+        api_key = api_key or None
         self._client = AsyncOpenAI(
             api_key=api_key,
             organization=organization,

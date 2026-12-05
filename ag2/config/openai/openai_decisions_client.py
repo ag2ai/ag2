@@ -49,6 +49,9 @@ class OpenAIDecisionsClient(LLMClient):
         question_instructions: str | Sequence[str | Input | DecisionQuestionInputPart] | None = None,
         extra_body: dict[str, Any] | None = None,
     ) -> None:
+        # An empty string is the same as "not provided": the SDK only falls
+        # back to the environment variable when api_key is None.
+        api_key = api_key or None
         self._client = AsyncOpenAI(
             api_key=api_key,
             organization=organization,

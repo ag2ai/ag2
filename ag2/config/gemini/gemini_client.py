@@ -109,6 +109,9 @@ class GeminiClient(LLMClient):
         create_config: CreateConfig | None = None,
         cached_content: str | None = None,
     ) -> None:
+        # An empty string is the same as "not provided": the SDK only falls
+        # back to the environment variable when api_key is None.
+        api_key = api_key or None
         # A string indicates a json credentials file, load into credentials
         resolved_credentials = _credentials_from_file(credentials) if isinstance(credentials, str) else credentials
         http_options = build_http_options(http_client, api_version)

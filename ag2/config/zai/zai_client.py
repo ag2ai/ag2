@@ -101,7 +101,9 @@ class ZAIClient(LLMClient):
         source_channel: str | None = None,
         create_options: CreateOptions | None = None,
     ) -> None:
-        self._api_key = api_key
+        # An empty string is the same as "not provided": the SDK only falls
+        # back to the environment variable when api_key is None.
+        self._api_key = api_key or None
         self._base_url = base_url
         self._timeout = timeout
         self._max_retries = max_retries
