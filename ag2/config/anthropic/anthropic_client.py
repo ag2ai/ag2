@@ -58,21 +58,23 @@ from .events import (
     AnthropicServerToolCallObservation,
     AnthropicServerToolResultBlockType,
     AnthropicServerToolResultObservation,
+    decode_tool_input,
 )
 from .mappers import (
     convert_messages,
-    decode_tool_input,
     extract_mcp_servers,
     extract_skills_for_container,
     has_orphaned_handoff,
     inject_cache_breakpoint,
     is_assistant_block,
     is_mcp_toolset,
+    lost_results_before_drain,
     normalize_assistant_block,
     normalize_usage,
     response_proto_to_output_config,
     serialize_assistant_blocks,
     tools_to_api,
+    trailing_drained_request,
 )
 
 logger = logging.getLogger(__name__)
@@ -196,6 +198,10 @@ class AnthropicClient(LLMClient):
             raise ValueError(
                 "Cannot resume Anthropic client tools without the original assistant response in the assembled history"
             )
+        if (drain := trailing_drained_request(messages)) is not None and lost_results_before_drain(
+            messages, drain, await context.stream.history.get_events()
+        ):
+            raise ValueError("Cannot send queued Anthropic input without the tool results from the active round")
         anthropic_messages = convert_messages(messages, serializer, allow_isolated_results=False)
         if not anthropic_messages and any(
             isinstance(event, (ToolResultEvent, ToolResultsEvent)) and is_conversational(event) for event in messages
@@ -418,12 +424,16 @@ class AnthropicClient(LLMClient):
         arguments: list[str] = []
         initial_tool_input: dict[str, object] = {}
         block_open = False
+        block_index = 0
         message: Message | None = None
 
         async for event in stream:
             if event.type == "message_start":
                 if event.message.content:
                     raise httpx2.RemoteProtocolError("Invalid Anthropic SSE message_start")
+            elif event.type == "content_block_delta":
+                if not block_open or event.index != block_index:
+                    raise httpx2.RemoteProtocolError("Invalid Anthropic SSE delta block index")
             elif event.type == "text" and isinstance(event.text, str):
                 await context.send(ModelMessageChunk(event.text))
             elif event.type == "thinking" and isinstance(event.thinking, str):
@@ -433,6 +443,8 @@ class AnthropicClient(LLMClient):
             elif event.type == "content_block_start":
                 if block_open:
                     raise httpx2.RemoteProtocolError("Anthropic SSE started a block before the previous block closed")
+                if event.index != block_index:
+                    raise httpx2.RemoteProtocolError("Invalid Anthropic SSE start block index")
                 block_open = True
                 start = event.content_block
                 initial_tool_input = (
@@ -443,7 +455,10 @@ class AnthropicClient(LLMClient):
                 if isinstance(start, TextBlock) and is_assistant_block(start) and start.text:
                     await context.send(ModelMessageChunk(start.text))
             elif event.type == "content_block_stop":
+                if not block_open or event.index != block_index:
+                    raise httpx2.RemoteProtocolError("Invalid Anthropic SSE stop block index")
                 block_open = False
+                block_index += 1
                 block = event.content_block
                 raw = "".join(arguments)
                 if isinstance(block, ToolUseBlock) and not arguments:

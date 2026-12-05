@@ -4,6 +4,7 @@
 
 import json
 from base64 import b64decode
+from copy import copy
 from typing import Any, TypeAlias, assert_never
 
 from anthropic.types import (
@@ -23,6 +24,7 @@ from anthropic.types import (
     PlainTextSource,
     RedactedThinkingBlock,
     ServerToolUseBlock,
+    TextBlock,
     TextEditorCodeExecutionCreateResultBlock,
     TextEditorCodeExecutionStrReplaceResultBlock,
     TextEditorCodeExecutionToolResultBlock,
@@ -32,6 +34,7 @@ from anthropic.types import (
     ToolSearchToolResultBlock,
     ToolSearchToolResultError,
     ToolSearchToolSearchResultBlock,
+    ToolUseBlock,
     WebFetchBlock,
     WebFetchToolResultBlock,
     WebFetchToolResultErrorBlock,
@@ -70,6 +73,15 @@ AnthropicServerToolResultBlockType: TypeAlias = (
 )
 
 
+def decode_tool_input(raw: str) -> dict[str, object] | None:
+    try:
+        value: object = json.loads(raw or "{}")
+    except (ValueError, RecursionError):
+        return None
+    # JSON object keys are always strings; arrays and primitives are not tool input.
+    return value if isinstance(value, dict) else None
+
+
 class AnthropicModelResponse(ModelResponse):
     """Anthropic response that owns its ordered, provider-native replay blocks."""
 
@@ -78,6 +90,53 @@ class AnthropicModelResponse(ModelResponse):
     replay_pause_block_count: int = Field(default=0, compare=False, repr=False)
     # The original normalized text, before middleware can rewrite ``message``.
     replay_text: str | None = Field(default=None, compare=False, repr=False)
+
+    def blocks_for_replay(self) -> list[ContentBlock]:
+        """Apply edits to final prose without changing signed blocks or pause slices."""
+        text = self.content
+        if not self.replay_blocks or text == self.replay_text:
+            return self.replay_blocks
+
+        blocks = self.replay_blocks[: self.replay_pause_block_count]
+        final = self.replay_blocks[self.replay_pause_block_count :]
+        replacement_at = None
+        for block in final:
+            if isinstance(block, TextBlock):
+                if replacement_at is None:
+                    replacement_at = len(blocks)
+            else:
+                blocks.append(block)
+        if text:
+            if replacement_at is None:
+                replacement_at = next(
+                    (i for i in range(self.replay_pause_block_count, len(blocks)) if blocks[i].type == "tool_use"),
+                    len(blocks),
+                )
+            blocks.insert(replacement_at, TextBlock(type="text", text=text))
+        return blocks
+
+    def to_dict(self) -> dict[str, Any]:
+        if not self.replay_blocks:
+            return super().to_dict()
+        # JSONL must not retain prose or tool inputs that middleware removed.
+        # Build a snapshot without mutating the response held by subscribers.
+        calls_by_id = {call.id: call for call in self.tool_calls.calls}
+        blocks: list[ContentBlock] = []
+        pause_count = 0
+        for index, block in enumerate(self.blocks_for_replay()):
+            if isinstance(block, ToolUseBlock):
+                call = calls_by_id.get(block.id)
+                if call is None:
+                    continue
+                block = block.model_copy(update={"input": decode_tool_input(call.arguments) or {}, "name": call.name})
+            blocks.append(block)
+            if index < self.replay_pause_block_count:
+                pause_count += 1
+        snapshot = copy(self)
+        snapshot.replay_blocks = blocks
+        snapshot.replay_pause_block_count = pause_count
+        snapshot.replay_text = snapshot.content
+        return BaseEvent.to_dict(snapshot)
 
 
 class AnthropicAssistantEvent(BaseEvent):

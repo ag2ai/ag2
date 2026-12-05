@@ -244,6 +244,23 @@ class TestAnthropicThinkingReplay:
             await log.persist(context.stream.id, list(await context.stream.history.get_events()))
             reloaded = await log.load(context.stream.id)
             await context.stream.history.replace(reloaded)
+            if trimmed and queued:
+                _, queued_only = await SlidingWindowPolicy(max_events=2).apply([], reloaded, context)
+                [request] = queued_only
+                assert isinstance(request, DrainedModelRequest)
+                with pytest.raises(ValueError, match="without the tool results"):
+                    await _call(client, context, tools, history=queued_only)
+                assert len(api.requests) == 1
+                await context.stream.history.replace(queued_only)
+                with pytest.raises(ValueError, match="without the tool results"):
+                    await _call(client, context, tools, history=queued_only)
+                assert len(api.requests) == 1
+                await context.stream.history.replace(reloaded)
+                if mixed:
+                    filtered = [event for event in reloaded if not isinstance(event, ToolResultEvent)]
+                    with pytest.raises(ValueError, match="without the tool results"):
+                        await _call(client, context, tools, history=filtered)
+                    assert len(api.requests) == 1
             if trimmed:
                 _, history = await SlidingWindowPolicy(max_events=3 if queued else 2).apply([], reloaded, context)
                 handoff, results = history[:2]
@@ -778,9 +795,12 @@ class TestAnthropicThinkingReplay:
             response.message = None if remove_all else ModelMessage(response.content.removeprefix(payload))
             await context.send(response)
             await context.send(ModelRequest([TextInput("Follow-up")]))
-            log = EventLogWriter(MemoryKnowledgeStore())
+            store = MemoryKnowledgeStore()
+            log = EventLogWriter(store)
             await log.persist(context.stream.id, await context.stream.history.get_events())
             await _call(client, context, [], history=await log.load(context.stream.id))
+            durable_log = await store.read(f"{LOG_PREFIX}{context.stream.id}.jsonl")
+            assert durable_log is not None and payload not in durable_log
 
         content = [thinking.model_dump(mode="json")]
         if not remove_all:
@@ -793,6 +813,26 @@ class TestAnthropicThinkingReplay:
             ]
         })
 
+    async def test_empty_edited_reply_is_not_replayed_after_jsonl_reload(self, context: Context) -> None:
+        api = MessagesStub()
+        api.reply([TextBlock(type="text", text="Part one"), TextBlock(type="text", text="Part two")])
+        api.reply([TextBlock(type="text", text="Done.")])
+        await context.send(ModelRequest([TextInput("Question")]))
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
+            client = _config(http_client, thinking=False).create()
+            response = await _call(client, context, [])
+            response.message = ModelMessage("")
+            await context.send(response)
+            await context.send(ModelRequest([TextInput("Follow-up")]))
+            log = EventLogWriter(MemoryKnowledgeStore())
+            await log.persist(context.stream.id, await context.stream.history.get_events())
+            await _call(client, context, [], history=await log.load(context.stream.id))
+
+        assert api.requests[-1]["messages"] == [
+            {"role": "user", "content": "Question"},
+            {"role": "user", "content": "Follow-up"},
+        ]
+
     @pytest.mark.parametrize("streaming", [False, True], ids=["json", "sse"])
     async def test_replay_honors_edited_and_added_tool_calls(
         self, context: Context, weather: FunctionTool, tool_turn: list[ContentBlock], streaming: bool
@@ -801,7 +841,7 @@ class TestAnthropicThinkingReplay:
         api.reply(
             [
                 *tool_turn,
-                ToolUseBlock(type="tool_use", id="toolu_removed", name="weather", input={"city": "Nice"}),
+                ToolUseBlock(type="tool_use", id="toolu_removed", name="weather", input={"city": "removed marker"}),
             ],
             stop="tool_use",
         )
@@ -819,9 +859,12 @@ class TestAnthropicThinkingReplay:
             response.tool_calls.calls[:] = [original, added]
             await context.send(response)
             await context.send(ToolResultsEvent(results=[await weather(call, context) for call in (original, added)]))
-            log = EventLogWriter(MemoryKnowledgeStore())
+            store = MemoryKnowledgeStore()
+            log = EventLogWriter(store)
             await log.persist(context.stream.id, await context.stream.history.get_events())
             await _call(client, context, tools, history=await log.load(context.stream.id))
+            durable_log = await store.read(f"{LOG_PREFIX}{context.stream.id}.jsonl")
+            assert durable_log is not None and "removed marker" not in durable_log and "Paris" not in durable_log
 
         assert api.requests[-1] == IsPartialDict({
             "messages": [

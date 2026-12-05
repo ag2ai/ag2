@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
-import json
 from collections.abc import Iterable, Sequence
 from functools import cache
 from typing import Any, Literal, TypeAlias, cast
@@ -66,6 +65,7 @@ from ag2.config.anthropic.events import (
     AnthropicServerToolCallEvent,
     AnthropicServerToolResultEvent,
     AnthropicThinkingEvent,
+    decode_tool_input,
 )
 from ag2.events import (
     BaseEvent,
@@ -702,15 +702,6 @@ def serialize_assistant_blocks(
     return wire
 
 
-def decode_tool_input(raw: str) -> dict[str, object] | None:
-    try:
-        value: object = json.loads(raw or "{}")
-    except (ValueError, RecursionError):
-        return None
-    # JSON object keys are always strings; arrays and primitives are not tool input.
-    return value if isinstance(value, dict) else None
-
-
 def _tool_use_block(
     call: ToolCallEvent, toolset_name: str | None, *, native: ToolUseBlockParam | None = None
 ) -> ToolUseBlockParam:
@@ -741,15 +732,8 @@ def _replay_response_blocks(
     response: AnthropicModelResponse, resolved_calls: dict[str, ToolCallEvent], toolset_names: dict[str, str]
 ) -> list[ContentBlockParam]:
     calls = resolved_calls.copy()
-    split = response.replay_pause_block_count
-    resolved = set(calls)
-    paused = serialize_assistant_blocks(response.replay_blocks[:split], resolved_tool_ids=resolved)
-    final = serialize_assistant_blocks(response.replay_blocks[split:], resolved_tool_ids=resolved)
-    if (text := response.content) != response.replay_text:
-        final = _replace_replay_text(final, text)
-
     blocks: list[ContentBlockParam] = []
-    for block in (*paused, *final):
+    for block in serialize_assistant_blocks(response.blocks_for_replay(), resolved_tool_ids=set(calls)):
         if block["type"] == "tool_use":
             if (call := calls.pop(block["id"], None)) is not None:
                 blocks.append(_tool_use_block(call, toolset_names.get(call.id), native=block))
@@ -757,24 +741,6 @@ def _replay_response_blocks(
             blocks.append(block)
     blocks.extend(_tool_use_block(call, toolset_names.get(call.id)) for call in calls.values())
     return blocks
-
-
-def _replace_replay_text(blocks: list[ContentBlockParam], text: str | None) -> list[ContentBlockParam]:
-    # Middleware edits the final provider reply, not the preceding pause slices.
-    # Replace its original text at its first position without touching signed blocks.
-    content: list[ContentBlockParam] = []
-    replacement_at: int | None = None
-    for block in blocks:
-        if block["type"] == "text":
-            if replacement_at is None:
-                replacement_at = len(content)
-        else:
-            content.append(block)
-    if text:
-        if replacement_at is None:
-            replacement_at = next((i for i, block in enumerate(content) if block["type"] == "tool_use"), len(content))
-        content.insert(replacement_at, _text_block(text))
-    return content
 
 
 def _is_replay_input(event: BaseEvent) -> bool:
@@ -820,6 +786,49 @@ def has_orphaned_handoff(events: Sequence[BaseEvent]) -> bool:
                 }
         return True
     return False
+
+
+def trailing_drained_request(events: Sequence[BaseEvent]) -> int | None:
+    for index in range(len(events) - 1, -1, -1):
+        event = events[index]
+        if isinstance(event, DrainedModelRequest):
+            return index
+        if is_conversational(event):
+            break
+    return None
+
+
+def _results_before_drain(events: Sequence[BaseEvent], drain: int) -> set[str] | None:
+    for index in range(drain - 1, -1, -1):
+        event = events[index]
+        if _ends_tool_round(event):
+            if not isinstance(event, ModelResponse):
+                break
+            _, results = _resolve_tool_round(events, index + 1, event.tool_calls.calls)
+            return set(results)
+    return None
+
+
+def lost_results_before_drain(events: Sequence[BaseEvent], drain: int, stored: Iterable[BaseEvent]) -> bool:
+    """Reject a queued continuation when its trigger or any result is missing."""
+    stored_events = list(stored)
+    previous: BaseEvent | None = None
+    for index, event in enumerate(stored_events):
+        if isinstance(event, DrainedModelRequest) and event.created_at == events[drain].created_at:
+            if isinstance(previous, ModelRequest) and not isinstance(previous, DrainedModelRequest):
+                return False  # The drain accompanies a new input, not a result batch.
+            if not isinstance(previous, ToolResultsEvent):
+                return True  # Retention may already have removed the trigger.
+            # Check all settled calls, including loose local results before a
+            # mixed handoff. Never put filtered content back into the request.
+            expected = _results_before_drain(stored_events, index)
+            retained = _results_before_drain(events, drain)
+            if expected is None or retained is None:
+                return True
+            return not (expected | {result.parent_id for result in previous.results}) <= retained
+        if is_conversational(event):
+            previous = event
+    return True
 
 
 def _resolve_tool_round(
@@ -887,8 +896,8 @@ def convert_messages(
                 content = _replay_response_blocks(message, calls, toolset_names)
             else:
                 if isinstance(message.message, MultipartModelMessage):
-                    content.extend(_text_block(part) for part in message.message.parts)
-                elif message.message:
+                    content.extend(_text_block(part) for part in message.message.parts if part)
+                elif message.message and message.message.content:
                     content.append(_text_block(message.message.content))
                 content.extend(_tool_use_block(call, toolset_names.get(call.id)) for call in calls.values())
             if content:

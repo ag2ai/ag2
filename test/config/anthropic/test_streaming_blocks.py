@@ -228,6 +228,25 @@ async def test_stream_rejects_invalid_message_framing(context: Context, nonempty
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["start", "stop", "delta"])
+async def test_stream_rejects_reused_block_index(context: Context, kind: str) -> None:
+    message = _message(TextBlock(type="text", text="Answer"))
+    message.content.append(ThinkingBlock(type="thinking", thinking="Reasoning", signature="signed"))
+    frames = stream_response(message).text.strip().split("\n\n")
+    for i, frame in enumerate(frames):
+        event, data = frame.split("\ndata: ", 1)
+        payload = json.loads(data)
+        if payload["type"] == f"content_block_{kind}" and payload["index"] == 1:
+            payload["index"] = 0
+            frames[i] = f"{event}\ndata: {json.dumps(payload)}"
+            break
+    reply = httpx2.Response(200, text="\n\n".join(frames) + "\n\n", headers={"content-type": "text/event-stream"})
+
+    with pytest.raises(httpx2.RemoteProtocolError, match="block index"):
+        await call_with_mocked_response(reply, context, streaming=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("raw", ['{"query": "capi', "[]", "null"], ids=["truncated", "array", "null"])
 async def test_invalid_server_tool_input_does_not_fail_the_turn(
     context: Context, caplog: pytest.LogCaptureFixture, raw: str
