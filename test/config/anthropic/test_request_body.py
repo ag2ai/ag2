@@ -4,8 +4,8 @@
 
 """What actually goes out on the wire, pinned through an ``httpx2`` mock transport.
 
-The `anthropic` 1.x floor made header names match case-insensitively, and the
-2.x API version dropped the sampling parameters. Both are only observable in the
+The `anthropic` SDK matches header names case-insensitively, and the API version
+it sends dropped the sampling parameters. Both are only observable in the
 request the SDK builds, so they are asserted there rather than against AG2's own kwargs.
 """
 
@@ -17,9 +17,19 @@ import pytest
 from dirty_equals import IsPartialDict
 from fast_depends.use import SerializerCls
 
-from ag2 import Context, MemoryStream
-from ag2.config.anthropic import AnthropicClient, AnthropicConfig, _compat
-from ag2.events import ImageInput, ModelRequest, ModelResponse, TextInput
+from ag2 import Context, MemoryStream, ToolResult
+from ag2.config.anthropic import AnthropicClient, AnthropicConfig
+from ag2.events import (
+    FileIdInput,
+    ImageInput,
+    ModelRequest,
+    ModelResponse,
+    TextInput,
+    ToolCallEvent,
+    ToolCallsEvent,
+    ToolResultEvent,
+    ToolResultsEvent,
+)
 from ag2.exceptions import WebFetchOptionUnsupportedError, WebFetchUrlSourceToolNotFoundError
 from ag2.tools.builtin.mcp_server import MCPServerTool
 from ag2.tools.builtin.web_fetch import ExceptTools, OnlyTools, UrlSources, WebFetchTool
@@ -93,6 +103,7 @@ async def test_speed_reaches_the_api_when_set(speed: Literal["standard", "fast"]
     await _ask(config)
 
     body = captured["body"]
+    assert {"temperature", "top_p", "top_k"}.isdisjoint(body)
     if speed is None:
         assert "speed" not in body
     else:
@@ -123,38 +134,6 @@ async def test_speed_preserves_the_users_beta_header_with_mcp(
     assert captured["body"] == IsPartialDict({"speed": speed})
     headers = captured["headers"]
     assert headers.get_list("anthropic-beta") == ["fast-mode-2026-02-01,mcp-client-2025-11-20"]
-
-
-@pytest.mark.asyncio
-async def test_no_sampling_fields_leaves_the_body_alone() -> None:
-    captured: _Captured = {}
-    config = AnthropicConfig(model="claude-haiku-4-5", api_key="test", http_client=_capturing_client(captured))
-
-    await _ask(config)
-
-    body = captured["body"]
-    assert not {"temperature", "top_p", "top_k"} & body.keys()
-
-
-@pytest.mark.asyncio
-async def test_deprecated_sampling_fields_reach_the_body_only_with_sdk_1x() -> None:
-    sent = not _compat.SDK_2X
-    captured: _Captured = {}
-    config = AnthropicConfig(
-        model="claude-haiku-4-5",
-        api_key="test",
-        http_client=_capturing_client(captured),
-        temperature=0,
-        top_p=0.9,
-        top_k=5,
-    )
-
-    with pytest.warns(DeprecationWarning):
-        await _ask(config)
-
-    body = captured["body"]
-    assert ({"temperature", "top_p", "top_k"} <= body.keys()) is sent
-    assert bool({"temperature", "top_p", "top_k"} & body.keys()) is sent
 
 
 @pytest.mark.asyncio
@@ -218,6 +197,50 @@ async def test_default_beta_header_survives_when_nothing_is_set_per_request() ->
 
     headers = captured["headers"]
     assert headers.get_list("anthropic-beta") == ["user-beta-2026-01-01"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("caller_beta", [None, "user-beta-2026-01-01"])
+async def test_file_references_use_stable_messages(streaming: bool, caller_beta: str | None) -> None:
+    captured: _Captured = {}
+    assert SerializerCls is not None
+    image = FileIdInput(file_id="file-image", filename="photo.png")
+    document = FileIdInput(file_id="file-document", filename="report.pdf")
+    async with _capturing_client(captured, stream=streaming) as http_client:
+        config = AnthropicConfig(
+            model="claude-haiku-4-5",
+            api_key="test",
+            streaming=streaming,
+            prompt_caching=False,
+            default_headers={"Anthropic-Beta": caller_beta} if caller_beta else None,
+            http_client=http_client,
+        )
+        await config.create()(
+            messages=[
+                ModelRequest([image, document]),
+                ModelResponse(tool_calls=ToolCallsEvent(calls=[ToolCallEvent(id="toolu_1", name="get_files")])),
+                ToolResultsEvent(
+                    results=[ToolResultEvent(parent_id="toolu_1", name="get_files", result=ToolResult(image, document))]
+                ),
+            ],
+            context=Context(stream=MemoryStream()),
+            tools=[],
+            response_schema=None,
+            serializer=SerializerCls,
+        )
+
+    file_blocks = [
+        {"type": "image", "source": {"type": "file", "file_id": "file-image"}},
+        {"type": "document", "source": {"type": "file", "file_id": "file-document"}},
+    ]
+    user, _, tool_result = captured["body"]["messages"]
+    assert user == {"role": "user", "content": file_blocks}
+    assert tool_result == {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": file_blocks}],
+    }
+    assert captured["headers"].get_list("anthropic-beta") == ([caller_beta] if caller_beta else [])
 
 
 async def _ask_client(client: AnthropicClient) -> None:

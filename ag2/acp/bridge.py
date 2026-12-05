@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 import acp
 from acp import schema
+from acp.meta import CLIENT_METHODS
 
 from ag2.events.types import BinaryResult, ModelMessage
 from ag2.exceptions import HumanInputError
@@ -357,6 +358,7 @@ class ACPBridge(acp.Client):
         output_byte_limit: int | None = None,
         **kwargs: Any,
     ) -> schema.CreateTerminalResponse:
+        self._require_terminal("terminal/create")
         env_map = {e.name: e.value for e in env} if env else None
         terminal_id = await self.state.terminals.create(
             command, args=args, cwd=cwd, env=env_map, output_byte_limit=output_byte_limit
@@ -364,40 +366,55 @@ class ACPBridge(acp.Client):
         return schema.CreateTerminalResponse(terminal_id=terminal_id)
 
     async def terminal_output(self, session_id: str, terminal_id: str, **kwargs: Any) -> schema.TerminalOutputResponse:
+        self._require_terminal("terminal/output")
         output, truncated, status = self.state.terminals.output(terminal_id)
         return schema.TerminalOutputResponse(output=output, truncated=truncated, exit_status=status)
 
     async def wait_for_terminal_exit(
         self, session_id: str, terminal_id: str, **kwargs: Any
     ) -> schema.WaitForTerminalExitResponse:
+        self._require_terminal("terminal/wait_for_exit")
         status = await self.state.terminals.wait(terminal_id)
         return schema.WaitForTerminalExitResponse(exit_code=status.exit_code, signal=status.signal)
 
     async def kill_terminal(self, session_id: str, terminal_id: str, **kwargs: Any) -> schema.KillTerminalResponse:
+        self._require_terminal("terminal/kill")
         await self.state.terminals.kill(terminal_id)
         return schema.KillTerminalResponse()
 
     async def release_terminal(
         self, session_id: str, terminal_id: str, **kwargs: Any
     ) -> schema.ReleaseTerminalResponse:
+        self._require_terminal("terminal/release")
         await self.state.terminals.release(terminal_id)
         return schema.ReleaseTerminalResponse()
 
-    async def connect_mcp(self, server_id: str, **kwargs: Any) -> schema.ConnectMcpResponse:
-        raise acp.RequestError.method_not_found("mcp/connect")
+    def _require_terminal(self, method: str) -> None:
+        """Refuse ``method`` unless the terminal capability is allowed.
 
-    async def disconnect_mcp(self, connection_id: str, **kwargs: Any) -> schema.DisconnectMcpResponse:
-        raise acp.RequestError.method_not_found("mcp/disconnect")
+        Not advertising the capability is not enough: the ``acp`` router
+        dispatches terminal requests whatever the client advertised, so an agent
+        that ignores ``terminal: false`` would otherwise still run commands here.
+        """
+        if not self.state.config.allow_terminal:
+            raise acp.RequestError.method_not_found(method)
 
     async def mcp_message(
-        self, connection_id: str, method: str, params: dict[str, Any] | None = None, **kwargs: Any
-    ) -> Any:
-        raise acp.RequestError.method_not_found("mcp/message")
+        self,
+        server_id: str,
+        request_id: str,
+        method: str,
+        params: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        tool_call_id: str | None = None,
+        **kwargs: Any,
+    ) -> schema.MessageMcpResponse:
+        raise acp.RequestError.method_not_found(CLIENT_METHODS["mcp_message"])
 
-    async def notify_mcp(
-        self, connection_id: str, method: str, params: dict[str, Any] | None = None, **kwargs: Any
+    async def auth_status_update(
+        self, state: str, accounts: list[schema.AuthAccount] | None = None, **kwargs: Any
     ) -> None:
-        """Ignore the notification: the bridge advertises no ACP-hosted MCP servers."""
+        """Ignore the notification: the bridge does not track the Agent's auth status."""
 
     def on_connect(self, conn: "acp.Agent") -> None:
         """No-op: the bridge does not need the reverse agent handle."""
