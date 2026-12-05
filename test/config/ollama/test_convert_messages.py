@@ -60,6 +60,17 @@ class TestConvertMessagesEmptyArguments:
             "tool_calls": [IsPartialDict({"function": IsPartialDict({"arguments": {"category": "books"}})})],
         })
 
+    def test_malformed_json_arguments_produce_empty_dict(self) -> None:
+        """A tool call with malformed JSON must still replay: the execution
+        side already turned it into a ToolErrorEvent, so re-parsing here
+        must not brick the conversation."""
+        result = convert_messages([], [_model_response_with_tool_call('{"category": ')], SerializerCls)
+
+        assert result[0] == IsPartialDict({
+            "role": "assistant",
+            "tool_calls": [IsPartialDict({"function": IsPartialDict({"name": "list_items", "arguments": {}})})],
+        })
+
 
 def test_audio_url_input_raises() -> None:
     with pytest.raises(UnsupportedInputError, match="UrlInput.*ollama"):

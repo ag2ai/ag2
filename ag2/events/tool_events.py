@@ -99,6 +99,20 @@ class ToolCallEvent(ToolEvent):
         call.source = source
         return call
 
+    def replay_arguments_dict(self) -> dict[str, Any]:
+        """Arguments as a dict for replaying this call to a provider that
+        takes structured input.
+
+        Falls back to an empty dict when the model emitted malformed JSON:
+        the execution side already turned that into a ``ToolErrorEvent``, so
+        re-parsing here must not brick the whole conversation on every
+        subsequent replay.
+        """
+        try:
+            return self.serialized_arguments
+        except json.JSONDecodeError:
+            return {}
+
     def __repr__(self) -> str:
         text = f"id={self.id}, name='{self.name}'"
         if c := self.arguments:

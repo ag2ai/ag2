@@ -72,6 +72,22 @@ class TestConvertMessagesEmptyArguments:
             ],
         }
 
+    def test_malformed_json_arguments_produce_empty_dict(self) -> None:
+        """A tool call with malformed JSON must still replay: the execution
+        side already turned it into a ToolErrorEvent, so re-parsing here
+        must not brick the conversation."""
+        [content] = convert_messages([_model_response_with_tool_call('{"category": ')], SerializerCls)
+
+        assert content.model_dump(exclude_none=True) == {
+            "role": "model",
+            "parts": [
+                {
+                    "function_call": {"id": "tc_1", "name": "list_items", "args": {}},
+                    "thought_signature": SKIP_THOUGHT_SIGNATURE,
+                }
+            ],
+        }
+
 
 def test_image_url() -> None:
     img_url = "https://example.com/image.png"

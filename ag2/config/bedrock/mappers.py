@@ -19,6 +19,7 @@ from ag2.events import (
     Input,
     ModelRequest,
     ModelResponse,
+    MultipartModelMessage,
     TextInput,
     ToolErrorEvent,
     ToolResultEvent,
@@ -305,7 +306,9 @@ def convert_messages(
     for message in event_list:
         if isinstance(message, ModelResponse):
             content: list[ContentBlockTypeDef] = []
-            if message.message:
+            if isinstance(message.message, MultipartModelMessage):
+                content.extend({"text": part} for part in message.message.parts)
+            elif message.message:
                 content.append({"text": message.message.content})
             # Orphan toolUse blocks are dropped; assistant text is kept.
             for call in message.tool_calls.calls:
@@ -320,7 +323,7 @@ def convert_messages(
                 tool_use: ToolUseBlockTypeDef = {
                     "toolUseId": call.id,
                     "name": call.name,
-                    "input": json.loads(call.arguments or "{}"),
+                    "input": call.replay_arguments_dict(),
                 }
                 content.append({"toolUse": tool_use})
             _append_blocks(result, "assistant", content)

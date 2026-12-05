@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+from fast_depends.pydantic import PydanticSerializer
 from fast_depends.use import SerializerCls
 
 from ag2 import ToolResult
@@ -18,6 +19,7 @@ from ag2.events import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    MultipartModelMessage,
     TextInput,
     ToolCallEvent,
     ToolCallsEvent,
@@ -159,6 +161,49 @@ class TestModelResponse:
                 },
             ],
         }
+
+    def test_malformed_json_tool_call_replays_empty_input(self) -> None:
+        """A tool call with malformed JSON must still replay: the execution
+        side already turned it into a ToolErrorEvent, so re-parsing here
+        must not brick the conversation."""
+        response = _model_response_with_tool_call('{"category": ', text="Let me check.")
+        result = convert_messages([response, _matching_tool_result()], SerializerCls)
+
+        assert result[-2] == {
+            "role": "assistant",
+            "content": [
+                {"text": "Let me check."},
+                {
+                    "toolUse": {
+                        "toolUseId": "tc_1",
+                        "name": "list_items",
+                        "input": {},
+                    },
+                },
+            ],
+        }
+
+    def test_multipart_text_and_matching_tool_result(self) -> None:
+        response = ModelResponse(
+            MultipartModelMessage(["Let me check. ", "One moment."]),
+            tool_calls=ToolCallsEvent([ToolCallEvent(id="tc_1", name="list_items", arguments='{"category": "books"}')]),
+        )
+        result = convert_messages(
+            [ModelRequest([TextInput("List books")]), response, _matching_tool_result()], PydanticSerializer()
+        )
+
+        assert result == [
+            {"role": "user", "content": [{"text": "List books"}]},
+            {
+                "role": "assistant",
+                "content": [
+                    {"text": "Let me check. "},
+                    {"text": "One moment."},
+                    {"toolUse": {"toolUseId": "tc_1", "name": "list_items", "input": {"category": "books"}}},
+                ],
+            },
+            {"role": "user", "content": [{"toolResult": {"toolUseId": "tc_1", "content": [{"text": "ok"}]}}]},
+        ]
 
     @pytest.mark.parametrize("arguments", ["", None])
     def test_empty_arguments_produce_empty_dict(self, arguments: str | None) -> None:

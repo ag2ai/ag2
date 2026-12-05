@@ -92,3 +92,20 @@ class TestSerializedArgumentsEmptyInput:
             assert tc.serialized_arguments == {"b": 2}
 
             assert mock_loads.call_count == 1
+
+
+class TestReplayArgumentsDictMalformedJson:
+    """replay_arguments_dict must not re-raise on malformed JSON.
+
+    The execution side already turned the bad call into a ToolErrorEvent;
+    replaying an empty dict keeps the conversation alive instead of
+    crashing on every subsequent turn.
+    """
+
+    def test_malformed_json_returns_empty_dict(self) -> None:
+        tc = ToolCallEvent(name="tool", arguments='{"a": ')
+        assert tc.replay_arguments_dict() == {}
+
+    def test_valid_json_is_preserved(self) -> None:
+        tc = ToolCallEvent(name="tool", arguments='{"a": 1}')
+        assert tc.replay_arguments_dict() == {"a": 1}
