@@ -244,8 +244,6 @@ class AnthropicClient(LLMClient):
 
         if anthropic_skills:
             create_kwargs["container"] = {"skills": anthropic_skills}
-            # Skills require both the code-execution and the skills beta.
-            betas.update(("code-execution-2025-08-25", "skills-2025-10-02"))
 
         if betas:
             # The `anthropic` SDK matches header names case-insensitively, so this
