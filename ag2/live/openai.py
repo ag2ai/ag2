@@ -56,6 +56,10 @@ from .stt import VoiceInput, voice_to_wav_buffer
 if TYPE_CHECKING:
     from openai.types.audio.speech_model import SpeechModel
     from openai.types.audio_model import AudioModel
+    from openai.types.realtime.conversation_item_input_audio_transcription_completed_event import (
+        UsageTranscriptTextUsageDuration,
+        UsageTranscriptTextUsageTokens,
+    )
     from openai.types.realtime.realtime_response_usage import RealtimeResponseUsage
 
     from ag2.annotations import Context
@@ -320,6 +324,10 @@ class RealTimeConfig(RealtimeConfig):
         serializer: SerializerProto,
     ) -> AsyncGenerator[None]:
         final_session = self._build_session(instructions=instructions, tools=tools)
+        audio = final_session.get("audio")
+        audio_input = audio.get("input") if audio else None
+        transcription = audio_input.get("transcription") if audio_input else None
+        transcription_model = transcription.get("model") if transcription else None
 
         async with self.client.realtime.connect(model=self.model) as conn:
             await conn.session.update(session=final_session)
@@ -334,7 +342,9 @@ class RealTimeConfig(RealtimeConfig):
                 context.stream.where(RecordedAudioEvent).sub_scope(_pump_audio),
                 context.stream.where(ToolResultEvent).sub_scope(_forward_tool_result),
             ):
-                recv_task = asyncio.create_task(_pump_events(conn, context, self.model))
+                recv_task = asyncio.create_task(
+                    _pump_events(conn, context, self.model, transcription_model=transcription_model)
+                )
 
                 try:
                     yield
@@ -392,10 +402,32 @@ def normalize_realtime_usage(usage: "RealtimeResponseUsage | None") -> Usage:
     )
 
 
+def _normalize_transcription_usage(
+    usage: "UsageTranscriptTextUsageTokens | UsageTranscriptTextUsageDuration | None",
+) -> Usage:
+    """Map input-audio transcription usage to ``Usage``.
+
+    Token-billed transcriptions carry input/output/total tokens, billed at
+    the ASR rate separately from the response usage in ``response.done`` —
+    they are not part of it, so they get their own ``UsageEvent``.
+    Duration-billed transcriptions only carry seconds, which ``Usage`` has
+    no field for, so they report nothing here.
+    """
+    if usage is None or usage.type != "tokens":
+        return Usage()
+    return Usage(
+        prompt_tokens=usage.input_tokens,
+        completion_tokens=usage.output_tokens,
+        total_tokens=max(usage.total_tokens, usage.input_tokens + usage.output_tokens),
+    )
+
+
 async def _pump_events(
     conn: AsyncRealtimeConnection,
     context: ConversationContext,
     model: str,
+    *,
+    transcription_model: str | None,
 ) -> None:
     text = ""
     async for event in conn:
@@ -403,7 +435,11 @@ async def _pump_events(
             if event.delta is not None:
                 await context.send(TranscriptionChunkEvent(event.delta))
         elif event.type == "conversation.item.input_audio_transcription.completed":
-            # TODO: process usage
+            usage = _normalize_transcription_usage(getattr(event, "usage", None))
+            if usage:
+                await context.send(
+                    UsageEvent(usage, kind="transcription", model=transcription_model, provider="openai"),
+                )
             await context.send(TranscriptionCompletedEvent(event.transcript))
         elif event.type == "response.output_audio.delta":
             await context.send(SynthesizedAudioEvent(base64.b64decode(event.delta)))
