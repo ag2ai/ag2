@@ -18,6 +18,7 @@ It lives here rather than beside the other AG-UI tests because a top-level
 matrix runs that install one provider at a time.
 """
 
+from collections import deque
 from typing import Any
 
 import httpx2
@@ -76,7 +77,8 @@ async def _finished(agent: Agent) -> RunFinishedEvent:
     return RunFinishedEvent.model_validate(frames[-1])
 
 
-async def test_multipart_stream_reaches_ag_ui_once() -> None:
+@pytest.mark.parametrize("final", [None, "Final.", ""], ids=["no-pause", "pause", "textless-final"])
+async def test_multipart_stream_reaches_ag_ui_once(final: str | None) -> None:
     message = Message(
         id="msg_1",
         type="message",
@@ -84,9 +86,21 @@ async def test_multipart_stream_reaches_ag_ui_once() -> None:
         model="claude-haiku-4-5",
         content=[TextBlock(type="text", text="Part one. "), TextBlock(type="text", text="Part two.")],
         usage=AnthropicUsage(input_tokens=10, output_tokens=10),
-        stop_reason="end_turn",
+        stop_reason="pause_turn" if final is not None else "end_turn",
     )
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: stream_response(message))) as http_client:
+    replies = deque([stream_response(message)])
+    if final is not None:
+        finished = Message(
+            id="msg_2",
+            type="message",
+            role="assistant",
+            model=message.model,
+            content=[TextBlock(type="text", text=final)] if final else [],
+            usage=message.usage,
+            stop_reason="end_turn",
+        )
+        replies.append(stream_response(finished))
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: replies.popleft())) as http_client:
         agent = Agent(
             "test_agent",
             config=AnthropicConfig(
@@ -98,13 +112,13 @@ async def test_multipart_stream_reaches_ag_ui_once() -> None:
         )
         events = await dispatch_events(AGUIStream(agent), run_input(UserMessage(id="msg_1", content="go")))
 
-    assert sum(isinstance(event, TextMessageStartEvent) for event in events) == 1
-    assert sum(isinstance(event, TextMessageEndEvent) for event in events) == 1
-    assert (
-        "".join(event.delta for event in events if isinstance(event, TextMessageContentEvent)) == "Part one. Part two."
+    assert not replies
+    assert sum(isinstance(event, TextMessageStartEvent) for event in events) == 1 + bool(final)
+    assert sum(isinstance(event, TextMessageEndEvent) for event in events) == 1 + bool(final)
+    assert "".join(event.delta for event in events if isinstance(event, TextMessageContentEvent)) == (
+        "Part one. Part two." + (final or "")
     )
-    finished = events[-1]
-    assert isinstance(finished, RunFinishedEvent)
+    assert isinstance(events[-1], RunFinishedEvent)
 
 
 async def test_a_client_sees_the_reasoning_tokens_anthropic_measured() -> None:

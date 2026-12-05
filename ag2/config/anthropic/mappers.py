@@ -23,6 +23,7 @@ from anthropic.types import (
     ServerToolCallerParam,
     TextBlock,
     TextBlockParam,
+    ThinkingBlock,
     ToolBash20250124Param,
     ToolParam,
     ToolResultBlockParam,
@@ -42,6 +43,7 @@ from anthropic.types import (
 from anthropic.types.tool_result_block_param import Content as ToolResultContent
 from anthropic.types.tool_use_block_param import Caller
 from fast_depends.library.serializer import SerializerProto
+from pydantic import BaseModel, ValidationError
 
 from ag2.compact import CompactionSummary
 from ag2.config.anthropic.events import (
@@ -629,17 +631,30 @@ def _ends_replay_group(event: BaseEvent) -> bool:
     )
 
 
-def is_assistant_block(block: ContentBlock) -> bool:
+def is_assistant_block(block: object) -> bool:
     # The SDK's permissive decoder can use TextBlock for an unknown discriminator.
-    return not isinstance(block, TextBlock) or (block.type == "text" and isinstance(block.text, str))
+    return isinstance(block, BaseModel) and (
+        not isinstance(block, TextBlock) or (block.type == "text" and isinstance(getattr(block, "text", None), str))
+    )
 
 
 def normalize_assistant_block(block: ContentBlock) -> ContentBlock | None:
     if not is_assistant_block(block):
         return None
-    if (block.type == "tool_use" or block.type == "server_tool_use") and not isinstance(block.input, dict):
-        return block.model_copy(update={"input": {}})
-    return block
+    # The SDK can construct models without validating the wire payload. Validate
+    # a dict, not the existing instance (Pydantic may trust the latter as-is).
+    payload = block.model_dump(warnings=False)
+    if block.type in ("tool_use", "server_tool_use") and not isinstance(payload.get("input"), dict):
+        payload["input"] = {}
+    try:
+        validated = type(block).model_validate(payload, strict=True)
+    except ValidationError:
+        logger.warning("Dropping malformed Anthropic content block type=%r", block.type)
+        return None
+    if isinstance(validated, ThinkingBlock) and not validated.signature:
+        logger.warning("Dropping unsigned Anthropic thinking block")
+        return None
+    return validated
 
 
 def serialize_assistant_blocks(
@@ -748,9 +763,11 @@ def _is_replay_input(event: BaseEvent) -> bool:
 def convert_messages(
     messages: Iterable[BaseEvent],
     serializer: SerializerProto,
+    *,
+    allow_isolated_results: bool = True,
 ) -> list[MessageParam]:
     event_list = [event for event in messages if _is_replay_input(event)]
-    results_only = all(isinstance(event, ToolResultsEvent) for event in event_list)
+    inspect_results = allow_isolated_results and all(isinstance(event, ToolResultsEvent) for event in event_list)
 
     # Collect all tool_use IDs present in the conversation so we can
     # drop orphaned tool_result blocks whose matching tool_use was
@@ -876,7 +893,7 @@ def convert_messages(
                 # Drop orphan tool_result whose matching tool_use was
                 # trimmed by a reduction policy (SlidingWindow, etc.).
                 # A batch supplied in isolation can also be rendered for inspection.
-                if not results_only and r.parent_id not in valid_tool_ids:
+                if not inspect_results and r.parent_id not in valid_tool_ids:
                     continue
                 tool_results.append(_tool_result_block(r, serializer, toolset_names.get(r.parent_id)))
                 emitted_result_ids.add(r.parent_id)

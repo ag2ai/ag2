@@ -568,6 +568,17 @@ class TestAnthropicThinkingReplay:
             ]
         })
 
+    async def test_does_not_send_an_isolated_results_batch(self, context: Context) -> None:
+        api = MessagesStub()
+        api.reply([TextBlock(type="text", text="Done")])
+        results = ToolResultsEvent(
+            results=[ToolResultEvent(parent_id="missing", name="weather", result=ToolResult("Orphan"))]
+        )
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
+            await _call(_config(http_client).create(), context, [], history=[results])
+
+        assert api.requests[0]["messages"] == []
+
     @pytest.mark.parametrize("status", [False, True], ids=["ordinary", "with-status"])
     async def test_restores_legacy_thinking_record(
         self, context: Context, weather: FunctionTool, tool_turn: list[ContentBlock], status: bool

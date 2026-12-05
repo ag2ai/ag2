@@ -53,6 +53,7 @@ logger = logging.getLogger(__name__)
 @dataclass(slots=True)
 class _Chunk:
     event: ModelMessageChunk
+    replace: bool = False
 
 
 @dataclass(slots=True)
@@ -168,9 +169,17 @@ class _TaskWriter:
             # inside a tool; pass them through unchanged so transports surface them as-is.
             await self._post(_PassThrough(a2a_event_to_sdk(event)))
 
-    async def add_text(self, text: str) -> None:
-        """Append text to the turn's text artifact, as a streamed chunk would."""
-        await self._post(_Chunk(ModelMessageChunk(text)))
+    async def finish_text(self, text: str) -> None:
+        """Reconcile the final answer without repeating the text already streamed."""
+        if text == self.answer_text:
+            return
+        if text.startswith(self.answer_text):
+            await self._post(_Chunk(ModelMessageChunk(text[len(self.answer_text) :])))
+        else:
+            # A rewrite cannot be expressed as an append. Restate the artifact
+            # while retaining text streamed by earlier calls and pause slices.
+            prefix = "".join(self._text_pieces).removesuffix(self.answer_text)
+            await self._post(_Chunk(ModelMessageChunk(prefix + text), replace=True))
 
     async def start_work(self) -> None:
         await self._post(_Transition(TaskState.TASK_STATE_WORKING))
@@ -255,9 +264,11 @@ class _TaskWriter:
                 artifact_id=self._text_artifact_id,
                 task_id=self._updater.task_id,
                 context_id=self._updater.context_id,
-                append=bool(self._text_pieces),
+                append=bool(self._text_pieces) and not command.replace,
             )
             await self._updater.event_queue.enqueue_event(a2a_event_to_sdk(chunk))
+            if command.replace:
+                self._text_pieces.clear()
             self._text_pieces.append(command.event.content)
             self._call_text.append(command.event.content)
         elif isinstance(command, _ClientCall):
@@ -527,9 +538,7 @@ class AgentExecutor(A2AAgentExecutorBase):
         # §3.7), so text that call did not stream goes into the turn's text artifact before it closes.
         # Text it streamed is there already. Earlier calls of the turn (before a server-side tool)
         # streamed text of their own, so compare with the last call only.
-        final_text = response.message.content if response.message else ""
-        if final_text and final_text != writer.answer_text:
-            await writer.add_text(final_text)
+        await writer.finish_text(response.message.content if response.message else "")
         await writer.complete(message=self._build_final_message(writer, final_variables))
 
     @staticmethod
