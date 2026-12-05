@@ -113,6 +113,26 @@ class TestMemoryKnowledgeStore:
         await store.write("/watched/file.txt", "second")
         assert received == ["/watched/file.txt"]
 
+    async def test_failing_subscriber_does_not_break_write_or_starve_others(self) -> None:
+        """One throwing change callback must not fail the write that
+        triggered it, nor prevent the other subscribers from firing."""
+        store = MemoryKnowledgeStore()
+        received: list[str] = []
+
+        async def failing(path: str) -> None:
+            raise RuntimeError("subscriber exploded")
+
+        async def good(path: str) -> None:
+            received.append(path)
+
+        await store.on_change("/watched", failing)
+        await store.on_change("/watched", good)
+
+        await store.write("/watched/file.txt", "data")
+
+        assert await store.read("/watched/file.txt") == "data"
+        assert received == ["/watched/file.txt"]
+
 
 @pytest.mark.asyncio
 class TestEventLogWriter:
@@ -362,6 +382,21 @@ class TestDiskKnowledgeStore:
         await store.write("/test.txt", "hello")
         assert await store.read("/test.txt") == "hello"
         assert (tmp_path / "test.txt").read_text() == "hello"
+
+    async def test_read_preserves_line_endings(self, tmp_path: Path) -> None:
+        store = DiskKnowledgeStore(str(tmp_path))
+        payload = "first\r\nsecond\rthird\n"
+        await store.write("/crlf.txt", payload)
+        assert (tmp_path / "crlf.txt").read_bytes() == payload.encode("utf-8")
+        assert await store.read("/crlf.txt") == payload
+        assert await store.read_range("/crlf.txt", 0) == payload
+
+    async def test_read_preserves_appended_line_endings(self, tmp_path: Path) -> None:
+        store = DiskKnowledgeStore(str(tmp_path))
+        await store.append("/log.txt", "a\r\n")
+        offset = await store.append("/log.txt", "b\r")
+        assert await store.read("/log.txt") == "a\r\nb\r"
+        assert await store.read_range("/log.txt", offset) == "b\r"
 
     async def test_persists_across_reopens(self, tmp_path: Path) -> None:
         store1 = DiskKnowledgeStore(str(tmp_path))
