@@ -42,6 +42,7 @@ async def test_tools_serialized_as_tool_spec(bedrock: FakeBedrock) -> None:
                         "inputSchema": {
                             "json": {
                                 "type": "object",
+                                "additionalProperties": False,
                                 "properties": {
                                     "query": {"type": "string"},
                                     "limit": {"type": "integer", "minimum": 1},
