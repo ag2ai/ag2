@@ -4,7 +4,7 @@
 
 """Anthropic's reasoning count as an AG-UI client receives it.
 
-**A deliberate exception to `test/CLAUDE.md`'s "always use `TestConfig`" rule.**
+**A deliberate exception to `test/AGENTS.md`’s "always use `TestConfig`" rule.**
 ``TestConfig`` returns a ready-made ``Usage`` verbatim, so it starts *downstream* of the
 mapper this ticket changes and cannot observe whether the provider layer reads the count
 at all — the rule's own goal, a public-API test, is met here instead by driving the
@@ -25,12 +25,22 @@ import pytest
 
 pytest.importorskip("ag_ui")
 
-from ag_ui.core import RunFinishedEvent, TokenUsage, UserMessage  # noqa: E402
+from ag_ui.core import (
+    RunFinishedEvent,
+    TextMessageContentEvent,
+    TextMessageEndEvent,
+    TextMessageStartEvent,
+    TokenUsage,
+    UserMessage,
+)
+from anthropic.types import Message, TextBlock  # noqa: E402
+from anthropic.types import Usage as AnthropicUsage  # noqa: E402
 
 from ag2 import Agent  # noqa: E402
 from ag2.ag_ui import AGUIStream  # noqa: E402
 from ag2.config.anthropic import AnthropicConfig  # noqa: E402
-from test.ag_ui.harness import dispatch_run, run_input  # noqa: E402
+from test.ag_ui.harness import dispatch_events, dispatch_run, run_input
+from test.config.anthropic._helpers import stream_response  # noqa: E402
 
 pytestmark = pytest.mark.asyncio
 
@@ -64,6 +74,37 @@ async def _finished(agent: Agent) -> RunFinishedEvent:
     """The terminating event of a completed run, parsed by the class that sent it."""
     frames = await dispatch_run(AGUIStream(agent), run_input(UserMessage(id="msg_1", content="go")))
     return RunFinishedEvent.model_validate(frames[-1])
+
+
+async def test_multipart_stream_reaches_ag_ui_once() -> None:
+    message = Message(
+        id="msg_1",
+        type="message",
+        role="assistant",
+        model="claude-haiku-4-5",
+        content=[TextBlock(type="text", text="Part one. "), TextBlock(type="text", text="Part two.")],
+        usage=AnthropicUsage(input_tokens=10, output_tokens=10),
+        stop_reason="end_turn",
+    )
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: stream_response(message))) as http_client:
+        agent = Agent(
+            "test_agent",
+            config=AnthropicConfig(
+                model="claude-haiku-4-5",
+                api_key="test",
+                streaming=True,
+                http_client=http_client,
+            ),
+        )
+        events = await dispatch_events(AGUIStream(agent), run_input(UserMessage(id="msg_1", content="go")))
+
+    assert sum(isinstance(event, TextMessageStartEvent) for event in events) == 1
+    assert sum(isinstance(event, TextMessageEndEvent) for event in events) == 1
+    assert (
+        "".join(event.delta for event in events if isinstance(event, TextMessageContentEvent)) == "Part one. Part two."
+    )
+    finished = events[-1]
+    assert isinstance(finished, RunFinishedEvent)
 
 
 async def test_a_client_sees_the_reasoning_tokens_anthropic_measured() -> None:

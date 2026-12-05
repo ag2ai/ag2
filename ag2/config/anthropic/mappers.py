@@ -21,6 +21,7 @@ from anthropic.types import (
     MessageParam,
     ServerToolCaller20260120Param,
     ServerToolCallerParam,
+    TextBlock,
     TextBlockParam,
     ToolBash20250124Param,
     ToolParam,
@@ -628,27 +629,96 @@ def _ends_replay_group(event: BaseEvent) -> bool:
     )
 
 
+def is_assistant_block(block: ContentBlock) -> bool:
+    # The SDK's permissive decoder can use TextBlock for an unknown discriminator.
+    return not isinstance(block, TextBlock) or (block.type == "text" and isinstance(block.text, str))
+
+
+def normalize_assistant_block(block: ContentBlock) -> ContentBlock | None:
+    if not is_assistant_block(block):
+        return None
+    if (block.type == "tool_use" or block.type == "server_tool_use") and not isinstance(block.input, dict):
+        return block.model_copy(update={"input": {}})
+    return block
+
+
 def serialize_assistant_blocks(
     blocks: Iterable[ContentBlock], *, resolved_tool_ids: set[str] | None = None
 ) -> list[ContentBlockParam]:
-    # The SDK models carry the wire payload plus response-only fields/blocks.
-    return [
-        cast(ContentBlockParam, block.model_dump(exclude={"parsed_output"}, exclude_none=True, mode="json"))
-        for block in blocks
-        if block.type != "container_upload"
-        and (block.type != "tool_use" or resolved_tool_ids is None or block.id in resolved_tool_ids)
-    ]
+    wire: list[ContentBlockParam] = []
+    for raw in blocks:
+        block = normalize_assistant_block(raw)
+        if block is None or block.type == "container_upload":
+            continue
+        if block.type == "tool_use" and resolved_tool_ids is not None and block.id not in resolved_tool_ids:
+            continue
+        # The SDK models carry the wire payload plus response-only fields.
+        payload = block.model_dump(exclude={"parsed_output"}, exclude_none=True, mode="json")
+        wire.append(cast(ContentBlockParam, payload))
+    return wire
 
 
-def _replay_response_blocks(response: AnthropicModelResponse, resolved_tool_ids: set[str]) -> list[ContentBlockParam]:
-    resolved = {call.id for call in response.tool_calls.calls} & resolved_tool_ids
-    blocks = serialize_assistant_blocks(response.replay_blocks, resolved_tool_ids=resolved)
-    text = response.content
-    if text == response.replay_text:
-        return blocks
+def decode_tool_input(raw: str) -> dict[str, object] | None:
+    try:
+        value: object = json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        return None
+    # JSON object keys are always strings; arrays and primitives are not tool input.
+    return value if isinstance(value, dict) else None
 
-    # A middleware may rewrite the durable text after the client returns.
-    # Replace the original text at its first position; leave signed blocks untouched.
+
+def _tool_use_block(
+    call: ToolCallEvent, toolset_name: str | None, *, native: ToolUseBlockParam | None = None
+) -> ToolUseBlockParam:
+    arguments = decode_tool_input(call.arguments)
+    if arguments is None:
+        # A truncated streaming call still needs a replayable block for its error result.
+        previous: object = native["input"] if native is not None else None
+        arguments = previous if isinstance(previous, dict) else {}
+        logger.warning("Replaying tool_use id=%s with fallback input after invalid JSON object", call.id)
+    block: ToolUseBlockParam = (
+        native.copy()
+        if native is not None
+        else {"type": "tool_use", "id": call.id, "name": call.name, "input": arguments}
+    )
+    block["name"] = call.name
+    block["input"] = arguments
+    if (caller := _caller(call)) is None:
+        block.pop("caller", None)
+    else:
+        block["caller"] = caller
+    if toolset_name is None:
+        block.pop("toolset_name", None)
+    else:
+        block["toolset_name"] = toolset_name
+    return block
+
+
+def _replay_response_blocks(
+    response: AnthropicModelResponse, resolved_tool_ids: set[str], toolset_names: dict[str, str]
+) -> list[ContentBlockParam]:
+    calls = {call.id: call for call in response.tool_calls.calls if call.id in resolved_tool_ids}
+    split = response.replay_pause_block_count
+    resolved = set(calls)
+    paused = serialize_assistant_blocks(response.replay_blocks[:split], resolved_tool_ids=resolved)
+    final = serialize_assistant_blocks(response.replay_blocks[split:], resolved_tool_ids=resolved)
+    if (text := response.content) != response.replay_text:
+        final = _replace_replay_text(final, text)
+
+    blocks: list[ContentBlockParam] = []
+    for block in (*paused, *final):
+        if block["type"] == "tool_use":
+            if (call := calls.pop(block["id"], None)) is not None:
+                blocks.append(_tool_use_block(call, toolset_names.get(call.id), native=block))
+        else:
+            blocks.append(block)
+    blocks.extend(_tool_use_block(call, toolset_names.get(call.id)) for call in calls.values())
+    return blocks
+
+
+def _replace_replay_text(blocks: list[ContentBlockParam], text: str | None) -> list[ContentBlockParam]:
+    # Middleware edits the final provider reply, not the preceding pause slices.
+    # Replace its original text at its first position without touching signed blocks.
     content: list[ContentBlockParam] = []
     replacement_at: int | None = None
     for block in blocks:
@@ -680,6 +750,7 @@ def convert_messages(
     serializer: SerializerProto,
 ) -> list[MessageParam]:
     event_list = [event for event in messages if _is_replay_input(event)]
+    results_only = all(isinstance(event, ToolResultsEvent) for event in event_list)
 
     # Collect all tool_use IDs present in the conversation so we can
     # drop orphaned tool_result blocks whose matching tool_use was
@@ -752,7 +823,7 @@ def convert_messages(
                 # Legacy standalone thinking has no ownership link to a new response.
                 legacy_blocks = []
                 if message.replay_blocks:
-                    if native_blocks := _replay_response_blocks(message, resolved_tool_ids):
+                    if native_blocks := _replay_response_blocks(message, resolved_tool_ids, toolset_names):
                         turns.append(_turn("assistant", native_blocks))
                     continue
 
@@ -775,17 +846,7 @@ def convert_messages(
                         call.name,
                     )
                     continue
-                use_block: ToolUseBlockParam = {
-                    "type": "tool_use",
-                    "id": call.id,
-                    "name": call.name,
-                    "input": json.loads(call.arguments or "{}"),
-                }
-                if (caller := _caller(call)) is not None:
-                    use_block["caller"] = caller
-                if (toolset_name := toolset_names.get(call.id)) is not None:
-                    use_block["toolset_name"] = toolset_name
-                content.append(use_block)
+                content.append(_tool_use_block(call, toolset_names.get(call.id)))
             if content:
                 turns.append(_turn("assistant", content))
 
@@ -814,10 +875,8 @@ def convert_messages(
             for r in message.results:
                 # Drop orphan tool_result whose matching tool_use was
                 # trimmed by a reduction policy (SlidingWindow, etc.).
-                # If the conversation has no tool_use blocks at all,
-                # skip the filter — caller passed only tool_results
-                # (e.g. unit-testing the rendering in isolation).
-                if valid_tool_ids and r.parent_id not in valid_tool_ids:
+                # A batch supplied in isolation can also be rendered for inspection.
+                if not results_only and r.parent_id not in valid_tool_ids:
                     continue
                 tool_results.append(_tool_result_block(r, serializer, toolset_names.get(r.parent_id)))
                 emitted_result_ids.add(r.parent_id)

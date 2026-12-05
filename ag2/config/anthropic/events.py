@@ -74,6 +74,9 @@ class AnthropicModelResponse(ModelResponse):
     """Anthropic response that owns its ordered, provider-native replay blocks."""
 
     replay_blocks: list[ContentBlock] = Field(default_factory=list, compare=False, repr=False)
+    # Earlier ``pause_turn`` slices don't contribute to ``message``.
+    replay_pause_block_count: int = Field(default=0, compare=False, repr=False)
+    # The original normalized text, before middleware can rewrite ``message``.
     replay_text: str | None = Field(default=None, compare=False, repr=False)
 
 
@@ -123,7 +126,11 @@ class AnthropicContainerUploadEvent(BaseEvent):
 
 
 class AnthropicServerToolCallEvent(BuiltinToolCallEvent):
-    """Server tool observation; older records can also supply standalone replay."""
+    """Server tool observation; older records can also supply standalone replay.
+
+    ``observation_only`` skips standalone replay. New calls are recorded as
+    observations but their replay data belongs to the provider response.
+    """
 
     block: ServerToolUseBlock = Field(repr=False)
     observation_only: bool = Field(default=False, compare=False, repr=False)

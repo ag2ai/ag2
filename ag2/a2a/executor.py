@@ -22,6 +22,7 @@ from ag2.context import ConversationContext, strip_reserved_variables
 from ag2.events import (
     BaseEvent,
     ClientToolCallEvent,
+    ModelMessage,
     ModelMessageChunk,
     ModelRequest,
     ModelResponse,
@@ -120,6 +121,7 @@ class _TaskWriter:
         # Text of every chunk written in the turn, and of those the current model call wrote.
         self._text_pieces: list[str] = []
         self._call_text: list[str] = []
+        self._finished_chunk_text = ""
         # Text the turn's last finished model call streamed.
         self.answer_text = ""
         self.pending_client_calls: list[ClientToolCallEvent] = []
@@ -142,10 +144,20 @@ class _TaskWriter:
         """Put a turn's AG2 event on the wire; subscribed to the request's stream."""
         if isinstance(event, ModelMessageChunk):
             await self._post(_Chunk(event))
+        elif isinstance(event, ModelMessage):
+            # A provider may finish more than one streamed message before returning
+            # a ModelResponse, e.g. when it resumes a paused server-side tool turn.
+            # Only a message matching its chunks acknowledges that text as streamed.
+            streamed = "".join(self._call_text)
+            if event.content == streamed:
+                self._finished_chunk_text = streamed
+                self._call_text.clear()
+            elif not streamed:
+                self._finished_chunk_text = ""
         elif isinstance(event, ModelResponse):
-            # Chunks precede the response of the call that streamed them.
-            self.answer_text = "".join(self._call_text)
-            self._call_text = []
+            self.answer_text = "".join(self._call_text) or self._finished_chunk_text
+            self._call_text.clear()
+            self._finished_chunk_text = ""
         elif isinstance(event, ClientToolCallEvent):
             await self._post(_ClientCall(event))
         elif isinstance(event, A2ATaskStatusUpdate):
