@@ -616,22 +616,6 @@ def _text_block(text: str) -> TextBlockParam:
     return {"type": "text", "text": text}
 
 
-def has_file_id_references(messages: Iterable[BaseEvent]) -> bool:
-    """True if any message (user turn or tool result) references a file_id.
-
-    Used by the client to auto-inject the `files-api-2025-04-14` beta header.
-    """
-    for msg in messages:
-        if isinstance(msg, ModelRequest):
-            if any(isinstance(p, FileIdInput) for p in msg.parts):
-                return True
-        elif isinstance(msg, ToolResultsEvent):
-            for r in msg.results:
-                if any(isinstance(p, FileIdInput) for p in r.result.parts):
-                    return True
-    return False
-
-
 def convert_messages(
     messages: Iterable[BaseEvent],
     serializer: SerializerProto,
@@ -836,7 +820,7 @@ def convert_messages(
 
 
 def _turn(role: Literal["user", "assistant"], content: str | Iterable[ContentBlockParam]) -> MessageParam:
-    """Build a message turn; `anthropic` 1.x and 2.x name the per-role param types differently."""
+    """Build a message turn typed as the SDK's `MessageParam`."""
     return cast(MessageParam, {"role": role, "content": content})
 
 
