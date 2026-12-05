@@ -5,13 +5,17 @@
 import pytest
 from dirty_equals import IsPartialDict
 
+from ag2 import Agent
+from ag2.config.bedrock.events import BedrockReasoningEvent
 from ag2.events import (
     ModelMessage,
     ModelMessageChunk,
     ModelReasoning,
+    MultipartModelMessage,
     ToolCallEvent,
     Usage,
 )
+from ag2.testing import TestConfig
 from test.config._helpers import make_tool
 from test.config.bedrock._helpers import FakeBedrock, ask, make_converse_response
 
@@ -83,6 +87,20 @@ async def test_non_streaming_response(bedrock: FakeBedrock) -> None:
 
 
 @pytest.mark.asyncio
+async def test_non_streaming_reply_preserves_text_parts(bedrock: FakeBedrock) -> None:
+    bedrock.response = make_converse_response(
+        content=[{"text": "First paragraph."}, {"text": ""}, {"text": "\n\nSecond paragraph."}],
+    )
+    response, events = await ask(bedrock.config())
+
+    assert events == [ModelMessage("First paragraph.\n\nSecond paragraph.")]
+    assert response.message == MultipartModelMessage(["First paragraph.", "\n\nSecond paragraph."])
+
+    reply = await Agent("bedrock", config=TestConfig(response)).ask("hello")
+    assert reply.body == "First paragraph.\n\nSecond paragraph."
+
+
+@pytest.mark.asyncio
 async def test_non_streaming_reasoning_content(bedrock: FakeBedrock) -> None:
     bedrock.response = make_converse_response(
         content=[
@@ -93,7 +111,11 @@ async def test_non_streaming_reasoning_content(bedrock: FakeBedrock) -> None:
 
     _, events = await ask(bedrock.config())
 
-    assert events == [ModelReasoning("thinking..."), ModelMessage("done")]
+    assert events == [
+        ModelReasoning("thinking..."),
+        BedrockReasoningEvent(text="thinking..."),
+        ModelMessage("done"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -168,7 +190,12 @@ class TestStreaming:
 
         _, events = await ask(bedrock.config(streaming=True))
 
-        assert events == [ModelReasoning("hmm"), ModelMessageChunk("answer"), ModelMessage("answer")]
+        assert events == [
+            ModelReasoning("hmm"),
+            ModelMessageChunk("answer"),
+            BedrockReasoningEvent(text="hmm"),
+            ModelMessage("answer"),
+        ]
 
     async def test_missing_metadata_yields_empty_usage(self, bedrock: FakeBedrock) -> None:
         bedrock.stream_events = [
