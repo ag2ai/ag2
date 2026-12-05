@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
 import json
 from collections.abc import AsyncIterator, Iterable, Sequence
 from itertools import chain
@@ -27,6 +28,7 @@ from ag2.events import (
 from ag2.response import ResponseProto
 from ag2.tools.schemas import ToolSchema
 
+from .events import BedrockReasoningEvent
 from .mappers import convert_messages, normalize_usage, response_proto_to_output_config, tool_to_api
 
 if TYPE_CHECKING:
@@ -56,6 +58,22 @@ class CreateOptions(TypedDict, total=False):
     guardrail_config: dict[str, Any]
     performance_config: dict[str, Any]
     request_metadata: dict[str, str]
+
+
+def _as_bytes(value: bytes | str) -> bytes:
+    """Normalize a Converse blob to bytes (base64 str if not already decoded)."""
+    return value if isinstance(value, bytes) else base64.b64decode(value)
+
+
+def _reasoning_event(acc: dict[str, Any]) -> BedrockReasoningEvent | None:
+    """Build the replay event from one reasoning block's accumulator, or None if empty."""
+    if not acc["text"] and acc["signature"] is None and acc["redacted_content"] is None:
+        return None
+    return BedrockReasoningEvent(
+        text=acc["text"],
+        signature=acc["signature"],
+        redacted_content=acc["redacted_content"],
+    )
 
 
 class BedrockClient(LLMClient):
@@ -185,10 +203,15 @@ class BedrockClient(LLMClient):
         text_parts: list[str] = []
         calls: list[ToolCallEvent] = []
         for block in content_blocks:
-            if (reasoning := block.get("reasoningContent")) and (
-                reasoning_text := (reasoning.get("reasoningText") or {}).get("text")
-            ):
-                await context.send(ModelReasoning(reasoning_text))
+            if reasoning := block.get("reasoningContent"):
+                reasoning_text = reasoning.get("reasoningText") or {}
+                text = reasoning_text.get("text") or ""
+                signature = reasoning_text.get("signature")
+                redacted = reasoning.get("redactedContent")
+                if text:
+                    await context.send(ModelReasoning(text))
+                if text or signature or redacted is not None:
+                    await context.send(BedrockReasoningEvent(text=text, signature=signature, redacted_content=redacted))
 
             if text := block.get("text"):
                 text_parts.append(text)
@@ -231,6 +254,10 @@ class BedrockClient(LLMClient):
         # toolUse input arrives as partial JSON strings, accumulated by contentBlockIndex
         tool_accs: dict[int, dict[str, str]] = {}
 
+        # reasoningContent arrives the same way: text, signature and redactedContent
+        # accumulate per contentBlockIndex and are sent as one event at contentBlockStop
+        reasoning_accs: dict[int, dict[str, Any]] = {}
+
         async for event in stream:
             if block_start := event.get("contentBlockStart"):
                 if tool_use := (block_start.get("start") or {}).get("toolUse"):
@@ -245,8 +272,20 @@ class BedrockClient(LLMClient):
                 if text := delta.get("text"):
                     full_content += text
                     await context.send(ModelMessageChunk(text))
-                if (reasoning := delta.get("reasoningContent")) and (reasoning_text := reasoning.get("text")):
-                    await context.send(ModelReasoning(reasoning_text))
+                if reasoning := delta.get("reasoningContent"):
+                    reasoning_acc = reasoning_accs.setdefault(
+                        block_delta["contentBlockIndex"],
+                        {"text": "", "signature": None, "redacted_content": None},
+                    )
+                    if reasoning_text := reasoning.get("text"):
+                        reasoning_acc["text"] += reasoning_text
+                        await context.send(ModelReasoning(reasoning_text))
+                    if signature := reasoning.get("signature"):
+                        reasoning_acc["signature"] = (reasoning_acc["signature"] or "") + signature
+                    if redacted := reasoning.get("redactedContent"):
+                        reasoning_acc["redacted_content"] = (reasoning_acc["redacted_content"] or b"") + _as_bytes(
+                            redacted
+                        )
                 if (tool_use := delta.get("toolUse")) and (
                     acc := tool_accs.get(block_delta["contentBlockIndex"])
                 ) is not None:
@@ -255,6 +294,10 @@ class BedrockClient(LLMClient):
             elif block_stop := event.get("contentBlockStop"):
                 if (acc := tool_accs.pop(block_stop["contentBlockIndex"], None)) is not None:
                     calls.append(ToolCallEvent(id=acc["id"], name=acc["name"], arguments=acc["arguments"] or "{}"))
+                if (closed_acc := reasoning_accs.pop(block_stop["contentBlockIndex"], None)) is not None and (
+                    reasoning_event := _reasoning_event(closed_acc)
+                ) is not None:
+                    await context.send(reasoning_event)
 
             elif message_stop := event.get("messageStop"):
                 finish_reason = message_stop.get("stopReason")
@@ -265,6 +308,9 @@ class BedrockClient(LLMClient):
         # Flush accumulators whose contentBlockStop never arrived
         for acc in tool_accs.values():
             calls.append(ToolCallEvent(id=acc["id"], name=acc["name"], arguments=acc["arguments"] or "{}"))
+        for reasoning_acc in reasoning_accs.values():
+            if (reasoning_event := _reasoning_event(reasoning_acc)) is not None:
+                await context.send(reasoning_event)
 
         message: ModelMessage | None = None
         if full_content:

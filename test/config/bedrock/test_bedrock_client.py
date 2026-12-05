@@ -6,6 +6,7 @@ import pytest
 from dirty_equals import IsPartialDict
 
 from ag2 import Agent
+from ag2.config.bedrock.events import BedrockReasoningEvent
 from ag2.events import (
     ModelMessage,
     ModelMessageChunk,
@@ -110,7 +111,11 @@ async def test_non_streaming_reasoning_content(bedrock: FakeBedrock) -> None:
 
     _, events = await ask(bedrock.config())
 
-    assert events == [ModelReasoning("thinking..."), ModelMessage("done")]
+    assert events == [
+        ModelReasoning("thinking..."),
+        BedrockReasoningEvent(text="thinking..."),
+        ModelMessage("done"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -185,7 +190,12 @@ class TestStreaming:
 
         _, events = await ask(bedrock.config(streaming=True))
 
-        assert events == [ModelReasoning("hmm"), ModelMessageChunk("answer"), ModelMessage("answer")]
+        assert events == [
+            ModelReasoning("hmm"),
+            ModelMessageChunk("answer"),
+            BedrockReasoningEvent(text="hmm"),
+            ModelMessage("answer"),
+        ]
 
     async def test_missing_metadata_yields_empty_usage(self, bedrock: FakeBedrock) -> None:
         bedrock.stream_events = [

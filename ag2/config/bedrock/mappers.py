@@ -31,6 +31,8 @@ from ag2.response import ResponseProto
 from ag2.tools.final import FunctionToolSchema
 from ag2.tools.schemas import ToolSchema
 
+from .events import BedrockReasoningEvent
+
 if TYPE_CHECKING:
     from types_aiobotocore_bedrock_runtime.literals import (
         ConversationRoleType,
@@ -327,6 +329,12 @@ def convert_messages(
                 }
                 content.append({"toolUse": tool_use})
             _append_blocks(result, "assistant", content)
+
+        elif isinstance(message, BedrockReasoningEvent):
+            # Converse requires the reasoningContent block echoed back unchanged at
+            # the head of the assistant turn that carries the toolUse blocks; the
+            # event precedes its ModelResponse, so the same-role merge puts it there.
+            _append_blocks(result, "assistant", [message.to_block()])
 
         elif isinstance(message, ToolResultsEvent):
             tool_results: list[ContentBlockTypeDef] = []
