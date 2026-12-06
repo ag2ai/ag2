@@ -23,7 +23,6 @@ from ag2.eval import (
 )
 from ag2.eval.events import TaskEvaluated
 from ag2.eval.pairwise import PairwiseOutcome
-from ag2.events import ModelMessage
 from ag2.stream import MemoryStream
 from ag2.testing import TestConfig
 
@@ -56,11 +55,11 @@ def _collector() -> tuple[MemoryStream, list[str]]:
 def test_task_evaluated_feedback_round_trips_as_json() -> None:
     feedback = Feedback(key="quality", score=True)
     original = TaskEvaluated(run_id="run", task_id="task", feedback=(feedback,))
-    wrapper = ModelMessage("eval", metadata={"event": original})
+    payload = json.loads(json.dumps(original.to_dict()))
 
-    restored = ModelMessage.from_dict(json.loads(json.dumps(wrapper.to_dict())))
+    restored = TaskEvaluated.from_dict(payload)
 
-    assert restored == wrapper
+    assert restored == original
 
 
 @pytest.mark.asyncio()

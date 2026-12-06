@@ -18,7 +18,7 @@ def persistent_stream() -> StreamFactory:
     """Return a StreamFactory that reuses one stream per agent and context.
 
     The stream *id* is cached in ``context.dependencies``; each delegation
-    rebuilds a MemoryStream from that id and the parent's storage backend. Same
+    rebuilds a MemoryStream from that id and the parent's history settings. Same
     id, same storage — so the worker reads back its own accumulated history,
     while each delegation keeps its own subscriber set and is accounted for on
     its own. Turns still serialize: a stream's identity is its id, not the
@@ -30,9 +30,6 @@ def persistent_stream() -> StreamFactory:
         if not (stream_id := ctx.dependencies.get(key)):
             stream_id = ctx.dependencies[key] = uuid4()
 
-        return MemoryStream(
-            storage=ctx.stream.history.storage,
-            id=stream_id,
-        )
+        return MemoryStream(id=stream_id, history_source=ctx.stream.history)
 
     return stream_factory

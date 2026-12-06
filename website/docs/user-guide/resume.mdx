@@ -119,7 +119,7 @@ print(reply.body)
 ```
 
 !!! note "Reading back the event log"
-    `resume` reads only the events you pass in. The [JSONL event log](/docs/user-guide/advanced/knowledge_store) returns raw records, not a ready-to-resume trajectory. Use a decoder that knows the schema of the trajectory before passing events to `resume`.
+    `resume` reads only the events you pass in. The [JSONL event log](/docs/user-guide/advanced/knowledge_store) returns raw records, not a ready-to-resume trajectory. Decode them with your application's schema before calling `resume`; a raw prefix or trigger raises `ValueError` without replacing the target history. If the target is a JSON `RedisStream`, [configure its history decoder](/docs/user-guide/advanced/stream#basic-usage) as well.
 
 ## The stream is replaced, not appended
 

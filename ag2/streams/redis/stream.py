@@ -5,13 +5,15 @@
 import asyncio
 import contextlib
 import logging
+from collections.abc import Callable
 from uuid import uuid4
 
 import redis.asyncio as aioredis
 
 from ag2.annotations import Context
 from ag2.context import StreamId
-from ag2.events import BaseEvent
+from ag2.events import BaseEvent, UnknownEvent
+from ag2.history import History
 from ag2.stream import MemoryStream
 
 from .serializer import Serializer, deserialize, serialize
@@ -46,6 +48,10 @@ class RedisStream(MemoryStream):
             `Serializer.PICKLE` keeps exact Python types, but unpickling runs arbitrary
             code: anyone who can write to this Redis can execute code in every process
             that reads the stream. Use it only with a Redis you fully trust.
+        decode_history: Application-owned decoder for JSON history. Return a typed
+            event or ``None`` to keep a record raw and out of model replay. Without
+            a decoder, JSON history cannot be used to run agent turns. Remote JSON
+            Pub/Sub always delivers raw records.
     """
 
     def __init__(
@@ -55,9 +61,12 @@ class RedisStream(MemoryStream):
         prefix: str = "ag2:stream",
         id: StreamId | None = None,
         serializer: Serializer = Serializer.JSON,
+        decode_history: Callable[[UnknownEvent], BaseEvent | None] | None = None,
     ) -> None:
         storage = RedisStorage(redis_url, prefix=prefix, serializer=serializer)
         super().__init__(storage, id=id)
+        if serializer is Serializer.JSON:
+            self.history = History(self.id, storage, raw_records=True, decode_history=decode_history)
 
         # Unsubscribe the auto-registered save_event from MemoryStream.__init__
         # We handle persistence explicitly in send() to avoid double-writes

@@ -198,15 +198,27 @@ class MemoryStream(ABCStream):
         *,
         id: StreamId | None = None,
         persist_all: bool = False,
+        history_source: History | None = None,
     ) -> None:
+        """Use ``storage`` or inherit storage and decoding settings from ``history_source``."""
+        if storage is not None and history_source is not None:
+            raise ValueError("Pass either storage or history_source, not both")
         self.id: StreamId = id or uuid4()
 
         self._subscribers: dict[SubId, _Subscription] = {}
         # ordered dict
         self._interrupters: dict[SubId, _Subscription] = {}
 
-        storage = storage if storage is not None else MemoryStorage()
-        self.history = History(self.id, storage)
+        if history_source is None:
+            self.history = History(self.id, storage if storage is not None else MemoryStorage())
+        else:
+            self.history = History(
+                self.id,
+                history_source.storage,
+                raw_records=history_source._raw_records,
+                decode_history=history_source._decode_history,
+            )
+        storage = self.history.storage
 
         # Stream-scoped inbox + background task set. The inbox outlives any
         # single ``ask`` so a background task that finishes after ``ask``

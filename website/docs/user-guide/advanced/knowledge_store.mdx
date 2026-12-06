@@ -152,10 +152,10 @@ events = list(await stream.history.get_events())
 await writer.persist(stream.id, events)
 
 # Reload later
-loaded = await writer.load(stream.id)  # -> list[BaseEvent]
+loaded = await writer.load(stream.id)  # -> list[UnknownEvent]
 ```
 
-Persisted events land at `/log/{stream_id}.jsonl`.
+Persisted events land at `/log/{stream_id}.jsonl`. Rewriting a raw record retains its original type label and fields. To use the records as a trajectory, [decode them before calling `resume()`](/docs/user-guide/resume#capture-persist-resume).
 
 When an `Agent` is given a `KnowledgePlugin`, it runs this `persist(...)` step for you at the end of every `ask()` — so you only call `EventLogWriter` directly in a custom harness. Set `KnowledgePlugin(store, write_event_log=False)` to turn the automatic write off (e.g. when the store is purely user-facing memory rather than a transcript archive); if the writer raises, the turn still returns its reply and an `EventLogFailed` event is emitted on the stream.
 

@@ -92,7 +92,8 @@ class _KnowledgeMiddlewareFactory:
         yield
         if self.config.write_event_log:
             try:
-                await EventLogWriter(store).persist(context.stream.id, await context.stream.history.get_events())
+                records = await context.stream.history._get_archive_events()
+                await EventLogWriter(store).persist(context.stream.id, records)
             except Exception as exc:
                 logging.getLogger(__name__).exception("Event log persistence failed for %s", actor)
                 with suppress(Exception):

@@ -4,7 +4,7 @@
 
 import operator
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from copy import copy
 from types import EllipsisType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, TypeAlias, get_args
@@ -330,6 +330,16 @@ class BaseEvent(metaclass=_ConditionMeta):
         return event_to_dict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> Self:
-        """Read declared fields. Nested type tags never import modules."""
-        return cls(**deserialize_event_fields(cls, data))
+    def from_dict(
+        cls,
+        data: dict[str, Any],
+        *,
+        field_decoders: Mapping[str, Callable[[Any], Any]] | None = None,
+    ) -> Self:
+        """Read declared fields without resolving classes from incoming type names.
+
+        ``field_decoders`` may supply a decoder for a declared field (for example,
+        a list that contains a caller-known subclass of its annotated type).
+        The callback receives the original JSON value for that field.
+        """
+        return cls(**deserialize_event_fields(cls, data, field_decoders))

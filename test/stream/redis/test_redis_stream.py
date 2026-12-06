@@ -3,86 +3,77 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from base64 import b64encode
+from collections.abc import Callable
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-import pytest_asyncio
-from anthropic.types import ServerToolUseBlock
-from google.genai.types import Part
-from openai.types.responses import ResponseReasoningItem
 from redis.asyncio import Redis
 
-from ag2 import Agent, Context, tool
-from ag2.config.anthropic.events import AnthropicServerToolCallEvent
-from ag2.config.gemini.events import GeminiServerToolCallEvent
-from ag2.config.openai.events import OpenAIReasoningEvent
+from ag2 import Agent, Context, ToolResult, tool
+from ag2.compact import CompactTrigger, TailWindowCompact
 from ag2.events import (
     BaseEvent,
     BinaryInput,
     DataInput,
     ImageInput,
     ModelMessage,
+    ModelRequest,
+    ModelResponse,
     TextInput,
     ToolCallEvent,
     ToolResultEvent,
+    ToolResultsEvent,
+    UnknownEvent,
+    Usage,
+    UsageEvent,
 )
+from ag2.knowledge import EventLogWriter, KnowledgePlugin, MemoryKnowledgeStore
 from ag2.stream import MemoryStream
 from ag2.streams.redis import RedisStorage, RedisStream, Serializer
-from ag2.testing import TestConfig
+from ag2.testing import TestConfig, TrackingConfig
+from ag2.tools.subagents import persistent_stream
 
 pytestmark = [pytest.mark.redis, pytest.mark.asyncio]
 
 
-@pytest_asyncio.fixture(params=[Serializer.JSON, Serializer.PICKLE], ids=["json", "pickle"])
-async def redis_stream(redis_socket: str, request: pytest.FixtureRequest) -> AsyncIterator[Callable[..., RedisStream]]:
-    streams: list[RedisStream] = []
-
-    def make_stream(*, prefix: str | None = None, id: UUID | None = None) -> RedisStream:
-        stream = RedisStream(
-            f"unix://{redis_socket}",
-            prefix=prefix or f"ag2:test:{uuid4()}",
-            id=id,
-            serializer=request.param,
-        )
-        streams.append(stream)
-        return stream
-
-    yield make_stream
-
-    for stream in streams:
-        await stream.close()
+def _expected_record(event: BaseEvent, serializer: Serializer) -> BaseEvent:
+    if serializer is Serializer.PICKLE:
+        return event
+    event_type = type(event)
+    return UnknownEvent(type_name=f"{event_type.__module__}.{event_type.__qualname__}", data=event.to_dict())
 
 
-@pytest_asyncio.fixture(params=[Serializer.JSON, Serializer.PICKLE], ids=["json", "pickle"])
-async def redis_storage(redis_socket: str, request: pytest.FixtureRequest) -> AsyncIterator[RedisStorage]:
-    storage = RedisStorage(f"unix://{redis_socket}", prefix=f"ag2:test:{uuid4()}", serializer=request.param)
-    yield storage
-    await storage.close()
-
-
-@pytest.fixture
-def stream_id() -> UUID:
-    return uuid4()
+async def _start_and_find_channel(stream: RedisStream, broker: Redis) -> bytes:
+    before = set(await broker.pubsub_channels())
+    # send() waits for the broker to acknowledge the subscription.
+    await stream.send(TextInput("ready"), context=Context(stream))
+    [channel] = set(await broker.pubsub_channels()) - before
+    return channel
 
 
 class TestRedisStorage:
-    async def test_save_and_get_history(self, redis_storage: RedisStorage, stream_id: UUID) -> None:
+    async def test_save_and_get_history(
+        self, redis_storage: RedisStorage, serializer: Serializer, stream_id: UUID
+    ) -> None:
         stream = MemoryStream(redis_storage, id=stream_id)
         event = ToolCallEvent(name="func1", arguments="test")
         await redis_storage.save_event(event, Context(stream))
-        assert list(await redis_storage.get_history(stream_id)) == [event]
+        assert list(await redis_storage.get_history(stream_id)) == [_expected_record(event, serializer)]
 
-    async def test_set_history(self, redis_storage: RedisStorage, stream_id: UUID) -> None:
+    async def test_set_history(self, redis_storage: RedisStorage, serializer: Serializer, stream_id: UUID) -> None:
         events = [ToolCallEvent(name="func1", arguments="a"), ToolCallEvent(name="func2", arguments="b")]
         await redis_storage.set_history(stream_id, events)
-        assert list(await redis_storage.get_history(stream_id)) == events
+        assert list(await redis_storage.get_history(stream_id)) == [_expected_record(e, serializer) for e in events]
 
-    async def test_set_history_replaces(self, redis_storage: RedisStorage, stream_id: UUID) -> None:
+    async def test_set_history_replaces(
+        self, redis_storage: RedisStorage, serializer: Serializer, stream_id: UUID
+    ) -> None:
         await redis_storage.set_history(stream_id, [ToolCallEvent(name="old", arguments="x")])
         replacement = ToolCallEvent(name="new", arguments="y")
         await redis_storage.set_history(stream_id, [replacement])
-        assert list(await redis_storage.get_history(stream_id)) == [replacement]
+        assert list(await redis_storage.get_history(stream_id)) == [_expected_record(replacement, serializer)]
 
     async def test_drop_history(self, redis_storage: RedisStorage, stream_id: UUID) -> None:
         await redis_storage.set_history(stream_id, [ToolCallEvent(name="f", arguments="a")])
@@ -93,69 +84,184 @@ class TestRedisStorage:
         assert list(await redis_storage.get_history(stream_id)) == []
 
 
-class _UnregisteredRedisEvent(ModelMessage):
+class _CustomRedisEvent(ModelMessage):
     pass
 
 
+def _decode_text_parts(parts: list[dict[str, Any]]) -> list[TextInput]:
+    return [TextInput.from_dict(part) for part in parts]
+
+
+def _decode_text_turn(record: UnknownEvent) -> BaseEvent | None:
+    if record.type_name == "ag2.events.input_events.ModelRequest":
+        return ModelRequest.from_dict(record.data, field_decoders={"parts": _decode_text_parts})
+    if record.type_name == "ag2.events.types.ModelResponse":
+        return ModelResponse.from_dict(record.data)
+    if record.type_name == "ag2.events.types.UsageEvent":
+        return UsageEvent.from_dict(record.data)
+    return None  # Other records in these turns aren't needed for replay or accounting.
+
+
+async def test_agent_replays_text_turns_with_an_explicit_decoder(redis_socket: str) -> None:
+    first_response = ModelResponse(ModelMessage("answer one"), usage=Usage(prompt_tokens=5, completion_tokens=2))
+    second_response = ModelResponse(ModelMessage("answer two"), usage=Usage(prompt_tokens=8, completion_tokens=3))
+    config = TrackingConfig(TestConfig(first_response, second_response, persistent=True))
+    agent = Agent("test", config=config)
+    url = f"unix://{redis_socket}"
+    prefix = f"ag2:test:{uuid4()}"
+    first = RedisStream(url, prefix=prefix, decode_history=_decode_text_turn)
+    second = RedisStream(url, prefix=prefix, id=first.id, decode_history=_decode_text_turn)
+    try:
+        first_reply = await agent.ask("question one", stream=first)
+        assert (await first_reply.usage()).total == Usage(prompt_tokens=5, completion_tokens=2)
+        second_reply = await agent.ask("question two", stream=second)
+        [call_one, call_two] = config.calls
+        assert call_one.messages == (ModelRequest([TextInput("question one")]),)
+        assert call_two.messages == (
+            ModelRequest([TextInput("question one")]),
+            first_response,
+            ModelRequest([TextInput("question two")]),
+        )
+        report = await second_reply.usage()
+        assert [record.usage for record in report.records] == [first_response.usage, second_response.usage]
+        assert report.total == Usage(prompt_tokens=13, completion_tokens=5)
+        raw_history = list(await first.history.storage.get_history(first.id))
+        assert raw_history and all(isinstance(record, UnknownEvent) for record in raw_history)
+    finally:
+        await first.close()
+        await second.close()
+
+
+@pytest.mark.parametrize("serializer", [Serializer.JSON], indirect=True)
+async def test_agent_requires_json_history_decoder_before_writing(redis_stream: Callable[..., RedisStream]) -> None:
+    stream = redis_stream()
+    config = TrackingConfig(TestConfig("unreachable"))
+    agent = Agent("test", config=config)
+
+    with pytest.raises(ValueError, match="explicit decode_history"):
+        await agent.ask("question", stream=stream)
+
+    assert list(await stream.history.get_events()) == []
+    assert config.calls == []
+
+
+@pytest.mark.parametrize("serializer", [Serializer.JSON], indirect=True)
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_delegated_agent_inherits_json_history_decoder(
+    redis_stream: Callable[..., RedisStream], persistent: bool
+) -> None:
+    worker_config = TrackingConfig(TestConfig("worker finished"))
+    task = Agent("worker", config=worker_config).as_tool(
+        description="Run the task", stream=persistent_stream() if persistent else None
+    )
+    parent_config = TestConfig(ToolCallEvent(name=task.name, arguments='{"objective":"child question"}'), "parent done")
+    agent = Agent("parent", config=parent_config, tools=[task])
+    stream = redis_stream(decode_history=_decode_text_turn)
+    results: asyncio.Queue[ToolResultEvent] = asyncio.Queue()
+    stream.where(ToolResultEvent).subscribe(results.put_nowait, sync_to_thread=False)
+
+    reply = await agent.ask("delegate the task", stream=stream)
+
+    assert reply.body == "parent done"
+    [call] = worker_config.calls
+    assert call.messages == (ModelRequest([TextInput("child question")]),)
+    [part] = results.get_nowait().result.parts
+    assert part == TextInput("worker finished")
+
+
+@pytest.mark.parametrize("serializer", [Serializer.JSON], indirect=True)
+@pytest.mark.parametrize("compact", [False, True])
+async def test_knowledge_archives_raw_records_omitted_from_replay(
+    redis_stream: Callable[..., RedisStream], compact: bool
+) -> None:
+    prefix = f"ag2:test:{uuid4()}"
+    stream = redis_stream(prefix=prefix, decode_history=_decode_text_turn)
+    raw_reader = redis_stream(prefix=prefix, id=stream.id)
+    note = ModelMessage("archival note", metadata={"sections": ["test", {"page": 2}]})
+    await stream.send(note, context=Context(stream))
+    store = MemoryKnowledgeStore()
+    plugin = KnowledgePlugin(
+        store,
+        expose_tool=False,
+        compact=TailWindowCompact(target=1) if compact else None,
+        compact_trigger=CompactTrigger(max_events=1) if compact else None,
+    )
+    config = TrackingConfig(TestConfig("answer"))
+    agent = Agent("test", config=config, plugins=[plugin])
+
+    reply = await agent.ask("question", stream=stream)
+
+    assert reply.body == "answer"
+    [call] = config.calls
+    assert call.messages == (ModelRequest([TextInput("question")]),)
+    archive = await EventLogWriter(store).load(stream.id)
+    expected_note = _expected_record(note, Serializer.JSON)
+    live = list(await raw_reader.history.get_events())
+    if compact:
+        assert expected_note not in live
+    else:
+        assert archive == live
+    assert archive[0] == expected_note
+
+
 class TestRedisStream:
-    @pytest.mark.parametrize("redis_stream", [Serializer.JSON], indirect=True)
-    async def test_json_reader_rejects_unmarked_subclass_for_history_and_pubsub(
+    @pytest.mark.parametrize("serializer", [Serializer.JSON], indirect=True)
+    async def test_json_preserves_custom_event_for_history_and_pubsub(
         self, redis_stream: Callable[..., RedisStream]
     ) -> None:
         prefix = f"ag2:test:{uuid4()}"
         sender = redis_stream(prefix=prefix)
         receiver = redis_stream(prefix=prefix, id=sender.id)
-        first = TextInput("ready")
-        await receiver.send(first, context=Context(receiver))
-        received: asyncio.Queue[BaseEvent] = asyncio.Queue()
-        receiver.subscribe(lambda event: received.put_nowait(event))
+        ready = TextInput("ready")
+        await receiver.send(ready, context=Context(receiver))
+        received: asyncio.Queue[UnknownEvent] = asyncio.Queue()
+        receiver.where(UnknownEvent).subscribe(received.put_nowait, sync_to_thread=False)
 
-        context = Context(sender)
-        await sender.send(_UnregisteredRedisEvent("not allowed"), context=context)
-        with pytest.raises(ValueError, match="_UnregisteredRedisEvent"):
-            await receiver.history.get_events()
+        event = _CustomRedisEvent("custom", metadata={"tags": ["example"]})
+        await sender.send(event, context=Context(sender))
+        expected = _expected_record(event, Serializer.JSON)
+        assert await asyncio.wait_for(received.get(), 5) == expected
+        assert list(await receiver.history.get_events()) == [_expected_record(ready, Serializer.JSON), expected]
 
-        next_event = GeminiServerToolCallEvent(id="ground-1", name="grounding", part=Part(text="still listening"))
-        await sender.send(next_event, context=context)
-        assert await asyncio.wait_for(received.get(), 5) == next_event
-
-    @pytest.mark.parametrize("redis_stream", [Serializer.JSON], indirect=True)
+    @pytest.mark.parametrize("serializer", [Serializer.JSON], indirect=True)
     @pytest.mark.parametrize(
         "invalid_record",
-        [
-            b"not JSON",
-            b'{"__event__":"ag2.events.types.ModelMessage","content":"bad","metadata":{"id":{"__uuid__":[]}}}',
-        ],
-        ids=["malformed-json", "invalid-marker"],
+        [b"not JSON", b'{"content":"missing label"}', b'{"__event__":42}', b'{"__event__":""}'],
+        ids=["malformed-json", "missing-label", "non-string-label", "empty-label"],
     )
-    async def test_pubsub_continues_after_invalid_record(
+    async def test_pubsub_skips_invalid_envelopes_but_keeps_nested_fields_raw(
         self, redis_stream: Callable[..., RedisStream], redis_socket: str, invalid_record: bytes
     ) -> None:
         prefix = f"ag2:test:{uuid4()}"
         receiver = redis_stream(prefix=prefix)
         sender = redis_stream(prefix=prefix, id=receiver.id)
-        await receiver.send(TextInput("ready"), context=Context(receiver))
-        received: asyncio.Queue[BaseEvent] = asyncio.Queue()
-        receiver.subscribe(lambda event: received.put_nowait(event))
+        received: asyncio.Queue[UnknownEvent] = asyncio.Queue()
+        receiver.where(UnknownEvent).subscribe(received.put_nowait, sync_to_thread=False)
 
         async with Redis(unix_socket_path=redis_socket) as broker:
-            [channel] = await broker.pubsub_channels(f"{prefix}:*")
-            await broker.publish(channel, invalid_record)
-        event = TextInput("still listening")
+            channel = await _start_and_find_channel(receiver, broker)
+            assert await broker.publish(channel, invalid_record) == 1
+        # The next publication is a barrier: Redis delivers both in publication order.
+        event = UnknownEvent(
+            type_name="ag2.events.types.ModelMessage",
+            data={"content": "still listening", "metadata": {"id": {"__uuid__": []}, "items": [None, {}, []]}},
+        )
         await sender.send(event, context=Context(sender))
         assert await asyncio.wait_for(received.get(), 5) == event
 
-    async def test_history_persists_across_instances(self, redis_stream: Callable[..., RedisStream]) -> None:
+    async def test_history_persists_across_instances(
+        self, redis_stream: Callable[..., RedisStream], serializer: Serializer
+    ) -> None:
         prefix = f"ag2:test:{uuid4()}"
         sender = redis_stream(prefix=prefix)
         event = ToolCallEvent(name="func1", arguments="a")
         await sender.send(event, context=Context(sender))
 
         reader = redis_stream(prefix=prefix, id=sender.id)
-        assert list(await reader.history.get_events()) == [event]
+        assert list(await reader.history.get_events()) == [_expected_record(event, serializer)]
 
     async def test_pubsub_is_bidirectional_and_persists_each_event_once(
-        self, redis_stream: Callable[..., RedisStream]
+        self, redis_stream: Callable[..., RedisStream], serializer: Serializer
     ) -> None:
         prefix = f"ag2:test:{uuid4()}"
         left = redis_stream(prefix=prefix)
@@ -166,104 +272,127 @@ class TestRedisStream:
 
         left_events: asyncio.Queue[BaseEvent] = asyncio.Queue()
         right_events: asyncio.Queue[BaseEvent] = asyncio.Queue()
-        left.subscribe(lambda event: left_events.put_nowait(event))
-        right.subscribe(lambda event: right_events.put_nowait(event))
+        left.subscribe(left_events.put_nowait, sync_to_thread=False)
+        right.subscribe(right_events.put_nowait, sync_to_thread=False)
 
         first = TextInput("from left")
         await left.send(first, context=left_context)
-        assert await asyncio.wait_for(right_events.get(), 5) == first
+        assert left_events.get_nowait() is first
+        assert await asyncio.wait_for(right_events.get(), 5) == _expected_record(first, serializer)
         second = ModelMessage("from right")
         await right.send(second, context=right_context)
-        assert await asyncio.wait_for(left_events.get(), 5) == first
-        assert await asyncio.wait_for(left_events.get(), 5) == second
-        assert await asyncio.wait_for(right_events.get(), 5) == second
-        assert list(await left.history.get_events()) == [ready, first, second]
+        assert right_events.get_nowait() is second
+        assert await asyncio.wait_for(left_events.get(), 5) == _expected_record(second, serializer)
+        expected_history = [_expected_record(event, serializer) for event in (ready, first, second)]
+        assert list(await left.history.get_events()) == expected_history
 
-    async def test_remote_subscribers_can_filter_events(self, redis_stream: Callable[..., RedisStream]) -> None:
+    async def test_pubsub_filters_local_and_remote_events(
+        self, redis_stream: Callable[..., RedisStream], serializer: Serializer
+    ) -> None:
         prefix = f"ag2:test:{uuid4()}"
-        receiver = redis_stream(prefix=prefix)
+        receiver = redis_stream(prefix=prefix, decode_history=_decode_text_turn)
         sender = redis_stream(prefix=prefix, id=receiver.id)
-        await receiver.send(TextInput("ready"), context=Context(receiver))
-        received: asyncio.Queue[BaseEvent] = asyncio.Queue()
-        receiver.where(ToolCallEvent).subscribe(lambda event: received.put_nowait(event))
+        concrete: asyncio.Queue[ToolCallEvent] = asyncio.Queue()
+        receiver.where(ToolCallEvent).subscribe(concrete.put_nowait, sync_to_thread=False)
 
+        local = ToolCallEvent(name="local")
+        await receiver.send(local, context=Context(receiver))
+        assert concrete.get_nowait() is local
+        received: asyncio.Queue[BaseEvent] = asyncio.Queue()
+        receiver.where(UnknownEvent if serializer is Serializer.JSON else TextInput).subscribe(
+            received.put_nowait, sync_to_thread=False
+        )
         context = Context(sender)
-        await sender.send(ModelMessage("ignored"), context=context)
-        event = ToolCallEvent(name="func1", arguments="a")
-        await sender.send(event, context=context)
-        assert await asyncio.wait_for(received.get(), 5) == event
+        message = ModelMessage("not a tool call")
+        remote = ToolCallEvent(name="remote", arguments="{}")
+        barrier = TextInput("after the tool call")
+        for event in (message, remote, barrier):
+            await sender.send(event, context=context)
+
+        if serializer is Serializer.JSON:
+            assert await asyncio.wait_for(received.get(), 5) == _expected_record(message, serializer)
+            assert await asyncio.wait_for(received.get(), 5) == _expected_record(remote, serializer)
+        assert await asyncio.wait_for(received.get(), 5) == _expected_record(barrier, serializer)
+        if serializer is Serializer.PICKLE:
+            assert concrete.get_nowait() == remote
+        assert concrete.empty()
 
     async def test_close_releases_pubsub_subscription(
         self, redis_stream: Callable[..., RedisStream], redis_socket: str
     ) -> None:
-        prefix = f"ag2:test:{uuid4()}"
-        stream = redis_stream(prefix=prefix)
-        await stream.send(TextInput("ready"), context=Context(stream))
-
+        stream = redis_stream()
         async with Redis(unix_socket_path=redis_socket) as broker:
-            assert len(await broker.pubsub_channels(f"{prefix}:*")) == 1
+            channel = await _start_and_find_channel(stream, broker)
             await stream.close()
-            # Redis processes the disconnect on a different connection from this query.
+            # Query until the broker observes the disconnect on the listener connection.
             async with asyncio.timeout(5):
-                while await broker.pubsub_channels(f"{prefix}:*"):  # noqa: ASYNC110
-                    await asyncio.sleep(0.01)
+                while channel in await broker.pubsub_channels():
+                    pass
 
 
 class TestBinaryRoundTrip:
-    async def test_image_input_round_trip(self, redis_storage: RedisStorage, stream_id: UUID) -> None:
+    async def test_image_input_round_trip(
+        self, redis_storage: RedisStorage, serializer: Serializer, stream_id: UUID
+    ) -> None:
         original = ImageInput(data=b"\x89PNG\r\n\x1a\n" + b"\x00" * 32, media_type="image/png")
         await redis_storage.set_history(stream_id, [original])
         [restored] = await redis_storage.get_history(stream_id)
+        if serializer is Serializer.JSON:
+            assert isinstance(restored, UnknownEvent)
+            assert restored.type_name == "ag2.events.input_events.BinaryInput"
+            assert restored.data["data"] == {"__bytes__": b64encode(original.data).decode("ascii")}
+            assert restored.data["media_type"] == "image/png"
+            restored = BinaryInput.from_dict(restored.data)
         assert isinstance(restored, BinaryInput)
         assert restored == original
 
-    async def test_gemini_server_tool_call_event(self, redis_storage: RedisStorage, stream_id: UUID) -> None:
-        event = GeminiServerToolCallEvent(
-            id="grounding-1",
-            name="grounding",
-            arguments='{"queries": ["ag2"]}',
-            part=Part(text="search results for ag2"),
-        )
-        await redis_storage.set_history(stream_id, [event])
-        [restored] = await redis_storage.get_history(stream_id)
-        assert isinstance(restored, GeminiServerToolCallEvent)
-        assert restored.part == event.part
-
-    async def test_anthropic_server_tool_call_event(self, redis_storage: RedisStorage, stream_id: UUID) -> None:
-        block = ServerToolUseBlock(id="srvtoolu_1", name="web_search", input={"query": "ag2"}, type="server_tool_use")
-        event = AnthropicServerToolCallEvent.from_block(block)
-        assert event is not None
-        await redis_storage.set_history(stream_id, [event])
-        [restored] = await redis_storage.get_history(stream_id)
-        assert isinstance(restored, AnthropicServerToolCallEvent)
-        assert restored.block == block
-
-    async def test_openai_reasoning_event(self, redis_storage: RedisStorage, stream_id: UUID) -> None:
-        item = ResponseReasoningItem(id="rs_1", type="reasoning", summary=[])
-        event = OpenAIReasoningEvent("thinking...", item=item)
-        await redis_storage.set_history(stream_id, [event])
-        [restored] = await redis_storage.get_history(stream_id)
-        assert isinstance(restored, OpenAIReasoningEvent)
-        assert restored.item == item
-
 
 @tool
-def _lookup_profile() -> dict:
+def _lookup_profile() -> dict[str, Any]:
     """Return structured profile data from an external service."""
     return {"profile": {"__dataclass__": "example.Profile", "data": {"name": "Ada"}}}
 
 
-async def test_tool_result_with_marker_keys_is_not_reconstructed(redis_stream: Callable[..., RedisStream]) -> None:
-    agent = Agent(
-        "test",
-        config=TestConfig(ToolCallEvent(name=_lookup_profile.name, arguments="{}"), "done"),
-        tools=[_lookup_profile],
+def _decode_profile_result(raw: dict[str, Any]) -> ToolResult:
+    fields = raw["data"]
+    return ToolResult(
+        parts=[DataInput.from_dict(part) for part in fields["parts"]],
+        final=fields["final"],
+        metadata=fields["metadata"],
     )
-    stream = redis_stream()
+
+
+def _decode_profile_result_event(data: dict[str, Any]) -> ToolResultEvent:
+    return ToolResultEvent.from_dict(data, field_decoders={"result": _decode_profile_result})
+
+
+def _decode_profile_results(results: list[dict[str, Any]]) -> list[ToolResultEvent]:
+    return [_decode_profile_result_event(result) for result in results]
+
+
+def _decode_profile_turn(record: UnknownEvent) -> BaseEvent | None:
+    if record.type_name == "ag2.events.tool_events.ToolResultEvent":
+        return _decode_profile_result_event(record.data)
+    if record.type_name == "ag2.events.tool_events.ToolResultsEvent":
+        return ToolResultsEvent.from_dict(record.data, field_decoders={"results": _decode_profile_results})
+    return _decode_text_turn(record)
+
+
+async def test_tool_result_marker_keys_remain_data(
+    redis_stream: Callable[..., RedisStream], serializer: Serializer
+) -> None:
+    call = ToolCallEvent(name=_lookup_profile.name, arguments="{}")
+    config = TrackingConfig(TestConfig(call, "done"))
+    agent = Agent("test", config=config, tools=[_lookup_profile])
+    stream = redis_stream(decode_history=_decode_profile_turn if serializer is Serializer.JSON else None)
     reply = await agent.ask("Look up profile", stream=stream)
 
     assert reply.body == "done"
-    [result] = [event for event in await stream.history.get_events() if isinstance(event, ToolResultEvent)]
+    [result] = await stream.history.where(ToolResultEvent).all()
     [part] = result.result.parts
     assert isinstance(part, DataInput)
     assert part.data == {"profile": {"__dataclass__": "example.Profile", "data": {"name": "Ada"}}}
+    [initial, followup] = config.calls
+    assert initial.messages == (ModelRequest([TextInput("Look up profile")]),)
+    [results] = [event for event in followup.messages if isinstance(event, ToolResultsEvent)]
+    assert results == ToolResultsEvent([result])

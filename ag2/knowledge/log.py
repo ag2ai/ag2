@@ -7,8 +7,8 @@ import logging
 from collections.abc import Iterable
 
 from ag2.context import StreamId
-from ag2.events import BaseEvent
-from ag2.events._serialization import qualified_name, read_event_record
+from ag2.events import BaseEvent, UnknownEvent
+from ag2.events._serialization import event_record, read_event_record
 
 from .base import KnowledgeStore
 from .constants import LOG_PREFIX
@@ -58,12 +58,12 @@ class EventLogWriter:
         lines = self._serialize_events(events)
         await self._store.write(path, "\n".join(lines))
 
-    async def load(self, stream_id: StreamId) -> list[BaseEvent]:
+    async def load(self, stream_id: StreamId) -> list[UnknownEvent]:
         """Load events from WAL files: all dropped segments in order, then final.
 
         Returns raw records as UnknownEvent. Malformed lines are skipped.
         """
-        all_events: list[BaseEvent] = []
+        all_events: list[UnknownEvent] = []
 
         entries = await self._store.list(LOG_PREFIX)
         prefix = f"{stream_id}.dropped-"
@@ -79,25 +79,22 @@ class EventLogWriter:
     def _serialize_events(self, events: Iterable[BaseEvent]) -> list[str]:
         lines: list[str] = []
         for event in events:
-            record = {
-                "type": qualified_name(event),
-                "data": event.to_dict(),
-            }
-            lines.append(json.dumps(record, default=str))
+            type_name, data = event_record(event)
+            lines.append(json.dumps({"type": type_name, "data": data}, default=str))
         return lines
 
-    async def _load_file(self, path: str) -> list[BaseEvent]:
+    async def _load_file(self, path: str) -> list[UnknownEvent]:
         content = await self._store.read(path)
         if not content:
             return []
 
-        events: list[BaseEvent] = []
+        events: list[UnknownEvent] = []
         for line in content.strip().split("\n"):
             if not line:
                 continue
             try:
                 record = json.loads(line)
-            except (json.JSONDecodeError, RecursionError):
+            except (ValueError, RecursionError):
                 logging.getLogger(__name__).warning("Skipping malformed JSON in event log %s", path)
                 continue
             if (

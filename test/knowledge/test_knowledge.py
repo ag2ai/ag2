@@ -114,6 +114,11 @@ class TestMemoryKnowledgeStore:
         assert received == ["/watched/file.txt"]
 
 
+def _raw_event(event: BaseEvent) -> UnknownEvent:
+    cls = type(event)
+    return UnknownEvent(type_name=f"{cls.__module__}.{cls.__qualname__}", data=event.to_dict())
+
+
 @pytest.mark.asyncio
 class TestEventLogWriter:
     async def test_persist_and_load(self) -> None:
@@ -133,7 +138,7 @@ class TestEventLogWriter:
         ]
         await writer.persist(stream_id, events)
 
-        assert await writer.load(stream_id) == events
+        assert await writer.load(stream_id) == [_raw_event(event) for event in events]
 
     async def test_persist_dropped_segments(self) -> None:
         store = MemoryKnowledgeStore()
@@ -150,7 +155,7 @@ class TestEventLogWriter:
         await writer.persist(stream_id, final)
 
         # Load should return all in order: dropped-1, dropped-2, final
-        assert await writer.load(stream_id) == [*dropped1, *dropped2, *final]
+        assert await writer.load(stream_id) == [_raw_event(event) for event in [*dropped1, *dropped2, *final]]
 
     async def test_persist_dropped_multiple_writers_no_overwrite(self) -> None:
         """Multiple EventLogWriter instances must not overwrite each other's segments.
@@ -161,49 +166,38 @@ class TestEventLogWriter:
         store = MemoryKnowledgeStore()
         stream_id = uuid4()
 
-        # First compaction — writer 1
-        writer1 = EventLogWriter(store)
-        await writer1.persist_dropped(stream_id, [ModelRequest([TextInput("batch-1")])])
+        first, second, final = [ModelRequest([TextInput(text)]) for text in ("batch-1", "batch-2", "final")]
 
-        # Second compaction — completely new writer (as TailWindowCompact creates)
-        writer2 = EventLogWriter(store)
-        await writer2.persist_dropped(stream_id, [ModelRequest([TextInput("batch-2")])])
+        # Separate compactions and final persist use separate writers.
+        await EventLogWriter(store).persist_dropped(stream_id, [first])
+        await EventLogWriter(store).persist_dropped(stream_id, [second])
+        await EventLogWriter(store).persist(stream_id, [final])
 
-        # Final persist
-        writer3 = EventLogWriter(store)
-        await writer3.persist(stream_id, [ModelRequest([TextInput("final")])])
-
-        # All three segments must be present and loadable
-        assert await EventLogWriter(store).load(stream_id) == [
-            ModelRequest([TextInput("batch-1")]),
-            ModelRequest([TextInput("batch-2")]),
-            ModelRequest([TextInput("final")]),
-        ]
+        assert await EventLogWriter(store).load(stream_id) == [_raw_event(event) for event in (first, second, final)]
 
     async def test_persist_dropped_after_gap_uses_max_plus_one(self) -> None:
         store = MemoryKnowledgeStore()
         writer = EventLogWriter(store)
         stream_id = uuid4()
+        first, second, third, final = [
+            ModelRequest([TextInput(text)]) for text in ("batch-1", "batch-2", "batch-3", "final")
+        ]
 
-        await writer.persist_dropped(stream_id, [ModelRequest([TextInput("batch-1")])])
-        await writer.persist_dropped(stream_id, [ModelRequest([TextInput("batch-2")])])
+        await writer.persist_dropped(stream_id, [first])
+        await writer.persist_dropped(stream_id, [second])
 
         # Simulate cleanup/retention removing the earliest segment.
         await store.delete(f"/log/{stream_id}.dropped-1.jsonl")
 
-        await writer.persist_dropped(stream_id, [ModelRequest([TextInput("batch-3")])])
-        await writer.persist(stream_id, [ModelRequest([TextInput("final")])])
+        await writer.persist_dropped(stream_id, [third])
+        await writer.persist(stream_id, [final])
 
         entries = await store.list("/log/")
         assert f"{stream_id}.dropped-2.jsonl" in entries
         assert f"{stream_id}.dropped-3.jsonl" in entries
         assert f"{stream_id}.dropped-1.jsonl" not in entries
 
-        assert await writer.load(stream_id) == [
-            ModelRequest([TextInput("batch-2")]),
-            ModelRequest([TextInput("batch-3")]),
-            ModelRequest([TextInput("final")]),
-        ]
+        assert await writer.load(stream_id) == [_raw_event(event) for event in (second, third, final)]
 
     @pytest.mark.parametrize("junk", ["abc", "1x", "²"])
     async def test_non_integer_segment_names_are_ignored(self, junk: str) -> None:
@@ -211,35 +205,33 @@ class TestEventLogWriter:
         writer = EventLogWriter(store)
         stream_id = uuid4()
 
-        await writer.persist_dropped(stream_id, [ModelRequest([TextInput("batch-1")])])
+        first, second, final = [ModelRequest([TextInput(text)]) for text in ("batch-1", "batch-2", "final")]
+        await writer.persist_dropped(stream_id, [first])
         await store.write(f"/log/{stream_id}.dropped-{junk}.jsonl", "not an event log")
 
-        await writer.persist_dropped(stream_id, [ModelRequest([TextInput("batch-2")])])
-        await writer.persist(stream_id, [ModelRequest([TextInput("final")])])
+        await writer.persist_dropped(stream_id, [second])
+        await writer.persist(stream_id, [final])
 
-        assert await writer.load(stream_id) == [
-            ModelRequest([TextInput("batch-1")]),
-            ModelRequest([TextInput("batch-2")]),
-            ModelRequest([TextInput("final")]),
-        ]
+        assert await writer.load(stream_id) == [_raw_event(event) for event in (first, second, final)]
 
     async def test_segments_load_in_numeric_order(self) -> None:
         store = MemoryKnowledgeStore()
         writer = EventLogWriter(store)
         stream_id = uuid4()
 
-        for i in range(1, 11):
-            await writer.persist_dropped(stream_id, [ModelRequest([TextInput(f"batch-{i}")])])
+        events = [ModelRequest([TextInput(f"batch-{i}")]) for i in range(1, 11)]
+        for event in events:
+            await writer.persist_dropped(stream_id, [event])
 
         assert f"{stream_id}.dropped-10.jsonl" in await store.list("/log/")
-        assert await writer.load(stream_id) == [ModelRequest([TextInput(f"batch-{i}")]) for i in range(1, 11)]
+        assert await writer.load(stream_id) == [_raw_event(event) for event in events]
 
     async def test_load_empty(self) -> None:
         store = MemoryKnowledgeStore()
         writer = EventLogWriter(store)
         assert await writer.load(uuid4()) == []
 
-    async def test_unknown_event_fallback(self) -> None:
+    async def test_load_preserves_unrecognized_type_label(self) -> None:
         store = MemoryKnowledgeStore()
         # Write a record with a non-existent event type
         stream_id = uuid4()
@@ -251,6 +243,33 @@ class TestEventLogWriter:
             UnknownEvent(type_name="nonexistent.module.FakeEvent", data={"key": "val"})
         ]
 
+    @pytest.mark.parametrize("dropped", [False, True], ids=["final", "dropped"])
+    async def test_rearchiving_raw_events_preserves_the_original_envelopes(self, dropped: bool) -> None:
+        store = MemoryKnowledgeStore()
+        writer = EventLogWriter(store)
+        expected = [
+            UnknownEvent(type_name="ag2.events.types.ModelMessage", data={"content": "archived"}),
+            UnknownEvent(type_name="example.events.Note", data={"items": ["original", {"detail": True}]}),
+        ]
+        records = [{"type": event.type_name, "data": event.data} for event in expected]
+        stream_id = uuid4()
+        await store.write(f"/log/{stream_id}.jsonl", "\n".join(json.dumps(record) for record in records))
+        loaded = await writer.load(stream_id)
+        assert loaded == expected
+
+        for _ in range(2):
+            stream_id = uuid4()
+            if dropped:
+                await writer.persist_dropped(stream_id, loaded)
+            else:
+                await writer.persist(stream_id, loaded)
+            suffix = ".dropped-1" if dropped else ""
+            content = await store.read(f"/log/{stream_id}{suffix}.jsonl")
+            assert content is not None
+            assert [json.loads(line) for line in content.splitlines()] == records
+            loaded = await writer.load(stream_id)
+            assert loaded == expected
+
     async def test_load_skips_malformed_lines_and_invalid_envelopes(self) -> None:
         store = MemoryKnowledgeStore()
         writer = EventLogWriter(store)
@@ -261,7 +280,7 @@ class TestEventLogWriter:
         line = await store.read(path)
         assert line is not None
         await store.write(path, "\n".join(["not JSON", "[]", '{"type":"unknown","data":null}', line]))
-        assert await writer.load(stream_id) == [event]
+        assert await writer.load(stream_id) == [_raw_event(event)]
 
     async def test_invalid_nested_marker_preserves_raw_event(self) -> None:
         store = MemoryKnowledgeStore()
@@ -280,11 +299,7 @@ class TestEventLogWriter:
         nested = ModelMessage("test", metadata={"event": event})
         await EventLogWriter(store).persist(stream_id, [event, nested])
 
-        top, outer = await EventLogWriter(store).load(stream_id)
-        assert isinstance(top, UnknownEvent)
-        assert isinstance(outer, UnknownEvent)
-        assert top.data == event.to_dict()
-        assert outer.data == nested.to_dict()
+        assert await EventLogWriter(store).load(stream_id) == [_raw_event(event), _raw_event(nested)]
 
 
 class _CustomLogEvent(BaseEvent):
