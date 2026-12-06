@@ -84,6 +84,34 @@ async def test_independent_connections_append_without_losing_entries(redis_socke
             await client.aclose()
 
 
+async def test_independent_connections_write_without_losing_or_orphaning_entries(redis_socket: str) -> None:
+    """Concurrent writes to the same path from independent connections must
+    leave the content and the index consistent: the final content is exactly
+    one of the writes, and the index version is the last write's version.
+
+    Before the fix, INCR + SET + ZADD were three round trips guarded only by
+    a per-instance lock, so two connections could interleave into a lost
+    update (content from the older write, index version behind the counter)
+    or a crash could orphan the content (readable but unlistable). Several
+    rounds widen the interleaving window so the race is reliably caught."""
+    clients = [Redis(unix_socket_path=redis_socket) for _ in range(_CONNECTIONS)]
+    try:
+        await clients[0].flushdb()
+        stores = [RedisKnowledgeStore(client) for client in clients]
+        for round_no in range(5):
+            payloads = [f"content-{round_no}-{i}" for i in range(_CONNECTIONS)]
+            await asyncio.gather(*(store.write("/shared.txt", text) for store, text in zip(stores, payloads)))
+
+            content = await stores[0].read("/shared.txt")
+            assert content in payloads
+            assert await stores[0].exists("/shared.txt")
+            assert await stores[0].list("/") == ["shared.txt"]
+            assert (await stores[0].list_versions_under("/"))["/shared.txt"] == _CONNECTIONS * (round_no + 1)
+    finally:
+        for client in clients:
+            await client.aclose()
+
+
 async def test_append_keeps_empty_and_utf8_byte_offset_semantics(redis_socket: str) -> None:
     async with Redis(unix_socket_path=redis_socket) as client:
         await client.flushdb()
