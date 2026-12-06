@@ -119,14 +119,7 @@ print(reply.body)
 ```
 
 !!! note "Reading back the event log"
-    `resume` reads only the events you pass in — it does not load history from a store on its own. The [event log](/docs/user-guide/advanced/knowledge_store) written by `KnowledgePlugin(store, write_event_log=True)` is one place these trajectories can come from: it persists each turn to `/log/{stream_id}.jsonl`, and `EventLogWriter(store).load(stream_id)` reads it back as typed events ready to pass straight to `resume`.
-
-    ```python linenums="1"
-    from ag2.knowledge import EventLogWriter
-
-    events = await EventLogWriter(store).load(stream_id)
-    reply = await agent.resume(*events, ModelRequest([TextInput("Carry on.")]))
-    ```
+    `resume` reads only the events you pass in. The [JSONL event log](/docs/user-guide/advanced/knowledge_store) returns raw records, not a ready-to-resume trajectory. Decode them with your application's schema before calling `resume`; a raw prefix or trigger raises `ValueError` without replacing the target history. If the target is a JSON `RedisStream`, [configure its history decoder](/docs/user-guide/advanced/stream#basic-usage) as well.
 
 ## The stream is replaced, not appended
 
@@ -155,7 +148,7 @@ This makes the recorded trajectory the single source of truth for the resumed tu
 400 INVALID_ARGUMENT — Function call is missing a thought_signature in functionCall parts
 ```
 
-OpenAI reasoning items and Anthropic thinking signatures carry similar provider-specific state. As long as you resume from the **original** events — the ones the agent emitted, written verbatim by the [event log](#capture-persist-resume) — this metadata travels with them and `resume` round-trips cleanly. The risk appears when a trajectory is rebuilt from a lossy form: a hand-rolled `{name, args, result}` record, or a trace store that keeps only the fields it understands. The required metadata is silently dropped, and the provider rejects the resumed turn.
+OpenAI reasoning items and Anthropic thinking signatures carry similar provider-specific state. The original events carry this metadata. A decoder that rebuilds events from a lossy form, such as a `{name, args, result}` record, can drop required metadata and make the provider reject the resumed turn.
 
 !!! warning
     Resuming is not guaranteed for every provider and every trajectory. Preserve the events exactly as the agent emitted them; do not assume a trajectory reconstructed from a reduced or normalized form can be resumed.

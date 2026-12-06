@@ -5,7 +5,7 @@
 import json
 from collections import deque
 from collections.abc import Sequence
-from typing import Literal
+from typing import Any, Literal
 
 import httpx2
 import pytest
@@ -26,11 +26,20 @@ from anthropic.types import (
 )
 from dirty_equals import IsPartialDict
 from fast_depends.use import SerializerCls
+from pydantic import TypeAdapter
 
 from ag2 import Context
 from ag2.compact import TailWindowCompact
 from ag2.config.anthropic import AnthropicClient, AnthropicConfig
-from ag2.config.anthropic.events import AnthropicContainerUploadEvent
+from ag2.config.anthropic.events import (
+    AnthropicAssistantEvent,
+    AnthropicContainerUploadEvent,
+    AnthropicModelResponse,
+    AnthropicRedactedThinkingObservation,
+    AnthropicServerToolCallObservation,
+    AnthropicServerToolResultObservation,
+    AnthropicThinkingEvent,
+)
 from ag2.events import (
     BaseEvent,
     BuiltinToolCallEvent,
@@ -46,6 +55,7 @@ from ag2.events import (
     ToolResult,
     ToolResultEvent,
     ToolResultsEvent,
+    UnknownEvent,
 )
 from ag2.knowledge import LOG_PREFIX, EventLogWriter, MemoryKnowledgeStore
 from ag2.policies import SlidingWindowPolicy
@@ -76,7 +86,62 @@ class ServiceRequest(ModelRequest):
     __conversational__ = False
 
 
-async def _load_legacy_split_snapshot(context: Context) -> BaseEvent:
+def _decode_text_parts(parts: list[dict[str, Any]]) -> list[TextInput]:
+    assert all(part["__event__"] == "ag2.events.input_events.TextInput" for part in parts)
+    return [TextInput.from_dict(part) for part in parts]
+
+
+def _decode_tool_result(record: dict[str, Any]) -> ToolResult:
+    data = record["data"]
+    return ToolResult(parts=_decode_text_parts(data["parts"]), final=data["final"], metadata=data["metadata"])
+
+
+def _decode_tool_results(results: list[dict[str, Any]]) -> list[ToolResultEvent]:
+    assert all(result["__event__"] == "ag2.events.tool_events.ToolResultEvent" for result in results)
+    return [ToolResultEvent.from_dict(result, field_decoders={"result": _decode_tool_result}) for result in results]
+
+
+def _decode_content_blocks(blocks: list[dict[str, Any]]) -> list[ContentBlock]:
+    return TypeAdapter(list[ContentBlock]).validate_python([block["data"] for block in blocks])
+
+
+def _decode_replay_record(raw: UnknownEvent) -> BaseEvent:
+    # These trajectories replay text, tool results, and Anthropic-native observations.
+    # Choose the concrete schema in test code; the archive itself stays raw.
+    match raw.type_name:
+        case "ag2.events.input_events.ModelRequest":
+            return ModelRequest.from_dict(raw.data, field_decoders={"parts": _decode_text_parts})
+        case "ag2.events.input_events.DrainedModelRequest":
+            return DrainedModelRequest.from_dict(raw.data, field_decoders={"parts": _decode_text_parts})
+        case "ag2.events.types.ModelResponse":
+            return ModelResponse.from_dict(raw.data)
+        case "ag2.events.tool_events.ToolResultEvent":
+            return ToolResultEvent.from_dict(raw.data, field_decoders={"result": _decode_tool_result})
+        case "ag2.events.tool_events.ToolResultsEvent":
+            return ToolResultsEvent.from_dict(raw.data, field_decoders={"results": _decode_tool_results})
+        case "ag2.config.anthropic.events.AnthropicModelResponse":
+            return AnthropicModelResponse.from_dict(raw.data, field_decoders={"replay_blocks": _decode_content_blocks})
+        case "ag2.config.anthropic.events.AnthropicAssistantEvent":
+            return AnthropicAssistantEvent.from_dict(raw.data, field_decoders={"blocks": _decode_content_blocks})
+        case "ag2.config.anthropic.events.AnthropicContainerUploadEvent":
+            return AnthropicContainerUploadEvent.from_dict(raw.data)
+        case "ag2.config.anthropic.events.AnthropicRedactedThinkingObservation":
+            return AnthropicRedactedThinkingObservation.from_dict(raw.data)
+        case "ag2.config.anthropic.events.AnthropicServerToolCallObservation":
+            return AnthropicServerToolCallObservation.from_dict(raw.data)
+        case "ag2.config.anthropic.events.AnthropicServerToolResultObservation":
+            return AnthropicServerToolResultObservation.from_dict(
+                raw.data, field_decoders={"result": _decode_tool_result}
+            )
+        case _:
+            return raw
+
+
+async def _load_replay_history(log: EventLogWriter, context: Context) -> list[BaseEvent]:
+    return [_decode_replay_record(raw) for raw in await log.load(context.stream.id)]
+
+
+async def _load_legacy_split_snapshot(context: Context) -> AnthropicAssistantEvent:
     store = MemoryKnowledgeStore()
     await store.write(
         f"{LOG_PREFIX}{context.stream.id}.jsonl",
@@ -84,8 +149,9 @@ async def _load_legacy_split_snapshot(context: Context) -> BaseEvent:
         '{"response_id":"msg_repeated","blocks":[{"__pydantic__":"anthropic.types.thinking_block.ThinkingBlock",'
         '"data":{"type":"thinking","thinking":"A","signature":"sig-A"}}]}}',
     )
-    [snapshot] = await EventLogWriter(store).load(context.stream.id)
-    return snapshot
+    [raw] = await EventLogWriter(store).load(context.stream.id)
+    assert raw.type_name == "ag2.config.anthropic.events.AnthropicAssistantEvent"
+    return AnthropicAssistantEvent.from_dict(raw.data, field_decoders={"blocks": _decode_content_blocks})
 
 
 class MessagesStub:
@@ -245,7 +311,7 @@ class TestAnthropicThinkingReplay:
                 await context.send(DrainedModelRequest([TextInput("Queued follow-up")], origin="user"))
             log = EventLogWriter(MemoryKnowledgeStore())
             await log.persist(context.stream.id, list(await context.stream.history.get_events()))
-            reloaded = await log.load(context.stream.id)
+            reloaded = await _load_replay_history(log, context)
             await context.stream.history.replace(reloaded)
             if trimmed and queued:
                 _, queued_only = await SlidingWindowPolicy(max_events=2).apply([], reloaded, context)
@@ -460,9 +526,9 @@ class TestAnthropicThinkingReplay:
             await context.send(ModelRequest([TextInput("And tomorrow?")]))
             log = EventLogWriter(MemoryKnowledgeStore())
             await log.persist(context.stream.id, await context.stream.history.get_events())
-            await _call(client, context, tools, history=await log.load(context.stream.id))
+            history = await _load_replay_history(log, context)
+            await _call(client, context, tools, history=history)
 
-        history = await context.stream.history.get_events()
         assert [event.file_id for event in history if isinstance(event, AnthropicContainerUploadEvent)] == ["file_1"]
         _, continuation, next_turn = api.requests
         assert continuation == IsPartialDict({
@@ -542,7 +608,7 @@ class TestAnthropicThinkingReplay:
             await context.send(ModelRequest([TextInput("Follow-up")]))
             log = EventLogWriter(MemoryKnowledgeStore())
             await log.persist(context.stream.id, await context.stream.history.get_events())
-            await _call(client, context, [], history=await log.load(context.stream.id))
+            await _call(client, context, [], history=await _load_replay_history(log, context))
 
         assert api.requests[-1] == IsPartialDict({
             "messages": [
@@ -583,8 +649,10 @@ class TestAnthropicThinkingReplay:
             # on its observations must widen to the request that started the call.
             log = EventLogWriter(MemoryKnowledgeStore())
             await log.persist(context.stream.id, history)
+            reloaded = await _load_replay_history(log, context)
+            assert any(isinstance(event, AnthropicServerToolCallObservation) for event in reloaded)
             policy = SlidingWindowPolicy(max_events=1)
-            _, trimmed = await policy.apply([], await log.load(context.stream.id), context)
+            _, trimmed = await policy.apply([], reloaded, context)
             await _call(client, context, tools, history=trimmed)
 
         assert api.requests[-1] == IsPartialDict({"messages": [{"role": "user", "content": "First question"}]})
@@ -621,7 +689,11 @@ class TestAnthropicThinkingReplay:
             await context.send(ModelRequest([TextInput("Follow-up")]))
             log = EventLogWriter(MemoryKnowledgeStore())
             await log.persist(context.stream.id, await context.stream.history.get_events())
-            await _call(client, context, tools, history=await log.load(context.stream.id))
+            reloaded = await _load_replay_history(log, context)
+            assert any(isinstance(event, AnthropicServerToolCallObservation) for event in reloaded)
+            assert any(isinstance(event, AnthropicServerToolResultObservation) for event in reloaded)
+            assert any(isinstance(event, AnthropicRedactedThinkingObservation) for event in reloaded)
+            await _call(client, context, tools, history=reloaded)
 
         _, _, next_turn = api.requests
         assert next_turn == IsPartialDict({
@@ -667,7 +739,10 @@ class TestAnthropicThinkingReplay:
             await context.send(ModelRequest([TextInput("Follow-up")]))
             log = EventLogWriter(MemoryKnowledgeStore())
             await log.persist(context.stream.id, await context.stream.history.get_events())
-            await _call(client, context, [], history=await log.load(context.stream.id))
+            reloaded = await _load_replay_history(log, context)
+            [results] = [event for event in reloaded if isinstance(event, ToolResultsEvent)]
+            assert [result.parent_id for result in results.results] == [call.id]
+            await _call(client, context, [], history=reloaded)
 
         assert api.requests[-1] == IsPartialDict({
             "messages": [
@@ -710,7 +785,9 @@ class TestAnthropicThinkingReplay:
                 },
             }),
         )
-        [legacy] = await EventLogWriter(store).load(context.stream.id)
+        [raw] = await EventLogWriter(store).load(context.stream.id)
+        assert raw.type_name == "ag2.config.anthropic.events.AnthropicThinkingEvent"
+        legacy = AnthropicThinkingEvent.from_dict(raw.data)
         await context.send(ModelRequest([TextInput("Weather in Paris?")]))
 
         async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
@@ -770,7 +847,7 @@ class TestAnthropicThinkingReplay:
             log = EventLogWriter(MemoryKnowledgeStore())
             await log.persist(context.stream.id, await context.stream.history.get_events())
             compacted = await TailWindowCompact(target=3).compact(
-                await log.load(context.stream.id), context, store=None
+                await _load_replay_history(log, context), context, store=None
             )
             await _call(client, context, tools, history=compacted)
 
@@ -801,7 +878,7 @@ class TestAnthropicThinkingReplay:
             store = MemoryKnowledgeStore()
             log = EventLogWriter(store)
             await log.persist(context.stream.id, await context.stream.history.get_events())
-            await _call(client, context, [], history=await log.load(context.stream.id))
+            await _call(client, context, [], history=await _load_replay_history(log, context))
             durable_log = await store.read(f"{LOG_PREFIX}{context.stream.id}.jsonl")
             assert durable_log is not None and payload not in durable_log
 
@@ -906,7 +983,7 @@ class TestAnthropicThinkingReplay:
                 store = MemoryKnowledgeStore()
                 log = EventLogWriter(store)
                 await log.persist(context.stream.id, history)
-                history = await log.load(context.stream.id)
+                history = await _load_replay_history(log, context)
                 durable_log = await store.read(f"{LOG_PREFIX}{context.stream.id}.jsonl")
                 assert durable_log is not None
                 assert ("Obsolete evidence." in durable_log) == (edit in ("unchanged", "insert"))
@@ -974,7 +1051,7 @@ class TestAnthropicThinkingReplay:
                 store = MemoryKnowledgeStore()
                 log = EventLogWriter(store)
                 await log.persist(context.stream.id, history)
-                history = await log.load(context.stream.id)
+                history = await _load_replay_history(log, context)
                 durable_log = await store.read(f"{LOG_PREFIX}{context.stream.id}.jsonl")
                 assert durable_log is not None
                 assert ("Left evidence." in durable_log) == ("first" in expected_order)
@@ -1024,7 +1101,7 @@ class TestAnthropicThinkingReplay:
             store = MemoryKnowledgeStore()
             log = EventLogWriter(store)
             await log.persist(context.stream.id, await context.stream.history.get_events())
-            history = await log.load(context.stream.id)
+            history = await _load_replay_history(log, context)
             await _call(client, context, [], history=[*history, ModelRequest([TextInput("Follow-up")])])
 
         _, follow_up = api.requests
@@ -1049,7 +1126,7 @@ class TestAnthropicThinkingReplay:
             await context.send(ModelRequest([TextInput("Follow-up")]))
             log = EventLogWriter(MemoryKnowledgeStore())
             await log.persist(context.stream.id, await context.stream.history.get_events())
-            await _call(client, context, [], history=await log.load(context.stream.id))
+            await _call(client, context, [], history=await _load_replay_history(log, context))
 
         assert api.requests[-1]["messages"] == [
             {"role": "user", "content": "Question"},
@@ -1085,7 +1162,7 @@ class TestAnthropicThinkingReplay:
             store = MemoryKnowledgeStore()
             log = EventLogWriter(store)
             await log.persist(context.stream.id, await context.stream.history.get_events())
-            await _call(client, context, tools, history=await log.load(context.stream.id))
+            await _call(client, context, tools, history=await _load_replay_history(log, context))
             durable_log = await store.read(f"{LOG_PREFIX}{context.stream.id}.jsonl")
             assert durable_log is not None and "removed marker" not in durable_log and "Paris" not in durable_log
 
@@ -1153,7 +1230,7 @@ class TestAnthropicThinkingReplay:
             durable_log = await store.read(f"{LOG_PREFIX}{context.stream.id}.jsonl")
             assert durable_log is not None
             assert "stale-caller-id" not in durable_log and "stale-toolset-name" not in durable_log
-            await _call(client, context, tools, history=await log.load(context.stream.id))
+            await _call(client, context, tools, history=await _load_replay_history(log, context))
 
         _, follow_up = api.requests
         wire_call = original.model_dump(mode="json", exclude={"caller", "toolset_name"}) | updated
@@ -1219,7 +1296,7 @@ class TestAnthropicThinkingReplay:
             log = EventLogWriter(MemoryKnowledgeStore())
             await log.persist(context.stream.id, await context.stream.history.get_events())
             compacted = await TailWindowCompact(target=3).compact(
-                await log.load(context.stream.id), context, store=None
+                await _load_replay_history(log, context), context, store=None
             )
             await _call(client, context, tools, history=compacted)
 

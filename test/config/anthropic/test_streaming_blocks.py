@@ -24,6 +24,7 @@ from fast_depends.use import SerializerCls
 from ag2 import Context
 from ag2.config.anthropic.events import (
     AnthropicContainerUploadEvent,
+    AnthropicModelResponse,
     AnthropicRedactedThinkingObservation,
     AnthropicServerToolCallEvent,
 )
@@ -48,6 +49,14 @@ def _message(block: ContentBlock) -> Message:
         usage=Usage(input_tokens=1, output_tokens=1),
         stop_reason="end_turn",
     )
+
+
+async def _reload_response(context: Context, response: ModelResponse) -> AnthropicModelResponse:
+    log = EventLogWriter(MemoryKnowledgeStore())
+    await log.persist(context.stream.id, [response])
+    [record] = await log.load(context.stream.id)
+    assert record.type_name == "ag2.config.anthropic.events.AnthropicModelResponse"
+    return AnthropicModelResponse.from_dict(record.data)
 
 
 @pytest.mark.asyncio
@@ -106,12 +115,9 @@ async def test_unrecognized_block_does_not_break_text_or_reload(
     reply = httpx2.Response(200, text=raw, headers={"content-type": "text/event-stream"})
     with caplog.at_level("WARNING"):
         response = await call_with_mocked_response(reply, context, streaming=True)
-    log = EventLogWriter(MemoryKnowledgeStore())
-    await log.persist(context.stream.id, [response])
-    [restored] = await log.load(context.stream.id)
+    restored = await _reload_response(context, response)
 
     assert "something_anthropic_adds_next" in caplog.text
-    assert isinstance(restored, ModelResponse)
     assert response.content == restored.content == "Part one. Part two."
 
 
@@ -141,12 +147,10 @@ async def test_unsigned_thinking_is_not_saved_for_replay(context: Context, strea
         del payload["content"][0]["signature"]
         reply = httpx2.Response(200, json=payload)
     response = await call_with_mocked_response(reply, context, streaming=streaming)
-    log = EventLogWriter(MemoryKnowledgeStore())
-    await log.persist(context.stream.id, [response])
-    restored = await log.load(context.stream.id)
+    restored = await _reload_response(context, response)
 
     assert SerializerCls is not None
-    assert convert_messages(restored, SerializerCls) == [
+    assert convert_messages([restored], SerializerCls) == [
         {"role": "assistant", "content": [{"type": "text", "text": "Real "}, {"type": "text", "text": "answer"}]}
     ]
 
@@ -165,12 +169,10 @@ async def test_single_text_citation_replays_as_request_param_after_reload(contex
     message = _message(TextBlock(type="text", text="Answer", citations=[citation]))
     reply = stream_response(message) if streaming else httpx2.Response(200, json=message.model_dump(mode="json"))
     response = await call_with_mocked_response(reply, context, streaming=streaming)
-    log = EventLogWriter(MemoryKnowledgeStore())
-    await log.persist(context.stream.id, [response])
-    restored = await log.load(context.stream.id)
+    restored = await _reload_response(context, response)
 
     assert SerializerCls is not None
-    assert convert_messages(restored, SerializerCls) == [
+    assert convert_messages([restored], SerializerCls) == [
         {
             "role": "assistant",
             "content": [
@@ -260,11 +262,9 @@ async def test_invalid_server_tool_input_does_not_fail_the_turn(
     [call] = [e for e in await context.stream.history.get_events() if isinstance(e, AnthropicServerToolCallEvent)]
     assert call.block.input == {}
     assert "srvtoolu_1" in caplog.text
-    log = EventLogWriter(MemoryKnowledgeStore())
-    await log.persist(context.stream.id, [response])
-    restored = await log.load(context.stream.id)
+    restored = await _reload_response(context, response)
     assert SerializerCls is not None
-    assert convert_messages(restored, SerializerCls) == [
+    assert convert_messages([restored], SerializerCls) == [
         {
             "role": "assistant",
             "content": [{"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}}],
