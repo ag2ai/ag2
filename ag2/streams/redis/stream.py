@@ -4,6 +4,7 @@
 
 import asyncio
 import contextlib
+import logging
 from uuid import uuid4
 
 import redis.asyncio as aioredis
@@ -86,28 +87,28 @@ class RedisStream(MemoryStream):
 
     async def _listen(self) -> None:
         """Listen for events on the Redis Pub/Sub channel and dispatch to local subscribers."""
-        pubsub = self._pubsub_redis.pubsub()
-        await pubsub.subscribe(self._channel)
-        self._listener_ready.set()
-        try:
+        async with self._pubsub_redis.pubsub() as pubsub:
+            await pubsub.subscribe(self._channel)
             async for message in pubsub.listen():
+                if message["type"] == "subscribe":
+                    # subscribe() sends the command; wait for Redis to acknowledge it.
+                    self._listener_ready.set()
                 if message["type"] != "message":
                     continue
-                origin, payload = self._split_origin(message["data"])
-                # Skip events published by this instance — they were already
-                # dispatched to local subscribers in send().
-                if origin == self._instance_id:
+                try:
+                    origin, payload = self._split_origin(message["data"])
+                    # Events from this instance were already dispatched locally.
+                    if origin == self._instance_id:
+                        continue
+                    event = deserialize(payload, self._serializer)
+                except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+                    if self._serializer is not Serializer.JSON:
+                        raise
+                    logging.getLogger(__name__).warning("Ignoring invalid Redis JSON event")
                     continue
-                event = deserialize(payload, self._serializer)
                 if isinstance(event, BaseEvent):
                     ctx = self._base_context or Context(self)
                     await super().send(event, ctx)
-        finally:
-            # CancelledError (and any other exception) propagates out of the
-            # try; this cleanup still runs on cancellation so the pub/sub
-            # subscription is always released.
-            await pubsub.unsubscribe(self._channel)
-            await pubsub.aclose()
 
     @staticmethod
     def _split_origin(raw: bytes) -> tuple[str | None, bytes]:

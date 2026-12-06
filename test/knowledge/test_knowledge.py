@@ -16,7 +16,7 @@ import pytest
 pytest.importorskip("watchdog")
 
 from ag2 import Agent
-from ag2.events import ModelMessage, ModelRequest, ModelResponse, TaskCompleted, TextInput, UnknownEvent
+from ag2.events import BaseEvent, ModelMessage, ModelRequest, ModelResponse, TaskCompleted, TextInput, UnknownEvent
 from ag2.knowledge import (
     DefaultBootstrap,
     DiskKnowledgeStore,
@@ -250,6 +250,45 @@ class TestEventLogWriter:
         assert await writer.load(stream_id) == [
             UnknownEvent(type_name="nonexistent.module.FakeEvent", data={"key": "val"})
         ]
+
+    async def test_load_skips_malformed_lines_and_invalid_envelopes(self) -> None:
+        store = MemoryKnowledgeStore()
+        writer = EventLogWriter(store)
+        stream_id = uuid4()
+        path = f"/log/{stream_id}.jsonl"
+        event = ModelMessage("after invalid records")
+        await writer.persist(stream_id, [event])
+        line = await store.read(path)
+        assert line is not None
+        await store.write(path, "\n".join(["not JSON", "[]", '{"type":"unknown","data":null}', line]))
+        assert await writer.load(stream_id) == [event]
+
+    async def test_invalid_nested_marker_preserves_raw_event(self) -> None:
+        store = MemoryKnowledgeStore()
+        stream_id = uuid4()
+        event_type = f"{ModelMessage.__module__}.{ModelMessage.__qualname__}"
+        data = {"content": "ok", "metadata": {"label": {"__uuid__": []}}}
+        await store.write(f"/log/{stream_id}.jsonl", json.dumps({"type": event_type, "data": data}))
+
+        writer = EventLogWriter(store)
+        assert await writer.load(stream_id) == [UnknownEvent(type_name=event_type, data=data)]
+
+    async def test_unmarked_event_is_not_reconstructed_at_either_depth(self) -> None:
+        store = MemoryKnowledgeStore()
+        stream_id = uuid4()
+        event = _CustomLogEvent(content="unmarked")
+        nested = ModelMessage("test", metadata={"event": event})
+        await EventLogWriter(store).persist(stream_id, [event, nested])
+
+        top, outer = await EventLogWriter(store).load(stream_id)
+        assert isinstance(top, UnknownEvent)
+        assert isinstance(outer, UnknownEvent)
+        assert top.data == event.to_dict()
+        assert outer.data == nested.to_dict()
+
+
+class _CustomLogEvent(BaseEvent):
+    content: str
 
 
 @pytest.mark.asyncio

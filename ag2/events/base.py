@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, TypeAlias, get_a
 
 from typing_extensions import dataclass_transform
 
-from ._serialization import deserialize_payload, event_field_names, event_to_dict
+from ._serialization import deserialize_event_fields, event_to_dict
 from .conditions import Condition, NotCondition, OpCondition, OrCondition, TypeCondition, check_eq
 
 try:
@@ -331,12 +331,5 @@ class BaseEvent(metaclass=_ConditionMeta):
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
-        """Reconstruct an event from a serialized dictionary.
-
-        Filters input to only fields known by this class (via MRO Field
-        descriptors), then constructs via ``cls(**filtered)``.
-        """
-        # Filter to known fields first: unknown keys are never deserialized.
-        known_fields = event_field_names(cls)
-        filtered = {k: v for k, v in data.items() if k in known_fields}
-        return cls(**deserialize_payload(filtered))
+        """Read declared fields. Nested type tags never import modules."""
+        return cls(**deserialize_event_fields(cls, data))

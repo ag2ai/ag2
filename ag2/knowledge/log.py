@@ -3,11 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import logging
 from collections.abc import Iterable
 
 from ag2.context import StreamId
-from ag2.events import BaseEvent, UnknownEvent
-from ag2.events._serialization import import_event_class, qualified_name
+from ag2.events import BaseEvent
+from ag2.events._serialization import qualified_name, read_event_record
 
 from .base import KnowledgeStore
 from .constants import LOG_PREFIX
@@ -60,7 +61,7 @@ class EventLogWriter:
     async def load(self, stream_id: StreamId) -> list[BaseEvent]:
         """Load events from WAL files: all dropped segments in order, then final.
 
-        Returns typed BaseEvent instances. Unknown types become UnknownEvent.
+        Returns raw records as UnknownEvent. Malformed lines are skipped.
         """
         all_events: list[BaseEvent] = []
 
@@ -94,18 +95,20 @@ class EventLogWriter:
         for line in content.strip().split("\n"):
             if not line:
                 continue
-            record = json.loads(line)
-            event_type = record["type"]
-            event_data = record["data"]
+            try:
+                record = json.loads(line)
+            except (json.JSONDecodeError, RecursionError):
+                logging.getLogger(__name__).warning("Skipping malformed JSON in event log %s", path)
+                continue
+            if (
+                not isinstance(record, dict)
+                or not isinstance(event_type := record.get("type"), str)
+                or not event_type
+                or not isinstance(event_data := record.get("data"), dict)
+            ):
+                logging.getLogger(__name__).warning("Skipping invalid event record in %s", path)
+                continue
 
-            cls: type[BaseEvent] | None = import_event_class(event_type)
-
-            if cls is not None:
-                try:
-                    events.append(cls.from_dict(event_data))
-                except Exception:
-                    events.append(UnknownEvent(type_name=event_type, data=event_data))
-            else:
-                events.append(UnknownEvent(type_name=event_type, data=event_data))
+            events.append(read_event_record(event_type, event_data))
 
         return events

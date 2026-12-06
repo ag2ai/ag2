@@ -559,6 +559,8 @@ stream = RedisStream("redis://localhost:6379")
 stream = RedisStream("redis://localhost:6379", serializer=Serializer.PICKLE)
 ```
 
+JSON history and Pub/Sub preserve each record as an `UnknownEvent` with its original type label and raw fields. The reader does not import modules or construct event classes from the record. A subscriber that filters for a concrete event class does not match these raw records. Malformed envelopes fail a history read and are skipped in Pub/Sub.
+
 !!! danger "Pickle trusts everything in Redis"
     Deserializing pickle runs arbitrary code. With `Serializer.PICKLE`, anyone who can write to the stream's Redis keys or publish to its Pub/Sub channel can execute code in every process that reads the stream — the same as giving them a shell on those hosts.
 

@@ -14,40 +14,32 @@ from uuid import UUID, uuid4
 import pytest
 from pydantic import BaseModel
 
-from ag2.events import BaseEvent, BinaryInput, BinaryType, DataInput, ModelMessage, ModelRequest, ToolCallEvent
-from ag2.events._serialization import (
-    deserialize_value,
-    import_event_class,
-    serialize_value,
+from ag2 import TaskSpec
+from ag2.compact import CompactionSummary
+from ag2.events import (
+    BaseEvent,
+    BinaryInput,
+    BinaryType,
+    DataInput,
+    ModelMessage,
+    ModelRequest,
+    TaskStarted,
+    ToolCallEvent,
 )
+from ag2.files import FileProvider, UploadedFile
 
 
 class _Outer:
-    """Container for a nested event class used by the import test."""
+    """Container for a nested custom event class."""
 
     class NestedEvent(BaseEvent):
         value: str
 
 
-class TestImportEventClass:
-    def test_resolves_module_level_event(self) -> None:
-        cls = import_event_class(f"{ModelMessage.__module__}.{ModelMessage.__qualname__}")
-        assert cls is ModelMessage
-
-    def test_resolves_nested_event(self) -> None:
-        qualname = f"{_Outer.NestedEvent.__module__}.{_Outer.NestedEvent.__qualname__}"
-        cls = import_event_class(qualname)
-        assert cls is _Outer.NestedEvent
-
-    def test_returns_none_for_missing_dotted_path(self) -> None:
-        assert import_event_class("nonexistent.module.FakeEvent") is None
-
-    def test_returns_none_for_non_event_class(self) -> None:
-        assert import_event_class("builtins.int") is None
-
-
 def _round_trip(value: object) -> object:
-    return deserialize_value(serialize_value(value))
+    message = ModelMessage("test", metadata={"value": value})
+    payload = json.loads(json.dumps(message.to_dict()))
+    return ModelMessage.from_dict(payload).metadata["value"]
 
 
 class TestPrimitives:
@@ -91,21 +83,23 @@ class _SamplePriority(Enum):
     HIGH = 2
 
 
+class _Prioritized(BaseEvent):
+    priorities: dict[str, _SamplePriority]
+
+
 class TestEnum:
-    def test_str_enum_round_trip_preserves_identity(self) -> None:
-        # str-enums compare equal to their value, so assert identity, not equality:
-        # a degraded "image" string would pass `==` but fail `is` (see #3084).
-        result = _round_trip(BinaryType.IMAGE)
-        assert result is BinaryType.IMAGE
+    def test_plain_enum_inside_typed_dict_preserves_identity(self) -> None:
+        event = _Prioritized(priorities={"next": _SamplePriority.HIGH})
+        restored = _Prioritized.from_dict(json.loads(json.dumps(event.to_dict())))
+        assert restored.priorities["next"] is _SamplePriority.HIGH
 
-    def test_plain_enum_round_trip(self) -> None:
-        result = _round_trip(_SamplePriority.HIGH)
-        assert result is _SamplePriority.HIGH
+    def test_untyped_enum_preserves_raw_value(self) -> None:
+        assert _round_trip(_SamplePriority.HIGH) == 2
 
-    def test_enum_inside_dict(self) -> None:
-        result = _round_trip({"kind": BinaryType.DOCUMENT})
-        assert isinstance(result, dict)
-        assert result["kind"] is BinaryType.DOCUMENT
+    def test_removed_member_of_declared_enum_preserves_raw_value(self) -> None:
+        name = f"{_SamplePriority.__module__}.{_SamplePriority.__qualname__}"
+        event = _Prioritized.from_dict({"priorities": {"old": {"__enum__": name, "value": 0}}})
+        assert event.priorities == {"old": 0}
 
 
 @dataclass
@@ -115,12 +109,26 @@ class _SamplePoint:
     label: str = "origin"
 
 
+class _PointEvent(BaseEvent):
+    point: _SamplePoint
+
+
 class TestDataclass:
-    def test_dataclass_round_trip(self) -> None:
-        point = _SamplePoint(1, 2, "p")
-        result = _round_trip(point)
-        assert result == point
-        assert isinstance(result, _SamplePoint)
+    def test_dataclass_round_trip_in_declared_field(self) -> None:
+        event = _PointEvent(point=_SamplePoint(1, 2, "p"))
+        assert _PointEvent.from_dict(json.loads(json.dumps(event.to_dict()))) == event
+
+    def test_dataclass_tag_cannot_override_declared_type(self) -> None:
+        with pytest.raises(ValueError, match="not declared"):
+            _PointEvent.from_dict({"point": {"__dataclass__": "example.OtherPoint", "data": {"x": 1, "y": 2}}})
+
+    def test_untyped_dataclass_remains_readable_as_data(self) -> None:
+        event = DataInput(_SamplePoint(1, 2))
+        assert _round_trip(event) == DataInput({"x": 1, "y": 2, "label": "origin"})
+
+    def test_task_spec_round_trip(self) -> None:
+        event = TaskStarted(task_id="1", agent_name="test", objective="test", spec=TaskSpec("title"))
+        assert _round_trip(event) == event
 
 
 class _SamplePydanticModel(BaseModel):
@@ -129,52 +137,54 @@ class _SamplePydanticModel(BaseModel):
     payload: bytes | None = None
 
 
+class _ModelEvent(BaseEvent):
+    model: _SamplePydanticModel
+
+
 class TestPydantic:
-    def test_pydantic_round_trip(self) -> None:
-        model = _SamplePydanticModel(name="hello", count=3)
-        result = _round_trip(model)
-        assert result == model
-        assert isinstance(result, _SamplePydanticModel)
+    def test_pydantic_round_trip_in_declared_field(self) -> None:
+        event = _ModelEvent(model=_SamplePydanticModel(name="img", count=1, payload=b"\xff\xd8\xff"))
+        assert _ModelEvent.from_dict(json.loads(json.dumps(event.to_dict()))) == event
 
-    def test_pydantic_with_bytes_field_round_trip(self) -> None:
-        """SDK objects (e.g. OpenAI ImageGenerationCall) embed bytes; pydantic mode='json' handles them."""
-        model = _SamplePydanticModel(name="img", count=1, payload=b"\xff\xd8\xff")
-        result = _round_trip(model)
-        assert result == model
+    def test_legacy_sdk_subclass_uses_the_declared_model(self) -> None:
+        event = _ModelEvent.from_dict({
+            "model": {"__pydantic__": "example.LegacySubclass", "data": {"name": "old", "count": 1}},
+        })
+        assert event.model == _SamplePydanticModel(name="old", count=1)
 
 
-class TestUnknownTypePassthrough:
-    """Unknown types pass through ``serialize_value`` unchanged.
-
-    The wire-format boundary (e.g. ``json.dumps`` in the Redis serializer)
-    is what surfaces a ``TypeError`` if the value can't be encoded — keeping
-    ``serialize_value`` itself permissive preserves backwards compatibility
-    for callers like ``BaseEvent.to_dict`` that pair it with their own
-    JSON fallback (e.g. ``json.dumps(..., default=str)``).
-    """
-
-    def test_unknown_type_passes_through(self) -> None:
-        when = datetime.datetime(2026, 4, 29)
-        assert serialize_value(when) is when
-
-    def test_unknown_type_inside_dict_passes_through(self) -> None:
-        when = datetime.datetime(2026, 4, 29)
-        assert serialize_value({"when": when}) == {"when": when}
+def test_unknown_type_inside_dict_passes_through() -> None:
+    """``to_dict`` leaves unsupported values for the caller's JSON fallback."""
+    when = datetime.datetime(2026, 4, 29)
+    message = ModelMessage("test", metadata={"when": when})
+    assert message.to_dict()["metadata"] == {"when": when}
 
 
 class TestEventRoundTrip:
     def test_simple_event(self) -> None:
         event = ModelMessage("hello world")
-        result = _round_trip(event)
-        assert isinstance(result, ModelMessage)
-        assert result.content == "hello world"
+        assert _round_trip(event) == event
 
     def test_tool_call_event(self) -> None:
         event = ToolCallEvent(id="abc", name="search", arguments='{"q": "ag2"}')
-        result = _round_trip(event)
-        assert isinstance(result, ToolCallEvent)
-        assert result.name == "search"
-        assert result.arguments == '{"q": "ag2"}'
+        assert _round_trip(event) == event
+
+    def test_compaction_summary_round_trip(self) -> None:
+        event = CompactionSummary(summary="earlier conversation", event_count=4)
+        assert _round_trip(event) == event
+
+    def test_uploaded_file_round_trip(self) -> None:
+        event = UploadedFile("file-1", provider=FileProvider.OPENAI)
+        restored = _round_trip(event)
+        assert isinstance(restored, UploadedFile)
+        assert restored == event
+        assert restored.provider is FileProvider.OPENAI
+
+    def test_unmarked_event_requires_a_direct_call(self) -> None:
+        event = _Outer.NestedEvent(value="custom")
+        with pytest.raises(ValueError, match="event type"):
+            _round_trip(event)
+        assert _Outer.NestedEvent.from_dict(json.loads(json.dumps(event.to_dict()))) == event
 
     def test_binary_input_kind_survives_round_trip(self) -> None:
         """``BinaryInput.kind`` must come back as the enum, not its string value (#3084)."""
@@ -202,20 +212,23 @@ class TestUntrustedMarkers:
         ],
     )
     def test_user_dict_marker_round_trip(self, marker: str) -> None:
-        payload: dict[str, Any] = {marker: "subprocess.Popen", "data": {"__dataclass__": "subprocess.Popen"}}
+        payload: dict[str, Any] = {marker: "example.Sample", "data": {"__dataclass__": "example.Sample"}}
         request = ModelRequest([DataInput(payload)])
         restored = ModelRequest.from_dict(json.loads(json.dumps(request.to_dict())))
         part = restored.parts[0]
         assert isinstance(part, DataInput)
         assert part.data == payload
 
-    def test_untrusted_dataclass_cannot_construct_arbitrary_class(self) -> None:
-        payload = {"__dataclass__": "subprocess.Popen", "data": {"args": ["true"]}}
-        with pytest.raises(TypeError, match="not a dataclass"):
-            deserialize_value(payload)
+    @pytest.mark.parametrize("marker", ["__dataclass__", "__pydantic__"])
+    def test_unknown_value_tag_in_metadata_only_restores_data(self, marker: str) -> None:
+        payload = {"content": "ok", "metadata": {"value": {marker: "example.Sample", "data": {"label": "ok"}}}}
+        assert ModelMessage.from_dict(payload).metadata == {"value": {"label": "ok"}}
+
+    def test_from_dict_rejects_unregistered_event_tag(self) -> None:
+        payload = {"content": "ok", "metadata": {"value": {"__event__": "example.Sample"}}}
+        with pytest.raises(ValueError, match="example.Sample"):
+            ModelMessage.from_dict(payload)
 
     def test_unknown_event_field_is_not_deserialized(self) -> None:
-        # Popen without ``args`` raises if anything tries to build it, so the
-        # field is only harmless when it is dropped before deserialization.
-        payload = {"content": "ok", "untrusted": {"__dataclass__": "subprocess.Popen", "data": {}}}
+        payload = {"content": "ok", "untrusted": {"__dataclass__": "example_unregistered.Sample"}}
         assert ModelMessage.from_dict(payload).content == "ok"
