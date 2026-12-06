@@ -103,6 +103,26 @@ def test_task_spec_round_trip() -> None:
     assert TaskStarted.from_dict(_json_payload(event)) == event
 
 
+@pytest.mark.parametrize("annotation", ["UnavailableResultType", "ag2.UnavailableResultType", 'str | "Result"'])
+def test_unresolvable_annotation_leaves_only_its_field_raw(monkeypatch: pytest.MonkeyPatch, annotation: str) -> None:
+    event = TaskCompleted(
+        task_id="1",
+        agent_name="worker",
+        objective="Research",
+        task_stream=UUID(int=1),
+        path=("parent",),
+        result=TaskSpec("Follow-up task"),
+    )
+    payload = _json_payload(event)
+    monkeypatch.setitem(TaskCompleted.__annotations__, "result", annotation)
+
+    restored = TaskCompleted.from_dict(payload)
+
+    assert restored.result == payload["result"]
+    assert restored.task_stream == event.task_stream
+    assert restored.path == ("parent",)
+
+
 def test_task_spec_rejects_a_different_dataclass() -> None:
     event = TaskCompleted(task_id="1", agent_name="worker", objective="Research", task_stream=UUID(int=1))
     usage_record = _json_payload(event)["usage"]

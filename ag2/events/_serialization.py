@@ -5,19 +5,23 @@
 """Event serialization utilities."""
 
 import base64
+import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import fields, is_dataclass
 from enum import Enum
 from functools import reduce
 from inspect import get_annotations
 from operator import or_
-from types import UnionType
+from types import SimpleNamespace, UnionType
 from typing import TYPE_CHECKING, Annotated, Any, Union, get_args, get_origin, get_type_hints
 from uuid import UUID
 
 from pydantic import BaseModel, TypeAdapter
 
 import ag2
+
+if sys.version_info >= (3, 14):
+    from annotationlib import Format
 
 if TYPE_CHECKING:
     from .base import BaseEvent
@@ -100,16 +104,37 @@ def serialize_value(value: Any) -> Any:
     return value
 
 
-def _field_annotations(cls: type) -> dict[str, Any]:
-    # Inspect declarations from trusted Python code, never strings from a record.
-    try:
-        return get_type_hints(cls, include_extras=True)
-    except NameError:
-        # Fall back to the available runtime annotations if a typing-only name is missing.
-        annotations: dict[str, Any] = {}
-        for owner in reversed(cls.__mro__):
-            annotations.update(get_annotations(owner))
-        return annotations
+def _declared_annotations(owner: type) -> dict[str, Any]:
+    if sys.version_info >= (3, 14):
+        try:
+            return get_annotations(owner, format=Format.FORWARDREF)
+        except (NameError, AttributeError, TypeError):
+            # If a lazy declaration fails, read the expressions without evaluating them.
+            return get_annotations(owner, format=Format.STRING)
+    return get_annotations(owner)
+
+
+def _deserialize_field(cls: type, name: str, value: Any) -> Any:
+    if not isinstance(value, (list, dict)):
+        return value
+
+    for owner in cls.__mro__:
+        annotations = _declared_annotations(owner)
+        if name not in annotations:
+            continue
+
+        # Resolve only the trusted Python declaration for this field, not its wire value.
+        annotation_holder = SimpleNamespace(__annotations__={name: annotations[name]})
+        module = sys.modules.get(owner.__module__)
+        try:
+            annotation = get_type_hints(
+                annotation_holder, vars(module) if module is not None else {}, dict(vars(owner)), include_extras=True
+            )[name]
+        except (NameError, AttributeError, TypeError):
+            return value
+        return deserialize_value(value, annotation)
+
+    return value
 
 
 def _declared_alternatives(annotation: Any) -> Iterator[Any]:
@@ -126,7 +151,7 @@ def _declared_alternatives(annotation: Any) -> Iterator[Any]:
 def _container_annotation(declared: tuple[Any, ...], origins: tuple[type, ...]) -> Any:
     matches = [annotation for annotation in declared if get_origin(annotation) in origins]
     if len(matches) > 1:
-        raise ValueError("Ambiguous container annotation; supply a field_decoders entry for this field")
+        raise ValueError("Ambiguous container annotation")
     return matches[0] if matches else None
 
 
@@ -137,13 +162,19 @@ def deserialize_event_fields(
 ) -> dict[str, Any]:
     """Decode declared public fields using their annotations or caller-supplied decoders."""
     known = {key for base in cls.__mro__ for key in getattr(base, "_event_fields_", ())}
-    annotations = _field_annotations(cls)
     result: dict[str, Any] = {}
     for key, value in payload.items():
         if key not in known or key.startswith("_"):
             continue
         decoder = field_decoders.get(key) if field_decoders is not None else None
-        result[key] = decoder(value) if decoder is not None else deserialize_value(value, annotations.get(key, Any))
+        if decoder is not None:
+            result[key] = decoder(value)
+            continue
+        try:
+            result[key] = _deserialize_field(cls, key, value)
+        except (TypeError, ValueError) as exc:
+            exc.add_note(f"While decoding {cls.__name__}.{key}; override with field_decoders[{key!r}]")
+            raise
     return result
 
 
@@ -204,11 +235,8 @@ def _deserialize_dataclass(value: dict[str, Any], declared: tuple[Any, ...]) -> 
         return _deserialize_mapping(data)
     for cls in candidates:
         if _qualified_name(cls) == tag:
-            annotations = _field_annotations(cls)
             return cls(**{
-                f.name: deserialize_value(data[f.name], annotations.get(f.name, Any))
-                for f in fields(cls)
-                if f.init and f.name in data
+                f.name: _deserialize_field(cls, f.name, data[f.name]) for f in fields(cls) if f.init and f.name in data
             })
     raise ValueError(f"Dataclass type not declared for this field: {tag!r}")
 
@@ -218,12 +246,9 @@ def _deserialize_model(value: dict[str, Any], declared: tuple[Any, ...]) -> Any:
     models = _declared_models(declared)
     if not models:
         return deserialize_value(data)
-    if len(models) == 1:
-        # A legacy producer may use another label; there is still only one declared schema.
-        (model,) = models
-        return model.model_validate(deserialize_value(data, model))
     for model in models:
-        if _qualified_name(model) == value["__pydantic__"]:
+        # With one declared model, the label is not needed to select a schema.
+        if len(models) == 1 or _qualified_name(model) == value["__pydantic__"]:
             return model.model_validate(deserialize_value(data, model))
     # SDK subclasses can use other labels. Validate against the declared models, not the label.
     return TypeAdapter[BaseModel](reduce(or_, models)).validate_python(deserialize_value(data))
