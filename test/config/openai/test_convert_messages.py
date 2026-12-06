@@ -710,6 +710,24 @@ class TestCompletionsAssistantTurn:
             "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "now", "arguments": "{}"}}],
         }
 
+    def test_malformed_json_tool_call_replays_raw_arguments(self) -> None:
+        """A model turn whose tool call carries malformed JSON must still
+        replay: the execution side already turned it into a ToolErrorEvent,
+        so re-parsing the arguments here must not brick the conversation."""
+        response = ModelResponse(
+            tool_calls=ToolCallsEvent([ToolCallEvent(id="c1", name="get_weather", arguments='{"city": ')]),
+        )
+
+        result = convert_messages([], [response], SerializerCls)
+
+        assert result[1] == {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": '}},
+            ],
+        }
+
     def test_text_only(self) -> None:
         result = convert_messages([], [ModelResponse(message=TextInput("Hi."))], SerializerCls)
 
