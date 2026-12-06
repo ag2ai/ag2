@@ -198,5 +198,5 @@ async def guarded_call(
     *,
     provider: Provider | None = None,
 ) -> Any:
-    arguments = copy_call_arguments(arguments)
-    return await execute_call(prepare_call(model, arguments, provider=provider), arguments, context)
+    snapshot = copy_call_arguments(arguments)
+    return await execute_call(prepare_call(model, snapshot, provider=provider), snapshot, context)

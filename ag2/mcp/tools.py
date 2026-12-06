@@ -9,7 +9,7 @@ from copy import copy
 from dataclasses import dataclass, field, is_dataclass
 from functools import partial
 from types import GenericAlias
-from typing import Annotated, Any, ClassVar, TypeAlias, get_type_hints, overload
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, TypeAlias, get_type_hints, overload
 
 from fast_depends.core import CallModel
 from fast_depends.pydantic.schema import get_schema
@@ -38,11 +38,17 @@ from ._async import call_user_fn
 from .info import object_output_schema
 from .mappers import to_structured_dict
 
+if TYPE_CHECKING:
+    from mcp.server.mcpserver.resolve import _ResolverPlan
+else:
+    # Keep MCPFunctionTool's type hints resolvable without a private runtime import.
+    _ResolverPlan = object
+
 # What a handler may return; :func:`to_call_result` maps each arm onto the wire.
 # Any dataclass is accepted too, alongside ``BaseModel``: it has no runtime type
 # to name here, and naming it would cost this alias its resolvability.
 ToolResult: TypeAlias = (
-    "CallToolResult | str | ContentBlock | Sequence[ContentBlock] | Mapping[str, JsonValue] | BaseModel"
+    CallToolResult | str | ContentBlock | Sequence[ContentBlock] | Mapping[str, JsonValue] | BaseModel
 )
 
 # The MCP request context handed to a handler (``None`` outside a live request).
@@ -134,7 +140,7 @@ async def call_with_context(fn: Callable[..., Any], context: "MCPExecutionContex
 
 # A tool handler receives the call's ``arguments`` and the live MCP request
 # context. Sync or async.
-ToolHandler: TypeAlias = Callable[[dict[str, Any], ToolContext], "Awaitable[ToolResult] | ToolResult"]
+ToolHandler: TypeAlias = Callable[[dict[str, Any], ToolContext], Awaitable[ToolResult] | ToolResult]
 
 
 # Annotate a ``@mcp_tool`` function parameter (any name) with this to receive
@@ -190,7 +196,7 @@ class MCPFunctionTool:
     _function: Callable[..., Any] | None = field(default=None, init=False, repr=False)
     _resolve_model: CallModel | None = field(default=None, init=False, repr=False)
     _resolved_params: Mapping[str, tuple[Resolve, bool]] = field(default_factory=dict, init=False, repr=False)
-    _resolver_plans: Mapping[Hashable, Any] = field(default_factory=dict, init=False, repr=False)
+    _resolver_plans: "Mapping[Hashable, _ResolverPlan]" = field(default_factory=dict, init=False, repr=False)
     _app_bound: bool = field(default=False, init=False, repr=False)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
