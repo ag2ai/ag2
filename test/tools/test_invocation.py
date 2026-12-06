@@ -7,7 +7,7 @@ from typing import Annotated, Any
 
 import pytest
 from fast_depends import Provider
-from pydantic import AliasChoices, Field, StringConstraints
+from pydantic import AfterValidator, AliasChoices, Field, StringConstraints
 
 from ag2 import Context, Depends, Inject, Variable, tool
 from ag2.events import ToolCallEvent, ToolErrorEvent, ToolResultEvent
@@ -59,6 +59,28 @@ async def test_normalized_extra_keywords_coexist_with_dependencies(context: Cont
 
     call = ToolCallEvent(name=caption.name, arguments='{"Detail": "more"}')
     assert await caption(call, context) == ToolResultEvent.from_call(call, "sample: more")
+
+
+@pytest.mark.asyncio
+async def test_normalized_extra_keywords_cannot_replace_a_dependency(context: Context) -> None:
+    def get_label() -> str:
+        return "sample"
+
+    def add_default_label(extras: dict[str, Any]) -> dict[str, Any]:
+        return {"label": "default", **extras}
+
+    @tool
+    def caption(
+        label: Annotated[str, Depends(get_label)],
+        **extras: Annotated[dict[str, Any], AfterValidator(add_default_label)],
+    ) -> str:
+        pytest.fail("A collision must be rejected before the tool body runs")
+
+    # The caller supplies no arguments. The validator introduces the collision.
+    result = await caption(ToolCallEvent(name=caption.name), context)
+    assert isinstance(result, ToolErrorEvent)
+    assert isinstance(result.error, ValueError)
+    assert "reserved parameter names: label" in str(result.error)
 
 
 @pytest.mark.asyncio
