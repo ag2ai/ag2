@@ -702,11 +702,24 @@ def convert_messages(
                         call.name,
                     )
                     continue
+                try:
+                    tool_input = json.loads(call.arguments or "{}")
+                except json.JSONDecodeError:
+                    # Malformed arguments (e.g. truncated by max_tokens) already
+                    # surface as a ToolErrorEvent on the execution side; replay
+                    # must not brick the whole conversation, so fall back to
+                    # an empty input like the sibling mappers do.
+                    logger.warning(
+                        "Tool call id=%s name=%s has malformed JSON arguments; replaying with empty input.",
+                        call.id,
+                        call.name,
+                    )
+                    tool_input = {}
                 use_block: ToolUseBlockParam = {
                     "type": "tool_use",
                     "id": call.id,
                     "name": call.name,
-                    "input": json.loads(call.arguments or "{}"),
+                    "input": tool_input,
                 }
                 if (caller := _caller(call)) is not None:
                     use_block["caller"] = caller

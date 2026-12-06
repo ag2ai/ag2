@@ -103,6 +103,18 @@ class TestConvertMessagesEmptyArguments:
             "content": [IsPartialDict({"type": "tool_use", "input": {}})],
         })
 
+    def test_malformed_arguments_replay_as_empty_dict(self) -> None:
+        # A tool call truncated mid-JSON (e.g. by max_tokens) already surfaces
+        # as a ToolErrorEvent on the execution side; replaying it on the next
+        # turn must not raise JSONDecodeError and brick the conversation.
+        response = _model_response_with_tool_call('{"city": "Tok')
+        result = convert_messages([response, _matching_tool_result()], SerializerCls)
+
+        assert result[0] == IsPartialDict({
+            "role": "assistant",
+            "content": [IsPartialDict({"type": "tool_use", "id": "tc_1", "name": "list_items", "input": {}})],
+        })
+
 
 def test_full_sequence_with_empty_args() -> None:
     """A request -> response-with-tool-call -> tool-result sequence should convert cleanly."""
