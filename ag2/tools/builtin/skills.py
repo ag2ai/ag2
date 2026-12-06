@@ -69,8 +69,7 @@ class SkillsTool(Tool):
       ``{"type": "anthropic", "skill_id": ..., "version": ...}`` entries; they
       never appear in ``tools[]``. Skills run inside the code-execution
       container, so a :class:`~ag2.tools.CodeExecutionTool` is added
-      automatically when missing. The client also injects the required
-      ``code-execution-2025-08-25`` and ``skills-2025-10-02`` beta headers.
+      automatically when missing.
 
     - **OpenAI Responses API** — skills attach to the hosted shell tool as
       ``skill_reference`` entries in its ``container_auto`` environment; a
