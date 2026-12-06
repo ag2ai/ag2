@@ -338,8 +338,8 @@ class BaseEvent(metaclass=_ConditionMeta):
     ) -> Self:
         """Read declared fields without resolving classes from incoming type names.
 
-        ``field_decoders`` may supply a decoder for a declared field (for example,
-        a list that contains a caller-known subclass of its annotated type).
-        The callback receives the original JSON value for that field.
+        ``field_decoders`` receive the original JSON value for a declared field.
+        Use one when the annotation does not select a concrete type, such as
+        ``ModelRequest.parts``, which can contain different kinds of input.
         """
         return cls(**deserialize_event_fields(cls, data, field_decoders))
