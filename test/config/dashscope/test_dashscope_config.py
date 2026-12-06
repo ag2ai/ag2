@@ -110,3 +110,53 @@ async def test_usage_total_is_at_least_input_plus_output(
         )
 
     assert result.usage == Usage(prompt_tokens=1271, completion_tokens=55, total_tokens=expected_total)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize(
+    ("usage", "expected_usage"),
+    [
+        pytest.param(
+            {"input_tokens": 1271, "output_tokens": 55, "total_tokens": None},
+            Usage(prompt_tokens=1271, completion_tokens=55, total_tokens=1326),
+            id="null-total",
+        ),
+        pytest.param(
+            {"input_tokens": None, "output_tokens": 55, "total_tokens": 15},
+            Usage(prompt_tokens=0, completion_tokens=55, total_tokens=55),
+            id="null-input",
+        ),
+        pytest.param(
+            {"input_tokens": 1271, "output_tokens": None, "total_tokens": 15},
+            Usage(prompt_tokens=1271, completion_tokens=0, total_tokens=1271),
+            id="null-output",
+        ),
+    ],
+)
+async def test_usage_null_fields_fall_back_to_zero(streaming: bool, usage: dict, expected_usage: Usage) -> None:
+    raw_response = DashScopeAPIResponse(
+        status_code=200,
+        request_id="r",
+        code="",
+        message="",
+        output={
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": [{"text": "A dog."}]}}]
+        },
+        usage=usage,
+    )
+    response = MultiModalConversationResponse.from_api_response(raw_response)
+    client = DashScopeConfig(model="qwen-vl-max", api_key="k", streaming=streaming).create()
+    context = ConversationContext(stream=MemoryStream())
+    sdk_result = _stream_response(response) if streaming else response
+
+    with patch.object(AioMultiModalConversation, "call", AsyncMock(return_value=sdk_result)):
+        result = await client(
+            [ModelRequest.ensure_request(["describe"])],
+            context,
+            tools=(),
+            response_schema=None,
+            serializer=PydanticSerializer(),
+        )
+
+    assert result.usage == expected_usage

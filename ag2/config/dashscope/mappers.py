@@ -143,10 +143,10 @@ def normalize_usage(raw: MultiModalConversationUsage | None) -> Usage:
     if not raw:
         return Usage()
 
-    prompt_tokens = float(raw.input_tokens)
-    completion_tokens = float(raw.output_tokens)
+    prompt_tokens = float(raw.input_tokens or 0)
+    completion_tokens = float(raw.output_tokens or 0)
     return Usage(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
-        total_tokens=max(prompt_tokens + completion_tokens, float(raw.get("total_tokens", 0))),
+        total_tokens=max(prompt_tokens + completion_tokens, float(raw.get("total_tokens") or 0)),
     )
