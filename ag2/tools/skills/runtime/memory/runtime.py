@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ag2._invocation import _Invocation
+from ag2._invocation import guarded_call
 from ag2.context import ConversationContext
 from ag2.exceptions import SkillError, SkillNotFoundError
 from ag2.tools.final.function_tool import FunctionTool
@@ -129,8 +129,7 @@ async def _run_tool(
     would report a routing miss instead of the failure the callable hit.
     """
     try:
-        invocation = _Invocation(ft.model, args, provider=context.dependency_provider)
-        return await invocation.run(context)
+        return await guarded_call(ft.model, args, context, provider=context.dependency_provider)
     except SkillNotFoundError as exc:
         raise SkillError(f"{part} of skill {skill!r} raised SkillNotFoundError: {exc}") from exc
 

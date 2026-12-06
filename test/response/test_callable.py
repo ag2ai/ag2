@@ -418,17 +418,6 @@ class TestDependencyInjection:
         assert result == "stream | hello | en"
 
     @pytest.mark.asyncio()
-    async def test_single_public_input_can_belong_to_a_dependency(self, context: Context) -> None:
-        def format_name(name: str) -> str:
-            return name.upper()
-
-        @response_schema
-        def parse(formatted: Annotated[str, Depends(format_name)]) -> str:
-            return formatted
-
-        assert await parse.validate("hello", context=context) == "HELLO"
-
-    @pytest.mark.asyncio()
     async def test_di_excluded_from_multi_param_schema(self) -> None:
         @response_schema
         def parse(

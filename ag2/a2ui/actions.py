@@ -29,7 +29,7 @@ from fast_depends.core import CallModel
 from fast_depends.dependencies import Provider
 from fast_depends.pydantic.schema import get_schema
 
-from ag2._invocation import _Invocation
+from ag2._invocation import guarded_call
 from ag2.tools.final import FunctionParameters
 from ag2.utils import CONTEXT_OPTION_NAME, build_model
 
@@ -161,8 +161,7 @@ class A2UIAction:
             Whatever the handler returns (opaque user value; the caller maps it
             onto the wire).
         """
-        invocation = _Invocation(self.model, click.arguments, provider=context.dependency_provider)
-        return await invocation.run(context)
+        return await guarded_call(self.model, click.arguments, context, provider=context.dependency_provider)
 
 
 def collect_action_declarations(actions: Iterable[object]) -> tuple[A2UIEventAction, ...]:

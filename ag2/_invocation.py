@@ -6,48 +6,81 @@ from collections.abc import Collection, Mapping
 from contextlib import AsyncExitStack
 from copy import copy
 from itertools import chain
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fast_depends import Provider
 from fast_depends.core import CallModel
-from pydantic import BaseModel
+from fast_depends.library.serializer import Serializer
+from fast_depends.pydantic import PydanticSerializer
+from pydantic import AliasChoices, AliasPath, BaseModel
 
 from .utils import CONTEXT_OPTION_NAME
 
+if TYPE_CHECKING:
+    from .context import ConversationContext
+    from .mcp.tools import MCPExecutionContext
 
-def _prepare_invocation(
+
+class InvocationArgumentsError(ValueError):
+    """The caller supplied arguments that cannot be passed to FastDepends."""
+
+
+def copy_call_arguments(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    if isinstance(arguments, Mapping):
+        snapshot = dict(arguments)
+        if all(isinstance(name, str) for name in snapshot):
+            return snapshot
+    raise InvocationArgumentsError("Invocation arguments must be a mapping with string keys")
+
+
+def prepare_call(
     model: CallModel,
-    argument_names: Collection[str],
+    arguments: Mapping[str, Any],
     *,
     provider: Provider | None = None,
     resolved_names: Collection[str] = (),
 ) -> CallModel:
-    """Check input names and bind the same dependency graph for execution.
+    """Validate input bindings and snapshot the same dependency edges for execution.
 
-    FastDepends shares kwargs with dependencies by name. A name owned by DI
-    anywhere in the active graph is therefore reserved, even if it is also an
-    ordinary parameter in another scope. Rename one of the parameters to use
-    both. Other inputs (including dependency-only inputs and extras) pass through.
+    FastDepends shares keyword bindings with nested dependencies. Keep both
+    declared and solver-generated input names distinct from DI across that graph.
     """
-    supplied = set(argument_names)
-    resolved = set(resolved_names)
     controls = {CONTEXT_OPTION_NAME, "stack", "cache_dependencies", "nested", "dependency_provider"}
-    _reject_reserved(supplied & (controls | resolved))
-    _reject_reserved(resolved & controls)
-    provided = supplied | resolved
+    resolved = set(resolved_names)
+    _reject(resolved & controls, "MCP Resolve parameters use framework names")
+    _reject(
+        arguments.keys() & (controls | resolved),
+        "Invocation arguments use reserved parameter names",
+        InvocationArgumentsError,
+    )
 
-    # FastDepends merges the per-call provider at the root only. Below that,
-    # each dependency looks up its own children in its own provider. Bind those
-    # exact edges so registry changes during awaits cannot change the checked graph.
+    # FastDepends merges the per-call provider at the root only. Each child then
+    # uses its own provider. Keep those exact edges even if a resolver awaits.
     active = model.dependency_provider if provider is None else model.dependency_provider.merge(provider)
     root = copy(model)
     pending = [(model, root, active)]
     bound: dict[CallModel, CallModel] = {}
+    injected: set[str] = set()
+    synthesized: set[str] = set()
+    raw_variadic: set[str] = set()
     while pending:
         source, target, active = pending.pop()
-        injected = source.dependencies.keys() | source.custom_fields.keys()
-        _reject_reserved(provided & injected)
-        _check_injected_aliases(source, injected | resolved if target is root else injected)
+        local_di = source.dependencies.keys() | source.custom_fields.keys()
+        local_resolved = resolved if target is root else set()
+        protected = local_di | local_resolved
+        variadic = {name for name in (source.args_name, source.kwargs_name) if name is not None}
+        _reject(local_resolved & variadic, "MCP Resolve cannot bind variadic parameters")
+        _check_binding_aliases(source, protected, variadic, local_resolved)
+        injected.update(local_di)
+        # _solve inserts these bindings before traversing dependencies, even
+        # for a keyword-only call with no extra caller inputs.
+        synthesized.update(variadic.intersection(source.alias_arguments))
+        if protected:
+            # Without normalization (e.g. an override with no serializer), a
+            # raw variadic binding can expand into the final call after DI.
+            raw_variadic.update(variadic.difference(source.alias_arguments))
+            if source.serializer is not None and source.kwargs_name is not None:
+                target.serializer = _GuardVariadicKeywords(source.serializer, source.kwargs_name, protected)
 
         target.dependency_provider = Provider()
         for key in chain(source.dependencies.values(), source.extra_dependencies):
@@ -56,53 +89,114 @@ def _prepare_invocation(
                 bound[child] = copy(child)
                 pending.append((child, bound[child], child.dependency_provider))
             target.dependency_provider.dependencies[key] = bound[child]
+
+    _reject(injected & (resolved | {CONTEXT_OPTION_NAME}), "Framework bindings conflict with dependency injection")
+    _reject(
+        synthesized & (injected | resolved), "Variadic parameters conflict with dependency injection or MCP Resolve"
+    )
+    _reject(resolved & raw_variadic, "MCP Resolve parameters conflict with variadic expansion")
+    _reject(
+        arguments.keys() & (injected | raw_variadic),
+        "Invocation arguments use reserved parameter names",
+        InvocationArgumentsError,
+    )
     return root
 
 
-def _reject_reserved(names: set[str]) -> None:
+def _reject(names: set[str], message: str, error: type[ValueError] = ValueError) -> None:
     if names:
-        raise ValueError(f"Invocation arguments use reserved parameter names: {', '.join(sorted(names))}")
+        raise error(f"{message}: {', '.join(sorted(names))}")
 
 
-def _check_injected_aliases(model: CallModel, injected: set[str]) -> None:
-    # AG2 binds by Python name, but Pydantic can read from validation aliases
-    # after DI. Don't allow an injected field to read from a different input key.
-    serializer_model = getattr(model.serializer, "model", None)
-    if not isinstance(serializer_model, type) or not issubclass(serializer_model, BaseModel):
+def _check_binding_aliases(model: CallModel, protected: set[str], variadic: set[str], resolved: set[str]) -> None:
+    if model.serializer is None:
         return
-    for name in sorted(injected):
-        field = serializer_model.model_fields.get(name)
-        if field is not None and field.validation_alias not in (None, name):
-            raise ValueError(f"Injected parameter {name!r} cannot use a different validation alias")
+    serializer_model = getattr(model.serializer, "model", None)
+    if (
+        type(model.serializer_cls) is not PydanticSerializer
+        or not isinstance(serializer_model, type)
+        or not issubclass(serializer_model, BaseModel)
+    ):
+        _reject(protected, "Invocation serializer cannot verify framework bindings")
+        return
+    bound_names = protected | variadic
+    for name, field in serializer_model.model_fields.items():
+        alias = field.validation_alias
+        if alias is None:
+            continue
+        for path in alias.choices if isinstance(alias, AliasChoices) else (alias,):
+            if path == name or (isinstance(path, AliasPath) and path.path == [name]):
+                continue
+            if name in bound_names:
+                # FastDepends writes these bindings by Python name. An alternate
+                # validation path can read a different value after binding.
+                raise ValueError(f"Parameter {name!r} cannot use a different validation alias for a framework binding")
+            key = path.path[0] if isinstance(path, AliasPath) else path
+            if isinstance(key, str) and key in resolved:
+                _reject({key}, "Public parameters conflict with MCP Resolve")
 
 
-class _Invocation:
-    """An invocation with caller inputs separated from framework-provided values."""
+class _GuardVariadicKeywords(Serializer):
+    """Check normalized extras before FastDepends merges them over named arguments."""
 
-    def __init__(
-        self,
-        model: CallModel,
-        arguments: Mapping[str, Any],
-        *,
-        provider: Provider | None = None,
-        resolved_names: Collection[str] = (),
-    ) -> None:
-        if not isinstance(arguments, Mapping):
-            raise TypeError("Invocation arguments must be a mapping")
-        self._arguments = dict(arguments)
-        self._resolved_names = frozenset(resolved_names)
-        self._model = _prepare_invocation(
-            model, self._arguments, provider=provider, resolved_names=self._resolved_names
+    def __init__(self, serializer: Serializer, variadic: str, protected: set[str]) -> None:
+        self.name = serializer.name
+        self.options = serializer.options
+        self.response_option = serializer.response_option
+        self._serializer = serializer
+        self._variadic = variadic
+        self._protected = protected
+
+    def __call__(self, call_kwargs: dict[str, Any]) -> dict[str, Any]:
+        normalized = self._serializer(call_kwargs)
+        if self._variadic in normalized:
+            extras = normalized[self._variadic]
+        elif self._variadic in call_kwargs:
+            extras = call_kwargs[self._variadic]
+        else:
+            # FastDepends falls back to the remaining bindings after popping
+            # the explicit keywords, so that fallback cannot replace them.
+            return normalized
+        # dict.update accepts pairs as well as mappings. Materialize once so we
+        # validate the exact mapping the solver will expand, including iterators.
+        extra_keywords = dict(extras)
+        _reject(
+            self._protected.intersection(extra_keywords),
+            "Variadic arguments use reserved parameter names",
+            InvocationArgumentsError,
         )
+        normalized[self._variadic] = extra_keywords
+        return normalized
 
-    @property
-    def arguments(self) -> Mapping[str, Any]:
-        return self._arguments.copy()
+    def get_aliases(self) -> tuple[str, ...]:
+        return self._serializer.get_aliases()
 
-    async def run(self, context: object, *, resolved: Mapping[str, Any] | None = None) -> Any:
-        resolved_arguments = {} if resolved is None else dict(resolved)
-        if resolved_arguments.keys() != self._resolved_names:
-            raise ValueError("Resolver outputs do not match the declared resolved parameters")
-        options = self._arguments | resolved_arguments | {CONTEXT_OPTION_NAME: context}
-        async with AsyncExitStack() as stack:
-            return await self._model.asolve(**options, stack=stack, cache_dependencies={})
+    def response(self, value: Any) -> Any:
+        return self._serializer.response(value)
+
+
+async def execute_call(
+    model: CallModel,
+    arguments: Mapping[str, Any],
+    context: "ConversationContext | MCPExecutionContext",
+    *,
+    resolved: Mapping[str, Any] | None = None,
+) -> Any:
+    """Execute a prepared model with already-checked caller and resolver bindings."""
+    options = dict(arguments)
+    if resolved is not None:
+        options.update(resolved)
+    options[CONTEXT_OPTION_NAME] = context
+    async with AsyncExitStack() as stack:
+        return await model.asolve(**options, stack=stack, cache_dependencies={})
+
+
+async def guarded_call(
+    model: CallModel,
+    arguments: Mapping[str, Any],
+    context: "ConversationContext | MCPExecutionContext",
+    *,
+    provider: Provider | None = None,
+) -> Any:
+    arguments = copy_call_arguments(arguments)
+    return await execute_call(prepare_call(model, arguments, provider=provider), arguments, context)

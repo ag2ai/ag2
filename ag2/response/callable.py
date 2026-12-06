@@ -4,15 +4,15 @@
 
 import inspect
 from collections.abc import Awaitable, Callable, Coroutine
+from contextlib import AsyncExitStack
 from typing import Any, TypeAlias, overload
 
 from fast_depends import Provider
 from pydantic import create_model
 from typing_extensions import TypeVar as TypeVar313
 
-from ag2._invocation import _Invocation
 from ag2.annotations import Context
-from ag2.utils import build_model
+from ag2.utils import CONTEXT_OPTION_NAME, build_model
 
 from .proto import ResponseProto
 from .schema import ResponseSchema
@@ -128,6 +128,18 @@ def _unwrap_message_to_fast_depends_decorator(
     model's reply, which is ``func``'s input — not its ``T`` result."""
     model = build_model(func, sync_to_thread=sync_to_thread)
 
+    async def execute(*args: Any, _dep_provider_: "Provider | None", **kwargs: Any) -> T:
+        async with AsyncExitStack() as stack:
+            # A `ResponseHook[T]` returns `T`; `asolve` itself is untyped.
+            result: T = await model.asolve(
+                *args,
+                stack=stack,
+                cache_dependencies={},
+                dependency_provider=_dep_provider_,
+                **kwargs,
+            )
+        return result
+
     dependant_params = model.flat_params
 
     if len(dependant_params) <= 1:
@@ -150,21 +162,23 @@ def _unwrap_message_to_fast_depends_decorator(
             provider: "Provider | None",
         ) -> T:
             content = await model_schema.validate(message, context, provider)
-            result: T = await _Invocation(model, content.model_dump(), provider=provider).run(context)
-            return result
+            return await execute(
+                _dep_provider_=provider,
+                **(content.model_dump() | {CONTEXT_OPTION_NAME: context}),
+            )
 
     else:
-        option = dependant_params[0]
-        single_schema = ResponseSchema(option.field_type, embed=embed)
-        schema = single_schema
+        schema = ResponseSchema(dependant_params[0].field_type, embed=embed)
 
         async def decode_wrapper(
             message: str,
             context: "Context",
             provider: "Provider | None",
         ) -> T:
-            content = await single_schema.validate(message, context, provider)
-            result: T = await _Invocation(model, {option.field_name: content}, provider=provider).run(context)
-            return result
+            return await execute(
+                await schema.validate(message, context, provider),
+                _dep_provider_=provider,
+                **{CONTEXT_OPTION_NAME: context},
+            )
 
     return decode_wrapper, schema
