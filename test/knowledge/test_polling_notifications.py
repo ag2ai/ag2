@@ -145,3 +145,59 @@ async def test_polling_continues_after_callback_error(tmp_path: Path) -> None:
     finally:
         await subscription.close()
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_polling_sees_first_write_rewrite(tmp_path: Path) -> None:
+    """A rewrite of the path written before subscribing must still notify.
+
+    The version is allocated from the database, not from a per-instance
+    counter seeded only when the connection first opens, so the second
+    write gets a fresh version instead of reusing the first write's.
+    """
+    store = SqliteKnowledgeStore(tmp_path / "knowledge.db", poll_interval_s=0.05)
+    received: list[str] = []
+    delivered = asyncio.Event()
+
+    async def changed(path: str) -> None:
+        received.append(path)
+        delivered.set()
+
+    try:
+        await store.write("/x", "a")
+        subscription = await store.on_change("/x", changed)
+        try:
+            await store.write("/x", "b")
+            await asyncio.wait_for(delivered.wait(), timeout=5)
+            assert received == ["/x"]
+        finally:
+            await subscription.close()
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_versions_strictly_increase_across_shared_db_instances(
+    tmp_path: Path,
+) -> None:
+    """Two stores sharing one database must never hand out duplicate versions."""
+    db_path = tmp_path / "knowledge.db"
+    store_a = SqliteKnowledgeStore(db_path, poll_interval_s=0.05)
+    store_b = SqliteKnowledgeStore(db_path, poll_interval_s=0.05)
+    try:
+        versions: list[int] = []
+        for store, content in [
+            (store_a, "a1"),
+            (store_b, "b1"),
+            (store_a, "a2"),
+            (store_b, "b2"),
+        ]:
+            await store.write("/shared", content)
+            versions.append((await store_a.list_versions_under("/"))["/shared"])
+
+        assert versions == sorted(versions)
+        assert len(set(versions)) == len(versions)
+        assert versions == [1, 2, 3, 4]
+    finally:
+        store_a.close()
+        store_b.close()
