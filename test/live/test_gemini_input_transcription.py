@@ -23,7 +23,15 @@ from google.genai import Client
 from google.genai import types as gtypes
 
 from ag2 import MemoryStream
-from ag2.events import ModelMessageChunk, ModelResponse, TranscriptionChunkEvent, TranscriptionCompletedEvent
+from ag2.events import (
+    AudioInterruptedEvent,
+    ModelMessage,
+    ModelMessageChunk,
+    ModelResponse,
+    SynthesizedAudioEvent,
+    TranscriptionChunkEvent,
+    TranscriptionCompletedEvent,
+)
 from ag2.live import LiveAgent, gemini
 
 HOST = "127.0.0.1"
@@ -257,4 +265,41 @@ class TestGeminiInputTranscription:
             TranscriptionCompletedEvent(first),
             TranscriptionChunkEvent(second),
             TranscriptionCompletedEvent(second),
+        ]
+
+
+@pytest.mark.asyncio
+class TestGeminiInterruption:
+    async def test_interrupted_reply_tells_the_player_to_drop_queued_audio(self, certificate: Certificate) -> None:
+        # The Live API sends audio faster than real time, so when the user talks
+        # over a reply, audio they have not heard yet is still queued in the player.
+        # The server then sends `interrupted`, followed by `turn_complete`.
+        async with LiveServer(
+            certificate,
+            said("The weather in"),
+            gtypes.LiveServerContent(
+                model_turn=gtypes.Content(parts=[gtypes.Part(inline_data=gtypes.Blob(data=b"\x00\x01"))]),
+            ),
+            gtypes.LiveServerContent(interrupted=True),
+            gtypes.LiveServerContent(turn_complete=True),
+        ) as server:
+            stream = MemoryStream()
+            agent = LiveAgent(
+                "assistant",
+                config=gemini.RealTimeConfig("gemini-3.8-live", client=server.client()),
+                stream=stream,
+            )
+            reply: list[ModelMessageChunk | SynthesizedAudioEvent | AudioInterruptedEvent | ModelResponse] = []
+            stream.where(ModelMessageChunk | SynthesizedAudioEvent | AudioInterruptedEvent | ModelResponse).subscribe(
+                lambda event: reply.append(event)
+            )
+
+            async with asyncio.timeout(5), stream.get(ModelResponse) as turn_done, agent.run():
+                await turn_done
+
+        assert reply == [
+            ModelMessageChunk("The weather in"),
+            SynthesizedAudioEvent(b"\x00\x01"),
+            AudioInterruptedEvent(),
+            ModelResponse(ModelMessage("The weather in")),
         ]
