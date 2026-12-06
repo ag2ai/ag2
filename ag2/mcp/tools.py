@@ -7,8 +7,9 @@ from collections.abc import Awaitable, Callable, Hashable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, is_dataclass
 from types import GenericAlias
-from typing import Annotated, Any, ClassVar, TypeAlias, get_type_hints, overload
+from typing import Annotated, Any, ClassVar, TypeAlias, cast, get_type_hints, overload
 
+from fast_depends.core import CallModel
 from fast_depends.pydantic.schema import get_schema
 from mcp.server.context import ServerRequestContext
 from mcp.server.mcpserver.context import Context as ResolverContext
@@ -24,6 +25,7 @@ from mcp.types import (
 from mcp.types import Tool as MCPTool
 from pydantic import BaseModel, JsonValue
 
+from ag2._invocation import _Invocation
 from ag2.annotations import ContextField, Variable
 from ag2.context import ConversationContext
 from ag2.response import ResponseSchema
@@ -217,20 +219,15 @@ class MCPFunctionTool:
         *,
         input_round: InputRound = None,
     ) -> "CallToolResult | InputRequiredResult":
-        if self._resolved_params:
-            resolved = await resolve_arguments(
-                self._resolved_params,
-                self._resolver_plans,
-                arguments,
-                ResolverContext(
-                    request_context=_server_request_context(request_context),
-                    input_params=input_round,
-                ),
-            )
-            if isinstance(resolved, InputRequiredResult):
-                return resolved
-            arguments = {**arguments, **resolved}
-        return to_call_result(await call_user_fn(self.handler, arguments, request_context))
+        if self._resolved_params and input_round is not None:
+            # Only decorated handlers (including the MCP App wrapper) accept a retry round.
+            handler = cast("Callable[..., Awaitable[ToolResult | InputRequiredResult]]", self.handler)
+            result = await handler(arguments, request_context, input_round=input_round)
+        else:
+            result = await call_user_fn(self.handler, arguments, request_context)
+        if self._resolved_params and isinstance(result, InputRequiredResult):
+            return result
+        return to_call_result(result)
 
 
 def _server_request_context(context: ToolContext) -> "ServerRequestContext[Any, Any] | None":
@@ -291,25 +288,36 @@ def derive_output_schema(f: Callable[..., Any]) -> dict[str, Any] | None:
     return object_output_schema(ResponseSchema(annotation, embed=False))
 
 
-def _bind(call_model: Any) -> ToolHandler:
-    """Wrap a ``fast_depends`` call model as a handler that unpacks ``arguments``.
+def _bind(
+    call_model: CallModel,
+    resolved_params: Mapping[str, tuple[Resolve, bool]],
+    resolver_plans: Mapping[Hashable, Any],
+) -> ToolHandler:
+    """Keep client arguments separate from MCP resolver and DI values."""
 
-    Mirrors ``ag2.a2ui.actions.A2UIAction.run``: the call's arguments become the
-    function's keyword arguments (serializer-coerced), ``Depends``/``Inject``
-    parameters resolve against the process dependency provider, and a
-    :data:`MCPRequestContext`-annotated parameter receives the request context.
-    """
+    async def handler(
+        arguments: dict[str, Any], request_context: ToolContext, *, input_round: InputRound = None
+    ) -> "ToolResult | InputRequiredResult":
+        # Check both namespaces before any resolver runs. Resolve outputs may
+        # fill their own parameters but never a parameter owned by FastDepends.
+        invocation = _Invocation(call_model, arguments, resolved_names=resolved_params.keys())
+        resolved: dict[str, Any] | None = None
+        if resolved_params:
+            outputs = await resolve_arguments(
+                resolved_params,
+                resolver_plans,
+                invocation.arguments,
+                ResolverContext(request_context=_server_request_context(request_context), input_params=input_round),
+            )
+            if isinstance(outputs, InputRequiredResult):
+                return outputs
+            resolved = outputs
 
-    async def handler(arguments: dict[str, Any], request_context: ToolContext) -> Any:
         context = request_context
         if not isinstance(context, ConversationContext | MCPExecutionContext):
             context = MCPExecutionContext(dependencies={MCP_REQUEST_CONTEXT_DEP: request_context})
-        async with AsyncExitStack() as stack:
-            return await call_model.asolve(
-                **(arguments | {CONTEXT_OPTION_NAME: context}),
-                stack=stack,
-                cache_dependencies={},
-            )
+        result: ToolResult = await invocation.run(context, resolved=resolved)
+        return result
 
     return handler
 
@@ -386,20 +394,19 @@ def mcp_tool(
         schema = get_schema(call_model, exclude=(CONTEXT_OPTION_NAME, *resolved_params))
         if schema.get("type") != "object":
             schema = {"type": "object", "properties": {}}
+        resolver_plans = build_resolver_plans(resolved_params, set(schema.get("properties") or ()))
         built = MCPFunctionTool(
             name=name or f.__name__,
             description=description or f.__doc__ or "",
-            handler=_bind(call_model),
+            handler=_bind(call_model, resolved_params, resolver_plans),
             input_schema=schema,
             title=title,
             annotations=annotations,
             output_schema=output_schema if output_schema is not None else derive_output_schema(f),
             meta=meta,
         )
-        object.__setattr__(built, "_resolved_params", dict(resolved_params))
-        object.__setattr__(
-            built, "_resolver_plans", build_resolver_plans(resolved_params, set(schema.get("properties") or ()))
-        )
+        object.__setattr__(built, "_resolved_params", resolved_params)
+        object.__setattr__(built, "_resolver_plans", resolver_plans)
         object.__setattr__(built, "_function", f)
         return built
 

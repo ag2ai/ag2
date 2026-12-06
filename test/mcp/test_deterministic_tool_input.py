@@ -13,6 +13,7 @@ every round, while a held turn resumes where it stopped and re-runs nothing.
 from typing import Annotated, Any
 
 import pytest
+from mcp.client.extension import advertise
 from mcp.client.session import ClientRequestContext
 from mcp.server.apps import APP_MIME_TYPE, EXTENSION_ID
 from mcp.server.mcpserver import Elicit, ListRoots, Resolve
@@ -182,19 +183,27 @@ async def test_the_handshake_era_answers_the_question_inline_with_no_second_roun
 
 
 @pytest.mark.asyncio
-async def test_an_app_bound_tool_retains_its_resolver() -> None:
+@pytest.mark.parametrize("modern", [False, True])
+async def test_an_app_bound_tool_retains_its_resolver(modern: bool) -> None:
     """MCP Apps decoration must preserve a deterministic tool's private resolver plan."""
     app = MCPApp("ui://paint/card", "<p>Paint</p>")
     app.tool(paint)
     server = MCPServer(greeter("unused", name="host"), apps=[app])
 
-    async with connect(
-        server,
-        elicitation_callback=accepts_blue,
-        extensions={EXTENSION_ID: {"mimeTypes": [APP_MIME_TYPE]}},
-    ) as session:
+    extension = {"mimeTypes": [APP_MIME_TYPE]}
+    connection = (
+        connect_modern(server, elicitation_callback=accepts_blue, extensions=[advertise(EXTENSION_ID, extension)])
+        if modern
+        else connect(server, elicitation_callback=accepts_blue, extensions={EXTENSION_ID: extension})
+    )
+    async with connection as session:
         listed = {tool.name: tool for tool in (await session.list_tools()).tools}
-        result = await session.call_tool("paint", {"room": "kitchen"})
+        if modern:
+            first = await _call(session)
+            assert isinstance(first, InputRequiredResult)
+            result = await _answer(session, first, accepts("blue"))
+        else:
+            result = await session.call_tool("paint", {"room": "kitchen"})
 
     assert listed["paint"].meta == {"ui": {"resourceUri": "ui://paint/card"}}
     assert result.content == [TextContent(type="text", text="painted kitchen blue")]

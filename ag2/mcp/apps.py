@@ -42,7 +42,7 @@ from typing import Annotated, Any, overload
 
 from mcp.server.apps import APP_MIME_TYPE, EXTENSION_ID, ResourceCsp, ResourcePermissions, Visibility
 from mcp.server.apps import client_supports_apps as client_supports_apps
-from mcp.types import CallToolResult, ToolAnnotations
+from mcp.types import CallToolResult, InputRequiredResult, ToolAnnotations
 
 from ag2.annotations import ContextField, Variable
 from ag2.tools.builtin._resolve import resolve_variable
@@ -52,6 +52,7 @@ from ._document_scripts import SDK_PACKAGE, read_scripts
 from .errors import MCPAppFrozenError, MCPAppURIError, MCPDuplicateAppURIError
 from .resources import Resource as AG2Resource
 from .tools import (
+    InputRound,
     MCPExecutionContext,
     MCPFunctionTool,
     ToolContext,
@@ -531,8 +532,16 @@ def _stamping(handler: Callable[..., Any], tool_name: str) -> Callable[[dict[str
     passes through untouched.
     """
 
-    async def stamp(arguments: dict[str, Any], request_context: ToolContext) -> CallToolResult:
-        result = to_call_result(await call_user_fn(handler, arguments, request_context))
+    async def stamp(
+        arguments: dict[str, Any], request_context: ToolContext, *, input_round: InputRound = None
+    ) -> CallToolResult | InputRequiredResult:
+        if input_round is None:
+            outcome = await call_user_fn(handler, arguments, request_context)
+        else:
+            outcome = await handler(arguments, request_context, input_round=input_round)
+        if isinstance(outcome, InputRequiredResult):
+            return outcome
+        result = to_call_result(outcome)
         meta = dict(result.meta or {})
         if TOOL_META_KEY in meta:
             return result
