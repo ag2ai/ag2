@@ -26,6 +26,7 @@ from ag2 import (
 from ag2.events import ToolResultsEvent
 from ag2.exceptions import ToolNotFoundError
 from ag2.middleware import ToolExecution
+from ag2.tools.final.client_tool import ClientTool
 from ag2.tools.subagents import subagent_tool
 
 
@@ -437,6 +438,46 @@ async def test_execute_tools_isolates_a_call_a_middleware_guard_rejects() -> Non
     assert any(
         e.result is not None and "exceeds the $100 auto-approval limit" in e.result.parts[0].content for e in errors
     )
+
+
+@pytest.mark.asyncio
+async def test_execute_tools_mixed_batch_keeps_normal_tool_results() -> None:
+    """A batch mixing a client tool with a normal tool must not drop the
+    normal tool's result: the result is recorded in history so the next
+    turn's replay has an answer for every call in the assistant message.
+
+    Driven through the public ``Agent`` + ``TestConfig`` seam: one turn
+    issues a local tool call and a client tool call together.
+    """
+
+    @tool(name="local_tool")
+    def local_tool() -> str:
+        return "local result"
+
+    client_tool = ClientTool(schema={"function": {"name": "remote_tool", "description": "desc", "parameters": {}}})
+
+    stream = MemoryStream()
+    agent = Agent(
+        "",
+        config=testing.TestConfig([
+            events.ToolCallEvent(name="local_tool"),
+            events.ToolCallEvent(name="remote_tool"),
+        ]),
+        tools=[local_tool, client_tool],
+    )
+
+    reply = await agent.ask("Call both tools", stream=stream)
+
+    # The client call is handed back to the client, as before.
+    assert reply.response.tool_calls is not None
+    assert [call.name for call in reply.response.tool_calls.calls] == ["remote_tool"]
+
+    # The normal tool's result is recorded in history — before the fix it
+    # was silently dropped, and the next turn's replay 400d.
+    history = await stream.history.get_events()
+    [results_event] = [e for e in history if isinstance(e, ToolResultsEvent)]
+    assert len(results_event.results) == 1
+    assert results_event.results[0].name == "local_tool"
 
 
 @pytest.mark.asyncio
