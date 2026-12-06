@@ -574,9 +574,8 @@ class TestCronWatchExpressions:
         assert next_fire.minute == 30
 
     def test_invalid_field_count_raises(self) -> None:
-        cron = CronWatch("* * *")
         with pytest.raises(ValueError, match="5 fields"):
-            cron._next_fire_time(datetime.datetime.now())
+            CronWatch("* * *")
 
     def test_step_five_minutes(self) -> None:
         cron = CronWatch("*/5 * * * *")
@@ -595,9 +594,39 @@ class TestCronWatchExpressions:
         assert nxt.minute == 0
 
     def test_invalid_expression_raises(self) -> None:
-        cron = CronWatch("bad")
         with pytest.raises(ValueError, match="Invalid cron"):
-            cron._next_fire_time(datetime.datetime.now())
+            CronWatch("bad")
+
+    @pytest.mark.parametrize(
+        "expression",
+        ["bogus", "* * *", "61 0 * * *", "0 25 * * *"],
+    )
+    def test_invalid_expression_raises_at_construction(self, expression: str) -> None:
+        with pytest.raises(ValueError):
+            CronWatch(expression)
+
+    @pytest.mark.asyncio
+    async def test_invalid_expression_raises_before_arm(self) -> None:
+        stream = MemoryStream()
+        fired: list = []
+
+        async def callback(events, _ctx):
+            fired.append(events)
+
+        # The bad expression must fail synchronously at construction, not die
+        # later inside the armed background task while is_armed stays True.
+        with pytest.raises(ValueError, match="Invalid cron"):
+            CronWatch("bogus")
+
+        await asyncio.sleep(0.1)
+        assert fired == []
+
+        # A valid expression still arms normally.
+        watch = CronWatch("0 9 * * MON")
+        watch.arm(stream, callback)
+        assert watch.is_armed
+        watch.disarm()
+        assert not watch.is_armed
 
     def test_numeric_dow_sunday_zero(self) -> None:
         cron = CronWatch("0 9 * * 0")
