@@ -340,6 +340,12 @@ class TestIntervalWatch:
         # Should have fired ~3 times in 0.18s at 0.05s interval
         assert call_count >= 2
 
+    def test_non_positive_seconds_raises(self) -> None:
+        with pytest.raises(ValueError, match="must be positive"):
+            IntervalWatch(0)
+        with pytest.raises(ValueError, match="must be positive"):
+            IntervalWatch(-1)
+
     @pytest.mark.asyncio
     async def test_disarm_stops_timer(self) -> None:
         stream = MemoryStream()
