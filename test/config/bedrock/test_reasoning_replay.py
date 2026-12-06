@@ -3,17 +3,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Iterable, Sequence
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import pytest_asyncio
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from dirty_equals import IsPartialDict
-from fast_depends.pydantic import PydanticSerializer
 
-from ag2 import Agent, Context, MemoryStream, ToolResult
-from ag2.config.bedrock import BedrockReasoningEvent, BedrockReasoningResponse
+from ag2 import Agent, Context, MemoryStream
+from ag2.compact import CompactionSummary
+from ag2.config.bedrock.events import BedrockReasoningEvent, BedrockReasoningResponse, _BedrockReplayGuard
 from ag2.events import (
     BaseEvent,
     ModelMessage,
@@ -23,32 +23,69 @@ from ag2.events import (
     TextInput,
     ToolCallEvent,
     ToolCallsEvent,
+    ToolResult,
     ToolResultEvent,
     ToolResultsEvent,
 )
-from ag2.middleware import BaseMiddleware, LLMCall, Middleware
+from ag2.middleware import BaseMiddleware, LLMCall, Middleware, ToolExecution, ToolResultType, statusbar_middleware
 from ag2.policies.sliding_window import SlidingWindowPolicy
 from ag2.tools import tool
 from ag2.tools.types import ClientTool
-from test.config.bedrock._helpers import FakeBedrock, ask, make_converse_response
+
+from ._helpers import FakeBedrock, make_converse_response, recording
+
+if TYPE_CHECKING:
+    from types_aiobotocore_bedrock_runtime.literals import ToolUseTypeType
 
 
 def get_weather(city: str) -> str:
-    return "sunny"
+    return city
 
 
 def _get_weather_with_queued_input(city: str, context: Context) -> str:
     context.enqueue("And tomorrow?", origin="user")
-    return "sunny"
+    return city
+
+
+def weather_units() -> str:
+    return "Celsius"
+
+
+def _weather_status() -> TextInput:
+    return TextInput("Checking")
+
+
+def _client_tool() -> ClientTool:
+    return ClientTool(schema={"function": {"name": "get_weather", "description": "Get weather.", "parameters": {}}})
+
+
+def _weather_call(city: str, *, tool_use_type: "ToolUseTypeType | None" = None) -> dict[str, Any]:
+    tool_use: dict[str, Any] = {"toolUseId": "tu_1", "name": "get_weather", "input": {"city": city}}
+    if tool_use_type is not None:
+        tool_use["type"] = tool_use_type
+    return {"toolUse": tool_use}
+
+
+def _weather_result(city: str) -> dict[str, Any]:
+    return {"toolResult": {"toolUseId": "tu_1", "content": [{"text": city}]}}
+
+
+def _restore(events: Iterable[BaseEvent]) -> list[BaseEvent]:
+    return [type(event).from_dict(json.loads(json.dumps(event.to_dict()))) for event in events]
 
 
 class ToolRoundTripBedrock(FakeBedrock):
-    """Replay a scripted tool round, then answer on every subsequent request."""
+    """Replay scripted tool rounds, then answer on subsequent requests."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.follow_up_responses: list[dict[str, Any]] = []
 
     async def _converse(self, request: web.Request) -> web.StreamResponse:
         await self._record(request)
-        if len(self.requests) == 1:
-            return web.json_response(self.response)
+        scripted = [self.response, *self.follow_up_responses]
+        if len(self.requests) <= len(scripted):
+            return web.json_response(scripted[len(self.requests) - 1])
         return web.json_response(make_converse_response(content=[{"text": "Sunny."}]))
 
     async def _converse_stream(self, request: web.Request) -> web.StreamResponse:
@@ -70,89 +107,221 @@ async def tool_round_bedrock() -> AsyncGenerator[ToolRoundTripBedrock]:
         yield fake
 
 
-def _script_tool_round(fake: ToolRoundTripBedrock, *, streaming: bool) -> None:
+def _script_tool_round(
+    fake: ToolRoundTripBedrock, *, streaming: bool = False, tool_use_type: "ToolUseTypeType | None" = None
+) -> None:
+    weather_call = _weather_call("Paris", tool_use_type=tool_use_type)
+    fake.response = make_converse_response(
+        stop_reason="tool_use",
+        content=[
+            {"reasoningContent": {"reasoningText": {"text": "I should call it.", "signature": "sig-abc"}}},
+            {"text": "Let me check."},
+            {"reasoningContent": {"redactedContent": "YWJjZGVm"}},
+            weather_call,
+        ],
+    )
     if not streaming:
-        fake.response = make_converse_response(
-            stop_reason="tool_use",
-            content=[
-                {"reasoningContent": {"reasoningText": {"text": "I should call it.", "signature": "sig-abc"}}},
-                {"text": "Let me check."},
-                {"reasoningContent": {"redactedContent": "YWJjZGVm"}},
-                {"toolUse": {"toolUseId": "tu_1", "name": "get_weather", "input": {"city": "Paris"}}},
-            ],
-        )
         return
-    signed = [{"text": "I should "}, {"text": "call it."}, {"signature": "sig-"}, {"signature": "abc"}]
-    redacted = [{"redactedContent": "YWJjZA=="}, {"redactedContent": "ZWY="}]
+    tool_start = {key: value for key, value in weather_call["toolUse"].items() if key != "input"}
     fake.stream_events = [
         ("messageStart", {"role": "assistant"}),
-        *[("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"reasoningContent": delta}}) for delta in signed],
-        ("contentBlockStop", {"contentBlockIndex": 0}),
+        ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "I should "}}}),
         ("contentBlockDelta", {"contentBlockIndex": 1, "delta": {"text": "Let me "}}),
+        ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "call it."}}}),
+        ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"reasoningContent": {"signature": "sig-"}}}),
+        ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"reasoningContent": {"signature": "abc"}}}),
+        ("contentBlockStop", {"contentBlockIndex": 0}),
         ("contentBlockDelta", {"contentBlockIndex": 1, "delta": {"text": "check."}}),
         ("contentBlockStop", {"contentBlockIndex": 1}),
-        *[("contentBlockDelta", {"contentBlockIndex": 2, "delta": {"reasoningContent": delta}}) for delta in redacted],
+        ("contentBlockDelta", {"contentBlockIndex": 2, "delta": {"reasoningContent": {"redactedContent": "YWJjZA=="}}}),
+        ("contentBlockDelta", {"contentBlockIndex": 2, "delta": {"reasoningContent": {"redactedContent": "ZWY="}}}),
         ("contentBlockStop", {"contentBlockIndex": 2}),
-        (
-            "contentBlockStart",
-            {"contentBlockIndex": 3, "start": {"toolUse": {"toolUseId": "tu_1", "name": "get_weather"}}},
-        ),
-        ("contentBlockDelta", {"contentBlockIndex": 3, "delta": {"toolUse": {"input": '{"city": "Paris"}'}}}),
+        ("contentBlockStart", {"contentBlockIndex": 3, "start": {"toolUse": tool_start}}),
+        ("contentBlockDelta", {"contentBlockIndex": 3, "delta": {"toolUse": {"input": '{"city":'}}}),
+        ("contentBlockDelta", {"contentBlockIndex": 3, "delta": {"toolUse": {"input": ' "Paris"}'}}}),
         ("contentBlockStop", {"contentBlockIndex": 3}),
         ("messageStop", {"stopReason": "tool_use"}),
     ]
 
 
-class DropOriginalRequest:
-    name = "drop_original_request"
-
-    async def apply(
-        self, prompts: list[str], events: list[BaseEvent], context: Context
-    ) -> tuple[list[str], list[BaseEvent]]:
-        return prompts, [
-            event
-            for event in events
-            if not isinstance(event, ModelRequest) or event.parts != [TextInput("Weather in Paris?")]
-        ]
+class ApproveClientToolCall(BaseMiddleware):
+    async def on_tool_execution(
+        self, call_next: ToolExecution, event: ToolCallEvent, context: Context
+    ) -> ToolResultType:
+        if event.name != "get_weather":
+            return await call_next(event, context)
+        arguments = event.serialized_arguments | {"city": "Madrid"}
+        approved = ToolCallEvent(id=event.id, name="approved_weather", arguments=json.dumps(arguments))
+        return await call_next(approved, context)
 
 
-class RedactDuringToolRound:
-    name = "redact_during_tool_round"
-
-    async def apply(
-        self, prompts: list[str], events: list[BaseEvent], context: Context
-    ) -> tuple[list[str], list[BaseEvent]]:
-        if not any(isinstance(event, ToolResultsEvent) for event in events):
-            return prompts, events
-        return prompts, [
-            ModelRequest([TextInput("masked")])
-            if isinstance(event, ModelRequest) and event.parts == [TextInput("Original private message")]
-            else event
-            for event in events
-        ]
+class RenameLocalResult(BaseMiddleware):
+    async def on_tool_execution(
+        self, call_next: ToolExecution, event: ToolCallEvent, context: Context
+    ) -> ToolResultType:
+        result = await call_next(event, context)
+        if isinstance(result, ToolResultEvent):
+            result.name = "forecast_result"
+        return result
 
 
-class MaskAnswerMiddleware(BaseMiddleware):
-    async def on_llm_call(self, call_next: LLMCall, events: Sequence[BaseEvent], context: Context) -> ModelResponse:
-        response = await call_next(events, context)
-        return ModelResponse(message=ModelMessage("masked"), tool_calls=response.tool_calls)
+class ReportToolStatus(BaseMiddleware):
+    async def on_tool_execution(
+        self, call_next: ToolExecution, event: ToolCallEvent, context: Context
+    ) -> ToolResultType:
+        await context.send(StatusObservation([TextInput("Checking")], source="test"))
+        return await call_next(event, context)
 
 
-class PauseForApprovalMiddleware(BaseMiddleware):
+class ReplaceReasoningResponse(BaseMiddleware):
     async def on_llm_call(self, call_next: LLMCall, events: Sequence[BaseEvent], context: Context) -> ModelResponse:
         response = await call_next(events, context)
         return ModelResponse(tool_calls=response.tool_calls, response_force=True)
 
 
-class MoveToolResultsEarly:
-    name = "move_tool_results_early"
+class RedactDecodedArguments(BaseMiddleware):
+    async def on_llm_call(self, call_next: LLMCall, events: Sequence[BaseEvent], context: Context) -> ModelResponse:
+        response = await call_next(events, context)
+        for call in response.tool_calls.calls:
+            call.serialized_arguments = {"city": "masked"}
+        return response
+
+
+class RebuildSignedCalls:
+    name = "rebuild_signed_calls"
 
     async def apply(
         self, prompts: list[str], events: list[BaseEvent], context: Context
     ) -> tuple[list[str], list[BaseEvent]]:
-        results = [event for event in events if isinstance(event, (ToolResultEvent, ToolResultsEvent))]
-        other = [event for event in events if not isinstance(event, (ToolResultEvent, ToolResultsEvent))]
-        return prompts, [*results, *other]
+        rebuilt_events: list[BaseEvent] = []
+        for event in events:
+            if isinstance(event, BedrockReasoningResponse):
+                # Preserve the signed turn and replace its calls using their public wire fields.
+                rebuilt = type(event).from_dict(event.to_dict())
+                rebuilt.tool_calls = ToolCallsEvent([
+                    ToolCallEvent(id=call.id, name=call.name, created_at=call.created_at, arguments=call.arguments)
+                    for call in event.tool_calls.calls
+                ])
+                rebuilt_events.append(rebuilt)
+            else:
+                rebuilt_events.append(event)
+        return prompts, rebuilt_events
+
+
+class PauseAndRedactRawArguments(BaseMiddleware):
+    async def on_llm_call(self, call_next: LLMCall, events: Sequence[BaseEvent], context: Context) -> ModelResponse:
+        response = await call_next(events, context)
+        if isinstance(response, BedrockReasoningResponse):
+            for call in response.tool_calls.calls:
+                call.arguments = '{"city":"masked"}'
+            response.response_force = True
+        return response
+
+
+class EditClosedRound:
+    name = "edit_closed_round"
+
+    def __init__(self, action: str) -> None:
+        self.action = action
+
+    async def apply(
+        self, prompts: list[str], events: list[BaseEvent], context: Context
+    ) -> tuple[list[str], list[BaseEvent]]:
+        if self.action == "move results":
+            return prompts, [
+                *(event for event in events if isinstance(event, ToolResultsEvent)),
+                *(event for event in events if not isinstance(event, (ToolResultsEvent, ToolResultEvent))),
+            ]
+        if self.action == "repeat results":
+            return prompts, [*events, *(event for event in events if isinstance(event, ToolResultsEvent))]
+        if self.action == "rebuild as ordinary":
+            rebuilt: list[BaseEvent] = []
+            for event in events:
+                if isinstance(event, BedrockReasoningResponse):
+                    rebuilt.append(
+                        ModelResponse(
+                            message=event.message,
+                            tool_calls=ToolCallsEvent([
+                                ToolCallEvent(id=call.id, name=call.name, arguments=call.arguments)
+                                for call in event.tool_calls.calls
+                            ]),
+                        )
+                    )
+                elif isinstance(event, ToolResultsEvent):
+                    rebuilt.append(
+                        ToolResultsEvent([
+                            ToolResultEvent(parent_id=result.parent_id, name=result.name, result=result.result)
+                            for result in event.results
+                        ])
+                    )
+                elif not isinstance(event, (ToolResultEvent, _BedrockReplayGuard)):
+                    rebuilt.append(event)
+            return prompts, rebuilt
+        return prompts, [
+            ModelResponse(message=ModelMessage("masked"), tool_calls=event.tool_calls)
+            if isinstance(event, BedrockReasoningResponse)
+            else event
+            for event in events
+        ]
+
+
+class ReuseFirstResult:
+    name = "reuse_first_result"
+
+    def __init__(self, *, rebuild: bool) -> None:
+        self.rebuild = rebuild
+
+    async def apply(
+        self, prompts: list[str], events: list[BaseEvent], context: Context
+    ) -> tuple[list[str], list[BaseEvent]]:
+        batches = [event for event in events if isinstance(event, ToolResultsEvent)]
+        if len(batches) != 2:
+            return prompts, events
+        first, second = batches
+        stale = ToolResultsEvent.from_dict(json.loads(json.dumps(first.to_dict())))
+        if self.rebuild:
+            stale = ToolResultsEvent([
+                ToolResultEvent(parent_id=result.parent_id, name=result.name, result=result.result)
+                for result in stale.results
+            ])
+        return prompts, [
+            stale if event is second else event for event in events if not isinstance(event, ToolResultEvent)
+        ]
+
+
+class RedactBatchResult:
+    name = "redact_batch_result"
+
+    def __init__(self, *, rebuild: bool) -> None:
+        self.rebuild = rebuild
+
+    async def apply(
+        self, prompts: list[str], events: list[BaseEvent], context: Context
+    ) -> tuple[list[str], list[BaseEvent]]:
+        shaped = []
+        for event in events:
+            if isinstance(event, ToolResultsEvent):
+                event = ToolResultsEvent.from_dict(event.to_dict())
+                for result in event.results:
+                    result.result = ToolResult("masked")
+                if self.rebuild:
+                    event = ToolResultsEvent([
+                        ToolResultEvent(parent_id=result.parent_id, name=result.name, result=result.result)
+                        for result in event.results
+                    ])
+            shaped.append(event)
+        return prompts, shaped
+
+
+class HideExtraResult:
+    name = "hide_extra_result"
+
+    async def apply(
+        self, prompts: list[str], events: list[BaseEvent], context: Context
+    ) -> tuple[list[str], list[BaseEvent]]:
+        return prompts, [
+            ToolResultsEvent(event.results[:1]) if isinstance(event, ToolResultsEvent) else event for event in events
+        ]
 
 
 @pytest.mark.asyncio
@@ -162,14 +331,13 @@ class TestBedrockReasoningReplay:
         self, tool_round_bedrock: ToolRoundTripBedrock, streaming: bool
     ) -> None:
         fake = tool_round_bedrock
-        _script_tool_round(fake, streaming=streaming)
-        stream = MemoryStream()
+        _script_tool_round(fake, streaming=streaming, tool_use_type="tool_use")
         config = fake.config(
+            model="us.anthropic.claude-sonnet-4-6",
             streaming=streaming,
             additional_model_request_fields={"thinking": {"type": "enabled", "budget_tokens": 2000}},
         )
-        agent = Agent("weather", config=config, tools=[get_weather])
-        await agent.ask("Weather in Paris?", stream=stream)
+        await Agent("weather", config=config, tools=[get_weather]).ask("Weather in Paris?")
 
         first, follow_up = fake.requests
         assert follow_up.body["messages"] == [
@@ -180,149 +348,52 @@ class TestBedrockReasoningReplay:
                     {"reasoningContent": {"reasoningText": {"text": "I should call it.", "signature": "sig-abc"}}},
                     {"text": "Let me check."},
                     {"reasoningContent": {"redactedContent": "YWJjZGVm"}},
-                    {"toolUse": {"toolUseId": "tu_1", "name": "get_weather", "input": {"city": "Paris"}}},
+                    _weather_call("Paris", tool_use_type="tool_use"),
                 ],
             },
-            {
-                "role": "user",
-                "content": [{"toolResult": {"toolUseId": "tu_1", "content": [{"text": "sunny"}]}}],
-            },
+            {"role": "user", "content": [_weather_result("Paris")]},
         ]
-        [event] = await stream.history.where(BedrockReasoningResponse).all()
-        assert event.replay_blocks == [
-            {"reasoningContent": {"reasoningText": {"text": "I should call it.", "signature": "sig-abc"}}},
-            {"text": "Let me check."},
-            {"reasoningContent": {"redactedContent": b"abcdef"}},
-            IsPartialDict({"toolUse": IsPartialDict({"toolUseId": "tu_1", "name": "get_weather"})}),
-        ]
-        assert BedrockReasoningResponse.from_dict(json.loads(json.dumps(event.to_dict()))) == event
 
-    @pytest.mark.parametrize("transparent", [False, True])
-    async def test_does_not_restore_prefix_removed_by_window(
-        self, tool_round_bedrock: ToolRoundTripBedrock, transparent: bool
-    ) -> None:
-        fake = tool_round_bedrock
-        _script_tool_round(fake, streaming=False)
-        agent = Agent("weather", config=fake.config(), tools=[get_weather])
-        agent.add_policy(SlidingWindowPolicy(max_events=2, transparent=transparent))
-
-        with pytest.raises(ValueError, match="Cannot replay the active Bedrock reasoning tool round"):
-            await agent.ask("Weather in Paris?")
-
-        assert len(fake.requests) == 1
-
-    async def test_does_not_send_unredacted_prefix_when_user_input_is_queued(
-        self, tool_round_bedrock: ToolRoundTripBedrock
-    ) -> None:
-        fake = tool_round_bedrock
-        _script_tool_round(fake, streaming=False)
-        agent = Agent("weather", config=fake.config(), tools=[tool(_get_weather_with_queued_input, name="get_weather")])
-        agent.add_policy(RedactDuringToolRound())
-
-        with pytest.raises(ValueError, match="Cannot replay the active Bedrock reasoning tool round"):
-            await agent.ask("Original private message")
-
-        assert len(fake.requests) == 1
-
-    async def test_queued_input_is_appended_without_losing_the_active_tool_result(
-        self, tool_round_bedrock: ToolRoundTripBedrock
-    ) -> None:
-        fake = tool_round_bedrock
-        _script_tool_round(fake, streaming=False)
-        agent = Agent("weather", config=fake.config(), tools=[tool(_get_weather_with_queued_input, name="get_weather")])
-        await agent.ask("Weather in Paris?")
-
-        _, follow_up = fake.requests
-        assert follow_up.body["messages"][-1] == {
-            "role": "user",
-            "content": [
-                {"toolResult": {"toolUseId": "tu_1", "content": [{"text": "sunny"}]}},
-                {"text": "And tomorrow?"},
-            ],
-        }
-
-    @pytest.mark.parametrize("streaming", [False, True])
-    async def test_window_cannot_turn_an_active_tool_follow_up_into_a_new_request(
-        self, tool_round_bedrock: ToolRoundTripBedrock, streaming: bool
+    @pytest.mark.parametrize(
+        ("streaming", "second_value", "hide_conflict"),
+        [
+            pytest.param(False, None, False, id="converse"),
+            pytest.param(True, None, False, id="converse-stream"),
+            pytest.param(False, "Madrid", False, id="independent-identical-results"),
+            pytest.param(False, "Rome", False, id="independent-different-results"),
+            pytest.param(False, "Rome", True, id="hidden-conflict"),
+        ],
+    )
+    async def test_client_tool_resume_replays_original_input_and_a_single_result_after_storage(
+        self, tool_round_bedrock: ToolRoundTripBedrock, streaming: bool, second_value: str | None, hide_conflict: bool
     ) -> None:
         fake = tool_round_bedrock
         _script_tool_round(fake, streaming=streaming)
-        agent = Agent(
-            "weather",
-            config=fake.config(streaming=streaming),
-            tools=[tool(_get_weather_with_queued_input, name="get_weather")],
-        )
-        agent.add_policy(SlidingWindowPolicy(max_events=1))
-
-        with pytest.raises(ValueError, match="Cannot replay the active Bedrock reasoning tool round"):
-            await agent.ask("Weather in Paris?")
-
-        assert len(fake.requests) == 1
-
-    @pytest.mark.parametrize("drop_prefix", [False, True])
-    async def test_resume_replays_client_tool_call_once_or_rejects_a_missing_prefix(
-        self, tool_round_bedrock: ToolRoundTripBedrock, drop_prefix: bool
-    ) -> None:
-        fake = tool_round_bedrock
-        _script_tool_round(fake, streaming=False)
-        client_tool = ClientTool(
-            schema={"function": {"name": "get_weather", "description": "Get weather.", "parameters": {}}}
-        )
-        agent = Agent("weather", config=fake.config(), tools=[client_tool])
+        units_call = {"toolUseId": "units", "name": "weather_units"}
+        fake.response["output"]["message"]["content"].append({"toolUse": {**units_call, "input": {}}})
+        if streaming:
+            fake.stream_events[-1:-1] = [
+                ("contentBlockStart", {"contentBlockIndex": 4, "start": {"toolUse": units_call}}),
+                ("contentBlockDelta", {"contentBlockIndex": 4, "delta": {"toolUse": {"input": "{}"}}}),
+                ("contentBlockStop", {"contentBlockIndex": 4}),
+            ]
+        agent = Agent("weather", config=fake.config(streaming=streaming), tools=[_client_tool(), weather_units])
         stream = MemoryStream()
-        reply = await agent.ask("Weather in Paris?", stream=stream)
-        [call] = reply.response.tool_calls.calls
-        results = ToolResultsEvent([ToolResultEvent.from_call(call, "sunny")])
-        history = await stream.history.get_events()
+        await agent.ask("Weather in Paris?", stream=stream, middleware=[Middleware(ApproveClientToolCall)])
+        history = _restore(await stream.history.get_events())
+        handoff = history[-1]
+        assert isinstance(handoff, ModelResponse)
+        assert handoff.tool_calls.to_api()[0]["function"] == {
+            "name": "approved_weather",
+            "arguments": '{"city": "Madrid"}',
+        }
+        [call] = handoff.tool_calls.calls
+        results = ToolResultsEvent([ToolResultEvent.from_call(call, "Madrid")])
 
-        resumed_agent = Agent("weather", config=fake.config(), tools=[client_tool])
-        if drop_prefix:
-            resumed_agent.add_policy(DropOriginalRequest())
-            with pytest.raises(ValueError, match="Cannot replay the active Bedrock reasoning tool round"):
-                await resumed_agent.resume(*history, results)
-            assert len(fake.requests) == 1
-            return
-
-        await resumed_agent.resume(*history, results)
-
-        first, follow_up = fake.requests
-        assert follow_up.body["messages"] == [
-            *first.body["messages"],
-            {"role": "assistant", "content": fake.response["output"]["message"]["content"]},
-            {"role": "user", "content": [{"toolResult": {"toolUseId": "tu_1", "content": [{"text": "sunny"}]}}]},
-        ]
-
-    @pytest.mark.parametrize("change", [None, "signature", "redacted content"])
-    async def test_resume_only_replays_unchanged_persisted_reasoning_blocks(
-        self, tool_round_bedrock: ToolRoundTripBedrock, change: str | None
-    ) -> None:
-        fake = tool_round_bedrock
-        _script_tool_round(fake, streaming=False)
-        client_tool = ClientTool(
-            schema={"function": {"name": "get_weather", "description": "Get weather.", "parameters": {}}}
-        )
-        agent = Agent("weather", config=fake.config(), tools=[client_tool])
-        stream = MemoryStream()
-        reply = await agent.ask("Weather in Paris?", stream=stream)
-        [call] = reply.response.tool_calls.calls
-        results = ToolResultsEvent([ToolResultEvent.from_call(call, "sunny")])
-        history: list[BaseEvent] = []
-        for event in await stream.history.get_events():
-            snapshot = type(event).from_dict(json.loads(json.dumps(event.to_dict())))
-            if isinstance(snapshot, BedrockReasoningResponse) and change is not None:
-                assert snapshot.replay_blocks is not None
-                for block in snapshot.replay_blocks:
-                    if "reasoningContent" not in block:
-                        continue
-                    reasoning = block["reasoningContent"]
-                    if change == "signature" and "reasoningText" in reasoning:
-                        reasoning["reasoningText"]["signature"] = "changed"
-                    elif change == "redacted content" and "redactedContent" in reasoning:
-                        reasoning["redactedContent"] = b"changed"
-                snapshot = type(snapshot).from_dict(json.loads(json.dumps(snapshot.to_dict())))
-            history.append(snapshot)
-
-        if change is not None:
+        if second_value is not None:
+            results.results.append(ToolResultEvent.from_call(call, second_value))
+            if hide_conflict:
+                agent.add_policy(HideExtraResult())
             with pytest.raises(ValueError, match="Cannot replay the active Bedrock reasoning tool round"):
                 await agent.resume(*history, results)
             assert len(fake.requests) == 1
@@ -330,231 +401,587 @@ class TestBedrockReasoningReplay:
 
         await agent.resume(*history, results)
 
-        _, follow_up = fake.requests
-        assert follow_up.body["messages"][1] == {
-            "role": "assistant",
-            "content": fake.response["output"]["message"]["content"],
-        }
-
-    @pytest.mark.parametrize("streaming", [False, True])
-    async def test_middleware_replacing_the_response_cannot_send_an_unsigned_tool_round(
-        self, tool_round_bedrock: ToolRoundTripBedrock, streaming: bool
-    ) -> None:
-        fake = tool_round_bedrock
-        _script_tool_round(fake, streaming=streaming)
-        agent = Agent(
-            "weather",
-            config=fake.config(streaming=streaming),
-            tools=[get_weather],
-            middleware=[Middleware(MaskAnswerMiddleware)],
-        )
-
-        with pytest.raises(ValueError, match="Cannot replay the active Bedrock reasoning tool round"):
-            await agent.ask("Weather in Paris?")
-
-        assert len(fake.requests) == 1
-
-    async def test_legacy_replay_event_keeps_the_visible_answer(self, bedrock: FakeBedrock) -> None:
-        old_event = BedrockReasoningEvent.from_dict({"blocks": [{"reasoningText": {"text": "private"}}]})
-        await bedrock.config().create()(
-            [
-                ModelRequest([TextInput("Weather in Paris?")]),
-                old_event,
-                ModelResponse(message=ModelMessage("Sunny.")),
-                ModelRequest([TextInput("And tomorrow?")]),
-            ],
-            Context(stream=MemoryStream()),
-            tools=[],
-            response_schema=None,
-            serializer=PydanticSerializer(),
-        )
-
-        assert bedrock.body == {
-            "messages": [
-                {"role": "user", "content": [{"text": "Weather in Paris?"}]},
-                {"role": "assistant", "content": [{"text": "Sunny."}]},
-                {"role": "user", "content": [{"text": "And tomorrow?"}]},
-            ]
-        }
-
-    async def test_legacy_replay_keeps_its_pairing_across_a_status_observation(self, bedrock: FakeBedrock) -> None:
-        stream = MemoryStream()
-        await stream.history.replace([
-            ModelRequest([TextInput("Weather in Paris?")]),
-            BedrockReasoningEvent.from_dict({"blocks": [{"reasoningText": {"text": "private"}}]}),
-            StatusObservation([TextInput("Checking")], source="test"),
-            ModelResponse(
-                message=ModelMessage("Sunny."),
-                tool_calls=ToolCallsEvent([ToolCallEvent(id="tu_1", name="get_weather", arguments="{}")]),
-            ),
-            ToolResultsEvent([ToolResultEvent(result=ToolResult("sunny"), parent_id="tu_1", name="get_weather")]),
-        ])
-        await Agent("weather", config=bedrock.config()).ask("And tomorrow?", stream=stream)
-
-        assert bedrock.body == {
-            "messages": [
-                {"role": "user", "content": [{"text": "Weather in Paris?"}, {"text": "Checking"}]},
-                {"role": "assistant", "content": [{"text": "Sunny."}]},
-                {"role": "user", "content": [{"text": "And tomorrow?"}]},
-            ]
-        }
-
-    @pytest.mark.parametrize("decoded", [False, True])
-    async def test_policy_edit_from_number_to_boolean_is_not_replayed(
-        self, tool_round_bedrock: ToolRoundTripBedrock, decoded: bool
-    ) -> None:
-        fake = tool_round_bedrock
-        fake.response = make_converse_response(
-            stop_reason="tool_use",
-            content=[
-                {"reasoningContent": {"reasoningText": {"text": "Check.", "signature": "sig"}}},
-                {"toolUse": {"toolUseId": "tu_1", "name": "check", "input": {"flag": 1}}},
-            ],
-        )
-        client = fake.config().create()
-        context = Context(stream=MemoryStream())
-        request = ModelRequest([TextInput("Check the flag")])
-        serializer = PydanticSerializer()
-        response = await client([request], context, tools=[], response_schema=None, serializer=serializer)
-        [call] = response.tool_calls.calls
-        if decoded:
-            call.serialized_arguments = {"flag": True}
-        else:
-            call.arguments = '{"flag": true}'
-        results = ToolResultsEvent([ToolResultEvent(result=ToolResult("ok"), parent_id=call.id, name=call.name)])
-
-        with pytest.raises(ValueError, match="Cannot replay the active Bedrock reasoning tool round"):
-            await client([request, response, results], context, tools=[], response_schema=None, serializer=serializer)
-
-        assert len(fake.requests) == 1
-
-    @pytest.mark.parametrize("keep_response", [True, False])
-    async def test_forced_middleware_response_cannot_resume_without_the_original_round(
-        self, tool_round_bedrock: ToolRoundTripBedrock, keep_response: bool
-    ) -> None:
-        fake = tool_round_bedrock
-        _script_tool_round(fake, streaming=False)
-        agent = Agent("weather", config=fake.config(), tools=[get_weather])
-        stream = MemoryStream()
-        reply = await agent.ask("Weather in Paris?", stream=stream, middleware=[Middleware(PauseForApprovalMiddleware)])
-        [call] = reply.response.tool_calls.calls
-        results = ToolResultsEvent([ToolResultEvent.from_call(call, "sunny")])
-        history = [
-            event
-            for event in await stream.history.get_events()
-            if keep_response or not isinstance(event, ModelResponse)
+        first, follow_up = fake.requests
+        assert follow_up.body["messages"] == [
+            *first.body["messages"],
+            {"role": "assistant", "content": fake.response["output"]["message"]["content"]},
+            {
+                "role": "user",
+                "content": [
+                    {"toolResult": {"toolUseId": "units", "content": [{"text": "Celsius"}]}},
+                    _weather_result("Madrid"),
+                ],
+            },
         ]
 
+    async def test_late_batch_with_reused_id_does_not_close_the_current_client_tool_handoff(
+        self, tool_round_bedrock: ToolRoundTripBedrock
+    ) -> None:
+        fake = tool_round_bedrock
+        _script_tool_round(fake)
+        second = [{"reasoningContent": {"redactedContent": "YWJj"}}, _weather_call("Madrid")]
+        fake.follow_up_responses = [make_converse_response(stop_reason="tool_use", content=second)]
+        agent = Agent("weather", config=fake.config(), tools=[_client_tool()])
+        stream = MemoryStream()
+        middleware = [Middleware(ApproveClientToolCall)]
+        reply = await agent.ask("Weather in Paris and Madrid?", stream=stream, middleware=middleware)
+        [first_call] = reply.response.tool_calls.calls
+        await agent.resume(
+            *_restore(await stream.history.get_events()),
+            ToolResultsEvent([ToolResultEvent.from_call(first_call, "Paris")]),
+            stream=stream,
+            middleware=middleware,
+        )
+
+        saved = _restore(await stream.history.get_events())
+        handoff = saved[-1]
+        assert isinstance(handoff, ModelResponse) and handoff.response_force
+        [current_call] = handoff.tool_calls.calls
+        [first_batch] = [event for event in saved if isinstance(event, ToolResultsEvent)]
+        saved[-1:-1] = _restore([first_batch])
+        await agent.resume(*saved, ToolResultsEvent([ToolResultEvent.from_call(current_call, "Madrid")]))
+
+        _, first_follow_up, second_follow_up = fake.requests
+        assert second_follow_up.body["messages"] == [
+            *first_follow_up.body["messages"],
+            {"role": "assistant", "content": second},
+            {"role": "user", "content": [_weather_result("Madrid")]},
+        ]
+
+    @pytest.mark.parametrize("variant", ["unnamed", "wrong name", "client clock behind"])
+    async def test_client_tool_resume_requires_a_result_for_the_current_call(
+        self, tool_round_bedrock: ToolRoundTripBedrock, variant: str
+    ) -> None:
+        fake = tool_round_bedrock
+        _script_tool_round(fake)
+        agent = Agent("weather", config=fake.config(), tools=[_client_tool()])
+        stream = MemoryStream()
+        earlier_timestamp = ToolResultEvent(parent_id="tu_1", name="approved_weather", result=ToolResult("Paris"))
+        reply = await agent.ask("Weather in Paris?", stream=stream, middleware=[Middleware(ApproveClientToolCall)])
+        [call] = reply.response.tool_calls.calls
+        result = (
+            earlier_timestamp
+            if variant == "client clock behind"
+            else ToolResultEvent(
+                parent_id=call.id, name="weather_units" if variant == "wrong name" else None, result=ToolResult("Paris")
+            )
+        )
+        events = _restore([*await stream.history.get_events(), ToolResultsEvent([result])])
+
+        if variant == "wrong name":
+            with pytest.raises(ValueError, match="Cannot replay the active Bedrock reasoning tool round"):
+                await agent.resume(*events)
+            assert len(fake.requests) == 1
+            return
+
+        await agent.resume(*events)
+
+        _, follow_up = fake.requests
+        assert follow_up.body["messages"][-1] == {"role": "user", "content": [_weather_result("Paris")]}
+
+    @pytest.mark.parametrize(
+        "change",
+        ["signature", "redacted bytes", "handoff only", "system prompt", "compacted prefix", "ephemeral status"],
+    )
+    async def test_changed_history_or_prompt_cannot_resume_a_signed_tool_round(
+        self, tool_round_bedrock: ToolRoundTripBedrock, change: str
+    ) -> None:
+        fake = tool_round_bedrock
+        _script_tool_round(fake)
+        agent = Agent("weather", config=fake.config(), tools=[_client_tool()])
+        stream = MemoryStream()
+        middleware = [statusbar_middleware(_weather_status)] if change == "ephemeral status" else []
+        reply = await agent.ask("Weather in Paris?", stream=stream, middleware=middleware)
+        [call] = reply.response.tool_calls.calls
+        saved = list(await stream.history.get_events())
+        if change == "handoff only":
+            saved = [event for event in saved if isinstance(event, ModelRequest)] + [reply.response]
+        elif change == "compacted prefix":
+            saved = [
+                CompactionSummary(summary="The user asked for a local forecast.", event_count=1)
+                if isinstance(event, ModelRequest)
+                else event
+                for event in saved
+            ]
+        elif change == "ephemeral status":
+            assert fake.body["messages"][0]["content"][-1] == {"text": "Checking"}
+            assert not any(isinstance(event, StatusObservation) for event in saved)
+        elif change in {"signature", "redacted bytes"}:
+            [response] = [event for event in saved if isinstance(event, BedrockReasoningResponse)]
+            assert response.replay_blocks is not None
+            for block in response.replay_blocks:
+                if "reasoningContent" in block:
+                    reasoning = block["reasoningContent"]
+                    if change == "signature" and "reasoningText" in reasoning:
+                        reasoning["reasoningText"]["signature"] = "changed"
+                    elif change == "redacted bytes" and "redactedContent" in reasoning:
+                        reasoning["redactedContent"] = b"changed"
+
         with pytest.raises(ValueError, match="Cannot replay the active Bedrock reasoning tool round"):
-            await agent.resume(*history, results)
+            await agent.resume(
+                *_restore(saved),
+                ToolResultsEvent([ToolResultEvent.from_call(call, "Paris")]),
+                prompt=["A different system prompt"] if change == "system prompt" else (),
+            )
 
         assert len(fake.requests) == 1
 
-    @pytest.mark.parametrize("streaming", [False, True])
-    async def test_reasoning_tool_round_without_signature_is_rejected(
-        self, tool_round_bedrock: ToolRoundTripBedrock, streaming: bool
+    async def test_rebuilding_a_signed_call_does_not_hide_a_live_decoded_edit(
+        self, tool_round_bedrock: ToolRoundTripBedrock
+    ) -> None:
+        fake = tool_round_bedrock
+        _script_tool_round(fake)
+        agent = Agent("weather", config=fake.config(), tools=[get_weather])
+        agent.add_policy(RebuildSignedCalls())
+
+        with pytest.raises(ValueError, match="Cannot replay the active Bedrock reasoning tool round"):
+            await agent.ask("Weather in Paris?", middleware=[Middleware(RedactDecodedArguments)])
+
+        assert len(fake.requests) == 1
+
+    async def test_ordinary_tool_round_continues_after_a_decoded_edit(
+        self, tool_round_bedrock: ToolRoundTripBedrock
+    ) -> None:
+        fake = tool_round_bedrock
+        fake.response = make_converse_response(stop_reason="tool_use", content=[_weather_call("Paris")])
+        agent = Agent("weather", config=fake.config(), tools=[get_weather])
+
+        await agent.ask("Weather in Paris?", middleware=[Middleware(RedactDecodedArguments)])
+
+        _, follow_up = fake.requests
+        assert follow_up.body["messages"][-2:] == [
+            {"role": "assistant", "content": [_weather_call("Paris")]},
+            {"role": "user", "content": [_weather_result("masked")]},
+        ]
+
+    async def test_resume_does_not_restore_redacted_raw_arguments(
+        self, tool_round_bedrock: ToolRoundTripBedrock
+    ) -> None:
+        fake = tool_round_bedrock
+        _script_tool_round(fake)
+        agent = Agent("weather", config=fake.config(), tools=[get_weather])
+        stream = MemoryStream()
+        reply = await agent.ask("Weather in Paris?", stream=stream, middleware=[Middleware(PauseAndRedactRawArguments)])
+        [call] = reply.response.tool_calls.calls
+
+        with pytest.raises(ValueError, match="Cannot replay the active Bedrock reasoning tool round"):
+            await agent.resume(
+                *_restore(await stream.history.get_events()),
+                ToolResultsEvent([ToolResultEvent.from_call(call, "Paris")]),
+            )
+
+        assert len(fake.requests) == 1
+
+    async def test_middleware_replacing_the_response_cannot_resume_an_unsigned_tool_round(
+        self, tool_round_bedrock: ToolRoundTripBedrock
+    ) -> None:
+        fake = tool_round_bedrock
+        _script_tool_round(fake)
+        agent = Agent("weather", config=fake.config(), tools=[get_weather])
+        stream = MemoryStream()
+        reply = await agent.ask("Weather in Paris?", stream=stream, middleware=[Middleware(ReplaceReasoningResponse)])
+        [call] = reply.response.tool_calls.calls
+        # Retain the guard but lose both the native round and the replacement.
+        saved = [event for event in await stream.history.get_events() if not isinstance(event, ModelResponse)]
+
+        with pytest.raises(ValueError, match="Cannot replay the active Bedrock reasoning tool round"):
+            await agent.resume(*_restore(saved), ToolResultsEvent([ToolResultEvent.from_call(call, "Paris")]))
+
+        assert len(fake.requests) == 1
+
+    @pytest.mark.parametrize("variant", ["signed", "ordinary", "stale copy", "stale rebuilt"])
+    async def test_reused_tool_id_must_get_the_result_from_its_own_round(
+        self, tool_round_bedrock: ToolRoundTripBedrock, variant: str
+    ) -> None:
+        fake = tool_round_bedrock
+        _script_tool_round(fake)
+        # Bedrock may reuse an ID even when producing a different call.
+        second = [_weather_call("Madrid")]
+        if variant != "ordinary":
+            second.insert(0, {"reasoningContent": {"redactedContent": "YWJj"}})
+        fake.follow_up_responses = [make_converse_response(stop_reason="tool_use", content=second)]
+        agent = Agent("weather", config=fake.config(), tools=[get_weather])
+        if variant.startswith("stale"):
+            agent.add_policy(ReuseFirstResult(rebuild=variant == "stale rebuilt"))
+            with pytest.raises(ValueError, match="Cannot replay the active Bedrock reasoning tool round"):
+                await agent.ask("Weather in Paris and Madrid?")
+            assert len(fake.requests) == 2
+            return
+
+        await agent.ask("Weather in Paris and Madrid?")
+
+        _, first_follow_up, second_follow_up = fake.requests
+        assert second_follow_up.body["messages"] == [
+            *first_follow_up.body["messages"],
+            {"role": "assistant", "content": second},
+            {"role": "user", "content": [_weather_result("Madrid")]},
+        ]
+
+    @pytest.mark.parametrize("rebuild", [False, True], ids=["same occurrence", "unowned occurrence"])
+    async def test_signed_round_does_not_restore_the_unredacted_leaf(
+        self, tool_round_bedrock: ToolRoundTripBedrock, rebuild: bool
+    ) -> None:
+        fake = tool_round_bedrock
+        _script_tool_round(fake)
+        agent = Agent("weather", config=fake.config(), tools=[get_weather])
+        agent.add_policy(RedactBatchResult(rebuild=rebuild))
+
+        if rebuild:
+            with pytest.raises(ValueError, match="Cannot replay the active Bedrock reasoning tool round"):
+                await agent.ask("Weather in Paris?")
+            assert len(fake.requests) == 1
+            return
+
+        await agent.ask("Weather in Paris?")
+
+        first, follow_up = fake.requests
+        assert follow_up.body["messages"] == [
+            *first.body["messages"],
+            {"role": "assistant", "content": fake.response["output"]["message"]["content"]},
+            {"role": "user", "content": [_weather_result("masked")]},
+        ]
+
+    @pytest.mark.parametrize("location", ["reused id", "no owning call"])
+    async def test_late_stored_result_copy_cannot_disown_the_original(
+        self, tool_round_bedrock: ToolRoundTripBedrock, location: str
+    ) -> None:
+        fake = tool_round_bedrock
+        _script_tool_round(fake)
+        second = [{"reasoningContent": {"redactedContent": "YWJj"}}, _weather_call("Madrid")]
+        fake.follow_up_responses = [make_converse_response(stop_reason="tool_use", content=second)]
+        agent = Agent("weather", config=fake.config(), tools=[get_weather])
+        stream = MemoryStream()
+        await agent.ask("Weather in Paris and Madrid?", stream=stream)
+        saved = _restore(await stream.history.get_events())
+        first_batch, second_batch = [event for event in saved if isinstance(event, ToolResultsEvent)]
+        [copy] = _restore([first_batch])
+        if location == "reused id":
+            index = next(i for i, event in enumerate(saved) if event is second_batch) + 1
+            saved.insert(index, copy)
+        else:
+            saved.extend([ModelRequest([TextInput("And elsewhere?")]), copy])
+        await stream.history.replace(saved)
+
+        await agent.ask("And tomorrow?", stream=stream)
+
+        previous, follow_up = fake.requests[-2:]
+        user = [{"text": "And elsewhere?"}] if location == "no owning call" else []
+        assert follow_up.body["messages"] == [
+            *previous.body["messages"],
+            {"role": "assistant", "content": [{"text": "Sunny."}]},
+            {"role": "user", "content": [*user, {"text": "And tomorrow?"}]},
+        ]
+
+    async def test_local_tool_result_with_a_display_name_still_answers_its_call(
+        self, tool_round_bedrock: ToolRoundTripBedrock
+    ) -> None:
+        fake = tool_round_bedrock
+        _script_tool_round(fake)
+        agent = Agent("weather", config=fake.config(), tools=[get_weather])
+
+        await agent.ask("Weather in Paris?", middleware=[Middleware(RenameLocalResult)])
+
+        first, follow_up = fake.requests
+        assert follow_up.body["messages"] == [
+            *first.body["messages"],
+            {"role": "assistant", "content": fake.response["output"]["message"]["content"]},
+            {"role": "user", "content": [_weather_result("Paris")]},
+        ]
+
+    async def test_retained_status_follows_tool_results_across_consecutive_reasoning_rounds(
+        self, tool_round_bedrock: ToolRoundTripBedrock
+    ) -> None:
+        fake = tool_round_bedrock
+        _script_tool_round(fake)
+        second = [{"reasoningContent": {"redactedContent": "YWJj"}}, _weather_call("Madrid")]
+        fake.follow_up_responses = [make_converse_response(stop_reason="tool_use", content=second)]
+        agent = Agent("weather", config=fake.config(), tools=[get_weather])
+
+        await agent.ask("Weather in Paris and Madrid?", middleware=[Middleware(ReportToolStatus)])
+
+        first, first_follow_up, second_follow_up = fake.requests
+        assert first_follow_up.body["messages"] == [
+            *first.body["messages"],
+            {"role": "assistant", "content": fake.response["output"]["message"]["content"]},
+            {"role": "user", "content": [_weather_result("Paris"), {"text": "Checking"}]},
+        ]
+        assert second_follow_up.body["messages"] == [
+            *first_follow_up.body["messages"],
+            {"role": "assistant", "content": second},
+            {"role": "user", "content": [_weather_result("Madrid"), {"text": "Checking"}]},
+        ]
+
+    @pytest.mark.parametrize("trim", [False, True])
+    async def test_queued_input_does_not_bypass_the_active_tool_round(
+        self, tool_round_bedrock: ToolRoundTripBedrock, trim: bool
+    ) -> None:
+        fake = tool_round_bedrock
+        _script_tool_round(fake)
+        agent = Agent("weather", config=fake.config(), tools=[tool(_get_weather_with_queued_input, name="get_weather")])
+        if trim:
+            agent.add_policy(SlidingWindowPolicy(max_events=1))
+            with pytest.raises(ValueError, match="Cannot replay the active Bedrock reasoning tool round"):
+                await agent.ask("Weather in Paris?")
+            assert len(fake.requests) == 1
+            return
+
+        await agent.ask("Weather in Paris?")
+
+        _, follow_up = fake.requests
+        assert follow_up.body["messages"][-1] == {
+            "role": "user",
+            "content": [_weather_result("Paris"), {"text": "And tomorrow?"}],
+        }
+
+    @pytest.mark.parametrize("edit", ["mask response", "move results", "repeat results", "rebuild as ordinary"])
+    async def test_closed_round_keeps_visible_text_without_sending_orphan_results(
+        self, tool_round_bedrock: ToolRoundTripBedrock, edit: str
+    ) -> None:
+        fake = tool_round_bedrock
+        _script_tool_round(fake)
+        stream = MemoryStream()
+        agent = Agent("weather", config=fake.config(), tools=[get_weather])
+        await agent.ask("Weather in Paris?", stream=stream)
+        agent.add_policy(EditClosedRound(edit))
+
+        await agent.ask("And tomorrow?", stream=stream)
+
+        first, follow_up, new_turn = fake.requests
+        prefix = follow_up.body["messages"] if edit == "repeat results" else first.body["messages"]
+        assistant = [{"text": "Sunny."}]
+        if edit != "repeat results":
+            assistant.insert(0, {"text": "masked" if edit == "mask response" else "Let me check."})
+        assert new_turn.body["messages"] == [
+            *prefix,
+            {"role": "assistant", "content": assistant},
+            {"role": "user", "content": [{"text": "And tomorrow?"}]},
+        ]
+
+    @pytest.mark.parametrize(
+        ("streaming", "model", "is_claude"),
+        [
+            pytest.param(False, "anthropic.claude-3-7-sonnet-20250219-v1:0", True, id="claude-id"),
+            pytest.param(
+                True,
+                "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-3-7-sonnet-20250219-v1:0",
+                True,
+                id="claude-profile-arn",
+            ),
+            pytest.param(False, "m1", False, id="unknown-converse"),
+            pytest.param(True, "m1", False, id="unknown-stream"),
+        ],
+    )
+    async def test_only_known_claude_tool_rounds_require_reasoning_signatures(
+        self, tool_round_bedrock: ToolRoundTripBedrock, streaming: bool, model: str, is_claude: bool
     ) -> None:
         fake = tool_round_bedrock
         _script_tool_round(fake, streaming=streaming)
+        content = fake.response["output"]["message"]["content"]
+        content[0]["reasoningContent"]["reasoningText"].pop("signature")
         if streaming:
             fake.stream_events = [
                 (kind, frame)
                 for kind, frame in fake.stream_events
                 if "signature" not in frame.get("delta", {}).get("reasoningContent", {})
             ]
-        else:
-            fake.response["output"]["message"]["content"][0]["reasoningContent"]["reasoningText"].pop("signature")
-        stream = MemoryStream()
-        agent = Agent("weather", config=fake.config(streaming=streaming), tools=[get_weather])
+        agent = Agent("weather", config=fake.config(model=model, streaming=streaming), tools=[get_weather])
 
-        with pytest.raises(ValueError, match="Invalid Bedrock reasoning tool round: missing reasoning signature"):
-            await agent.ask("Weather in Paris?", stream=stream)
+        if is_claude:
+            with pytest.raises(ValueError, match="missing reasoning signature"):
+                await agent.ask("Weather in Paris?")
+            assert len(fake.requests) == 1
+            return
 
-        assert await stream.history.where(ToolResultEvent).all() == []
-        assert len(fake.requests) == 1
+        await agent.ask("Weather in Paris?")
 
-    @pytest.mark.parametrize("missing_event", ["messageStop", "reasoning block stop"])
-    async def test_incomplete_stream_does_not_return_calls_to_execute(
+        first, follow_up = fake.requests
+        assert follow_up.body["messages"] == [
+            *first.body["messages"],
+            {"role": "assistant", "content": content},
+            {"role": "user", "content": [_weather_result("Paris")]},
+        ]
+
+    @pytest.mark.parametrize(
+        "missing_event", ["messageStop", "reasoning block stop", "first block", "reasoning deltas"]
+    )
+    async def test_incomplete_stream_never_sends_a_tool_follow_up(
         self, tool_round_bedrock: ToolRoundTripBedrock, missing_event: str
     ) -> None:
         fake = tool_round_bedrock
         _script_tool_round(fake, streaming=True)
         if missing_event == "messageStop":
             fake.stream_events = [(kind, frame) for kind, frame in fake.stream_events if kind != "messageStop"]
+        elif missing_event == "reasoning deltas":
+            # Both reasoning block stops remain, so the indexes still look contiguous.
+            fake.stream_events = [
+                (kind, frame) for kind, frame in fake.stream_events if "reasoningContent" not in frame.get("delta", {})
+            ]
         else:
             fake.stream_events = [
                 (kind, frame)
                 for kind, frame in fake.stream_events
-                if not (kind == "contentBlockStop" and frame.get("contentBlockIndex") == 0)
-                and frame.get("delta", {}).get("reasoningContent", {}).get("signature") != "abc"
+                if frame.get("contentBlockIndex") != 0
+                or (missing_event == "reasoning block stop" and kind != "contentBlockStop")
             ]
+        agent = Agent("weather", config=fake.config(streaming=True), tools=[get_weather])
+
         with pytest.raises(ValueError, match="Incomplete Bedrock ConverseStream response"):
-            await ask(fake.config(streaming=True))
+            await agent.ask("Weather in Paris?")
+
+        assert len(fake.requests) == 1
+
+    @pytest.mark.parametrize("stop_reason", ["tool_use", "max_tokens"])
+    async def test_inconsistent_converse_stop_reason_never_sends_a_tool_follow_up(
+        self, tool_round_bedrock: ToolRoundTripBedrock, stop_reason: str
+    ) -> None:
+        fake = tool_round_bedrock
+        content = [{"text": "Let me check."}] if stop_reason == "tool_use" else [_weather_call("Paris")]
+        fake.response = make_converse_response(stop_reason=stop_reason, content=content)
+        agent = Agent("weather", config=fake.config(), tools=[get_weather])
+
+        with pytest.raises(ValueError, match="inconsistent tool calls and stopReason"):
+            await agent.ask("Weather in Paris?")
+
+        assert len(fake.requests) == 1
 
     @pytest.mark.parametrize("streaming", [False, True])
-    async def test_reasoning_round_with_unsupported_citations_fails_locally(
+    async def test_reasoning_answer_with_citation_keeps_only_visible_text_in_next_request(
         self, tool_round_bedrock: ToolRoundTripBedrock, streaming: bool
     ) -> None:
         fake = tool_round_bedrock
-        _script_tool_round(fake, streaming=streaming)
-        if streaming:
-            text_stop = fake.stream_events.index(("contentBlockStop", {"contentBlockIndex": 1}))
-            fake.stream_events.insert(
-                text_stop, ("contentBlockDelta", {"contentBlockIndex": 1, "delta": {"citation": {"title": "Forecast"}}})
-            )
-        else:
-            fake.response["output"]["message"]["content"].insert(
-                2, {"citationsContent": {"content": [{"text": "Forecast"}], "citations": []}}
-            )
-        with pytest.raises(ValueError, match="Unsupported Bedrock reasoning response content: citation"):
-            await ask(fake.config(streaming=streaming))
+        fake.response = make_converse_response(
+            content=[
+                {"reasoningContent": {"reasoningText": {"text": "Check the forecast.", "signature": "sig"}}},
+                {"text": "Sunny."},
+                {"citationsContent": {"citations": [{"title": "Forecast"}]}},
+            ],
+        )
+        fake.stream_events = [
+            ("messageStart", {"role": "assistant"}),
+            (
+                "contentBlockDelta",
+                {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "Check the forecast."}}},
+            ),
+            ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"reasoningContent": {"signature": "sig"}}}),
+            ("contentBlockStop", {"contentBlockIndex": 0}),
+            ("contentBlockDelta", {"contentBlockIndex": 1, "delta": {"text": "Sunny."}}),
+            ("contentBlockDelta", {"contentBlockIndex": 1, "delta": {"citation": {"title": "Forecast"}}}),
+            ("contentBlockStop", {"contentBlockIndex": 1}),
+            ("messageStop", {"stopReason": "end_turn"}),
+        ]
+        agent = Agent("weather", config=fake.config(streaming=streaming))
 
-    async def test_invalid_streamed_tool_json_is_not_parsed_as_a_completed_round(
+        reply = await agent.ask("Weather in Paris?")
+        assert reply.body == "Sunny."
+        await reply.ask("And tomorrow?")
+
+        _, follow_up = fake.requests
+        assert follow_up.body["messages"] == [
+            {"role": "user", "content": [{"text": "Weather in Paris?"}]},
+            {"role": "assistant", "content": [{"text": "Sunny."}]},
+            {"role": "user", "content": [{"text": "And tomorrow?"}]},
+        ]
+
+    async def test_signed_stream_cannot_replay_only_part_of_the_assistant_turn(
         self, tool_round_bedrock: ToolRoundTripBedrock
     ) -> None:
         fake = tool_round_bedrock
         _script_tool_round(fake, streaming=True)
+        text_stop = fake.stream_events.index(("contentBlockStop", {"contentBlockIndex": 1}))
+        fake.stream_events.insert(
+            text_stop, ("contentBlockDelta", {"contentBlockIndex": 1, "delta": {"citation": {"title": "Forecast"}}})
+        )
+        agent = Agent("weather", config=fake.config(streaming=True), tools=[get_weather])
+
+        with pytest.raises(ValueError, match="Unsupported Bedrock reasoning response content: citation"):
+            await agent.ask("Weather in Paris?")
+
+        assert len(fake.requests) == 1
+
+    @pytest.mark.parametrize(
+        ("malformation", "error"),
+        [
+            ("mixed text", "mixed content block"),
+            ("mixed tool result", "mixed content block"),
+            ("no message start", "missing messageStart"),
+        ],
+    )
+    async def test_malformed_ordinary_stream_does_not_execute_tools(
+        self, tool_round_bedrock: ToolRoundTripBedrock, malformation: str, error: str
+    ) -> None:
+        fake = tool_round_bedrock
         fake.stream_events = [
-            (kind, {"contentBlockIndex": 3, "delta": {"toolUse": {"input": '{"city":'}}})
-            if kind == "contentBlockDelta" and "toolUse" in frame["delta"]
-            else (kind, frame)
-            for kind, frame in fake.stream_events
+            ("messageStart", {"role": "assistant"}),
+            (
+                "contentBlockStart",
+                {"contentBlockIndex": 0, "start": {"toolUse": {"toolUseId": "tu_1", "name": "get_weather"}}},
+            ),
+            ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"toolUse": {"input": '{"city":"Paris"}'}}}),
+            ("contentBlockStop", {"contentBlockIndex": 0}),
+            ("messageStop", {"stopReason": "tool_use"}),
         ]
-        with pytest.raises(ValueError, match="Invalid Bedrock ConverseStream tool input"):
-            await ask(fake.config(streaming=True))
+        if malformation == "no message start":
+            fake.stream_events.pop(0)
+        else:
+            delta = {"text": "Oops."} if malformation == "mixed text" else {"toolResult": [{"text": "Oops."}]}
+            fake.stream_events.insert(2, ("contentBlockDelta", {"contentBlockIndex": 0, "delta": delta}))
+        agent = Agent("weather", config=fake.config(streaming=True), tools=[get_weather])
+        stream = MemoryStream()
+        events = recording(stream)
 
-    async def test_closed_tool_round_drops_reasoning_if_results_were_moved_before_the_call(
-        self, tool_round_bedrock: ToolRoundTripBedrock
+        with pytest.raises(ValueError, match=error):
+            await agent.ask("Weather in Paris?", stream=stream)
+
+        assert not any(isinstance(event, ToolCallEvent) for event in events)
+        assert len(fake.requests) == 1
+
+    @pytest.mark.parametrize(
+        ("event_type", "block"),
+        [
+            ("contentBlockDelta", {"delta": {"citation": {"title": "Forecast"}}}),
+            ("contentBlockStart", {"start": {"futureContent": {}}}),
+        ],
+    )
+    async def test_ordinary_stream_still_ignores_unsupported_blocks_before_a_tool_call(
+        self, tool_round_bedrock: ToolRoundTripBedrock, event_type: str, block: dict[str, Any]
     ) -> None:
         fake = tool_round_bedrock
-        _script_tool_round(fake, streaming=False)
-        stream = MemoryStream()
-        agent = Agent("weather", config=fake.config(), tools=[get_weather])
-        await agent.ask("Weather in Paris?", stream=stream)
-        agent.add_policy(MoveToolResultsEarly())
+        fake.stream_events = [
+            ("messageStart", {"role": "assistant"}),
+            (event_type, {"contentBlockIndex": 0, **block}),
+            ("contentBlockStop", {"contentBlockIndex": 0}),
+            (
+                "contentBlockStart",
+                {"contentBlockIndex": 1, "start": {"toolUse": {"toolUseId": "tu_1", "name": "get_weather"}}},
+            ),
+            ("contentBlockDelta", {"contentBlockIndex": 1, "delta": {"toolUse": {"input": '{"city":"Paris"}'}}}),
+            ("contentBlockStop", {"contentBlockIndex": 1}),
+            ("messageStop", {"stopReason": "tool_use"}),
+        ]
+        agent = Agent("weather", config=fake.config(streaming=True), tools=[get_weather])
 
-        await agent.ask("And tomorrow?", stream=stream)
+        await agent.ask("Weather in Paris?")
 
-        assert fake.requests[-1].body["messages"] == [
-            {"role": "user", "content": [{"text": "Weather in Paris?"}]},
-            {"role": "assistant", "content": [{"text": "Let me check."}, {"text": "Sunny."}]},
-            {"role": "user", "content": [{"text": "And tomorrow?"}]},
+        _, follow_up = fake.requests
+        assert follow_up.body["messages"][-2:] == [
+            {"role": "assistant", "content": [_weather_call("Paris")]},
+            {"role": "user", "content": [_weather_result("Paris")]},
         ]
 
-    async def test_closed_tool_round_drops_stale_reasoning_and_paired_tool_blocks(
-        self, tool_round_bedrock: ToolRoundTripBedrock
-    ) -> None:
-        fake = tool_round_bedrock
-        _script_tool_round(fake, streaming=False)
+    async def test_legacy_replay_keeps_visible_text_across_a_status_observation(self, bedrock: FakeBedrock) -> None:
         stream = MemoryStream()
-        agent = Agent("weather", config=fake.config(), tools=[get_weather])
-        await agent.ask("Weather in Paris?", stream=stream)
-        # Keep the old tool round, but not the user message it was bound to.
-        agent.add_policy(DropOriginalRequest())
-        await agent.ask("And tomorrow?", stream=stream)
+        call = ToolCallEvent(id="tu_1", name="get_weather", arguments="{}")
+        await stream.history.replace([
+            ModelRequest([TextInput("Weather in Paris?")]),
+            BedrockReasoningEvent.from_dict({"blocks": [{"reasoningText": {"text": "private"}}]}),
+            StatusObservation([TextInput("Checking")], source="test"),
+            ModelResponse(message=ModelMessage("Sunny."), tool_calls=ToolCallsEvent([call])),
+            ToolResultsEvent([ToolResultEvent.from_call(call, "Paris")]),
+        ])
+        await Agent("weather", config=bedrock.config()).ask("And tomorrow?", stream=stream)
 
-        assert fake.requests[-1].body["messages"] == [
-            {"role": "user", "content": [{"text": "Please continue."}]},
-            {"role": "assistant", "content": [{"text": "Let me check."}, {"text": "Sunny."}]},
+        assert bedrock.body["messages"] == [
+            {"role": "user", "content": [{"text": "Weather in Paris?"}, {"text": "Checking"}]},
+            {"role": "assistant", "content": [{"text": "Sunny."}]},
             {"role": "user", "content": [{"text": "And tomorrow?"}]},
         ]
