@@ -36,7 +36,9 @@ def _make_stream(
 # PICKLE only reads test-created objects from the Redis owned by redis_socket.
 @pytest.fixture(params=[Serializer.JSON, Serializer.PICKLE], ids=["json", "pickle"])
 def serializer(request: pytest.FixtureRequest) -> Serializer:
-    return request.param
+    value = request.param
+    assert isinstance(value, Serializer)
+    return value
 
 
 @pytest_asyncio.fixture

@@ -4,6 +4,7 @@
 
 import json
 import logging
+from collections import Counter
 from collections.abc import Iterable
 
 from ag2.context import StreamId
@@ -43,17 +44,21 @@ class EventLogWriter:
         lines = self._serialize_events(events)
         await self._store.write(path, "\n".join(lines))
 
+    async def _list_dropped(self, stream_id: StreamId) -> list[tuple[int, str]]:
+        return _dropped_segments(await self._store.list(LOG_PREFIX), f"{stream_id}.dropped-")
+
+    async def _last_dropped_segment(self, stream_id: StreamId) -> int:
+        segments = await self._list_dropped(stream_id)
+        return segments[-1][0] if segments else 0
+
     async def persist_dropped(self, stream_id: StreamId, events: Iterable[BaseEvent]) -> None:
         """Write compaction-dropped events to /log/{stream_id}.dropped-{n}.jsonl.
 
         Discovers existing segments in the store to avoid overwriting.
         """
-        prefix = f"{stream_id}.dropped-"
-        entries = await self._store.list(LOG_PREFIX)
         # Number after the highest existing segment, not the count: once an older
         # segment is gone, the count would reuse (and overwrite) a live one.
-        segments = _dropped_segments(entries, prefix)
-        n = (segments[-1][0] if segments else 0) + 1
+        n = await self._last_dropped_segment(stream_id) + 1
         path = f"{LOG_PREFIX}{stream_id}.dropped-{n}.jsonl"
         lines = self._serialize_events(events)
         await self._store.write(path, "\n".join(lines))
@@ -65,9 +70,7 @@ class EventLogWriter:
         """
         all_events: list[UnknownEvent] = []
 
-        entries = await self._store.list(LOG_PREFIX)
-        prefix = f"{stream_id}.dropped-"
-        for _, segment in _dropped_segments(entries, prefix):
+        for _, segment in await self._list_dropped(stream_id):
             events = await self._load_file(f"{LOG_PREFIX}{segment}")
             all_events.extend(events)
 
@@ -75,6 +78,41 @@ class EventLogWriter:
         all_events.extend(final)
 
         return all_events
+
+    async def _archive_missing_raw_records(
+        self,
+        stream_id: StreamId,
+        records: list[UnknownEvent],
+        retained: Iterable[BaseEvent],
+        *,
+        after: int,
+    ) -> None:
+        """Archive opaque records neither kept nor written by the strategy on this pass."""
+        pending = Counter(map(_record_key, records))
+        pending.subtract(_record_key(event) for event in retained if isinstance(event, UnknownEvent))
+        pending = +pending  # Ignore records added by the strategy, not from the original history.
+        if not pending:
+            return
+
+        raw_labels = {event.type_name for event in records}
+        for number, segment in await self._list_dropped(stream_id):
+            if number <= after:
+                continue
+            for event in await self._load_file(f"{LOG_PREFIX}{segment}"):
+                if event.type_name in raw_labels and (key := _record_key(event)) in pending:
+                    pending[key] -= 1
+                    if pending[key] == 0:
+                        del pending[key]
+            if not pending:
+                return
+
+        missing: list[UnknownEvent] = []
+        for event in records:
+            key = _record_key(event)
+            if pending[key] > 0:
+                missing.append(event)
+                pending[key] -= 1
+        await self.persist_dropped(stream_id, missing)
 
     def _serialize_events(self, events: Iterable[BaseEvent]) -> list[str]:
         lines: list[str] = []
@@ -109,3 +147,7 @@ class EventLogWriter:
             events.append(read_event_record(event_type, event_data))
 
         return events
+
+
+def _record_key(event: UnknownEvent) -> str:
+    return json.dumps(event_record(event), sort_keys=True, default=str)

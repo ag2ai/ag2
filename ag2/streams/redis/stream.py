@@ -5,15 +5,14 @@
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable
 from uuid import uuid4
 
 import redis.asyncio as aioredis
 
 from ag2.annotations import Context
 from ag2.context import StreamId
-from ag2.events import BaseEvent, UnknownEvent
-from ag2.history import History
+from ag2.events import BaseEvent
+from ag2.history import HistoryDecoder
 from ag2.stream import MemoryStream
 
 from .serializer import Serializer, deserialize, serialize
@@ -61,12 +60,10 @@ class RedisStream(MemoryStream):
         prefix: str = "ag2:stream",
         id: StreamId | None = None,
         serializer: Serializer = Serializer.JSON,
-        decode_history: Callable[[UnknownEvent], BaseEvent | None] | None = None,
+        decode_history: HistoryDecoder | None = None,
     ) -> None:
         storage = RedisStorage(redis_url, prefix=prefix, serializer=serializer)
-        super().__init__(storage, id=id)
-        if serializer is Serializer.JSON:
-            self.history = History(self.id, storage, raw_records=True, decode_history=decode_history)
+        super().__init__(storage, id=id, decode_history=decode_history if storage.returns_raw_events else None)
 
         # Unsubscribe the auto-registered save_event from MemoryStream.__init__
         # We handle persistence explicitly in send() to avoid double-writes
@@ -80,7 +77,7 @@ class RedisStream(MemoryStream):
         self._channel = f"{prefix}:pubsub:{self.id}"
         self._instance_id = str(uuid4())
         self._listener_task: asyncio.Task[None] | None = None
-        self._listener_ready = asyncio.Event()
+        self._listener_ready: asyncio.Future[None] | None = None
         self._pubsub_redis = aioredis.from_url(redis_url)
         self._publish_redis = aioredis.from_url(redis_url)
         # Captured on first send() call so the listener can provide
@@ -88,20 +85,26 @@ class RedisStream(MemoryStream):
         # subscribers processing events from remote instances.
         self._base_context: Context | None = None
 
-    def _ensure_listener(self) -> None:
-        """Start the Redis Pub/Sub listener if not already running."""
-        if self._listener_task is None or self._listener_task.done():
-            self._listener_ready.clear()
-            self._listener_task = asyncio.create_task(self._listen())
+    async def _ensure_listener(self) -> None:
+        """Wait for the subscription acknowledgement or propagate a startup error."""
+        listener, ready = self._listener_task, self._listener_ready
+        if listener is None or ready is None or listener.done():
+            ready = self._listener_ready = asyncio.get_running_loop().create_future()
+            listener = self._listener_task = asyncio.create_task(self._listen(ready))
+        if not ready.done():
+            await asyncio.wait((listener, ready), return_when=asyncio.FIRST_COMPLETED)
+            if listener.done():
+                await listener
+                raise ConnectionError("Redis Pub/Sub listener exited before it was ready")
 
-    async def _listen(self) -> None:
+    async def _listen(self, ready: asyncio.Future[None]) -> None:
         """Listen for events on the Redis Pub/Sub channel and dispatch to local subscribers."""
         async with self._pubsub_redis.pubsub() as pubsub:
             await pubsub.subscribe(self._channel)
             async for message in pubsub.listen():
-                if message["type"] == "subscribe":
+                if message["type"] == "subscribe" and not ready.done():
                     # subscribe() sends the command; wait for Redis to acknowledge it.
-                    self._listener_ready.set()
+                    ready.set_result(None)
                 if message["type"] != "message":
                     continue
                 try:
@@ -133,8 +136,7 @@ class RedisStream(MemoryStream):
 
     async def send(self, event: BaseEvent, context: Context) -> None:
         """Persist the event, dispatch locally, and publish to Redis for remote listeners."""
-        self._ensure_listener()
-        await self._listener_ready.wait()
+        await self._ensure_listener()
         # Capture the first caller's context so the listener can reuse its
         # dependency_provider and dependencies for remotely-received events.
         if self._base_context is None:

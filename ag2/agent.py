@@ -51,7 +51,6 @@ from .events import (
     ProviderReplay,
     StatusObservation,
     ToolResultsEvent,
-    UnknownEvent,
     UsageEvent,
     is_conversational,
 )
@@ -60,7 +59,13 @@ from .events.lifecycle import (
     ObserverStarted,
 )
 from .exceptions import ConfigNotProvidedError, HumanInputError
-from .history import CANCELLED_TOOL_RESULT, HUMAN_INPUT_ABANDONED_TOOL_RESULT, History, close_unanswered_tool_calls
+from .history import (
+    CANCELLED_TOOL_RESULT,
+    HUMAN_INPUT_ABANDONED_TOOL_RESULT,
+    History,
+    _require_decoded_events,
+    close_unanswered_tool_calls,
+)
 from .hitl import HumanHook, default_hitl_hook, wrap_hitl
 from .knowledge.config import KnowledgeConfig as KnowledgeConfig
 from .knowledge.plugin import validate_knowledge_middleware
@@ -1856,11 +1861,6 @@ class Agent(PluginTarget, Generic[TResult]):
             stream=stream,
             middleware=middleware,
         )
-
-
-def _require_decoded_events(events: Iterable[BaseEvent]) -> None:
-    if any(isinstance(event, UnknownEvent) for event in events):
-        raise ValueError("Agent replay requires typed events; decode raw UnknownEvent records before replay")
 
 
 async def _execute_turn(event: BaseEvent, context: Context) -> ModelResponse:

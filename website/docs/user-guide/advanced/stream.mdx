@@ -524,41 +524,50 @@ pip install "ag2[redis]"
 
 ### Basic Usage
 
-Supply `decode_history` to run an agent on a JSON stream. Your decoder selects the concrete classes for your application's trajectory. Without it, `Agent.ask()` and `Agent.resume()` reject a JSON `RedisStream` before writing to it.
+Supply `decode_history` to run an agent on JSON Redis history. Your decoder selects the concrete classes for your application's trajectory. Without it, `Agent.ask()` and `Agent.resume()` reject the turn before writing, whether you use `RedisStream` or `MemoryStream(storage=RedisStorage(...))`.
 
 This text-only example decodes requests, responses, and source usage records. The request's `parts` field is declared as `list[Input]`; `field_decoders` selects the `TextInput` schema for this application.
 
 ```python linenums="1"
 from ag2 import Agent
+from ag2.compact import CompactionSummary
 from ag2.config import OpenAICompletionsConfig
-from ag2.events import BaseEvent, ModelRequest, ModelResponse, TextInput, UnknownEvent, UsageEvent
+from ag2.events import BaseEvent, DrainedModelRequest, ModelRequest, ModelResponse, TextInput, UnknownEvent, UsageEvent
 from ag2.streams.redis import RedisStream
-
 
 def decode_text_parts(parts: list[dict]) -> list[TextInput]:
     if any(part.get("__event__") != "ag2.events.input_events.TextInput" for part in parts):
         raise ValueError("This application only accepts text input")
     return [TextInput.from_dict(part) for part in parts]
 
-
 def decode_text_history(record: UnknownEvent) -> BaseEvent | None:
     if record.type_name == "ag2.events.input_events.ModelRequest":
         return ModelRequest.from_dict(record.data, field_decoders={"parts": decode_text_parts})
+    if record.type_name == "ag2.events.input_events.DrainedModelRequest":
+        return DrainedModelRequest.from_dict(record.data, field_decoders={"parts": decode_text_parts})
     if record.type_name == "ag2.events.types.ModelResponse":
         return ModelResponse.from_dict(record.data)
     if record.type_name == "ag2.events.types.UsageEvent":
         return UsageEvent.from_dict(record.data)
+    if record.type_name == "ag2.compact.CompactionSummary":
+        return CompactionSummary.from_dict(record.data)
     return None  # Keep other records raw and out of model replay.
-
 
 stream = RedisStream("redis://localhost:6379", decode_history=decode_text_history)
 agent = Agent("assistant", config=OpenAICompletionsConfig("gpt-4o-mini"))
 reply = await agent.ask("Hello!", stream=stream)
 ```
 
-Decode every event your application needs for replay, including tool results and provider-specific state when applicable. Returning `None` keeps a record in history as an inert `UnknownEvent`; the agent ignores it when preparing model input. Default sub-agent streams inherit the parent's history settings, including the decoder. Reusing the storage alone does not carry the decoder.
+Returning `None` keeps a record as an inert `UnknownEvent`, not a replayable event. Decode all the records your application relies on:
 
-`RedisStorage.get_history()` and the KnowledgeStore event log expose raw records. Reading the decoded view does not change those records, but compaction writes decoded events back through serialization. If a decoder drops fields from an event it reconstructs, those fields are not preserved by that rewrite.
+- `DrainedModelRequest` carries queued updates into the next model call, including messages from background sub-agents.
+- `CompactionSummary` carries earlier conversation context after summarization.
+- `UsageEvent` is the source for historical token totals. An undecoded usage record is stored but is not counted.
+- Apps using tools or provider-specific replay state must also decode those events and their nested fields.
+
+Default sub-agent streams inherit the parent's decoder. Reusing only the storage does not carry it: pass `decode_history` explicitly when constructing a `MemoryStream` over JSON Redis storage.
+
+`RedisStorage.get_history()` and the KnowledgeStore event log expose raw records. Reading the decoded view does not change those records, but compaction writes decoded events back through serialization. If a decoder drops fields from an event it reconstructs, those fields are not preserved by that rewrite. With a KnowledgeStore, compaction archives any opaque records it drops.
 
 ### Serialization Format
 
@@ -588,18 +597,24 @@ JSON history and remote Pub/Sub preserve each record as an `UnknownEvent` with i
 Multiple `RedisStream` instances sharing the same `id` can receive each other's events via Redis Pub/Sub. With JSON, use `where(UnknownEvent)` (or an unfiltered subscription) to observe remote records; `where(ConcreteEvent)` matches local instances, not remote raw records. To process remote records as typed data, decode them explicitly in your handler.
 
 ```python linenums="1"
-from uuid import UUID
+import asyncio
+
+from ag2 import Context
+from ag2.events import TextInput, UnknownEvent
 from ag2.streams.redis import RedisStream
 
-STREAM_ID = UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
-
-# Process A
-stream_a = RedisStream("redis://localhost:6379", id=STREAM_ID)
-
-# Process B (separate Python process)
-stream_b = RedisStream("redis://localhost:6379", id=STREAM_ID)
-
-# The pub/sub listener starts on the stream's first send.
+sender = RedisStream("redis://localhost:6379")
+receiver = RedisStream("redis://localhost:6379", id=sender.id)
+try:
+    # The receiver's first send starts its listener and waits for Redis to confirm.
+    await receiver.send(TextInput("Receiver ready"), context=Context(receiver))
+    async with receiver.get(UnknownEvent) as delivery:
+        await sender.send(TextInput("Hello from the sender"), context=Context(sender))
+        record = await asyncio.wait_for(delivery, timeout=5)
+        print(record.type_name, record.data["content"])
+finally:
+    await receiver.close()
+    await sender.close()
 ```
 
 ### Cleanup

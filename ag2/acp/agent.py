@@ -608,11 +608,11 @@ class _ConnectionScope:
                         "reason": f"ACP session {session_id!r} is in use by another connection.",
                     })
                 async with turn_lock:
-                    events = list(await stream.history.get_events())
+                    events = await stream.history._get_replay_events()
                     if unanswered_tool_calls(events):
                         closed = await heal_cancelled_turn(stream)
                         logger.debug("closed %d unanswered tool call(s) while loading %s", closed, session_id)
-                        events = list(await stream.history.get_events())
+                        events = await stream.history._get_replay_events()
                     updates = history_to_session_updates(events, session_id=session_id)
                     await self._owner._executor.deliver(updates, client=client, session_id=session_id)
                     # Last, and still under the session's turn lock: a load that

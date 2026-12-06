@@ -5,7 +5,7 @@
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Generic, Protocol, TypeVar, cast, overload
+from typing import Generic, Protocol, TypeAlias, TypeVar, cast, overload
 
 from ag2.types import ClassInfo
 
@@ -27,6 +27,7 @@ __all__ = (
     "FINAL_TURN_SKIPPED_TOOL_RESULT",
     "HUMAN_INPUT_ABANDONED_TOOL_RESULT",
     "History",
+    "HistoryDecoder",
     "HistoryQuery",
     "MemoryStorage",
     "Storage",
@@ -36,9 +37,12 @@ __all__ = (
 
 EventT = TypeVar("EventT", bound=BaseEvent, covariant=True)
 SelectedEventT = TypeVar("SelectedEventT", bound=BaseEvent)
+HistoryDecoder: TypeAlias = Callable[[UnknownEvent], BaseEvent | None]
 
 
 class Storage(Protocol):
+    """Event persistence. Backends returning raw records may advertise ``returns_raw_events = True``."""
+
     async def save_event(self, event: "BaseEvent", context: "Context") -> None: ...
 
     async def get_history(self, stream_id: "StreamId") -> Iterable["BaseEvent"]: ...
@@ -71,12 +75,10 @@ class History:
         stream_id: StreamId,
         storage: Storage,
         *,
-        raw_records: bool = False,
-        decode_history: Callable[[UnknownEvent], BaseEvent | None] | None = None,
+        decode_history: HistoryDecoder | None = None,
     ) -> None:
         self.stream_id = stream_id
         self.storage = storage
-        self._raw_records = raw_records
         self._decode_history = decode_history
 
     async def get_events(self) -> Iterable[BaseEvent]:
@@ -91,7 +93,7 @@ class History:
         return decoded
 
     def _require_replayable(self) -> None:
-        if self._raw_records and self._decode_history is None:
+        if self._decode_history is None and getattr(self.storage, "returns_raw_events", False):
             raise ValueError("An agent turn on raw JSON history requires an explicit decode_history callback")
 
     async def _get_replay_events(self) -> list[BaseEvent]:
@@ -101,8 +103,7 @@ class History:
             # The decoder explicitly left these records opaque. Keep them in
             # history for archiving and compaction, but never replay them.
             return [event for event in events if not isinstance(event, UnknownEvent)]
-        if any(isinstance(event, UnknownEvent) for event in events):
-            raise ValueError("Agent replay requires typed events; decode raw UnknownEvent records before replay")
+        _require_decoded_events(events)
         return events
 
     async def _get_archive_events(self) -> Iterable[BaseEvent]:
@@ -136,6 +137,11 @@ class History:
         Query construction does not read storage.
         """
         return self.where(BaseEvent).since_last_user_input()
+
+
+def _require_decoded_events(events: Iterable[BaseEvent]) -> None:
+    if any(isinstance(event, UnknownEvent) for event in events):
+        raise ValueError("Agent replay requires typed events; decode raw UnknownEvent records before replay")
 
 
 @dataclass(frozen=True, slots=True)
