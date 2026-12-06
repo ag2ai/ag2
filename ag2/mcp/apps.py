@@ -36,29 +36,27 @@ import logging
 import os
 import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, overload
 
 from mcp.server.apps import APP_MIME_TYPE, EXTENSION_ID, ResourceCsp, ResourcePermissions, Visibility
 from mcp.server.apps import client_supports_apps as client_supports_apps
-from mcp.types import CallToolResult, ToolAnnotations
+from mcp.types import ToolAnnotations
 
 from ag2.annotations import ContextField, Variable
 from ag2.tools.builtin._resolve import resolve_variable
 
-from ._async import call_user_fn
 from ._document_scripts import SDK_PACKAGE, read_scripts
 from .errors import MCPAppFrozenError, MCPAppURIError, MCPDuplicateAppURIError
 from .resources import Resource as AG2Resource
 from .tools import (
+    TOOL_META_KEY,
     MCPExecutionContext,
     MCPFunctionTool,
-    ToolContext,
     call_with_context,
     mcp_tool,
     resolve_context_value,
-    to_call_result,
 )
 
 logger = logging.getLogger(__name__)
@@ -69,13 +67,6 @@ _LOOKS_LIKE_HTML_PATH = re.compile(r"^[^<]*\.html?\s*$", re.IGNORECASE)
 
 # The key ``_meta`` reserves for MCP Apps, on a tool and on a resource alike.
 UI_META_KEY = "ui"
-
-# Where the answering tool's name is stamped on a call result, following the
-# existing ``ai.ag2/conversation`` handle key. MCP Apps gives the document no
-# correlation identifier of its own — the notification carrying a result names
-# neither the call nor the tool — so a document serving two tools would not
-# otherwise know which result arrived.
-TOOL_META_KEY = "ai.ag2/tool"
 
 # The revision of the View-to-Host dialect the runtime announces in
 # ``ui/initialize``, which the specification requires it to state. Restated here
@@ -468,41 +459,24 @@ class MCPApp:
                     )
                 if f.meta and UI_META_KEY in f.meta and f.meta[UI_META_KEY].get("resourceUri") != self._uri:
                     raise ValueError("Existing MCPFunctionTool is already bound to a different MCP app document.")
-                built = _replace_tool(
-                    f,
-                    title=title if title is not None else f.title,
-                    annotations=annotations if annotations is not None else f.annotations,
-                    meta={**dict(f.meta or {}), **merged},
-                )
+                tool = f
             else:
-                built = mcp_tool(
+                tool = mcp_tool(
                     f,
                     name=name,
                     description=description,
-                    title=title,
-                    annotations=annotations,
                     output_schema=output_schema,
-                    meta=merged,
                     sync_to_thread=sync_to_thread,
                 )
-            stamped = _replace_tool(built, handler=_stamping(built.handler, built.name))
-            self._tools.append(stamped)
-            return stamped
+            bound = tool._bind_to_app(meta=merged, title=title, annotations=annotations)
+            self._tools.append(bound)
+            return bound
 
         return make(function) if function is not None else make
 
     def _freeze(self) -> None:
         """Close the app's tool composition, once a server has read it."""
         self._frozen = True
-
-
-def _replace_tool(tool: MCPFunctionTool, **changes: Any) -> MCPFunctionTool:
-    """Replace public tool fields while retaining private resolver state."""
-    built = replace(tool, **changes)
-    object.__setattr__(built, "_resolved_params", tool._resolved_params)
-    object.__setattr__(built, "_resolver_plans", tool._resolver_plans)
-    object.__setattr__(built, "_function", tool._function)
-    return built
 
 
 class _AppResourceReader:
@@ -514,32 +488,6 @@ class _AppResourceReader:
     # Injected by name like any reader's `Context`, not bound to a positional slot.
     async def __call__(self, context: Annotated[MCPExecutionContext, ContextField(cast=False)]) -> str:
         return await self._app._read(context)
-
-
-def _stamping(handler: Callable[..., Any], tool_name: str) -> Callable[[dict[str, Any], ToolContext], Any]:
-    """Wrap ``handler`` so every result names the tool that produced it.
-
-    The stamp is applied at every rung of the result ladder, including a
-    ``CallToolResult`` the author assembled themselves — **the one respect in
-    which such a result is modified**. It is skipped when the author's own
-    ``_meta`` already occupies :data:`TOOL_META_KEY`, so the escape hatch stays
-    open, and every other key they set travels alongside it untouched.
-
-    Mapping the ladder here rather than leaving it to
-    :meth:`~ag2.mcp.MCPFunctionTool.call` is what makes one wrapper enough: the
-    result this returns is already a ``CallToolResult``, which that method
-    passes through untouched.
-    """
-
-    async def stamp(arguments: dict[str, Any], request_context: ToolContext) -> CallToolResult:
-        result = to_call_result(await call_user_fn(handler, arguments, request_context))
-        meta = dict(result.meta or {})
-        if TOOL_META_KEY in meta:
-            return result
-        meta[TOOL_META_KEY] = tool_name
-        return result.model_copy(update={"meta": meta})
-
-    return stamp
 
 
 def visible_meta(meta: "Mapping[str, Any] | None", *, supports_apps: bool) -> "Mapping[str, Any] | None":
