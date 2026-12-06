@@ -176,8 +176,13 @@ class DashScopeClient(LLMClient):
 
         full_content: str = ""
         usage = Usage()
-        calls: list[ToolCallEvent] = []
         finish_reason: str | None = None
+        # Keyed by call id: with incremental_output=True DashScope sends the
+        # tool name in the first chunk and the arguments incrementally across
+        # subsequent chunks, so accumulate fragments per call and emit one
+        # ToolCallEvent per call once the stream ends.
+        tool_accs: dict[str, dict[str, str]] = {}
+        last_call_id: str | None = None
 
         async for chunk in responses:
             if chunk.status_code != 200:
@@ -208,19 +213,32 @@ class DashScopeClient(LLMClient):
                             await context.send(ModelMessageChunk(text))
 
                 for tc in msg.get("tool_calls") or []:
-                    args = tc["function"]["arguments"]
-                    calls.append(
-                        ToolCallEvent(
-                            id=tc["id"],
-                            name=tc["function"]["name"],
-                            arguments=args if isinstance(args, str) else json.dumps(args),
-                        )
-                    )
+                    fn = tc.get("function") or {}
+                    # Later fragments may omit the id (and name); attribute
+                    # them to the most recent call.
+                    call_id = tc.get("id") or last_call_id
+                    if call_id is None:
+                        continue
+                    last_call_id = call_id
+                    acc = tool_accs.setdefault(call_id, {"name": "", "arguments": ""})
+                    if fn.get("name"):
+                        acc["name"] = fn["name"]
+                    args = fn.get("arguments")
+                    if isinstance(args, str):
+                        acc["arguments"] += args
+                    elif args is not None:
+                        acc["arguments"] += json.dumps(args)
 
         message: ModelMessage | None = None
         if full_content:
             message = ModelMessage(full_content)
             await context.send(message)
+
+        calls = [
+            ToolCallEvent(id=call_id, name=acc["name"], arguments=acc["arguments"] or "{}")
+            for call_id, acc in tool_accs.items()
+            if acc["name"]
+        ]
 
         return ModelResponse(
             message=message,
