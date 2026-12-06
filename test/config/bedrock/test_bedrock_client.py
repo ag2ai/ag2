@@ -5,13 +5,15 @@
 import pytest
 from dirty_equals import IsPartialDict
 
-from ag2 import Agent
+from ag2 import Agent, MemoryStream, ToolResult
+from ag2.config.bedrock import BedrockReasoningResponse
 from ag2.events import (
     ModelMessage,
     ModelMessageChunk,
     ModelReasoning,
     MultipartModelMessage,
     ToolCallEvent,
+    ToolResultEvent,
     Usage,
 )
 from ag2.testing import TestConfig
@@ -85,6 +87,27 @@ async def test_non_streaming_response(bedrock: FakeBedrock) -> None:
     assert events == [ModelMessage("The answer is 42.")]
 
 
+def _finish_without_arguments() -> ToolResult:
+    return ToolResult("executed", final=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_input", [False, 0, [], "", None])
+async def test_non_streaming_tool_input_must_be_an_object(bedrock: FakeBedrock, tool_input: object) -> None:
+    bedrock.response = make_converse_response(
+        stop_reason="tool_use",
+        content=[{"toolUse": {"toolUseId": "tc_1", "name": "finish", "input": tool_input}}],
+    )
+    agent = Agent("bedrock", config=bedrock.config())
+    agent.tool(_finish_without_arguments, name="finish")
+    stream = MemoryStream()
+
+    with pytest.raises(ValueError, match="Invalid Bedrock Converse tool input: expected a JSON object"):
+        await agent.ask("Finish.", stream=stream)
+
+    assert await stream.history.where(ToolResultEvent).all() == []
+
+
 @pytest.mark.asyncio
 async def test_non_streaming_reply_preserves_text_parts(bedrock: FakeBedrock) -> None:
     bedrock.response = make_converse_response(
@@ -108,9 +131,14 @@ async def test_non_streaming_reasoning_content(bedrock: FakeBedrock) -> None:
         ],
     )
 
-    _, events = await ask(bedrock.config())
+    response, events = await ask(bedrock.config())
 
     assert events == [ModelReasoning("thinking..."), ModelMessage("done")]
+    assert isinstance(response, BedrockReasoningResponse)
+    assert response.replay_blocks == [
+        {"reasoningContent": {"reasoningText": {"text": "thinking..."}}},
+        {"text": "done"},
+    ]
 
 
 @pytest.mark.asyncio
@@ -171,6 +199,7 @@ class TestStreaming:
                 {"contentBlockIndex": 0, "start": {"toolUse": {"toolUseId": "tc_1", "name": "noop"}}},
             ),
             ("contentBlockStop", {"contentBlockIndex": 0}),
+            ("messageStop", {"stopReason": "tool_use"}),
         ]
 
         result, _ = await ask(bedrock.config(streaming=True))
@@ -180,16 +209,23 @@ class TestStreaming:
     async def test_reasoning_delta(self, bedrock: FakeBedrock) -> None:
         bedrock.stream_events = [
             ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "hmm"}}}),
+            ("contentBlockStop", {"contentBlockIndex": 0}),
             ("contentBlockDelta", {"contentBlockIndex": 1, "delta": {"text": "answer"}}),
+            ("contentBlockStop", {"contentBlockIndex": 1}),
+            ("messageStop", {"stopReason": "end_turn"}),
         ]
 
-        _, events = await ask(bedrock.config(streaming=True))
+        response, events = await ask(bedrock.config(streaming=True))
 
         assert events == [ModelReasoning("hmm"), ModelMessageChunk("answer"), ModelMessage("answer")]
+        assert isinstance(response, BedrockReasoningResponse)
+        assert response.replay_blocks == [{"reasoningContent": {"reasoningText": {"text": "hmm"}}}, {"text": "answer"}]
 
     async def test_missing_metadata_yields_empty_usage(self, bedrock: FakeBedrock) -> None:
         bedrock.stream_events = [
             ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "hi"}}),
+            ("contentBlockStop", {"contentBlockIndex": 0}),
+            ("messageStop", {"stopReason": "end_turn"}),
         ]
 
         result, _ = await ask(bedrock.config(streaming=True))
