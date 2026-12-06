@@ -13,6 +13,7 @@ from ag2.events import (
     ToolResultEvent,
     ToolResultsEvent,
 )
+from ag2.types import SendableMessage
 
 
 def test_tool_calls_event_wrapper_round_trips() -> None:
@@ -73,3 +74,30 @@ def test_tool_error_round_trip_preserves_error_and_message(error: Exception) -> 
         assert restored.parent_id == "call-1"
         assert restored.name == "get_weather"
         assert str(restored.error) == str(error)
+
+
+@pytest.mark.parametrize(
+    ("returned", "expected"),
+    [
+        pytest.param({"city": "Paris", "temp_c": 21}, '{"city":"Paris","temp_c":21}', id="dict"),
+        pytest.param([1, "two"], '[1,"two"]', id="list"),
+        pytest.param(42, "42", id="int"),
+        pytest.param(b"\xff", "b'\\xff'", id="no-json-form"),
+        pytest.param("21 C", "21 C", id="plain-text"),
+    ],
+)
+def test_structured_tool_result_round_trips_as_json(returned: SendableMessage, expected: str) -> None:
+    # A tool returning a ``dict`` yields a ``DataInput`` part. The wire carries text
+    # only, so it must be the JSON a provider mapper would send, not ``str(part)``
+    # ("DataInput(data={...})").
+    call = ToolCallEvent(id="call-1", name="get_weather", arguments="{}")
+    sent = ToolResultEvent.from_call(call, ToolResult(returned))
+
+    message = build_tool_result_message([sent], history_events=[sent], task_id="task-1")
+    parsed = parse_message(message)
+    [from_tool_results] = parsed.tool_results
+    [from_history] = parsed.history_events
+
+    received = ToolResultEvent(parent_id="call-1", name="get_weather", result=ToolResult(expected))
+    assert from_tool_results == received
+    assert from_history == received

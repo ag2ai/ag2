@@ -11,6 +11,7 @@ from typing import Any
 
 from a2a.types import Part
 from google.protobuf import json_format, struct_pb2
+from pydantic_core import PydanticSerializationError, to_json
 
 from ag2.config.input_acceptance import binary_kind_of
 from ag2.events import (
@@ -124,11 +125,25 @@ def tool_result_to_text(result: ToolResult) -> str:
 
     Used by every wire shape that needs the textual content of a tool
     result (``tool-result+json`` Part, ``ag2.history+json`` events).
-    Non-text parts fall back to ``str()`` because the wire layer carries
-    text only — binary results must be re-attached at the message level
-    if ever needed.
+    A ``DataInput`` part (a tool that returned a ``dict``, a number, a
+    list, …) is rendered as JSON, the same text the provider mappers
+    give the model for a local tool. Other non-text parts fall back to
+    ``str()`` because the wire layer carries text only — binary results
+    must be re-attached at the message level if ever needed.
     """
-    return "".join(part.content if isinstance(part, TextInput) else str(part) for part in result.parts)
+    return "".join(_result_part_to_text(part) for part in result.parts)
+
+
+def _result_part_to_text(part: Input) -> str:
+    if isinstance(part, TextInput):
+        return part.content
+    if isinstance(part, DataInput):
+        try:
+            return to_json(part.data).decode()
+        except PydanticSerializationError:
+            # A value with no JSON form must not fail the tool round trip.
+            return str(part.data)
+    return str(part)
 
 
 def _value_from(value: Any) -> struct_pb2.Value:
