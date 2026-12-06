@@ -229,7 +229,7 @@ async def test_stream_rejects_invalid_message_framing(context: Context, nonempty
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["start", "stop", "delta"])
-@pytest.mark.parametrize("invalid_index", [0, -3, 5], ids=["reused", "underflow", "overflow"])
+@pytest.mark.parametrize("invalid_index", [0, -1, -3, 5], ids=["reused", "negative-alias", "underflow", "overflow"])
 async def test_stream_rejects_invalid_block_index(context: Context, kind: str, invalid_index: int) -> None:
     message = _message(TextBlock(type="text", text="Answer"))
     message.content.append(ThinkingBlock(type="thinking", thinking="Reasoning", signature="signed"))

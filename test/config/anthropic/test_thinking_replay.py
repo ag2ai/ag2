@@ -27,7 +27,7 @@ from anthropic.types import (
 from dirty_equals import IsPartialDict
 from fast_depends.use import SerializerCls
 
-from ag2 import Agent, Context, MemoryStream
+from ag2 import Context
 from ag2.compact import TailWindowCompact
 from ag2.config.anthropic import AnthropicClient, AnthropicConfig
 from ag2.config.anthropic.events import AnthropicContainerUploadEvent
@@ -828,11 +828,13 @@ class TestAnthropicThinkingReplay:
             "insert",
             "remove-and-insert",
             "reorder",
+            "reorder-prefix",
             "duplicate-with-empty",
         ],
     )
     async def test_replays_edited_multipart_text_without_removing_unchanged_native_blocks(
         self,
+        context: Context,
         streaming: bool,
         reload: bool,
         edit: str,
@@ -857,55 +859,59 @@ class TestAnthropicThinkingReplay:
         api.reply([TextBlock(type="text", text="Done.")])
 
         expected: list[ContentBlock] = [first, signed, second, third]
+        await context.send(ModelRequest([TextInput("Question")]))
         async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
-            agent = Agent("weather", config=_config(http_client, streaming=streaming))
-            stream = MemoryStream()
-            reply = await agent.ask("Question", stream=stream)
+            client = _config(http_client, streaming=streaming).create()
+            response = await _call(client, context, [])
             if edit == "boundaries":
-                reply.response.message = MultipartModelMessage(["First", " second.", "Third."])
+                response.message = MultipartModelMessage(["First", " second.", "Third."])
                 expected = [
                     TextBlock(type="text", text="First"),
                     signed,
                     TextBlock(type="text", text=" second."),
                     third,
                 ]
-                assert reply.body == "First second.Third."
+                assert response.content == "First second.Third."
             elif edit == "rewrite":
-                reply.response.message = MultipartModelMessage(["One.", "Two.", "Third."])
+                response.message = MultipartModelMessage(["One.", "Two.", "Third."])
                 expected = [TextBlock(type="text", text="One."), signed, TextBlock(type="text", text="Two."), third]
             elif edit == "remove":
-                reply.response.message = MultipartModelMessage(["second.", "Third."])
+                response.message = MultipartModelMessage(["second.", "Third."])
                 expected = [signed, second, third]
             elif edit == "insert":
-                reply.response.message = MultipartModelMessage(["Start.", "First ", "second.", "Third.", "End."])
+                response.message = MultipartModelMessage(["Start.", "First ", "second.", "Third.", "End."])
                 expected = [TextBlock(type="text", text="Start."), *expected, TextBlock(type="text", text="End.")]
             elif edit == "remove-and-insert":
-                reply.response.message = MultipartModelMessage(["second.", "Third.", "End."])
+                response.message = MultipartModelMessage(["second.", "Third.", "End."])
                 expected = [signed, second, third, TextBlock(type="text", text="End.")]
             elif edit == "reorder":
-                reply.response.message = MultipartModelMessage(["Third.", "second.", "First "])
+                response.message = MultipartModelMessage(["Third.", "second.", "First "])
                 expected = [
                     TextBlock(type="text", text="Third."),
                     signed,
                     second,
                     TextBlock(type="text", text="First "),
                 ]
+            elif edit == "reorder-prefix":
+                response.message = MultipartModelMessage(["second.", "First ", "Third."])
+                expected = [second, signed, TextBlock(type="text", text="First "), third]
             elif edit == "duplicate-with-empty":
-                reply.response.message = MultipartModelMessage(["First ", "", "First "])
+                response.message = MultipartModelMessage(["First ", "", "First "])
                 fresh = TextBlock(type="text", text="First ")
                 expected = [fresh, signed, fresh]
 
-            history = list(await stream.history.get_events())
+            await context.send(response)
+            history = await context.stream.history.get_events()
             if reload:
                 store = MemoryKnowledgeStore()
                 log = EventLogWriter(store)
-                await log.persist(stream.id, history)
-                history = await log.load(stream.id)
-                durable_log = await store.read(f"{LOG_PREFIX}{stream.id}.jsonl")
+                await log.persist(context.stream.id, history)
+                history = await log.load(context.stream.id)
+                durable_log = await store.read(f"{LOG_PREFIX}{context.stream.id}.jsonl")
                 assert durable_log is not None
                 assert ("Obsolete evidence." in durable_log) == (edit in ("unchanged", "insert"))
                 assert ("Retained evidence." in durable_log) == (edit not in ("reorder", "duplicate-with-empty"))
-            await agent.resume(*history, ModelRequest([TextInput("Follow-up")]))
+            await _call(client, context, [], history=[*history, ModelRequest([TextInput("Follow-up")])])
 
         _, _, follow_up = api.requests
         assert follow_up == IsPartialDict({
@@ -931,7 +937,13 @@ class TestAnthropicThinkingReplay:
         ],
     )
     async def test_replays_edited_duplicate_text_without_misplacing_citations(
-        self, streaming: bool, reload: bool, first_text: str, edited_parts: list[str], expected_order: list[str]
+        self,
+        context: Context,
+        streaming: bool,
+        reload: bool,
+        first_text: str,
+        edited_parts: list[str],
+        expected_order: list[str],
     ) -> None:
         left = CitationCharLocation(
             type="char_location",
@@ -949,25 +961,25 @@ class TestAnthropicThinkingReplay:
         api.reply([first, signed, last])
         api.reply([TextBlock(type="text", text="Done.")])
 
+        await context.send(ModelRequest([TextInput("Question")]))
         async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
-            agent = Agent("weather", config=_config(http_client, streaming=streaming))
-            stream = MemoryStream()
-            reply = await agent.ask("Question", stream=stream)
-            reply.response.message = (
+            client = _config(http_client, streaming=streaming).create()
+            response = await _call(client, context, [])
+            response.message = (
                 MultipartModelMessage(edited_parts) if len(edited_parts) > 1 else ModelMessage(edited_parts[0])
             )
-            history = await stream.history.get_events()
+            await context.send(response)
+            history = await context.stream.history.get_events()
             if reload:
                 store = MemoryKnowledgeStore()
                 log = EventLogWriter(store)
-                await log.persist(stream.id, history)
-                history = await log.load(stream.id)
-            await agent.resume(*history, ModelRequest([TextInput("Follow-up")]))
-            if reload:
-                durable_log = await store.read(f"{LOG_PREFIX}{stream.id}.jsonl")
+                await log.persist(context.stream.id, history)
+                history = await log.load(context.stream.id)
+                durable_log = await store.read(f"{LOG_PREFIX}{context.stream.id}.jsonl")
                 assert durable_log is not None
                 assert ("Left evidence." in durable_log) == ("first" in expected_order)
                 assert ("Right evidence." in durable_log) == ("last" in expected_order)
+            await _call(client, context, [], history=[*history, ModelRequest([TextInput("Follow-up")])])
 
         expected_blocks = {
             "first": first.model_dump(mode="json", exclude_unset=True),
@@ -983,7 +995,9 @@ class TestAnthropicThinkingReplay:
             {"role": "user", "content": "Follow-up"},
         ]
 
-    async def test_jsonl_replay_drops_citations_when_an_equal_length_edit_removes_a_duplicate(self) -> None:
+    async def test_jsonl_replay_drops_citations_when_an_equal_length_edit_removes_a_duplicate(
+        self, context: Context
+    ) -> None:
         left = CitationCharLocation(
             type="char_location",
             cited_text="Left evidence.",
@@ -1001,15 +1015,17 @@ class TestAnthropicThinkingReplay:
         ])
         api.reply([TextBlock(type="text", text="Done.")])
 
+        await context.send(ModelRequest([TextInput("Question")]))
         async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
-            agent = Agent("weather", config=_config(http_client))
-            stream = MemoryStream()
-            reply = await agent.ask("Question", stream=stream)
-            reply.response.message = MultipartModelMessage(["A", "B", "C"])
+            client = _config(http_client).create()
+            response = await _call(client, context, [])
+            response.message = MultipartModelMessage(["A", "B", "C"])
+            await context.send(response)
             store = MemoryKnowledgeStore()
             log = EventLogWriter(store)
-            await log.persist(stream.id, await stream.history.get_events())
-            await agent.resume(*await log.load(stream.id), ModelRequest([TextInput("Follow-up")]))
+            await log.persist(context.stream.id, await context.stream.history.get_events())
+            history = await log.load(context.stream.id)
+            await _call(client, context, [], history=[*history, ModelRequest([TextInput("Follow-up")])])
 
         _, follow_up = api.requests
         assert follow_up["messages"] == [
@@ -1017,7 +1033,7 @@ class TestAnthropicThinkingReplay:
             {"role": "assistant", "content": [{"type": "text", "text": part} for part in ("A", "B", "C")]},
             {"role": "user", "content": "Follow-up"},
         ]
-        saved = await store.read(f"{LOG_PREFIX}{stream.id}.jsonl")
+        saved = await store.read(f"{LOG_PREFIX}{context.stream.id}.jsonl")
         assert saved is not None and "Left evidence." not in saved and "Right evidence." not in saved
 
     async def test_empty_edited_reply_is_not_replayed_after_jsonl_reload(self, context: Context) -> None:
@@ -1170,15 +1186,22 @@ class TestAnthropicThinkingReplay:
             await context.send(ToolResultsEvent([ToolErrorEvent.from_call(call, ValueError("Invalid arguments"))]))
             await _call(client, context, tools)
 
-        _, assistant, result = api.requests[-1]["messages"]
-        assert assistant == {
-            "role": "assistant",
-            "content": [
-                tool_turn[0].model_dump(mode="json"),
-                {"type": "tool_use", "id": call.id, "name": "weather", "input": {}},
-            ],
-        }
-        assert result["content"][0]["is_error"] is True
+        assert api.requests[-1] == IsPartialDict({
+            "messages": [
+                {"role": "user", "content": "Check the weather."},
+                {
+                    "role": "assistant",
+                    "content": [
+                        tool_turn[0].model_dump(mode="json"),
+                        {"type": "tool_use", "id": call.id, "name": "weather", "input": {}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [IsPartialDict({"type": "tool_result", "tool_use_id": call.id, "is_error": True})],
+                },
+            ]
+        })
 
     async def test_compaction_keeps_signed_tool_round_within_budget(
         self, context: Context, weather: FunctionTool, tool_turn: list[ContentBlock]
