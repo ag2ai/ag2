@@ -105,6 +105,25 @@ async def test_extra_body_is_merged_into_the_request(extra_body: dict[str, Any] 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["json", "sse"])
+async def test_extra_body_overrides_unsupported_service_tier(streaming: bool) -> None:
+    captured: _Captured = {}
+    async with _capturing_client(captured, stream=streaming) as http_client:
+        await _ask(
+            AnthropicConfig(
+                model="claude-sonnet-5",
+                api_key="test",
+                http_client=http_client,
+                streaming=streaming,
+                service_tier="custom",
+                extra_body={"service_tier": "auto"},
+            )
+        )
+
+    assert captured["body"] == IsPartialDict({"service_tier": "auto"})
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("speed", ["standard", "fast", None])
 async def test_speed_reaches_the_api_when_set(speed: Literal["standard", "fast"] | None, streaming: bool) -> None:

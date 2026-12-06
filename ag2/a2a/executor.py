@@ -165,12 +165,9 @@ class _TaskWriter:
             # containing only pending calls. It does not replace the model's reply.
             if not _is_tool_handoff(event):
                 self.answer_text = "".join(self._call_text) or self._finished_chunk_text
-                # A tool-only response may have chunks but no message to edit.
-                # Preserve them unless a prior ModelMessage acknowledged text
-                # that the response then explicitly dropped.
-                if (content := event.content) is None:
-                    content = "" if self._finished_chunk_text else self.answer_text
-                self._reply_text = content
+                # No final message leaves the streamed text intact. An explicit
+                # empty message replaces it, just like any other rewrite.
+                self._reply_text = content if (content := event.content) is not None else self.answer_text
             self._call_text.clear()
             self._finished_chunk_text = ""
         elif isinstance(event, ClientToolCallEvent):

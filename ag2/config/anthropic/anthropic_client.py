@@ -244,13 +244,12 @@ class AnthropicClient(LLMClient):
             create_kwargs["metadata"] = cast(MetadataParam, metadata)
         if (speed := options.get("speed")) is not None:
             create_kwargs["speed"] = speed
-        if (service_tier := options.get("service_tier")) is not None:
-            if service_tier == "auto":
-                create_kwargs["service_tier"] = "auto"
-            elif service_tier == "standard_only":
-                create_kwargs["service_tier"] = "standard_only"
-            else:
-                raise ValueError(f"Unsupported Anthropic service tier: {service_tier!r}")
+        # Only pass SDK-supported values here; extra_body can override the tier below.
+        service_tier = options.get("service_tier")
+        if service_tier == "auto":
+            create_kwargs["service_tier"] = "auto"
+        elif service_tier == "standard_only":
+            create_kwargs["service_tier"] = "standard_only"
         if output_config := response_proto_to_output_config(response_schema):
             create_kwargs["output_config"] = output_config
         betas: set[str] = set()

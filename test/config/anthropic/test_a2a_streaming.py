@@ -43,7 +43,7 @@ class _EditFinal(BaseMiddleware):
 
     async def on_llm_call(self, call_next: LLMCall, events: Sequence[BaseEvent], context: Context) -> ModelResponse:
         response = await call_next(events, context)
-        response.message = ModelMessage(self.text) if self.text else None
+        response.message = ModelMessage(self.text)
         return response
 
 
@@ -84,8 +84,12 @@ async def test_paused_and_final_text_each_stream_once(streamed: str | None, edit
 
 
 @pytest.mark.asyncio
-async def test_a2a_keeps_chunks_when_provider_returns_no_final_message() -> None:
-    server_agent = Agent("server", config=TestConfig(ModelMessageChunk("Streamed answer"), ModelResponse()))
+@pytest.mark.parametrize("message_completed", [False, True], ids=["chunk-only", "completed-message"])
+async def test_a2a_keeps_chunks_when_provider_returns_no_final_message(message_completed: bool) -> None:
+    script: list[BaseEvent] = [ModelMessageChunk("Streamed answer")]
+    if message_completed:
+        script.append(ModelMessage("Streamed answer"))
+    server_agent = Agent("server", config=TestConfig(*script, ModelResponse()))
     server = A2AServer(server_agent)
     url = "http://test"
     client = Agent(
