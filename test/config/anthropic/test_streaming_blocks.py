@@ -229,7 +229,8 @@ async def test_stream_rejects_invalid_message_framing(context: Context, nonempty
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["start", "stop", "delta"])
-async def test_stream_rejects_reused_block_index(context: Context, kind: str) -> None:
+@pytest.mark.parametrize("invalid_index", [0, -3, 5], ids=["reused", "underflow", "overflow"])
+async def test_stream_rejects_invalid_block_index(context: Context, kind: str, invalid_index: int) -> None:
     message = _message(TextBlock(type="text", text="Answer"))
     message.content.append(ThinkingBlock(type="thinking", thinking="Reasoning", signature="signed"))
     frames = stream_response(message).text.strip().split("\n\n")
@@ -237,7 +238,7 @@ async def test_stream_rejects_reused_block_index(context: Context, kind: str) ->
         event, data = frame.split("\ndata: ", 1)
         payload = json.loads(data)
         if payload["type"] == f"content_block_{kind}" and payload["index"] == 1:
-            payload["index"] = 0
+            payload["index"] = invalid_index
             frames[i] = f"{event}\ndata: {json.dumps(payload)}"
             break
     reply = httpx2.Response(200, text="\n\n".join(frames) + "\n\n", headers={"content-type": "text/event-stream"})

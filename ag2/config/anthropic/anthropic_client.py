@@ -4,12 +4,13 @@
 
 import json
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import AsyncIterator, Iterable, Sequence
 from itertools import chain
 from typing import Any, Literal, Required, TypedDict, cast
 
 import httpx2
 from anthropic import NOT_GIVEN, AsyncAnthropic, AsyncMessageStream, OpenTelemetryClientOption
+from anthropic.lib.streaming import ParsedMessageStreamEvent
 from anthropic.types import (
     ContainerUploadBlock,
     ContentBlock,
@@ -355,8 +356,11 @@ class AnthropicClient(LLMClient):
             self._last_message_id = message.id
 
     async def _emit_provider_observation(self, block: ContentBlock, context: ConversationContext) -> bool:
-        if isinstance(block, (ServerToolUseBlock, AnthropicServerToolResultBlockType)):
-            await self._emit_builtin_tool_block(block, context)
+        if isinstance(block, ServerToolUseBlock):
+            if call := AnthropicServerToolCallObservation.from_block(block, observation_only=True):
+                await context.send(call)
+        elif isinstance(block, AnthropicServerToolResultBlockType):
+            await context.send(AnthropicServerToolResultObservation.from_block(block, observation_only=True))
         elif isinstance(block, RedactedThinkingBlock):
             await context.send(AnthropicRedactedThinkingObservation(block=block))
         elif isinstance(block, ContainerUploadBlock):
@@ -364,17 +368,6 @@ class AnthropicClient(LLMClient):
         else:
             return False
         return True
-
-    async def _emit_builtin_tool_block(
-        self, block: ServerToolUseBlock | AnthropicServerToolResultBlockType, context: ConversationContext
-    ) -> None:
-        if isinstance(block, ServerToolUseBlock):
-            if not isinstance(block.input, dict):
-                block = block.model_copy(update={"input": {}})
-            if call := AnthropicServerToolCallObservation.from_block(block, observation_only=True):
-                await context.send(call)
-        else:
-            await context.send(AnthropicServerToolResultObservation.from_block(block, observation_only=True))
 
     def _build_system(self, prompt: Iterable[str]) -> str | list[TextBlockParam]:
         text = "\n".join(prompt)
@@ -387,12 +380,9 @@ class AnthropicClient(LLMClient):
         response: Message,
         context: "ConversationContext",
         *,
-        blocks: list[ContentBlock | None] | None = None,
+        blocks: list[ContentBlock | None],
     ) -> AnthropicModelResponse:
         calls: list[ToolCallEvent] = []
-        if blocks is None:
-            blocks = [_accepted_block(raw) for raw in response.content]
-
         for raw_block, block in zip(response.content, blocks, strict=True):
             if block is None:
                 continue
@@ -427,7 +417,7 @@ class AnthropicClient(LLMClient):
         block_index = 0
         message: Message | None = None
 
-        async for event in stream:
+        async for event in _checked_stream_events(stream):
             if event.type == "message_start":
                 if event.message.content:
                     raise httpx2.RemoteProtocolError("Invalid Anthropic SSE message_start")
@@ -490,6 +480,16 @@ class AnthropicClient(LLMClient):
             raise httpx2.RemoteProtocolError("Anthropic SSE stream ended before message_stop")
         result = await _normalize_response(message, blocks, calls, context)
         return result, message, blocks
+
+
+async def _checked_stream_events(stream: AsyncMessageStream[None]) -> "AsyncIterator[ParsedMessageStreamEvent[None]]":
+    # The SDK can index its snapshot before yielding a malformed delta/stop to
+    # AG2. Translate the SDK error here, not errors from stream observers.
+    try:
+        async for event in stream:
+            yield event
+    except IndexError as exc:
+        raise httpx2.RemoteProtocolError("Invalid Anthropic SSE block index") from exc
 
 
 def _accepted_block(block: ContentBlock) -> ContentBlock | None:

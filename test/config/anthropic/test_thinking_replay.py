@@ -11,10 +11,12 @@ import httpx2
 import pytest
 from anthropic import APIError
 from anthropic.types import (
+    CitationCharLocation,
     ContainerUploadBlock,
     ContentBlock,
     Message,
     RedactedThinkingBlock,
+    ServerToolCaller,
     ServerToolUseBlock,
     TextBlock,
     ThinkingBlock,
@@ -25,7 +27,7 @@ from anthropic.types import (
 from dirty_equals import IsPartialDict
 from fast_depends.use import SerializerCls
 
-from ag2 import Context
+from ag2 import Agent, Context, MemoryStream
 from ag2.compact import TailWindowCompact
 from ag2.config.anthropic import AnthropicClient, AnthropicConfig
 from ag2.config.anthropic.events import AnthropicContainerUploadEvent
@@ -36,6 +38,7 @@ from ag2.events import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    MultipartModelMessage,
     TextInput,
     ToolCallEvent,
     ToolCallsEvent,
@@ -813,6 +816,210 @@ class TestAnthropicThinkingReplay:
             ]
         })
 
+    @pytest.mark.parametrize("streaming", [False, True], ids=["json", "sse"])
+    @pytest.mark.parametrize("reload", [False, True], ids=["in-memory", "jsonl"])
+    @pytest.mark.parametrize(
+        "edit",
+        [
+            "unchanged",
+            "boundaries",
+            "rewrite",
+            "remove",
+            "insert",
+            "remove-and-insert",
+            "reorder",
+            "duplicate-with-empty",
+        ],
+    )
+    async def test_replays_edited_multipart_text_without_removing_unchanged_native_blocks(
+        self,
+        streaming: bool,
+        reload: bool,
+        edit: str,
+    ) -> None:
+        obsolete = CitationCharLocation(
+            type="char_location",
+            cited_text="Obsolete evidence.",
+            document_index=0,
+            document_title=None,
+            start_char_index=0,
+            end_char_index=18,
+        )
+        retained = obsolete.model_copy(update={"cited_text": "Retained evidence.", "document_index": 1})
+        paused = TextBlock(type="text", text="Earlier pause slice.")
+        first = TextBlock(type="text", text="First ", citations=[obsolete])
+        second = TextBlock(type="text", text="second.")
+        third = TextBlock(type="text", text="Third.", citations=[retained])
+        signed = ThinkingBlock(type="thinking", thinking="Check the source.", signature="sig-multipart")
+        api = MessagesStub()
+        api.reply([paused], stop="pause_turn")
+        api.reply([first, signed, second, third])
+        api.reply([TextBlock(type="text", text="Done.")])
+
+        expected: list[ContentBlock] = [first, signed, second, third]
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
+            agent = Agent("weather", config=_config(http_client, streaming=streaming))
+            stream = MemoryStream()
+            reply = await agent.ask("Question", stream=stream)
+            if edit == "boundaries":
+                reply.response.message = MultipartModelMessage(["First", " second.", "Third."])
+                expected = [
+                    TextBlock(type="text", text="First"),
+                    signed,
+                    TextBlock(type="text", text=" second."),
+                    third,
+                ]
+                assert reply.body == "First second.Third."
+            elif edit == "rewrite":
+                reply.response.message = MultipartModelMessage(["One.", "Two.", "Third."])
+                expected = [TextBlock(type="text", text="One."), signed, TextBlock(type="text", text="Two."), third]
+            elif edit == "remove":
+                reply.response.message = MultipartModelMessage(["second.", "Third."])
+                expected = [signed, second, third]
+            elif edit == "insert":
+                reply.response.message = MultipartModelMessage(["Start.", "First ", "second.", "Third.", "End."])
+                expected = [TextBlock(type="text", text="Start."), *expected, TextBlock(type="text", text="End.")]
+            elif edit == "remove-and-insert":
+                reply.response.message = MultipartModelMessage(["second.", "Third.", "End."])
+                expected = [signed, second, third, TextBlock(type="text", text="End.")]
+            elif edit == "reorder":
+                reply.response.message = MultipartModelMessage(["Third.", "second.", "First "])
+                expected = [
+                    TextBlock(type="text", text="Third."),
+                    signed,
+                    second,
+                    TextBlock(type="text", text="First "),
+                ]
+            elif edit == "duplicate-with-empty":
+                reply.response.message = MultipartModelMessage(["First ", "", "First "])
+                fresh = TextBlock(type="text", text="First ")
+                expected = [fresh, signed, fresh]
+
+            history = list(await stream.history.get_events())
+            if reload:
+                store = MemoryKnowledgeStore()
+                log = EventLogWriter(store)
+                await log.persist(stream.id, history)
+                history = await log.load(stream.id)
+                durable_log = await store.read(f"{LOG_PREFIX}{stream.id}.jsonl")
+                assert durable_log is not None
+                assert ("Obsolete evidence." in durable_log) == (edit in ("unchanged", "insert"))
+                assert ("Retained evidence." in durable_log) == (edit not in ("reorder", "duplicate-with-empty"))
+            await agent.resume(*history, ModelRequest([TextInput("Follow-up")]))
+
+        _, _, follow_up = api.requests
+        assert follow_up == IsPartialDict({
+            "messages": [
+                {"role": "user", "content": "Question"},
+                {
+                    "role": "assistant",
+                    "content": [block.model_dump(mode="json", exclude_unset=True) for block in [paused, *expected]],
+                },
+                {"role": "user", "content": "Follow-up"},
+            ]
+        })
+
+    @pytest.mark.parametrize("streaming", [False, True], ids=["json", "sse"])
+    @pytest.mark.parametrize("reload", [False, True], ids=["in-memory", "jsonl"])
+    @pytest.mark.parametrize(
+        ("first_text", "edited_parts", "expected_order"),
+        [
+            pytest.param("A", ["B", "B"], ["B", "signed", "last"], id="replacement-matches-unchanged-slot"),
+            pytest.param("B", ["B"], ["B", "signed"], id="ambiguous-duplicate-removal"),
+            pytest.param("B", ["B", "B", "C"], ["first", "signed", "last", "C"], id="insert-after-fixed-duplicates"),
+            pytest.param("", ["", "B", "B"], ["signed", "B", "B"], id="native-empty-does-not-shift-citation"),
+        ],
+    )
+    async def test_replays_edited_duplicate_text_without_misplacing_citations(
+        self, streaming: bool, reload: bool, first_text: str, edited_parts: list[str], expected_order: list[str]
+    ) -> None:
+        left = CitationCharLocation(
+            type="char_location",
+            cited_text="Left evidence.",
+            document_index=0,
+            document_title=None,
+            start_char_index=0,
+            end_char_index=14,
+        )
+        right = left.model_copy(update={"cited_text": "Right evidence.", "document_index": 1})
+        signed = ThinkingBlock(type="thinking", thinking="Check the source.", signature="sig-duplicates")
+        first = TextBlock(type="text", text=first_text, citations=[left])
+        last = TextBlock(type="text", text="B", citations=[right])
+        api = MessagesStub()
+        api.reply([first, signed, last])
+        api.reply([TextBlock(type="text", text="Done.")])
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
+            agent = Agent("weather", config=_config(http_client, streaming=streaming))
+            stream = MemoryStream()
+            reply = await agent.ask("Question", stream=stream)
+            reply.response.message = (
+                MultipartModelMessage(edited_parts) if len(edited_parts) > 1 else ModelMessage(edited_parts[0])
+            )
+            history = await stream.history.get_events()
+            if reload:
+                store = MemoryKnowledgeStore()
+                log = EventLogWriter(store)
+                await log.persist(stream.id, history)
+                history = await log.load(stream.id)
+            await agent.resume(*history, ModelRequest([TextInput("Follow-up")]))
+            if reload:
+                durable_log = await store.read(f"{LOG_PREFIX}{stream.id}.jsonl")
+                assert durable_log is not None
+                assert ("Left evidence." in durable_log) == ("first" in expected_order)
+                assert ("Right evidence." in durable_log) == ("last" in expected_order)
+
+        expected_blocks = {
+            "first": first.model_dump(mode="json", exclude_unset=True),
+            "signed": signed.model_dump(mode="json"),
+            "last": last.model_dump(mode="json", exclude_unset=True),
+            "B": {"type": "text", "text": "B"},
+            "C": {"type": "text", "text": "C"},
+        }
+        _, follow_up = api.requests
+        assert follow_up["messages"] == [
+            {"role": "user", "content": "Question"},
+            {"role": "assistant", "content": [expected_blocks[block] for block in expected_order]},
+            {"role": "user", "content": "Follow-up"},
+        ]
+
+    async def test_jsonl_replay_drops_citations_when_an_equal_length_edit_removes_a_duplicate(self) -> None:
+        left = CitationCharLocation(
+            type="char_location",
+            cited_text="Left evidence.",
+            document_index=0,
+            document_title=None,
+            start_char_index=0,
+            end_char_index=14,
+        )
+        right = left.model_copy(update={"cited_text": "Right evidence.", "document_index": 1})
+        api = MessagesStub()
+        api.reply([
+            TextBlock(type="text", text="A", citations=[left]),
+            TextBlock(type="text", text="A", citations=[right]),
+            TextBlock(type="text", text="B"),
+        ])
+        api.reply([TextBlock(type="text", text="Done.")])
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
+            agent = Agent("weather", config=_config(http_client))
+            stream = MemoryStream()
+            reply = await agent.ask("Question", stream=stream)
+            reply.response.message = MultipartModelMessage(["A", "B", "C"])
+            store = MemoryKnowledgeStore()
+            log = EventLogWriter(store)
+            await log.persist(stream.id, await stream.history.get_events())
+            await agent.resume(*await log.load(stream.id), ModelRequest([TextInput("Follow-up")]))
+
+        _, follow_up = api.requests
+        assert follow_up["messages"] == [
+            {"role": "user", "content": "Question"},
+            {"role": "assistant", "content": [{"type": "text", "text": part} for part in ("A", "B", "C")]},
+            {"role": "user", "content": "Follow-up"},
+        ]
+        saved = await store.read(f"{LOG_PREFIX}{stream.id}.jsonl")
+        assert saved is not None and "Left evidence." not in saved and "Right evidence." not in saved
+
     async def test_empty_edited_reply_is_not_replayed_after_jsonl_reload(self, context: Context) -> None:
         api = MessagesStub()
         api.reply([TextBlock(type="text", text="Part one"), TextBlock(type="text", text="Part two")])
@@ -896,6 +1103,52 @@ class TestAnthropicThinkingReplay:
                         {"type": "tool_result", "tool_use_id": added.id, "content": "Sunny in Lille."},
                     ],
                 },
+            ]
+        })
+
+    @pytest.mark.parametrize("replace", [False, True], ids=["removed", "replaced"])
+    async def test_jsonl_does_not_retain_stale_tool_vendor_metadata(
+        self, context: Context, weather: FunctionTool, tool_turn: list[ContentBlock], replace: bool
+    ) -> None:
+        api = MessagesStub()
+        original = ToolUseBlock(
+            type="tool_use",
+            id="toolu_1",
+            name="weather",
+            input={"city": "Paris"},
+            caller=ServerToolCaller(type="code_execution_20250825", tool_id="stale-caller-id"),
+            toolset_name="stale-toolset-name",
+        )
+        api.reply([tool_turn[0], original], stop="tool_use")
+        api.reply([TextBlock(type="text", text="Done.")])
+        tools = await weather.schemas(context)
+        await context.send(ModelRequest([TextInput("Check the weather.")]))
+        updated = {"caller": {"type": "direct"}, "toolset_name": "forecast"} if replace else {}
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(api)) as http_client:
+            client = _config(http_client).create()
+            response = await _call(client, context, tools)
+            [call] = response.tool_calls.calls
+            call.vendor_metadata = updated
+            await _finish_weather_tool(response, context, weather)
+            store = MemoryKnowledgeStore()
+            log = EventLogWriter(store)
+            await log.persist(context.stream.id, await context.stream.history.get_events())
+            durable_log = await store.read(f"{LOG_PREFIX}{context.stream.id}.jsonl")
+            assert durable_log is not None
+            assert "stale-caller-id" not in durable_log and "stale-toolset-name" not in durable_log
+            await _call(client, context, tools, history=await log.load(context.stream.id))
+
+        _, follow_up = api.requests
+        wire_call = original.model_dump(mode="json", exclude={"caller", "toolset_name"}) | updated
+        wire_result = {"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny in Paris."}
+        if replace:
+            wire_result["toolset_name"] = "forecast"
+        assert follow_up == IsPartialDict({
+            "messages": [
+                {"role": "user", "content": "Check the weather."},
+                {"role": "assistant", "content": [tool_turn[0].model_dump(mode="json"), wire_call]},
+                {"role": "user", "content": [wire_result]},
             ]
         })
 

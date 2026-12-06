@@ -66,6 +66,7 @@ from ag2.config.anthropic.events import (
     AnthropicServerToolResultEvent,
     AnthropicThinkingEvent,
     decode_tool_input,
+    message_parts,
 )
 from ag2.events import (
     BaseEvent,
@@ -74,9 +75,9 @@ from ag2.events import (
     DataInput,
     DrainedModelRequest,
     FileIdInput,
+    Input,
     ModelRequest,
     ModelResponse,
-    MultipartModelMessage,
     TextInput,
     ToolCallEvent,
     ToolErrorEvent,
@@ -861,6 +862,57 @@ def _resolve_tool_round(
     return {key: call for key, call in calls_by_id.items() if key in results}, results
 
 
+def _request_part_to_api(part: Input, serializer: SerializerProto) -> ContentBlockParam:
+    if isinstance(part, TextInput):
+        return _text_block(part.content)
+    if isinstance(part, DataInput):
+        return _text_block(serializer.encode(part.data).decode())
+    if isinstance(part, FileIdInput):
+        if isinstance(part, UploadedFile) and part.provider not in (None, FileProvider.ANTHROPIC):
+            raise UnsupportedInputError(
+                f"file uploaded via '{part.provider.value}' cannot be used with '{FileProvider.ANTHROPIC.value}'",
+                "anthropic",
+            )
+        return _file_id_block(part.file_id, part.filename)
+    if isinstance(part, UrlInput):
+        return _url_block(part)
+    if isinstance(part, BinaryInput):
+        if part.kind is BinaryType.IMAGE:
+            image = _image_block(part)
+            if part.vendor_metadata.get("citations") is not None:
+                raise UnsupportedInputError("BinaryInput(image, citations)", "anthropic")
+            if (cache_control := _cache_control(part)) is not None:
+                image["cache_control"] = cache_control
+            return image
+        if part.kind is BinaryType.DOCUMENT:
+            document = _document_block(part)
+            if (cache_control := _cache_control(part)) is not None:
+                document["cache_control"] = cache_control
+            if (citations := _citations(part)) is not None:
+                document["citations"] = citations
+            return document
+        raise UnsupportedInputError(f"BinaryInput({part.kind.value})", "anthropic")
+    raise UnsupportedInputError(type(part).__name__, "anthropic")
+
+
+def _assistant_content(
+    response: ModelResponse,
+    legacy_blocks: list[ContentBlockParam],
+    calls: dict[str, ToolCallEvent],
+    toolset_names: dict[str, str],
+) -> list[ContentBlockParam]:
+    if isinstance(response, AnthropicModelResponse):
+        if response.replay_blocks:
+            return _replay_response_blocks(response, calls, toolset_names)
+        # Standalone thinking has no ownership link to a new response.
+        legacy_blocks = []
+    return [
+        *legacy_blocks,
+        *(_text_block(part) for part in message_parts(response.message) if part),
+        *(_tool_use_block(call, toolset_names.get(call.id)) for call in calls.values()),
+    ]
+
+
 def convert_messages(
     messages: Iterable[BaseEvent],
     serializer: SerializerProto,
@@ -874,7 +926,7 @@ def convert_messages(
     legacy_blocks: list[ContentBlockParam] = []
     for index, message in enumerate(event_list):
         if legacy_blocks and _ends_replay_group(message):
-            turns.append(_turn("assistant", legacy_blocks))
+            turns.append({"role": "assistant", "content": legacy_blocks})
             legacy_blocks = []
         if isinstance(message, ModelResponse):
             if _is_client_tool_handoff(message):
@@ -888,24 +940,16 @@ def convert_messages(
                     raise UnsupportedInputError(f"ToolCallEvent(toolset_name={name!r})", "anthropic")
                 toolset_names[call.id] = name
 
-            content, legacy_blocks = legacy_blocks, []
-            if isinstance(message, AnthropicModelResponse):
-                # Legacy standalone thinking has no ownership link to a new response.
-                content = []
-            if isinstance(message, AnthropicModelResponse) and message.replay_blocks:
-                content = _replay_response_blocks(message, calls, toolset_names)
-            else:
-                if isinstance(message.message, MultipartModelMessage):
-                    content.extend(_text_block(part) for part in message.message.parts if part)
-                elif message.message and message.message.content:
-                    content.append(_text_block(message.message.content))
-                content.extend(_tool_use_block(call, toolset_names.get(call.id)) for call in calls.values())
+            content = _assistant_content(message, legacy_blocks, calls, toolset_names)
+            legacy_blocks = []
             if content:
-                turns.append(_turn("assistant", content))
+                turns.append({"role": "assistant", "content": content})
             if results:
-                turns.append(
-                    _turn("user", [_tool_result_block(r, serializer, toolset_names.get(k)) for k, r in results.items()])
-                )
+                result_blocks = [
+                    _tool_result_block(result, serializer, toolset_names.get(call_id))
+                    for call_id, result in results.items()
+                ]
+                turns.append({"role": "user", "content": result_blocks})
 
         # Older histories and ordinary unsigned responses replay these individually.
         elif isinstance(
@@ -925,80 +969,26 @@ def convert_messages(
             elif turns and turns[-1]["role"] == "assistant" and isinstance(open_turn := turns[-1]["content"], list):
                 open_turn.extend(blocks)
             else:
-                turns.append(_turn("assistant", blocks))
+                turns.append({"role": "assistant", "content": blocks})
 
         elif inspect_results and isinstance(message, ToolResultsEvent) and message.results:
             # A batch supplied in isolation can be rendered for inspection, not sent to Anthropic.
-            turns.append(_turn("user", [_tool_result_block(r, serializer) for r in message.results]))
+            turns.append({"role": "user", "content": [_tool_result_block(r, serializer) for r in message.results]})
 
         elif isinstance(message, ModelRequest):
-            content_parts: list[ContentBlockParam] = []
-            for inp in message.parts:
-                if isinstance(inp, TextInput):
-                    content_parts.append(_text_block(inp.content))
-
-                elif isinstance(inp, DataInput):
-                    content_parts.append(_text_block(serializer.encode(inp.data).decode()))
-
-                elif isinstance(inp, FileIdInput):
-                    if (
-                        isinstance(inp, UploadedFile)
-                        and inp.provider is not None
-                        and inp.provider is not FileProvider.ANTHROPIC
-                    ):
-                        raise UnsupportedInputError(
-                            f"file uploaded via '{inp.provider.value}' cannot be used with '{FileProvider.ANTHROPIC.value}'",
-                            "anthropic",
-                        )
-                    content_parts.append(_file_id_block(inp.file_id, inp.filename))
-
-                elif isinstance(inp, UrlInput):
-                    content_parts.append(_url_block(inp))
-
-                elif isinstance(inp, BinaryInput):
-                    if inp.kind is BinaryType.IMAGE:
-                        image = _image_block(inp)
-                        if inp.vendor_metadata.get("citations") is not None:
-                            # The API answers `image.citations: Extra inputs are not permitted`.
-                            raise UnsupportedInputError("BinaryInput(image, citations)", "anthropic")
-                        if (cache_control := _cache_control(inp)) is not None:
-                            image["cache_control"] = cache_control
-                        content_parts.append(image)
-
-                    elif inp.kind is BinaryType.DOCUMENT:
-                        document = _document_block(inp)
-                        if (cache_control := _cache_control(inp)) is not None:
-                            document["cache_control"] = cache_control
-                        if (citations := _citations(inp)) is not None:
-                            document["citations"] = citations
-                        content_parts.append(document)
-
-                    else:
-                        raise UnsupportedInputError(f"BinaryInput({inp.kind.value})", "anthropic")
-
-                else:
-                    raise UnsupportedInputError(type(inp).__name__, "anthropic")
-
-            if content_parts:
-                if len(content_parts) == 1 and (part := content_parts[0])["type"] == "text":
-                    turns.append(_turn("user", part["text"]))
-                else:
-                    turns.append(_turn("user", content_parts))
+            parts = [_request_part_to_api(part, serializer) for part in message.parts]
+            if len(parts) == 1 and (part := parts[0])["type"] == "text":
+                turns.append({"role": "user", "content": part["text"]})
+            elif parts:
+                turns.append({"role": "user", "content": parts})
 
         elif isinstance(message, CompactionSummary):
-            # Surface the summary as a user turn so it stays visible and gives a valid opening turn
-            turns.append(_turn("user", f"[Summary of earlier conversation]\n{message.summary}"))
+            # A summary can open a conversation as a user turn.
+            turns.append({"role": "user", "content": f"[Summary of earlier conversation]\n{message.summary}"})
 
     if legacy_blocks:
-        turns.append(_turn("assistant", legacy_blocks))
+        turns.append({"role": "assistant", "content": legacy_blocks})
     return turns
-
-
-def _turn(role: Literal["user", "assistant"], content: str | Iterable[ContentBlockParam]) -> MessageParam:
-    """Build a message turn typed as the SDK's `MessageParam`."""
-    if role == "user":
-        return {"role": "user", "content": content}
-    return {"role": "assistant", "content": content}
 
 
 def inject_cache_breakpoint(messages: list[MessageParam]) -> None:

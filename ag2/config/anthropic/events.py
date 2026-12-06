@@ -4,7 +4,10 @@
 
 import json
 from base64 import b64decode
+from collections import Counter
+from collections.abc import Generator
 from copy import copy
+from itertools import chain
 from typing import Any, TypeAlias, assert_never
 
 from anthropic.types import (
@@ -52,7 +55,9 @@ from ag2.events import (
     Field,
     FileIdInput,
     Input,
+    ModelMessage,
     ModelResponse,
+    MultipartModelMessage,
     ProviderReplay,
     TextInput,
     ToolResult,
@@ -82,43 +87,109 @@ def decode_tool_input(raw: str) -> dict[str, object] | None:
     return value if isinstance(value, dict) else None
 
 
+def message_parts(message: ModelMessage | MultipartModelMessage | None) -> list[str]:
+    if isinstance(message, MultipartModelMessage):
+        return message.parts
+    return [message.content] if message is not None else []
+
+
+def _unchanged_text_slots(original: list[str], edited: list[str]) -> Generator[tuple[int, int]]:
+    """Match exact text without choosing between competing block orders."""
+    before, after = Counter(original), Counter(edited)
+    unique_edited_indices = {part: index for index, part in enumerate(edited) if after[part] == 1}
+    same_size = len(original) == len(edited)
+    same_slot_counts = Counter(old for old, new in zip(original, edited, strict=False) if old == new)
+
+    candidates: list[tuple[int, int]] = []
+    for index, part in enumerate(original):
+        if before[part] == 1 and part in unique_edited_indices:
+            candidates.append((index, unique_edited_indices[part]))
+            continue
+        if index >= len(edited) or part != edited[index]:
+            continue
+        # A same-length replacement can copy an unchanged slot. Existing
+        # duplicates must all stay in their original slots.
+        if (same_size and before[part] == 1) or same_slot_counts[part] == before[part] == after[part]:
+            candidates.append((index, index))
+
+    # A match must keep its order relative to every other candidate. If two
+    # matches cross, neither gets to claim its old block (and its citations).
+    earliest_after = len(edited)
+    in_order_from_right: set[int] = set()
+    for old_index, new_index in reversed(candidates):
+        if new_index < earliest_after:
+            in_order_from_right.add(old_index)
+        earliest_after = min(earliest_after, new_index)
+
+    latest_before = -1
+    for old_index, new_index in candidates:
+        if old_index in in_order_from_right and latest_before < new_index:
+            yield old_index, new_index
+        latest_before = max(latest_before, new_index)
+
+
+def _text_edits(original: list[str], edited: list[str]) -> Generator[tuple[int, int, list[str]]]:
+    old_start = new_start = 0
+    end = (len(original), len(edited))
+    for old_end, new_end in chain(_unchanged_text_slots(original, edited), (end,)):
+        if old_start != old_end or new_start != new_end:
+            yield old_start, old_end, edited[new_start:new_end]
+        old_start, new_start = old_end + 1, new_end + 1
+
+
 class AnthropicModelResponse(ModelResponse):
     """Anthropic response that owns its ordered, provider-native replay blocks."""
 
     replay_blocks: list[ContentBlock] = Field(default_factory=list, compare=False, repr=False)
     # Earlier ``pause_turn`` slices don't contribute to ``message``.
     replay_pause_block_count: int = Field(default=0, compare=False, repr=False)
-    # The original normalized text, before middleware can rewrite ``message``.
+    # Retain the flattened value for older JSONL readers; replay compares parts instead.
     replay_text: str | None = Field(default=None, compare=False, repr=False)
 
     def blocks_for_replay(self) -> list[ContentBlock]:
         """Apply edits to final prose without changing signed blocks or pause slices."""
-        text = self.content
-        if not self.replay_blocks or text == self.replay_text:
+        if not self.replay_blocks:
+            return self.replay_blocks
+        parts = message_parts(self.message)
+        final = self.replay_blocks[self.replay_pause_block_count :]
+        original = [block.text for block in final if isinstance(block, TextBlock)]
+        if parts == original:
             return self.replay_blocks
 
+        # Edited prose is replayed without empty blocks. Ignore empty slots on
+        # both sides so they cannot make a different occurrence look unchanged.
+        final = [block for block in final if not isinstance(block, TextBlock) or block.text]
+        text_slots = [index for index, block in enumerate(final) if isinstance(block, TextBlock)]
+        original = [part for part in original if part]
+        edited = [part for part in parts if part]
+
+        after_text = (
+            text_slots[-1] + 1
+            if text_slots
+            else next((index for index, block in enumerate(final) if isinstance(block, ToolUseBlock)), len(final))
+        )
+        insertion_slots = [*text_slots, after_text]
         blocks = self.replay_blocks[: self.replay_pause_block_count]
-        final = self.replay_blocks[self.replay_pause_block_count :]
-        replacement_at = None
-        for block in final:
-            if isinstance(block, TextBlock):
-                if replacement_at is None:
-                    replacement_at = len(blocks)
-            else:
-                blocks.append(block)
-        if text:
-            if replacement_at is None:
-                replacement_at = next(
-                    (i for i in range(self.replay_pause_block_count, len(blocks)) if blocks[i].type == "tool_use"),
-                    len(blocks),
-                )
-            blocks.insert(replacement_at, TextBlock(type="text", text=text))
+        cursor = 0
+        for start, stop, replacement in _text_edits(original, edited):
+            new_blocks = [TextBlock(type="text", text=part) for part in replacement]
+            for offset, index in enumerate(text_slots[start:stop]):
+                blocks.extend(final[cursor:index])
+                if offset < len(new_blocks):
+                    blocks.append(new_blocks[offset])
+                cursor = index + 1
+            if start == stop:
+                index = insertion_slots[start]
+                blocks.extend(final[cursor:index])
+                cursor = index
+            blocks.extend(new_blocks[stop - start :])
+        blocks.extend(final[cursor:])
         return blocks
 
     def to_dict(self) -> dict[str, Any]:
         if not self.replay_blocks:
             return super().to_dict()
-        # JSONL must not retain prose or tool inputs that middleware removed.
+        # JSONL must not retain prose or tool data that middleware removed.
         # Build a snapshot without mutating the response held by subscribers.
         calls_by_id = {call.id: call for call in self.tool_calls.calls}
         blocks: list[ContentBlock] = []
@@ -128,7 +199,16 @@ class AnthropicModelResponse(ModelResponse):
                 call = calls_by_id.get(block.id)
                 if call is None:
                     continue
-                block = block.model_copy(update={"input": decode_tool_input(call.arguments) or {}, "name": call.name})
+                # ToolCallEvent is the sole source of caller/toolset_name. The
+                # wire mapper adds them back from the resolved (possibly approved) call.
+                block = block.model_copy(
+                    update={
+                        "input": decode_tool_input(call.arguments) or {},
+                        "name": call.name,
+                        "caller": None,
+                        "toolset_name": None,
+                    }
+                )
             blocks.append(block)
             if index < self.replay_pause_block_count:
                 pause_count += 1
