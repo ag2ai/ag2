@@ -13,12 +13,12 @@ starting "The capital of Iceland is Reykjavík"; ``reply.body`` was the 84-chara
 block "The city and its suburbs account for about two-thirds of Iceland's total
 population."
 
-The assertion below states the requirement, not a fix: no text the provider sent
-may be missing from the durable record. How to satisfy it is open — it needs a
-representation for a multi-block answer, which no model event currently has
-(``ModelMessage.content`` is a single ``str``). The same defect is in
-``openai_responses_client.py`` (last ``part`` wins) while ``gemini_client.py``
-and ``mistral_client.py`` concatenate in the client instead.
+The assertion below states the requirement: no text the provider sent may be
+missing from the durable record. A multi-block answer is kept as a
+``MultipartModelMessage`` (one part per block); a single block stays a plain
+``ModelMessage``. The same defect is in ``openai_responses_client.py`` (last
+``part`` wins) while ``gemini_client.py`` and ``mistral_client.py`` concatenate
+in the client instead.
 """
 
 from collections.abc import Iterable
@@ -29,7 +29,7 @@ from anthropic.types import Message, TextBlock, Usage
 
 from ag2 import Context, MemoryStream
 from ag2.config.anthropic import AnthropicClient
-from ag2.events import ModelResponse
+from ag2.events import ModelMessage, ModelResponse, MultipartModelMessage
 
 
 async def _process(content: Iterable[Any]) -> ModelResponse:
@@ -50,10 +50,10 @@ async def _process(content: Iterable[Any]) -> ModelResponse:
 async def test_single_text_block() -> None:
     response = await _process([TextBlock(text="Reykjavík.", type="text")])
 
+    assert isinstance(response.message, ModelMessage)
     assert response.content == "Reykjavík."
 
 
-@pytest.mark.xfail(reason="no representation for a multi-block answer; see module docstring", strict=True)
 @pytest.mark.asyncio
 async def test_no_text_the_provider_sent_is_lost() -> None:
     blocks = [
@@ -64,6 +64,7 @@ async def test_no_text_the_provider_sent_is_lost() -> None:
 
     response = await _process(blocks)
 
+    assert response.message == MultipartModelMessage([block.text for block in blocks])
     assert response.content is not None
     for block in blocks:
         assert block.text.strip() in response.content

@@ -29,6 +29,7 @@ from ag2.events import (
     ModelMessageChunk,
     ModelReasoning,
     ModelResponse,
+    MultipartModelMessage,
     ToolCallEvent,
     ToolCallsEvent,
     Usage,
@@ -180,8 +181,6 @@ class AnthropicClient(LLMClient):
 
         if anthropic_skills:
             create_kwargs["container"] = {"skills": anthropic_skills}
-            # Skills require both the code-execution and the skills beta.
-            betas.update(("code-execution-2025-08-25", "skills-2025-10-02"))
 
         if betas:
             # The `anthropic` SDK matches header names case-insensitively, so this
@@ -290,8 +289,9 @@ class AnthropicClient(LLMClient):
         response: Message,
         context: "ConversationContext",
     ) -> ModelResponse:
-        model_msg: ModelMessage | None = None
+        model_msg: ModelMessage | MultipartModelMessage | None = None
         calls: list[ToolCallEvent] = []
+        text_parts: list[str] = []
 
         for block in response.content:
             if isinstance(block, ThinkingBlock):
@@ -299,8 +299,8 @@ class AnthropicClient(LLMClient):
                     await context.send(ModelReasoning(block.thinking))
 
             elif isinstance(block, TextBlock):
-                model_msg = ModelMessage(block.text)
-                await context.send(model_msg)
+                text_parts.append(block.text)
+                await context.send(ModelMessage(block.text))
 
             elif isinstance(block, ToolUseBlock):
                 calls.append(
@@ -335,6 +335,14 @@ class AnthropicClient(LLMClient):
                     block.type,
                     type(block).__name__,
                 )
+
+        # A multi-block answer keeps every part: a single TextBlock per
+        # ModelMessage would lose all but the last block from the durable
+        # record (the per-block ModelMessage events above are transient).
+        if len(text_parts) == 1:
+            model_msg = ModelMessage(text_parts[0])
+        elif text_parts:
+            model_msg = MultipartModelMessage(text_parts)
 
         return ModelResponse(
             message=model_msg,
