@@ -106,7 +106,9 @@ class RealTimeConfig(RealtimeConfig):
     Implements the `RealtimeConfig` protocol — call `session(...)` to
     open a websocket connection that pumps captured audio into the API
     and emits transcription, audio, and tool-call events on the supplied
-    context.
+    context. Tool calls run concurrently without pausing reads. A provider
+    response may end before its tool calls do; closing the session cancels
+    pending tool tasks.
     """
 
     def __init__(
@@ -286,6 +288,19 @@ async def _pump_events(
     context: ConversationContext,
     model: str,
 ) -> None:
+    # Keep tool dispatch scoped to the receive task, so shutdown cancels and
+    # joins the calls before the session unsubscribes or closes the socket.
+    async with asyncio.TaskGroup() as tool_tasks:
+        await _receive_events(session, context, model, tool_tasks)
+
+
+async def _receive_events(
+    session: AsyncSession,
+    context: ConversationContext,
+    model: str,
+    tool_tasks: asyncio.TaskGroup,
+) -> None:
+    pending_tools: set[asyncio.Task[None]] = set()
     # `session.receive()` is a per-turn iterator (it breaks after each
     # `turn_complete`), so wrap it in a loop to keep the conversation
     # alive across turns. An empty receive() means the connection closed.
@@ -310,13 +325,12 @@ async def _pump_events(
             if message.tool_call is not None:
                 for fc in message.tool_call.function_calls or ():
                     if fc.name and fc.id:
-                        await context.send(
-                            ToolCallEvent(
-                                id=fc.id,
-                                name=fc.name,
-                                arguments=_encode_args(fc.args),
-                            ),
-                        )
+                        call = ToolCallEvent(id=fc.id, name=fc.name, arguments=_encode_args(fc.args))
+                        # Stream subscribers await the tool inline. Dispatch
+                        # each call separately to keep the reader responsive.
+                        task = tool_tasks.create_task(context.send(call))
+                        pending_tools.add(task)
+                        task.add_done_callback(pending_tools.discard)
 
             if message.server_content is not None and message.server_content.turn_complete:
                 if usage:
@@ -335,6 +349,10 @@ async def _pump_events(
                 usage = Usage()
 
         if not had_message:
+            # On clean EOF the task group would otherwise wait for tools
+            # whose results can no longer be sent to the server.
+            for task in pending_tools:
+                task.cancel()
             return
 
 
