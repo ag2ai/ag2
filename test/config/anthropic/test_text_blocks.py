@@ -21,7 +21,6 @@ missing from the durable record. A multi-block answer is kept as a
 in the client instead.
 """
 
-
 import httpx2
 import pytest
 from anthropic.types import Message, TextBlock, Usage

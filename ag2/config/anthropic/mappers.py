@@ -78,7 +78,6 @@ from ag2.events import (
     Input,
     ModelRequest,
     ModelResponse,
-    MultipartModelMessage,
     TextInput,
     ToolCallEvent,
     ToolErrorEvent,
