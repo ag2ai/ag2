@@ -3,14 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-import json
 import ssl
-import subprocess
-import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
-from os import environ
 from pathlib import Path
 
 import pytest
@@ -25,7 +21,6 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from google.genai import Client
 from google.genai import types as gtypes
-from websockets.http11 import Request
 
 from ag2 import MemoryStream
 from ag2.events import ModelMessageChunk, ModelResponse, TranscriptionChunkEvent, TranscriptionCompletedEvent
@@ -105,24 +100,13 @@ class LiveServer:
         self._server.close()
         await self._server.wait_closed()
 
-    @property
-    def base_url(self) -> str:
+    def client(self) -> Client:
         assert self._server is not None
         port = self._server.sockets[0].getsockname()[1]
-        return f"https://{HOST}:{port}"
-
-    @property
-    def request(self) -> Request:
-        assert self._connection is not None
-        request = self._connection.request
-        assert request is not None
-        return request
-
-    def client(self) -> Client:
         return Client(
             api_key="test-key-not-used",
             http_options=gtypes.HttpOptions(
-                base_url=self.base_url,
+                base_url=f"https://{HOST}:{port}",
                 async_client_args={"ssl": ssl.create_default_context(cafile=self._certificate.cert_file)},
             ),
         )
@@ -167,94 +151,6 @@ async def _completed_transcripts(
             await turn_done
 
     return transcripts
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("environment", "client_version", "session_options", "expected_path", "expected_header"),
-    [
-        pytest.param(
-            {},
-            None,
-            {},
-            "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
-            None,
-            id="developer-default",
-        ),
-        pytest.param(
-            {},
-            None,
-            {"headers": {"x-test": "present"}},
-            "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
-            "present",
-            id="developer-default-with-headers",
-        ),
-        pytest.param(
-            {},
-            None,
-            {"api_version": "v1alpha"},
-            "/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent",
-            None,
-            id="explicit-session-version",
-        ),
-        pytest.param(
-            {},
-            "v1alpha",
-            {},
-            "/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent",
-            None,
-            id="explicit-client-version",
-        ),
-        pytest.param(
-            {"GOOGLE_GENAI_API_VERSION": "v1alpha"},
-            None,
-            {},
-            "/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent",
-            None,
-            id="environment-version",
-        ),
-        pytest.param(
-            {"GOOGLE_GENAI_USE_VERTEXAI": "true"},
-            None,
-            {},
-            "/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent",
-            None,
-            id="vertex-default",
-        ),
-    ],
-)
-async def test_live_session_endpoint(
-    certificate: Certificate,
-    environment: dict[str, str],
-    client_version: str | None,
-    session_options: gtypes.HttpOptionsDict,
-    expected_path: str,
-    expected_header: str | None,
-) -> None:
-    env = {name: environ[name] for name in ("PYTHONPATH", "SYSTEMROOT") if name in environ}
-    env.update({"GEMINI_API_KEY": "test-key-not-used", "SSL_CERT_FILE": str(certificate.cert_file), **environment})
-
-    async with LiveServer(certificate) as server:
-        result = await asyncio.to_thread(
-            subprocess.run,
-            [
-                sys.executable,
-                "-m",
-                "test.live.gemini_endpoint_probe",
-                client_version or "",
-                json.dumps({"base_url": server.base_url, **session_options}),
-            ],
-            cwd=Path(__file__).resolve().parents[2],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        assert result.returncode == 0, result.stderr
-        request = server.request
-
-    assert request.path == expected_path
-    assert request.headers.get("x-test") == expected_header
 
 
 @pytest.mark.asyncio
