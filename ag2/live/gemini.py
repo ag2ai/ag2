@@ -16,6 +16,7 @@ from google.genai.live import AsyncSession
 
 from ag2.context import ConversationContext
 from ag2.events import (
+    AudioInterruptedEvent,
     DataInput,
     ModelMessage,
     ModelMessageChunk,
@@ -381,6 +382,13 @@ async def _handle_server_content(
                 # than via output_audio_transcription.
                 emitted_text += part.text
                 await context.send(ModelMessageChunk(part.text))
+
+    if content.interrupted:
+        # Something the client sent, usually the user's speech, cut the reply
+        # off. The server has stopped the reply, but audio it already sent may
+        # still be queued in the player. Sent last, so that it also drops any
+        # audio that came with this message.
+        await context.send(AudioInterruptedEvent())
 
     return emitted_text
 
