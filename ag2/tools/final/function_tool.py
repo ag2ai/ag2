@@ -12,6 +12,7 @@ from typing import Any, TypeAlias, overload
 from fast_depends.core import CallModel
 from fast_depends.pydantic.schema import get_schema
 
+from ag2._invocation import guarded_call
 from ag2.annotations import Context
 from ag2.events import ToolCallEvent, ToolErrorEvent, ToolResultEvent
 from ag2.exceptions import HumanInputError
@@ -157,13 +158,12 @@ class FunctionTool(Tool):
 
     async def _execute(self, event: "ToolCallEvent", context: "Context") -> "ToolResultEvent":
         try:
-            async with AsyncExitStack() as stack:
-                result = await self.model.asolve(
-                    **(event.serialized_arguments | {CONTEXT_OPTION_NAME: replace(context, tool_call_id=event.id)}),
-                    stack=stack,
-                    cache_dependencies={},
-                    dependency_provider=context.dependency_provider,
-                )
+            result = await guarded_call(
+                self.model,
+                event.serialized_arguments,
+                replace(context, tool_call_id=event.id),
+                provider=context.dependency_provider,
+            )
 
             return ToolResultEvent.from_call(event, result=result)
 

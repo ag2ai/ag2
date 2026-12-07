@@ -148,8 +148,11 @@ async def test_aggregation_sees_history_before_compaction_and_log_includes_obser
     history = await reply.context.stream.history.get_events()
     assert not any(isinstance(e, ModelRequest) and e.parts == [TextInput("remember this")] for e in history)
     log = await EventLogWriter(store).load(reply.context.stream.id)
-    assert any(isinstance(e, ObserverCompleted) for e in log)
-    assert any(isinstance(e, ModelMessage) and e.content == "observer finished" for e in log)
+    assert any(record.type_name == "ag2.events.lifecycle.ObserverCompleted" for record in log)
+    assert any(
+        record.type_name == "ag2.events.types.ModelMessage" and record.data["content"] == "observer finished"
+        for record in log
+    )
 
 
 async def write_during_prompt(ctx: Context) -> str:
