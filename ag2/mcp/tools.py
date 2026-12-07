@@ -5,10 +5,13 @@
 import json
 from collections.abc import Awaitable, Callable, Hashable, Mapping, Sequence
 from contextlib import AsyncExitStack
+from copy import copy
 from dataclasses import dataclass, field, is_dataclass
+from functools import partial
 from types import GenericAlias
-from typing import Annotated, Any, ClassVar, TypeAlias, get_type_hints, overload
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, TypeAlias, get_type_hints, overload
 
+from fast_depends.core import CallModel
 from fast_depends.pydantic.schema import get_schema
 from mcp.server.context import ServerRequestContext
 from mcp.server.mcpserver.context import Context as ResolverContext
@@ -24,6 +27,7 @@ from mcp.types import (
 from mcp.types import Tool as MCPTool
 from pydantic import BaseModel, JsonValue
 
+from ag2._invocation import copy_call_arguments, execute_call, guarded_call, prepare_call
 from ag2.annotations import ContextField, Variable
 from ag2.context import ConversationContext
 from ag2.response import ResponseSchema
@@ -34,11 +38,17 @@ from ._async import call_user_fn
 from .info import object_output_schema
 from .mappers import to_structured_dict
 
+if TYPE_CHECKING:
+    from mcp.server.mcpserver.resolve import _ResolverPlan
+else:
+    # Keep MCPFunctionTool's type hints resolvable without a private runtime import.
+    _ResolverPlan = object
+
 # What a handler may return; :func:`to_call_result` maps each arm onto the wire.
 # Any dataclass is accepted too, alongside ``BaseModel``: it has no runtime type
 # to name here, and naming it would cost this alias its resolvability.
 ToolResult: TypeAlias = (
-    "CallToolResult | str | ContentBlock | Sequence[ContentBlock] | Mapping[str, JsonValue] | BaseModel"
+    CallToolResult | str | ContentBlock | Sequence[ContentBlock] | Mapping[str, JsonValue] | BaseModel
 )
 
 # The MCP request context handed to a handler (``None`` outside a live request).
@@ -57,6 +67,10 @@ MetaFilter: TypeAlias = Callable[["Mapping[str, Any] | None"], "Mapping[str, Any
 # under this private key. The key is intentionally not a string: applications may
 # use string dependency names, while this is internal protocol plumbing.
 MCP_REQUEST_CONTEXT_DEP = object()
+
+# An app notification names neither the tool nor the call. The stamp lets a
+# document shared by several tools identify which one produced the result.
+TOOL_META_KEY = "ai.ag2/tool"
 
 
 @dataclass(slots=True)
@@ -126,7 +140,7 @@ async def call_with_context(fn: Callable[..., Any], context: "MCPExecutionContex
 
 # A tool handler receives the call's ``arguments`` and the live MCP request
 # context. Sync or async.
-ToolHandler: TypeAlias = Callable[[dict[str, Any], ToolContext], "Awaitable[ToolResult] | ToolResult"]
+ToolHandler: TypeAlias = Callable[[dict[str, Any], ToolContext], Awaitable[ToolResult] | ToolResult]
 
 
 # Annotate a ``@mcp_tool`` function parameter (any name) with this to receive
@@ -156,6 +170,9 @@ class MCPFunctionTool:
     validation, no resolver, no result mapping. A tool constructed from a
     ``handler`` has no such function; drive it with :meth:`call`.
 
+    ``handler`` takes already-resolved arguments. Use :meth:`call` to run MCP
+    resolvers, handle input rounds, and format the result for the wire.
+
     It is not an agent tool: ``Agent(tools=[...])`` refuses it with a
     ``TypeError`` saying so.
     """
@@ -176,9 +193,11 @@ class MCPFunctionTool:
     annotations: ToolAnnotations | Variable | None = None
     output_schema: dict[str, Any] | None = None
     meta: Mapping[str, Any] | None = None
-    _resolved_params: "Mapping[str, tuple[Resolve, bool]]" = field(default_factory=dict, init=False, repr=False)
-    _resolver_plans: "Mapping[Hashable, Any]" = field(default_factory=dict, init=False, repr=False)
-    _function: "Callable[..., Any] | None" = field(default=None, init=False, repr=False)
+    _function: Callable[..., Any] | None = field(default=None, init=False, repr=False)
+    _resolve_model: CallModel | None = field(default=None, init=False, repr=False)
+    _resolved_params: Mapping[str, tuple[Resolve, bool]] = field(default_factory=dict, init=False, repr=False)
+    _resolver_plans: "Mapping[Hashable, _ResolverPlan]" = field(default_factory=dict, init=False, repr=False)
+    _app_bound: bool = field(default=False, init=False, repr=False)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """Call the wrapped function directly, bypassing MCP entirely.
@@ -210,6 +229,26 @@ class MCPFunctionTool:
             _meta=dict(meta) if meta else None,
         )
 
+    def _bind_to_app(
+        self,
+        *,
+        meta: Mapping[str, Any],
+        title: str | None,
+        annotations: ToolAnnotations | None,
+    ) -> "MCPFunctionTool":
+        # A shallow copy keeps the decorator's resolver bindings as well as
+        # the constructor fields. Binding an app must not modify the source tool.
+        tool = copy(self)
+        object.__setattr__(tool, "meta", {**(self.meta or {}), **meta})
+        if title is not None:
+            object.__setattr__(tool, "title", title)
+        if annotations is not None:
+            object.__setattr__(tool, "annotations", annotations)
+        if not self._app_bound:
+            object.__setattr__(tool, "handler", partial(_call_app_handler, self.handler, self.name))
+            object.__setattr__(tool, "_app_bound", True)
+        return tool
+
     async def call(
         self,
         arguments: dict[str, Any],
@@ -217,20 +256,53 @@ class MCPFunctionTool:
         *,
         input_round: InputRound = None,
     ) -> "CallToolResult | InputRequiredResult":
-        if self._resolved_params:
-            resolved = await resolve_arguments(
-                self._resolved_params,
-                self._resolver_plans,
-                arguments,
-                ResolverContext(
-                    request_context=_server_request_context(request_context),
-                    input_params=input_round,
-                ),
-            )
-            if isinstance(resolved, InputRequiredResult):
-                return resolved
-            arguments = {**arguments, **resolved}
-        return to_call_result(await call_user_fn(self.handler, arguments, request_context))
+        if self._resolve_model is None:
+            return to_call_result(await call_user_fn(self.handler, arguments, request_context))
+
+        caller_arguments = copy_call_arguments(arguments)
+        resolved_names = self._resolved_params.keys()
+        model = prepare_call(self._resolve_model, caller_arguments, resolved_names=resolved_names)
+        resolved = await resolve_arguments(
+            self._resolved_params,
+            self._resolver_plans,
+            caller_arguments,
+            ResolverContext(request_context=_server_request_context(request_context), input_params=input_round),
+        )
+        if isinstance(resolved, InputRequiredResult):
+            return resolved
+        if resolved.keys() != resolved_names:
+            raise ValueError("MCP resolver outputs do not match the declared resolved parameters")
+        result = await execute_call(model, caller_arguments, _execution_context(request_context), resolved=resolved)
+        final = to_call_result(result)
+        return _stamp_app_result(final, self.name) if self._app_bound else final
+
+
+async def _call_app_handler(
+    handler: ToolHandler, name: str, arguments: dict[str, Any], request_context: ToolContext
+) -> CallToolResult:
+    return _stamp_app_result(to_call_result(await call_user_fn(handler, arguments, request_context)), name)
+
+
+def _stamp_app_result(result: CallToolResult, name: str) -> CallToolResult:
+    meta = dict(result.meta or {})
+    if TOOL_META_KEY in meta:
+        return result
+    meta[TOOL_META_KEY] = name
+    return result.model_copy(update={"meta": meta})
+
+
+def _execution_context(context: ToolContext) -> ConversationContext | MCPExecutionContext:
+    if isinstance(context, ConversationContext | MCPExecutionContext):
+        return context
+    return MCPExecutionContext(dependencies={MCP_REQUEST_CONTEXT_DEP: context})
+
+
+def _bind(model: CallModel) -> ToolHandler:
+    async def handler(arguments: dict[str, Any], request_context: ToolContext) -> ToolResult:
+        result: ToolResult = await guarded_call(model, arguments, _execution_context(request_context))
+        return result
+
+    return handler
 
 
 def _server_request_context(context: ToolContext) -> "ServerRequestContext[Any, Any] | None":
@@ -289,29 +361,6 @@ def derive_output_schema(f: Callable[..., Any]) -> dict[str, Any] | None:
     if not (issubclass(annotation, BaseModel) or is_dataclass(annotation)):
         return None
     return object_output_schema(ResponseSchema(annotation, embed=False))
-
-
-def _bind(call_model: Any) -> ToolHandler:
-    """Wrap a ``fast_depends`` call model as a handler that unpacks ``arguments``.
-
-    Mirrors ``ag2.a2ui.actions.A2UIAction.run``: the call's arguments become the
-    function's keyword arguments (serializer-coerced), ``Depends``/``Inject``
-    parameters resolve against the process dependency provider, and a
-    :data:`MCPRequestContext`-annotated parameter receives the request context.
-    """
-
-    async def handler(arguments: dict[str, Any], request_context: ToolContext) -> Any:
-        context = request_context
-        if not isinstance(context, ConversationContext | MCPExecutionContext):
-            context = MCPExecutionContext(dependencies={MCP_REQUEST_CONTEXT_DEP: request_context})
-        async with AsyncExitStack() as stack:
-            return await call_model.asolve(
-                **(arguments | {CONTEXT_OPTION_NAME: context}),
-                stack=stack,
-                cache_dependencies={},
-            )
-
-    return handler
 
 
 @overload
@@ -386,7 +435,7 @@ def mcp_tool(
         schema = get_schema(call_model, exclude=(CONTEXT_OPTION_NAME, *resolved_params))
         if schema.get("type") != "object":
             schema = {"type": "object", "properties": {}}
-        built = MCPFunctionTool(
+        tool = MCPFunctionTool(
             name=name or f.__name__,
             description=description or f.__doc__ or "",
             handler=_bind(call_model),
@@ -396,12 +445,13 @@ def mcp_tool(
             output_schema=output_schema if output_schema is not None else derive_output_schema(f),
             meta=meta,
         )
-        object.__setattr__(built, "_resolved_params", dict(resolved_params))
-        object.__setattr__(
-            built, "_resolver_plans", build_resolver_plans(resolved_params, set(schema.get("properties") or ()))
-        )
-        object.__setattr__(built, "_function", f)
-        return built
+        object.__setattr__(tool, "_function", f)
+        if resolved_params:
+            plans = build_resolver_plans(resolved_params, set(schema.get("properties") or ()))
+            object.__setattr__(tool, "_resolve_model", call_model)
+            object.__setattr__(tool, "_resolved_params", resolved_params)
+            object.__setattr__(tool, "_resolver_plans", plans)
+        return tool
 
     if function is not None:
         return make(function)

@@ -4,12 +4,24 @@
 
 """Eval observability — run / run_variants / run_pairwise publish lifecycle events on a stream."""
 
+import json
+
 import pytest
 
 pytest.importorskip("opentelemetry.sdk")
 
 from ag2 import Agent
-from ag2.eval import Suite, Variants, console_reporter, run_agent, run_pairwise, run_variants, scorer
+from ag2.eval import (
+    Feedback,
+    Suite,
+    Variants,
+    console_reporter,
+    run_agent,
+    run_pairwise,
+    run_variants,
+    scorer,
+)
+from ag2.eval.events import TaskEvaluated
 from ag2.eval.pairwise import PairwiseOutcome
 from ag2.stream import MemoryStream
 from ag2.testing import TestConfig
@@ -38,6 +50,16 @@ def _collector() -> tuple[MemoryStream, list[str]]:
 
     stream.subscribe(collect, sync_to_thread=False)
     return stream, seen
+
+
+def test_task_evaluated_feedback_round_trips_as_json() -> None:
+    feedback = Feedback(key="quality", score=True)
+    original = TaskEvaluated(run_id="run", task_id="task", feedback=(feedback,))
+    payload = json.loads(json.dumps(original.to_dict()))
+
+    restored = TaskEvaluated.from_dict(payload)
+
+    assert restored == original
 
 
 @pytest.mark.asyncio()
