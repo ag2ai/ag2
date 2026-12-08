@@ -5,8 +5,10 @@
 import json
 import logging
 import re
-from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any, cast
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from fast_depends.library.serializer import SerializerProto
 
@@ -16,20 +18,37 @@ from ag2.events import (
     BinaryInput,
     BinaryType,
     DataInput,
+    DrainedModelRequest,
     Input,
+    ModelMessage,
+    ModelMessageChunk,
+    ModelReasoning,
     ModelRequest,
     ModelResponse,
     MultipartModelMessage,
     TextInput,
+    ToolCallEvent,
+    ToolCallsEvent,
     ToolErrorEvent,
     ToolResultEvent,
     ToolResultsEvent,
     Usage,
+    is_conversational,
 )
 from ag2.exceptions import UnsupportedInputError, UnsupportedToolError
 from ag2.response import ResponseProto
 from ag2.tools.final import FunctionToolSchema
 from ag2.tools.schemas import ToolSchema
+
+from .events import (
+    BedrockReasoningEvent,
+    BedrockReasoningResponse,
+    _BedrockReplayGuard,
+    _ConverseReplayScope,
+    _matches_tool_use,
+    _replay_fingerprint,
+    _unsupported_reasoning_content,
+)
 
 if TYPE_CHECKING:
     from types_aiobotocore_bedrock_runtime.literals import (
@@ -39,17 +58,21 @@ if TYPE_CHECKING:
         VideoFormatType,
     )
     from types_aiobotocore_bedrock_runtime.type_defs import (
+        ContentBlockDeltaTypeDef,
+        ContentBlockOutputTypeDef,
         ContentBlockTypeDef,
+        ContentBlockUnionTypeDef,
         DocumentBlockTypeDef,
         ImageBlockTypeDef,
         JsonSchemaDefinitionTypeDef,
         MessageTypeDef,
         OutputConfigTypeDef,
+        TokenUsageTypeDef,
         ToolResultBlockTypeDef,
         ToolResultContentBlockTypeDef,
         ToolSpecificationTypeDef,
         ToolTypeDef,
-        ToolUseBlockTypeDef,
+        ToolUseBlockOutputTypeDef,
         VideoBlockTypeDef,
     )
 
@@ -122,7 +145,7 @@ def _ensure_additional_properties_false(schema: dict[str, Any]) -> dict[str, Any
     return schema
 
 
-def response_proto_to_output_config(response: ResponseProto | None) -> dict[str, Any] | None:
+def response_proto_to_output_config(response: ResponseProto | None) -> "OutputConfigTypeDef | None":
     """Convert a ResponseProto to Converse outputConfig (native structured output).
 
     Converse expects the JSON schema as a serialized string inside
@@ -139,13 +162,12 @@ def response_proto_to_output_config(response: ResponseProto | None) -> dict[str,
     if response.description:
         json_schema["description"] = response.description
 
-    output_config: OutputConfigTypeDef = {
+    return {
         "textFormat": {
             "type": "json_schema",
             "structure": {"jsonSchema": json_schema},
         },
     }
-    return dict(output_config)
 
 
 def _ensure_object_schema(params: dict[str, Any]) -> dict[str, Any]:
@@ -156,7 +178,7 @@ def _ensure_object_schema(params: dict[str, Any]) -> dict[str, Any]:
     return schema
 
 
-def tool_to_api(t: ToolSchema) -> dict[str, Any]:
+def tool_to_api(t: ToolSchema) -> "ToolTypeDef":
     if isinstance(t, FunctionToolSchema):
         spec: ToolSpecificationTypeDef = {
             "name": t.function.name,
@@ -165,8 +187,7 @@ def tool_to_api(t: ToolSchema) -> dict[str, Any]:
         # Converse rejects empty description strings
         if t.function.description:
             spec["description"] = t.function.description
-        tool: ToolTypeDef = {"toolSpec": spec}
-        return dict(tool)
+        return {"toolSpec": spec}
 
     raise UnsupportedToolError(t.type, "bedrock")
 
@@ -248,131 +269,463 @@ def _input_to_tool_result_block(inp: Input, serializer: SerializerProto) -> "Too
     return {"text": _input_to_text(inp, serializer)}
 
 
-def _append_blocks(
-    result: list["MessageTypeDef"],
-    role: "ConversationRoleType",
-    blocks: list["ContentBlockTypeDef"],
-) -> None:
-    """Append blocks, merging same-role runs (Converse requires user-first, alternating roles)."""
-    if not blocks:
-        return
+def _matches_original_calls(
+    blocks: Sequence["ContentBlockUnionTypeDef"],
+    response: BedrockReasoningResponse,
+    call_rounds: Mapping["_CallIdentity", "_AssistantRound | None"],
+) -> bool:
+    native_calls = (block["toolUse"] for block in blocks if "toolUse" in block)
+    for native, call in zip(native_calls, response.tool_calls.calls, strict=True):
+        # A policy can rebuild a call without carrying over its live decoded view.
+        turn = call_rounds.get(_call_key(call))
+        original = turn.calls.get(call.id, call) if turn is not None else call
+        if original is not call and not _matches_tool_use(native, original):
+            return False
+    return True
 
-    if result and result[-1]["role"] == role:
-        # MessageTypeDef declares content as a Sequence; every run here was built as a list
-        cast("list[ContentBlockTypeDef]", result[-1]["content"]).extend(blocks)
-        return
 
-    if not result and role == "assistant":
-        result.append({"role": "user", "content": [{"text": _CONTINUATION_TEXT}]})
+class _CallIdentity(NamedTuple):
+    id: str
+    created_at: float
 
-    result.append({"role": role, "content": blocks})
+
+def _call_key(call: ToolCallEvent) -> _CallIdentity:
+    # Tool IDs can recur. Creation time survives storage and policy copies;
+    # it identifies an occurrence, not an ordering against a client's clock.
+    return _CallIdentity(call.id, call.created_at)
+
+
+class _ResultIdentity(NamedTuple):
+    parent_id: str
+    created_at: float
+
+
+def _result_key(result: ToolResultEvent) -> _ResultIdentity:
+    return _ResultIdentity(result.parent_id, result.created_at)
+
+
+@dataclass(frozen=True, slots=True)
+class _RoundResult:
+    event: ToolResultEvent
+    batched: bool
+
+    @property
+    def key(self) -> _ResultIdentity:
+        return _result_key(self.event)
+
+
+@dataclass(frozen=True, slots=True)
+class _AssistantRound:
+    response: ModelResponse
+    replay_ids: set[str] | None
+    calls: dict[str, ToolCallEvent]
+    results: list[_RoundResult] = field(default_factory=list)
+
+    def accepts_handoff(self, response: ModelResponse) -> bool:
+        if not (response.response_force and response.provider is None and response.message is None):
+            return False
+        calls = {_call_key(call) for call in self.response.tool_calls.calls}
+        return bool(response.tool_calls) and all(_call_key(call) in calls for call in response.tool_calls.calls)
+
+    def matches_obligation(self, required: "_AssistantRound | _BedrockReplayGuard | None") -> bool:
+        if not isinstance(required, _AssistantRound):
+            return False
+        source, target = required.response, self.response
+        return (
+            isinstance(source, BedrockReasoningResponse)
+            and isinstance(target, BedrockReasoningResponse)
+            and source.request_fingerprint == target.request_fingerprint
+            and source.replay_fingerprint == target.replay_fingerprint
+            and tuple(map(_call_key, source.tool_calls.calls)) == tuple(map(_call_key, target.tool_calls.calls))
+            and required.replay_ids is not None
+            and required.replay_ids <= self.calls.keys()
+        )
+
+
+@dataclass(slots=True)
+class _History:
+    turns: list[_AssistantRound | ModelRequest | CompactionSummary] = field(default_factory=list)
+    active: _AssistantRound | _BedrockReplayGuard | None = None
+    required_replay_ids: set[str] = field(default_factory=set)
+    handoffs: dict[_CallIdentity, str] = field(default_factory=dict)
+    call_rounds: dict[_CallIdentity, _AssistantRound | None] = field(default_factory=dict)
+    result_sources: dict[_ResultIdentity, tuple[_AssistantRound | None, str | None]] = field(default_factory=dict)
+
+    def add_response(self, response: ModelResponse, guard: set[str], legacy: bool) -> _AssistantRound:
+        calls = response.tool_calls.calls
+        ids = Counter(call.id for call in calls)
+        requires_replay = (
+            bool(guard)
+            or legacy
+            or isinstance(response, BedrockReasoningResponse)
+            or any(call.vendor_metadata.get("bedrock_requires_reasoning_replay") is True for call in calls)
+        )
+        turn = _AssistantRound(
+            response,
+            ids.keys() | guard if requires_replay else None,
+            {call.id: call for call in calls if ids[call.id] == 1},
+        )
+        self.turns.append(turn)
+        self.active = turn if turn.replay_ids else None
+        if turn.replay_ids is not None:
+            self.required_replay_ids.update(turn.replay_ids)
+        for call in calls:
+            key = _call_key(call)
+            self.call_rounds[key] = None if key in self.call_rounds else turn
+        return turn
+
+    def result_owner(self, key: _ResultIdentity) -> _AssistantRound | None:
+        turn, name = self.result_sources.get(key, (None, None))
+        if turn is None or (call := turn.calls.get(key.parent_id)) is None:
+            return None
+        occurrence = _call_key(call)
+        alias = self.handoffs.get(occurrence)
+        if self.call_rounds[occurrence] is turn and (alias is None or name in (None, call.name, alias)):
+            return turn
+        return None
+
+    def call_requires_replay(self, call: ToolCallEvent) -> bool:
+        original = self.call_rounds.get(_call_key(call))
+        # An ID may be reused by an ordinary call, but an unknown occurrence
+        # cannot recast an ID that required replay as ordinary.
+        return original.replay_ids is not None if original is not None else call.id in self.required_replay_ids
+
+
+def _fold_history(events: Iterable[BaseEvent]) -> _History:
+    history = _History()
+    current: _AssistantRound | None = None  # Candidate owner of subsequent results.
+    pending: _AssistantRound | None = None  # Candidate source of a client handoff.
+    legacy = False
+    for event in events:
+        if isinstance(event, ModelRequest):
+            history.turns.append(event)
+            # Status projections and drains are visible without starting a round.
+            if not isinstance(event, DrainedModelRequest) and is_conversational(event):
+                current = pending = history.active = None
+                legacy = False
+        elif isinstance(event, CompactionSummary):
+            history.turns.append(event)
+            current = None
+        elif isinstance(event, _BedrockReplayGuard):
+            history.active = event if event.call_ids else None
+            history.required_replay_ids.update(event.call_ids)
+            current = None
+        elif isinstance(event, BedrockReasoningEvent):
+            legacy = True
+        elif isinstance(event, ModelResponse):
+            guard = history.active if isinstance(history.active, _BedrockReplayGuard) else None
+            if guard is None and pending is not None and pending.accepts_handoff(event):
+                for call in event.tool_calls.calls:
+                    history.handoffs.setdefault(_call_key(call), call.name)
+                continue
+            current = pending = history.add_response(event, set(guard.call_ids) if guard else set(), legacy)
+            legacy = False
+        elif isinstance(event, (ToolResultsEvent, ToolResultEvent)):
+            batched = isinstance(event, ToolResultsEvent)
+            batch = event.results if isinstance(event, ToolResultsEvent) else [event]
+            for result in batch:
+                entry = _RoundResult(result, batched)
+                # A later copy can neither take ownership nor disown the first result.
+                history.result_sources.setdefault(entry.key, (current, result.name))
+                if current is not None:
+                    current.results.append(entry)
+            # Only a batch owned by the pending round can close its handoff window.
+            if (
+                batched
+                and pending is not None
+                and {call.id for call in pending.response.tool_calls.calls}
+                <= {result.parent_id for result in batch if history.result_owner(_result_key(result)) is pending}
+            ):
+                pending = None
+    return history
+
+
+@dataclass(slots=True)
+class _ConverseMessages:
+    messages: list["MessageTypeDef"] = field(default_factory=list)
+    _content: list["ContentBlockUnionTypeDef"] = field(default_factory=list)
+
+    def append(self, role: "ConversationRoleType", blocks: Sequence["ContentBlockUnionTypeDef"]) -> None:
+        if not blocks:
+            return
+        if self.messages and self.messages[-1]["role"] == role:
+            self._content.extend(blocks)
+            return
+        if not self.messages and role == "assistant":
+            self.messages.append({"role": "user", "content": [{"text": _CONTINUATION_TEXT}]})
+        self._content = list(blocks)
+        self.messages.append({"role": role, "content": self._content})
+
+
+def _ordinary_blocks(
+    turn: _AssistantRound, matches: dict[str, ToolResultEvent], authority: _History
+) -> list["ContentBlockTypeDef"]:
+    """Render text and ordinary tool uses; discard matches for any omitted use."""
+    message = turn.response.message
+    content: list[ContentBlockTypeDef] = []
+    if isinstance(message, MultipartModelMessage):
+        content.extend({"text": part} for part in message.parts)
+    elif message:
+        content.append({"text": message.content})
+    if turn.replay_ids is not None:
+        matches.clear()
+        return content  # Invalid or legacy reasoning can supply only visible text.
+
+    for call in turn.response.tool_calls.calls:
+        if authority.call_requires_replay(call):
+            matches.pop(call.id, None)
+            continue  # A policy replacement cannot turn a replay obligation into an ordinary call.
+        if call.id not in matches:
+            logger.warning(
+                "Dropping orphan toolUse id=%s name=%s (no matching toolResult). See mappers.py comment for context.",
+                call.id,
+                call.name,
+            )
+            continue
+        content.append({
+            "toolUse": {"toolUseId": call.id, "name": call.name, "input": json.loads(call.arguments or "{}")}
+        })
+    return content
+
+
+def _matches_in_round(turn: _AssistantRound, history: _History, stored: _History | None) -> dict[str, ToolResultEvent]:
+    requires_replay = turn.replay_ids is not None
+    batched_ids = {entry.event.parent_id for entry in turn.results if entry.batched}
+    chosen: dict[str, _RoundResult] = {}
+    for entry in turn.results:
+        identity = entry.key
+        # A shaped batch supersedes its loose leaf even if no batch occurrence is valid.
+        if not entry.batched and identity.parent_id in batched_ids:
+            continue
+        call = turn.calls.get(identity.parent_id)
+        if call is None or history.call_rounds[key := _call_key(call)] is not turn:
+            continue
+        # Only storage can vouch for a result that requires replay. Once an ordinary
+        # result has been stored, it also cannot migrate to a different occurrence.
+        source = stored if stored is not None and (requires_replay or identity in stored.result_sources) else history
+        owner = source.result_owner(identity)
+        if owner is None or source.call_rounds.get(key) is not owner or (requires_replay and owner.replay_ids is None):
+            continue
+        if (previous := chosen.get(call.id)) is not None:
+            if requires_replay and previous.key != identity:
+                return {}
+            continue
+        chosen[call.id] = entry
+
+    if requires_replay and stored is not None:
+        # A policy cannot hide independent submissions by retaining only one.
+        for call_id, entry in chosen.items():
+            original = stored.call_rounds[_call_key(turn.calls[call_id])]
+            if original is not None and any(
+                other.event.parent_id == call_id
+                and other.key != entry.key
+                and stored.result_owner(other.key) is original
+                for other in original.results
+            ):
+                return {}
+    return {key: entry.event for key, entry in chosen.items()}
 
 
 def convert_messages(
     messages: Iterable[BaseEvent],
     serializer: SerializerProto,
-) -> list[dict[str, Any]]:
-    event_list = list(messages)
+    *,
+    replay_scope: "_ConverseReplayScope | None" = None,
+    stored_events: Iterable[BaseEvent] = (),
+) -> list["MessageTypeDef"]:
+    saved = list(stored_events)
+    stored = _fold_history(saved) if saved else None
+    history = _fold_history(messages)
+    # Stored rounds prove ownership and replay obligations; only shaped rounds emit blocks.
+    authority = stored or history
+    active_replayed = authority.active is None
+    wire = _ConverseMessages()
+    for turn in history.turns:
+        if isinstance(turn, ModelRequest):
+            wire.append("user", [_input_to_block(inp, serializer) for inp in turn.parts])
+            continue
+        if isinstance(turn, CompactionSummary):
+            wire.append("user", [{"text": f"[Summary of earlier conversation]\n{turn.summary}"}])
+            continue
+        matches = _matches_in_round(turn, history, stored)
+        response = turn.response
+        content: Sequence[ContentBlockUnionTypeDef]
+        if (
+            isinstance(response, BedrockReasoningResponse)
+            and response.replay_fingerprint is not None
+            and replay_scope is not None
+            # A native turn cannot be merged into preceding assistant text.
+            and (not wire.messages or wire.messages[-1]["role"] == "user")
+            and response.request_fingerprint == replay_scope.fingerprint(wire.messages)
+            and turn.replay_ids is not None
+            and turn.replay_ids <= turn.calls.keys() <= matches.keys()
+            and (native := response._unchanged_blocks())
+            and _matches_original_calls(native, response, authority.call_rounds)
+        ):
+            content = native
+            active_replayed |= turn.matches_obligation(authority.active)
+        else:
+            content = _ordinary_blocks(turn, matches, authority)
+        wire.append("assistant", content)
+        # Claude requires results before other user content, including status and drains.
+        wire.append("user", [_tool_result_block(event, serializer) for event in matches.values()])
 
-    # toolUse ids present in the conversation — toolResults without a match are dropped
-    valid_tool_ids: set[str] = set()
-    for message in event_list:
-        if isinstance(message, ModelResponse):
-            for call in message.tool_calls.calls:
-                valid_tool_ids.add(call.id)
+    if not active_replayed:
+        raise ValueError(
+            "Cannot replay the active Bedrock reasoning tool round: replay data is incomplete or "
+            "the original conversation, system prompt, or tools changed. "
+            "Keep them unchanged until the round completes."
+        )
+    return wire.messages
 
-    # Mirror case: toolUse blocks whose result never persisted are dropped too.
-    # Loose ToolResultEvent leaves count as resolving their parent.
-    resolved_tool_ids: set[str] = set()
-    for message in event_list:
-        if isinstance(message, ToolResultsEvent):
-            for r in message.results:
-                if r.parent_id:
-                    resolved_tool_ids.add(r.parent_id)
-        elif isinstance(message, (ToolResultEvent, ToolErrorEvent)) and message.parent_id:
-            resolved_tool_ids.add(message.parent_id)
 
-    # Pre-populate from wrappers so the loose-leaf fallback below doesn't
-    # double-emit a toolResult that a later ToolResultsEvent also carries.
-    emitted_result_ids: set[str] = set()
-    for message in event_list:
-        if isinstance(message, ToolResultsEvent):
-            for r in message.results:
-                if r.parent_id in valid_tool_ids:
-                    emitted_result_ids.add(r.parent_id)
+def _tool_result_block(event: ToolResultEvent, serializer: SerializerProto) -> "ContentBlockTypeDef":
+    tool_result: ToolResultBlockTypeDef = {
+        "toolUseId": event.parent_id,
+        "content": [_input_to_tool_result_block(part, serializer) for part in event.result.parts],
+    }
+    if isinstance(event, ToolErrorEvent):
+        tool_result["status"] = "error"
+    return {"toolResult": tool_result}
 
-    result: list[MessageTypeDef] = []
 
-    for message in event_list:
-        if isinstance(message, ModelResponse):
-            content: list[ContentBlockTypeDef] = []
-            if isinstance(message.message, MultipartModelMessage):
-                content.extend({"text": part} for part in message.message.parts)
-            elif message.message:
-                content.append({"text": message.message.content})
-            # Orphan toolUse blocks are dropped; assistant text is kept.
-            for call in message.tool_calls.calls:
-                if call.id not in resolved_tool_ids:
-                    logger.warning(
-                        "Dropping orphan toolUse id=%s name=%s (no matching toolResult). "
-                        "See mappers.py comment for context.",
-                        call.id,
-                        call.name,
-                    )
-                    continue
-                tool_use: ToolUseBlockTypeDef = {
-                    "toolUseId": call.id,
-                    "name": call.name,
-                    "input": json.loads(call.arguments or "{}"),
-                }
-                content.append({"toolUse": tool_use})
-            _append_blocks(result, "assistant", content)
+def convert_stream_delta(delta: "ContentBlockDeltaTypeDef") -> ModelMessageChunk | ModelReasoning | None:
+    if (text := delta.get("text")) is not None:
+        return ModelMessageChunk(text) if text else None
+    if "reasoningContent" in delta and (reasoning := delta["reasoningContent"].get("text")):
+        return ModelReasoning(reasoning)
+    return None
 
-        elif isinstance(message, ToolResultsEvent):
-            tool_results: list[ContentBlockTypeDef] = []
-            for r in message.results:
-                # Converse rejects a toolResult with no toolUse in the prior
-                # turn — applies even when compaction removed every toolUse.
-                # (A None parent_id never matches; spelling it out is what narrows toolUseId to str.)
-                if r.parent_id is None or r.parent_id not in valid_tool_ids:
-                    continue
-                tool_result: ToolResultBlockTypeDef = {
-                    "toolUseId": r.parent_id,
-                    "content": [_input_to_tool_result_block(part, serializer) for part in r.result.parts],
-                }
-                if isinstance(r, ToolErrorEvent):
-                    tool_result["status"] = "error"
-                tool_results.append({"toolResult": tool_result})
-            _append_blocks(result, "user", tool_results)
 
-        elif isinstance(message, ModelRequest):
-            blocks = [_input_to_block(inp, serializer) for inp in message.parts]
-            _append_blocks(result, "user", blocks)
+def convert_response(
+    blocks: Sequence["ContentBlockOutputTypeDef"],
+    *,
+    stop_reason: str | None,
+    usage: Usage,
+    model: str,
+    request_fingerprint: str,
+    stream_arguments: Mapping[int, str] | None = None,
+    content_kinds: set[str] | None = None,
+    blocks_complete: bool = True,
+) -> tuple[ModelResponse, list[ModelReasoning]]:
+    """Map SDK blocks from either Converse operation, after stream assembly if needed.
 
-        elif isinstance(message, CompactionSummary):
-            # Surface the summary as a user turn so it stays visible and gives a valid opening turn
-            _append_blocks(result, "user", [{"text": f"[Summary of earlier conversation]\n{message.summary}"}])
+    Stream arguments are indexed by position in ``blocks``. ``content_kinds``
+    also includes stream kinds that could not be assembled into SDK blocks.
+    """
+    streaming = stream_arguments is not None
+    operation = "ConverseStream" if streaming else "Converse"
+    if content_kinds is None:
+        content_kinds = {kind for block in blocks for kind in block}
 
-        elif isinstance(message, (ToolResultEvent, ToolErrorEvent)):
-            # Loose result whose ToolResultsEvent wrapper never persisted.
+    has_calls = any("toolUse" in block for block in blocks)
+    if (stop_reason == "tool_use") != has_calls:
+        raise ValueError(f"Incomplete Bedrock {operation} response: inconsistent tool calls and stopReason")
+
+    calls: list[ToolCallEvent] = []
+    observations: list[ModelReasoning] = []
+    for index, block in enumerate(blocks):
+        if "reasoningContent" in block:
+            reasoning = block["reasoningContent"]
+            if set(reasoning) not in ({"reasoningText"}, {"redactedContent"}):
+                raise ValueError("Invalid Bedrock reasoning block: expected exactly one reasoning variant")
             if (
-                message.parent_id is not None
-                and message.parent_id in valid_tool_ids
-                and message.parent_id not in emitted_result_ids
+                not streaming
+                and (reasoning_text := reasoning.get("reasoningText"))
+                and (text := reasoning_text["text"])
             ):
-                emitted_result_ids.add(message.parent_id)
-                tool_result = {
-                    "toolUseId": message.parent_id,
-                    "content": [_input_to_tool_result_block(part, serializer) for part in message.result.parts],
-                }
-                if isinstance(message, ToolErrorEvent):
-                    tool_result["status"] = "error"
-                _append_blocks(result, "user", [{"toolResult": tool_result}])
+                observations.append(ModelReasoning(text))
+        if "toolUse" in block:
+            raw = stream_arguments[index] if stream_arguments is not None else None
+            calls.append(_tool_call(block["toolUse"], operation, raw))
 
-    return [dict(turn) for turn in result]
+    preserve_blocks = "reasoningContent" in content_kinds and _can_replay_reasoning_content(content_kinds, has_calls)
+    if preserve_blocks and not blocks_complete:
+        raise ValueError("Incomplete Bedrock ConverseStream response: missing content block data")
+    text_message = _response_message(blocks, streaming=streaming)
+    tool_calls = ToolCallsEvent(calls)
+    if not preserve_blocks:
+        return ModelResponse(
+            message=text_message,
+            tool_calls=tool_calls,
+            usage=usage,
+            model=model,
+            provider="bedrock",
+            finish_reason=stop_reason,
+        ), observations
+    if calls:
+        if _is_claude_model(model):
+            _require_signed_tool_reasoning(blocks)
+        for call in calls:
+            # Keep the obligation when the executor copies the call for handoff.
+            call.vendor_metadata["bedrock_requires_reasoning_replay"] = True
+    return BedrockReasoningResponse(
+        message=text_message,
+        tool_calls=tool_calls,
+        usage=usage,
+        model=model,
+        provider="bedrock",
+        finish_reason=stop_reason,
+        replay_blocks=list(blocks),
+        request_fingerprint=request_fingerprint,
+        replay_fingerprint=_replay_fingerprint(blocks),
+    ), observations
 
 
-def normalize_usage(raw: dict[str, Any]) -> Usage:
+def _response_message(
+    blocks: Sequence["ContentBlockOutputTypeDef"], *, streaming: bool
+) -> ModelMessage | MultipartModelMessage | None:
+    parts = [text for block in blocks if (text := block.get("text")) is not None]
+    if any("reasoningContent" in block for block in blocks):
+        # Empty text blocks are significant in a native reasoning turn.
+        return MultipartModelMessage(parts) if parts else None
+    if streaming:
+        text = "".join(parts)
+        return ModelMessage(text) if text else None
+    parts = [part for part in parts if part]
+    return MultipartModelMessage(parts) if parts else None
+
+
+def _tool_call(tool_use: "ToolUseBlockOutputTypeDef", operation: str, arguments_text: str | None) -> ToolCallEvent:
+    tool_input = tool_use.get("input")
+    if not isinstance(tool_input, dict):
+        raise ValueError(f"Invalid Bedrock {operation} tool input: expected a JSON object")
+    try:
+        arguments = json.dumps(tool_input, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid Bedrock {operation} tool input: expected JSON") from exc
+    return ToolCallEvent(id=tool_use["toolUseId"], name=tool_use["name"], arguments=arguments_text or arguments)
+
+
+def _is_claude_model(model: str) -> bool:
+    # Recognize foundation model and system inference profile IDs, including
+    # their ARN forms. Opaque resources do not tell us the underlying provider.
+    resource, _, model_id = model.rpartition("/")
+    if resource and not resource.endswith((":foundation-model", ":inference-profile")):
+        return False
+    return re.match(r"(?:[a-z0-9-]+\.)?anthropic\.claude(?:[-.]|$)", model_id) is not None
+
+
+def _require_signed_tool_reasoning(blocks: Sequence["ContentBlockOutputTypeDef"]) -> None:
+    if not blocks or "reasoningContent" not in blocks[0]:
+        raise ValueError("Invalid Bedrock reasoning tool round: expected a leading reasoning block")
+    for block in blocks:
+        if "reasoningContent" not in block:
+            continue
+        reasoning = block["reasoningContent"]
+        if "reasoningText" in reasoning and not reasoning["reasoningText"].get("signature"):
+            raise ValueError("Invalid Bedrock reasoning tool round: missing reasoning signature")
+
+
+def _can_replay_reasoning_content(content_kinds: Iterable[str], has_calls: bool) -> bool:
+    unsupported = _unsupported_reasoning_content(content_kinds)
+    if unsupported and has_calls:
+        # A tool round cannot continue with a partial native assistant message.
+        raise ValueError(f"Unsupported Bedrock reasoning response content: {', '.join(sorted(unsupported))}")
+    return not unsupported
+
+
+def normalize_usage(raw: "TokenUsageTypeDef | None") -> Usage:
     """Normalize Converse usage keys to standard format.
 
     With prompt caching, Converse's ``inputTokens`` counts only the uncached input;
@@ -381,6 +734,9 @@ def normalize_usage(raw: dict[str, Any]) -> Usage:
     whole input in ``prompt_tokens`` (ADR 0036), so the cache counts are added here.
     A reported ``totalTokens`` below the whole input plus output is not believed.
     """
+    if raw is None:
+        return Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
+
     cache_read = raw.get("cacheReadInputTokens")
     cache_write = raw.get("cacheWriteInputTokens")
     prompt = float(raw.get("inputTokens", 0)) + float(cache_read or 0) + float(cache_write or 0)
