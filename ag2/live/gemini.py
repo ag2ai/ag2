@@ -7,6 +7,7 @@ import json
 from collections.abc import AsyncGenerator, Iterable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
+from os import getenv
 from typing import Any, Literal
 
 from fast_depends.library.serializer import SerializerProto
@@ -16,6 +17,7 @@ from google.genai.live import AsyncSession
 
 from ag2.context import ConversationContext
 from ag2.events import (
+    AudioInterruptedEvent,
     DataInput,
     ModelMessage,
     ModelMessageChunk,
@@ -166,7 +168,14 @@ class RealTimeConfig(RealtimeConfig):
         self._config: gtypes.LiveConnectConfigDict = base
         self._config_overrides: gtypes.LiveConnectConfigDict = config or {}
 
-        self.client = client or Client()
+        self._default_api_version: str | None = None
+        if client is not None:
+            self.client = client
+        else:
+            self.client = Client()
+            if not self.client.vertexai and not getenv("GOOGLE_GENAI_API_VERSION"):
+                # The Developer API serves Live on v1beta, not the SDK's default v1.
+                self._default_api_version = "v1beta"
 
     def _build_session(
         self,
@@ -181,7 +190,12 @@ class RealTimeConfig(RealtimeConfig):
         function_decls = [_tool_schema_to_function_declaration(t) for t in tools]
         if function_decls:
             overlay["tools"] = [{"function_declarations": function_decls}]
-        return {**self._config, **overlay, **self._config_overrides}
+        config: gtypes.LiveConnectConfigDict = {**self._config, **overlay, **self._config_overrides}
+        if self._default_api_version is not None:
+            http_options = config.get("http_options") or {}
+            if http_options.get("api_version") is None:
+                config["http_options"] = {**http_options, "api_version": self._default_api_version}
+        return config
 
     @asynccontextmanager
     async def session(
@@ -363,6 +377,13 @@ async def _handle_server_content(
                 # than via output_audio_transcription.
                 emitted_text += part.text
                 await context.send(ModelMessageChunk(part.text))
+
+    if content.interrupted:
+        # Something the client sent, usually the user's speech, cut the reply
+        # off. The server has stopped the reply, but audio it already sent may
+        # still be queued in the player. Sent last, so that it also drops any
+        # audio that came with this message.
+        await context.send(AudioInterruptedEvent())
 
     return emitted_text
 

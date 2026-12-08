@@ -516,7 +516,7 @@ async def intercept_message(
 
 ## RedisStream — Persistent & Cross-Process Events
 
-`RedisStream` is a drop-in replacement for `MemoryStream` that adds **persistent event history** and **cross-process pub/sub** via Redis. Events are delivered to all subscribers — even across different processes or machines.
+`RedisStream` adds **persistent event history** and **cross-process Pub/Sub** via Redis. With the default JSON format, the stream delivers original event objects locally and raw records across processes.
 
 ```bash
 pip install "ag2[redis]"
@@ -524,26 +524,50 @@ pip install "ag2[redis]"
 
 ### Basic Usage
 
-```python linenums="1" hl_lines="2 5 13"
+Supply `decode_history` to run an agent on JSON Redis history. Your decoder selects the concrete classes for your application's trajectory. Without it, `Agent.ask()` and `Agent.resume()` reject the turn before writing, whether you use `RedisStream` or `MemoryStream(storage=RedisStorage(...))`.
+
+This text-only example decodes requests, responses, and source usage records. The request's `parts` field is declared as `list[Input]`; `field_decoders` selects the `TextInput` schema for this application.
+
+```python linenums="1"
 from ag2 import Agent
-from ag2.streams.redis import RedisStream
+from ag2.compact import CompactionSummary
 from ag2.config import OpenAICompletionsConfig
+from ag2.events import BaseEvent, DrainedModelRequest, ModelRequest, ModelResponse, TextInput, UnknownEvent, UsageEvent
+from ag2.streams.redis import RedisStream
 
-stream = RedisStream("redis://localhost:6379")
+def decode_text_parts(parts: list[dict]) -> list[TextInput]:
+    if any(part.get("__event__") != "ag2.events.input_events.TextInput" for part in parts):
+        raise ValueError("This application only accepts text input")
+    return [TextInput.from_dict(part) for part in parts]
 
-agent = Agent(
-    "assistant",
-    prompt="You are a helpful assistant.",
-    config=OpenAICompletionsConfig("gpt-4o-mini"),
-)
+def decode_text_history(record: UnknownEvent) -> BaseEvent | None:
+    if record.type_name == "ag2.events.input_events.ModelRequest":
+        return ModelRequest.from_dict(record.data, field_decoders={"parts": decode_text_parts})
+    if record.type_name == "ag2.events.input_events.DrainedModelRequest":
+        return DrainedModelRequest.from_dict(record.data, field_decoders={"parts": decode_text_parts})
+    if record.type_name == "ag2.events.types.ModelResponse":
+        return ModelResponse.from_dict(record.data)
+    if record.type_name == "ag2.events.types.UsageEvent":
+        return UsageEvent.from_dict(record.data)
+    if record.type_name == "ag2.compact.CompactionSummary":
+        return CompactionSummary.from_dict(record.data)
+    return None  # Keep other records raw and out of model replay.
 
+stream = RedisStream("redis://localhost:6379", decode_history=decode_text_history)
+agent = Agent("assistant", config=OpenAICompletionsConfig("gpt-4o-mini"))
 reply = await agent.ask("Hello!", stream=stream)
-
-# History is persisted in Redis and survives restarts
-history = list(await stream.history.get_events())
 ```
 
-All the same subscription patterns (`subscribe`, `where`, `sub_scope`, `get`, interrupters) work exactly as with `MemoryStream`.
+Returning `None` keeps a record as an inert `UnknownEvent`, not a replayable event. Decode all the records your application relies on:
+
+- `DrainedModelRequest` carries queued updates into the next model call, including messages from background sub-agents.
+- `CompactionSummary` carries earlier conversation context after summarization.
+- `UsageEvent` is the source for historical token totals. An undecoded usage record is stored but is not counted.
+- Apps using tools or provider-specific replay state must also decode those events and their nested fields.
+
+Default sub-agent streams inherit the parent's decoder. Reusing only the storage does not carry it: pass `decode_history` explicitly when constructing a `MemoryStream` over JSON Redis storage.
+
+`RedisStorage.get_history()` and the KnowledgeStore event log expose raw records. Reading the decoded view does not change those records, but compaction writes decoded events back through serialization. If a decoder drops fields from an event it reconstructs, those fields are not preserved by that rewrite. With a KnowledgeStore, compaction archives any opaque records it drops.
 
 ### Serialization Format
 
@@ -559,30 +583,38 @@ stream = RedisStream("redis://localhost:6379")
 stream = RedisStream("redis://localhost:6379", serializer=Serializer.PICKLE)
 ```
 
+JSON history and remote Pub/Sub preserve each record as an `UnknownEvent` with its original type label and raw fields. The raw reader does not import modules or construct classes named in the record. Malformed envelopes fail a history read and are skipped in Pub/Sub. A history decoder never changes remote Pub/Sub delivery.
+
 !!! danger "Pickle trusts everything in Redis"
     Deserializing pickle runs arbitrary code. With `Serializer.PICKLE`, anyone who can write to the stream's Redis keys or publish to its Pub/Sub channel can execute code in every process that reads the stream — the same as giving them a shell on those hosts.
 
     Use pickle only when the Redis instance is fully trusted: not reachable from untrusted networks, protected by authentication (and ACLs if it is shared), and written to only by your own processes.
 
-    The default JSON serializer does not make an untrusted Redis safe either: the stream restores whatever it reads, so anyone who can write to it can forge history and messages for your agents. Lock Redis down with either format.
+    JSON does not authenticate records. Anyone who can write to Redis can forge records that your application may consume as history or messages. Protect Redis with either format.
 
 ### Cross-Process Communication
 
-Multiple `RedisStream` instances sharing the same `id` automatically receive each other's events via Redis Pub/Sub:
+Multiple `RedisStream` instances sharing the same `id` can receive each other's events via Redis Pub/Sub. With JSON, use `where(UnknownEvent)` (or an unfiltered subscription) to observe remote records; `where(ConcreteEvent)` matches local instances, not remote raw records. To process remote records as typed data, decode them explicitly in your handler.
 
 ```python linenums="1"
-from uuid import UUID
+import asyncio
+
+from ag2 import Context
+from ag2.events import TextInput, UnknownEvent
 from ag2.streams.redis import RedisStream
 
-STREAM_ID = UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
-
-# Process A
-stream_a = RedisStream("redis://localhost:6379", id=STREAM_ID)
-
-# Process B (separate Python process)
-stream_b = RedisStream("redis://localhost:6379", id=STREAM_ID)
-
-# Events sent on stream_a are received by subscribers on stream_b, and vice versa
+sender = RedisStream("redis://localhost:6379")
+receiver = RedisStream("redis://localhost:6379", id=sender.id)
+try:
+    # The receiver's first send starts its listener and waits for Redis to confirm.
+    await receiver.send(TextInput("Receiver ready"), context=Context(receiver))
+    async with receiver.get(UnknownEvent) as delivery:
+        await sender.send(TextInput("Hello from the sender"), context=Context(sender))
+        record = await asyncio.wait_for(delivery, timeout=5)
+        print(record.type_name, record.data["content"])
+finally:
+    await receiver.close()
+    await sender.close()
 ```
 
 ### Cleanup

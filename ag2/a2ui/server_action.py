@@ -35,6 +35,7 @@ from fast_depends.exceptions import ValidationError
 from fast_depends.pydantic.schema import get_schema
 from pydantic_core import to_jsonable_python
 
+from ag2._invocation import InvocationArgumentsError
 from ag2.context import ConversationContext, strip_reserved_variables
 from ag2.stream import MemoryStream
 from ag2.utils import CONTEXT_OPTION_NAME
@@ -224,7 +225,7 @@ async def run_agent_function(
 
     try:
         result = await _run_handler(action, call, context)
-    except ValidationError as e:
+    except (InvocationArgumentsError, ValidationError) as e:
         logger.warning("A2UI function %r called with invalid arguments: %s", call.call, e)
         return [_invalid_function_arguments(call, version)]
     except Exception:  # noqa: BLE001 - a handler failure must not tear down the turn

@@ -88,6 +88,42 @@ async def _ask(config: AnthropicConfig, **kwargs: object) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("extra_body", [None, {"tool_choice": {"type": "auto", "disable_parallel_tool_use": True}}])
+async def test_extra_body_is_merged_into_the_request(extra_body: dict[str, Any] | None) -> None:
+    captured: _Captured = {}
+    async with _capturing_client(captured) as http_client:
+        await _ask(
+            AnthropicConfig(model="claude-sonnet-5", api_key="test", http_client=http_client, extra_body=extra_body)
+        )
+
+    body = captured["body"]
+    assert "extra_body" not in body
+    if extra_body is None:
+        assert "tool_choice" not in body
+    else:
+        assert body == IsPartialDict(extra_body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["json", "sse"])
+async def test_extra_body_overrides_unsupported_service_tier(streaming: bool) -> None:
+    captured: _Captured = {}
+    async with _capturing_client(captured, stream=streaming) as http_client:
+        await _ask(
+            AnthropicConfig(
+                model="claude-sonnet-5",
+                api_key="test",
+                http_client=http_client,
+                streaming=streaming,
+                service_tier="custom",
+                extra_body={"service_tier": "auto"},
+            )
+        )
+
+    assert captured["body"] == IsPartialDict({"service_tier": "auto"})
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("speed", ["standard", "fast", None])
 async def test_speed_reaches_the_api_when_set(speed: Literal["standard", "fast"] | None, streaming: bool) -> None:
@@ -119,19 +155,31 @@ async def test_speed_preserves_the_users_beta_header_with_mcp(
     context: Context, speed: Literal["standard", "fast"], streaming: bool
 ) -> None:
     captured: _Captured = {}
+    metadata: dict[str, str] = {"user_id": "user_demo"}
     config = AnthropicConfig(
         model="claude-opus-5",
         api_key="test",
         speed=speed,
         streaming=streaming,
+        metadata=metadata,
         default_headers={"Anthropic-Beta": "fast-mode-2026-02-01"},
         http_client=_capturing_client(captured, stream=streaming),
     )
-    schemas = await MCPServerTool(server_url="https://mcp.example.com/x", server_label="x").schemas(context)
+    mcp = MCPServerTool(server_url="https://mcp.example.com/x", server_label="x")
+    web_search = WebSearchTool(version="web_search_20250305")
+    schemas = [*await mcp.schemas(context), *await web_search.schemas(context)]
 
     await _ask(config, tools=schemas)
 
-    assert captured["body"] == IsPartialDict({"speed": speed})
+    assert captured["body"] == IsPartialDict({
+        "speed": speed,
+        "metadata": {"user_id": "user_demo"},
+        "mcp_servers": [{"type": "url", "name": "x", "url": "https://mcp.example.com/x"}],
+        "tools": [
+            {"type": "mcp_toolset", "mcp_server_name": "x"},
+            {"type": "web_search_20250305", "name": "web_search"},
+        ],
+    })
     headers = captured["headers"]
     assert headers.get_list("anthropic-beta") == ["fast-mode-2026-02-01,mcp-client-2025-11-20"]
 
