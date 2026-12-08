@@ -4,7 +4,7 @@
 
 import json
 from collections.abc import AsyncGenerator, Iterable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import pytest
 import pytest_asyncio
@@ -13,7 +13,7 @@ from aiohttp.test_utils import TestServer
 
 from ag2 import Agent, Context, MemoryStream
 from ag2.compact import CompactionSummary
-from ag2.config.bedrock.events import BedrockReasoningEvent, BedrockReasoningResponse, _BedrockReplayGuard
+from ag2.config.bedrock import BedrockReasoningEvent, BedrockReasoningResponse
 from ag2.events import (
     BaseEvent,
     ModelMessage,
@@ -70,8 +70,38 @@ def _weather_result(city: str) -> dict[str, Any]:
     return {"toolResult": {"toolUseId": "tu_1", "content": [{"text": city}]}}
 
 
+_EventT = TypeVar("_EventT", bound=BaseEvent)
+
+
+def _restore_text_parts(parts: list[dict[str, Any]]) -> list[TextInput]:
+    return [TextInput.from_dict(part) for part in parts]
+
+
+def _restore_tool_result(payload: dict[str, Any]) -> ToolResult:
+    data = payload["data"]
+    return ToolResult(parts=_restore_text_parts(data["parts"]), final=data["final"], metadata=data["metadata"])
+
+
+def _restore_result_batch(results: list[dict[str, Any]]) -> list[ToolResultEvent]:
+    return [ToolResultEvent.from_dict(result, field_decoders={"result": _restore_tool_result}) for result in results]
+
+
+def _restore_event(event: _EventT) -> _EventT:
+    payload = json.loads(json.dumps(event.to_dict()))
+    event_type = type(event)
+    # The fixture only emits text inputs and successful tool results. The storage reader
+    # does not infer concrete input types from wire labels (ADR 0042).
+    if isinstance(event, ModelRequest):
+        return event_type.from_dict(payload, field_decoders={"parts": _restore_text_parts})
+    if isinstance(event, ToolResultsEvent):
+        return event_type.from_dict(payload, field_decoders={"results": _restore_result_batch})
+    if isinstance(event, ToolResultEvent):
+        return event_type.from_dict(payload, field_decoders={"result": _restore_tool_result})
+    return event_type.from_dict(payload)
+
+
 def _restore(events: Iterable[BaseEvent]) -> list[BaseEvent]:
-    return [type(event).from_dict(json.loads(json.dumps(event.to_dict()))) for event in events]
+    return [_restore_event(event) for event in events]
 
 
 class ToolRoundTripBedrock(FakeBedrock):
@@ -137,8 +167,8 @@ def _script_tool_round(
         ("contentBlockDelta", {"contentBlockIndex": 2, "delta": {"reasoningContent": {"redactedContent": "ZWY="}}}),
         ("contentBlockStop", {"contentBlockIndex": 2}),
         ("contentBlockStart", {"contentBlockIndex": 3, "start": {"toolUse": tool_start}}),
-        ("contentBlockDelta", {"contentBlockIndex": 3, "delta": {"toolUse": {"input": '{"city":'}}}),
-        ("contentBlockDelta", {"contentBlockIndex": 3, "delta": {"toolUse": {"input": ' "Paris"}'}}}),
+        ("contentBlockDelta", {"contentBlockIndex": 3, "delta": {"toolUse": {"input": '{"city" :'}}}),
+        ("contentBlockDelta", {"contentBlockIndex": 3, "delta": {"toolUse": {"input": '  "Paris"}'}}}),
         ("contentBlockStop", {"contentBlockIndex": 3}),
         ("messageStop", {"stopReason": "tool_use"}),
     ]
@@ -254,7 +284,7 @@ class EditClosedRound:
                             for result in event.results
                         ])
                     )
-                elif not isinstance(event, (ToolResultEvent, _BedrockReplayGuard)):
+                elif isinstance(event, (ModelRequest, ModelResponse)):
                     rebuilt.append(event)
             return prompts, rebuilt
         return prompts, [
@@ -278,7 +308,7 @@ class ReuseFirstResult:
         if len(batches) != 2:
             return prompts, events
         first, second = batches
-        stale = ToolResultsEvent.from_dict(json.loads(json.dumps(first.to_dict())))
+        stale = _restore_event(first)
         if self.rebuild:
             stale = ToolResultsEvent([
                 ToolResultEvent(parent_id=result.parent_id, name=result.name, result=result.result)
@@ -301,7 +331,7 @@ class RedactBatchResult:
         shaped = []
         for event in events:
             if isinstance(event, ToolResultsEvent):
-                event = ToolResultsEvent.from_dict(event.to_dict())
+                event = _restore_event(event)
                 for result in event.results:
                     result.result = ToolResult("masked")
                 if self.rebuild:
@@ -322,6 +352,28 @@ class HideExtraResult:
         return prompts, [
             ToolResultsEvent(event.results[:1]) if isinstance(event, ToolResultsEvent) else event for event in events
         ]
+
+
+def test_redacted_reasoning_json_round_trip_preserves_bytes_and_marker_shaped_tool_input() -> None:
+    response = BedrockReasoningResponse(
+        tool_calls=ToolCallsEvent([ToolCallEvent(id="tu_1", name="echo", arguments='{"__bytes__": "AP8="}')]),
+        replay_blocks=[
+            {"reasoningContent": {"redactedContent": b"\x00\xff"}},
+            {"toolUse": {"toolUseId": "tu_1", "name": "echo", "input": {"__bytes__": "AP8="}}},
+        ],
+    )
+
+    restored = _restore_event(response)
+
+    assert restored.replay_blocks == response.replay_blocks
+
+
+def test_legacy_redacted_reasoning_json_round_trip_preserves_bytes() -> None:
+    reasoning = BedrockReasoningEvent([{"redactedContent": b"\x00\xff"}])
+
+    restored = _restore_event(reasoning)
+
+    assert restored.blocks == reasoning.blocks
 
 
 @pytest.mark.asyncio
@@ -381,13 +433,19 @@ class TestBedrockReasoningReplay:
         stream = MemoryStream()
         await agent.ask("Weather in Paris?", stream=stream, middleware=[Middleware(ApproveClientToolCall)])
         history = _restore(await stream.history.get_events())
+        [original] = [event for event in history if isinstance(event, BedrockReasoningResponse)]
+        raw_arguments = '{"city" :  "Paris"}' if streaming else '{"city": "Paris"}'
+        assert [call.arguments for call in original.tool_calls.calls] == [raw_arguments, "{}"]
         handoff = history[-1]
         assert isinstance(handoff, ModelResponse)
-        assert handoff.tool_calls.to_api()[0]["function"] == {
-            "name": "approved_weather",
-            "arguments": '{"city": "Madrid"}',
-        }
         [call] = handoff.tool_calls.calls
+        assert handoff.tool_calls.to_api() == [
+            {
+                "id": call.id,
+                "type": "function",
+                "function": {"name": "approved_weather", "arguments": '{"city": "Madrid"}'},
+            }
+        ]
         results = ToolResultsEvent([ToolResultEvent.from_call(call, "Madrid")])
 
         if second_value is not None:
@@ -504,7 +562,9 @@ class TestBedrockReasoningReplay:
                 for event in saved
             ]
         elif change == "ephemeral status":
-            assert fake.body["messages"][0]["content"][-1] == {"text": "Checking"}
+            assert fake.body["messages"] == [
+                {"role": "user", "content": [{"text": "Weather in Paris?"}, {"text": "Checking"}]}
+            ]
             assert not any(isinstance(event, StatusObservation) for event in saved)
         elif change in {"signature", "redacted bytes"}:
             [response] = [event for event in saved if isinstance(event, BedrockReasoningResponse)]
@@ -563,12 +623,15 @@ class TestBedrockReasoningReplay:
         stream = MemoryStream()
         reply = await agent.ask("Weather in Paris?", stream=stream, middleware=[Middleware(PauseAndRedactRawArguments)])
         [call] = reply.response.tool_calls.calls
+        saved = _restore(await stream.history.get_events())
+        [stored_response] = [event for event in saved if isinstance(event, BedrockReasoningResponse)]
+        assert stored_response.replay_blocks is None
+        assert stored_response.tool_calls.to_api() == [
+            {"id": call.id, "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "masked"}'}}
+        ]
 
         with pytest.raises(ValueError, match="Cannot replay the active Bedrock reasoning tool round"):
-            await agent.resume(
-                *_restore(await stream.history.get_events()),
-                ToolResultsEvent([ToolResultEvent.from_call(call, "Paris")]),
-            )
+            await agent.resume(*saved, ToolResultsEvent([ToolResultEvent.from_call(call, "Paris")]))
 
         assert len(fake.requests) == 1
 
@@ -904,6 +967,8 @@ class TestBedrockReasoningReplay:
             ("mixed text", "mixed content block"),
             ("mixed tool result", "mixed content block"),
             ("no message start", "missing messageStart"),
+            ("no tool block stop", "missing contentBlockStop"),
+            ("truncated tool input", "tool input: expected JSON"),
         ],
     )
     async def test_malformed_ordinary_stream_does_not_execute_tools(
@@ -922,6 +987,10 @@ class TestBedrockReasoningReplay:
         ]
         if malformation == "no message start":
             fake.stream_events.pop(0)
+        elif malformation == "no tool block stop":
+            fake.stream_events.pop(3)
+        elif malformation == "truncated tool input":
+            fake.stream_events[2][1]["delta"]["toolUse"]["input"] = '{"city":"Paris"'
         else:
             delta = {"text": "Oops."} if malformation == "mixed text" else {"toolResult": [{"text": "Oops."}]}
             fake.stream_events.insert(2, ("contentBlockDelta", {"contentBlockIndex": 0, "delta": delta}))

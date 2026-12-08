@@ -2,7 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Iterable, Mapping, Sequence
+import json
+from collections import defaultdict
+from collections.abc import AsyncIterable, Iterable, Mapping, Sequence
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Required, TypedDict, cast
 
@@ -12,25 +14,40 @@ from fast_depends.library.serializer import SerializerProto
 
 from ag2.config.client import LLMClient
 from ag2.context import ConversationContext
-from ag2.events import BaseEvent, ModelMessage, ModelReasoning, ModelResponse
+from ag2.events import BaseEvent, ModelMessage, ModelResponse, Usage
 from ag2.response import ResponseProto
 from ag2.tools.schemas import ToolSchema
 
-from ._response import _StreamAssembler, _read_completion
 from .events import BedrockReasoningResponse, _BedrockReplayGuard, _ConverseReplayScope
-from .mappers import convert_messages, response_proto_to_output_config, tool_to_api
+from .mappers import (
+    convert_messages,
+    convert_response,
+    convert_stream_delta,
+    normalize_usage,
+    response_proto_to_output_config,
+    tool_to_api,
+)
 
 if TYPE_CHECKING:
     from aiobotocore.config import AioConfig
     from types_aiobotocore_bedrock_runtime.type_defs import (
+        ContentBlockDeltaTypeDef,
+        ContentBlockOutputTypeDef,
+        ContentBlockStartTypeDef,
+        ConverseStreamOutputTypeDef,
         GuardrailConfigurationTypeDef,
         GuardrailStreamConfigurationTypeDef,
         InferenceConfigurationTypeDef,
         MessageUnionTypeDef,
         OutputConfigTypeDef,
         PerformanceConfigurationTypeDef,
+        ReasoningContentBlockDeltaTypeDef,
+        ReasoningContentBlockOutputTypeDef,
+        ReasoningTextBlockTypeDef,
         SystemContentBlockTypeDef,
         ToolConfigurationTypeDef,
+        ToolUseBlockOutputTypeDef,
+        ToolUseBlockStartTypeDef,
     )
 
 
@@ -199,23 +216,24 @@ class BedrockClient(LLMClient):
                     stream_response = await client.converse_stream(
                         **kwargs, guardrailConfig=cast("GuardrailStreamConfigurationTypeDef", guardrail)
                     )
-                assembler = _StreamAssembler()
-                async for event in stream_response["stream"]:
-                    if (display := assembler.accept(event)) is not None:
-                        await context.send(display)
-                completed = assembler.finish()
+                response = await self._process_stream(stream_response["stream"], context, request_fingerprint)
             else:
                 if guardrail is None:
-                    completion = await client.converse(**kwargs)
+                    completed = await client.converse(**kwargs)
                 else:
-                    completion = await client.converse(
+                    completed = await client.converse(
                         **kwargs, guardrailConfig=cast("GuardrailConfigurationTypeDef", guardrail)
                     )
-                completed = _read_completion(completion)
-
-            response = completed.to_model_response(self._model, request_fingerprint)
-            for reasoning in completed.reasoning_chunks:
-                await context.send(ModelReasoning(reasoning))
+                message = (completed.get("output") or {}).get("message")
+                response, observations = convert_response(
+                    message["content"] if message is not None else [],
+                    stop_reason=completed.get("stopReason"),
+                    usage=normalize_usage(completed.get("usage")),
+                    model=self._model,
+                    request_fingerprint=request_fingerprint,
+                )
+                for observation in observations:
+                    await context.send(observation)
             if response.message and response.message.content:
                 # Keep the completed ModelMessage event for existing stream observers.
                 await context.send(ModelMessage(response.message.content))
@@ -226,3 +244,156 @@ class BedrockClient(LLMClient):
             guard = _BedrockReplayGuard([call.id for call in response.tool_calls.calls])
             await context.stream.history.append(guard, context)
         return response
+
+    async def _process_stream(
+        self,
+        stream: AsyncIterable["ConverseStreamOutputTypeDef"],
+        context: ConversationContext,
+        request_fingerprint: str,
+    ) -> ModelResponse:
+        starts: dict[int, ContentBlockStartTypeDef] = {}
+        deltas: defaultdict[int, list[ContentBlockDeltaTypeDef]] = defaultdict(list)
+        closed: set[int] = set()
+        message_started: bool | None = None  # None: missing; False: empty, duplicate or late
+        stop_reason: str | None = None
+        usage = Usage()
+        async for frame in stream:
+            delta = frame.get("contentBlockDelta")
+            if "messageStart" in frame:
+                message_started = (
+                    message_started is None
+                    and stop_reason is None
+                    and not (starts or deltas or closed)
+                    and bool(frame["messageStart"])
+                )
+            elif start := frame.get("contentBlockStart"):
+                index = start["contentBlockIndex"]
+                if stop_reason is not None or index in starts or index in deltas or index in closed:
+                    raise ValueError("Invalid Bedrock ConverseStream response: unexpected contentBlockStart")
+                starts[index] = start.get("start", {})
+            elif update := delta or frame.get("contentBlockStop"):
+                index = update["contentBlockIndex"]
+                if stop_reason is not None or index in closed:
+                    kind = "contentBlockDelta" if delta else "contentBlockStop"
+                    raise ValueError(f"Invalid Bedrock ConverseStream response: unexpected {kind}")
+                if delta:
+                    fragment = delta.get("delta", {})
+                    _validate_stream_delta(fragment, starts.get(index, {}))
+                    deltas[index].append(fragment)
+                    if display := convert_stream_delta(fragment):
+                        await context.send(display)
+                else:
+                    closed.add(index)
+            elif stop := frame.get("messageStop"):
+                if stop_reason is not None:
+                    raise ValueError("Invalid Bedrock ConverseStream response: duplicate messageStop")
+                if not (closed.issuperset(starts) and closed.issuperset(deltas)):
+                    raise ValueError("Incomplete Bedrock ConverseStream response: missing contentBlockStop")
+                stop_reason = stop["stopReason"]
+            elif metadata := frame.get("metadata"):
+                usage = normalize_usage(metadata.get("usage"))
+
+        if stop_reason is None:
+            raise ValueError("Incomplete Bedrock ConverseStream response: missing messageStop")
+        blocks, arguments, kinds = _assemble_stream_blocks(starts, deltas, closed, message_started)
+        result, _ = convert_response(
+            blocks,
+            stop_reason=stop_reason,
+            usage=usage,
+            model=self._model,
+            request_fingerprint=request_fingerprint,
+            stream_arguments=arguments,
+            content_kinds=kinds,
+            blocks_complete=len(blocks) == len(closed),
+        )
+        return result
+
+
+def _validate_stream_delta(delta: "ContentBlockDeltaTypeDef", start: "ContentBlockStartTypeDef") -> None:
+    if delta.get("text") is not None:
+        return
+    if "reasoningContent" in delta:
+        if not set(delta["reasoningContent"]) <= {"text", "signature", "redactedContent"}:
+            raise ValueError("Unsupported Bedrock reasoning delta")
+    elif "toolUse" in delta:
+        if start.get("toolUse") is None:
+            raise ValueError("Incomplete Bedrock ConverseStream response: missing toolUse start")
+        if delta["toolUse"].get("input") is None:
+            raise ValueError("Incomplete Bedrock ConverseStream response: missing toolUse input")
+
+
+def _assemble_stream_blocks(
+    starts: Mapping[int, "ContentBlockStartTypeDef"],
+    deltas: Mapping[int, Sequence["ContentBlockDeltaTypeDef"]],
+    closed: set[int],
+    message_started: bool | None,
+) -> tuple[list["ContentBlockOutputTypeDef"], dict[int, str], set[str]]:
+    has_calls = any(start.get("toolUse") is not None for start in starts.values())
+    if has_calls:
+        # Text-only streams need not have a well-formed start, but tool rounds do.
+        if message_started is None:
+            raise ValueError("Incomplete Bedrock ConverseStream response: missing messageStart before content")
+        if not message_started:
+            raise ValueError("Invalid Bedrock ConverseStream response: empty, duplicate or late messageStart")
+
+    blocks: list[ContentBlockOutputTypeDef] = []
+    arguments: dict[int, str] = {}
+    kinds: set[str] = set()
+    missing_blocks = False
+    for expected, index in enumerate(sorted(closed)):
+        start = starts.get(index, {})
+        fragments = deltas.get(index, ())
+        # Include unknown SDK variants: replay cannot silently omit part of a reasoning turn.
+        block_kinds = set(start) | {kind for fragment in fragments for kind in fragment}
+        if len(block_kinds) > 1 and ("toolUse" in block_kinds or {"text", "reasoningContent"} <= block_kinds):
+            raise ValueError("Invalid Bedrock ConverseStream response: mixed content block kinds")
+        # A gap or a block without a kind can hide a missing reasoning block.
+        missing_blocks |= index != expected or not block_kinds
+        kinds.update(block_kinds)
+        if (tool_start := start.get("toolUse")) is not None:
+            raw = "".join(fragment["toolUse"]["input"] for fragment in fragments if "toolUse" in fragment) or "{}"
+            arguments[len(blocks)] = raw
+            blocks.append({"toolUse": _stream_tool_use(tool_start, raw)})
+        elif text := [part for fragment in fragments if (part := fragment.get("text")) is not None]:
+            blocks.append({"text": "".join(text)})
+        elif "reasoningContent" in block_kinds:
+            reasoning = _stream_reasoning([
+                fragment["reasoningContent"] for fragment in fragments if "reasoningContent" in fragment
+            ])
+            if reasoning is not None:
+                blocks.append({"reasoningContent": reasoning})
+
+    if ("reasoningContent" in kinds or has_calls) and missing_blocks:
+        raise ValueError("Incomplete Bedrock ConverseStream response: missing content block")
+    return blocks, arguments, kinds
+
+
+def _stream_tool_use(start: "ToolUseBlockStartTypeDef", arguments: str) -> "ToolUseBlockOutputTypeDef":
+    try:
+        tool_input = json.loads(arguments)
+    except ValueError as exc:
+        raise ValueError("Invalid Bedrock ConverseStream tool input: expected JSON") from exc
+    if not isinstance(tool_input, dict):
+        raise ValueError("Invalid Bedrock ConverseStream tool input: expected a JSON object")
+    block: ToolUseBlockOutputTypeDef = {"toolUseId": start["toolUseId"], "name": start["name"], "input": tool_input}
+    if (tool_use_type := start.get("type")) is not None:
+        block["type"] = tool_use_type
+    return block
+
+
+def _stream_reasoning(
+    fragments: Sequence["ReasoningContentBlockDeltaTypeDef"],
+) -> "ReasoningContentBlockOutputTypeDef | None":
+    text = [value for part in fragments if (value := part.get("text")) is not None]
+    signatures = [value for part in fragments if (value := part.get("signature")) is not None]
+    redacted = [ciphertext for part in fragments if (ciphertext := part.get("redactedContent")) is not None]
+    if redacted:
+        if text or signatures:
+            raise ValueError("Invalid Bedrock reasoning block: mixed redacted content and reasoning text")
+        return {"redactedContent": b"".join(redacted)}
+    if not (text or signatures):
+        return None
+    reasoning: ReasoningTextBlockTypeDef = {"text": "".join(text)}
+    if signatures:
+        reasoning["signature"] = "".join(signatures)
+    return {"reasoningText": reasoning}

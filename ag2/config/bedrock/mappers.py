@@ -7,7 +7,6 @@ import logging
 import re
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
-from copy import copy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -21,11 +20,15 @@ from ag2.events import (
     DataInput,
     DrainedModelRequest,
     Input,
+    ModelMessage,
+    ModelMessageChunk,
+    ModelReasoning,
     ModelRequest,
     ModelResponse,
     MultipartModelMessage,
     TextInput,
     ToolCallEvent,
+    ToolCallsEvent,
     ToolErrorEvent,
     ToolResultEvent,
     ToolResultsEvent,
@@ -42,6 +45,7 @@ from .events import (
     BedrockReasoningResponse,
     _BedrockReplayGuard,
     _ConverseReplayScope,
+    _matches_tool_use,
     _replay_fingerprint,
     _unsupported_reasoning_content,
 )
@@ -54,6 +58,8 @@ if TYPE_CHECKING:
         VideoFormatType,
     )
     from types_aiobotocore_bedrock_runtime.type_defs import (
+        ContentBlockDeltaTypeDef,
+        ContentBlockOutputTypeDef,
         ContentBlockTypeDef,
         ContentBlockUnionTypeDef,
         DocumentBlockTypeDef,
@@ -67,7 +73,6 @@ if TYPE_CHECKING:
         ToolSpecificationTypeDef,
         ToolTypeDef,
         ToolUseBlockOutputTypeDef,
-        ToolUseBlockTypeDef,
         VideoBlockTypeDef,
     )
 
@@ -264,52 +269,19 @@ def _input_to_tool_result_block(inp: Input, serializer: SerializerProto) -> "Too
     return {"text": _input_to_text(inp, serializer)}
 
 
-def _matches_response(
+def _matches_original_calls(
     blocks: Sequence["ContentBlockUnionTypeDef"],
     response: BedrockReasoningResponse,
     call_rounds: Mapping["_CallIdentity", "_AssistantRound | None"],
 ) -> bool:
-    # Histories written by earlier versions can contain blocks we cannot check.
-    if (
-        not any("reasoningContent" in block for block in blocks)
-        or any(len(block) != 1 for block in blocks)
-        or _unsupported_reasoning_content(kind for block in blocks for kind in block)
-    ):
-        return False
-    # Policies can redact an assistant message as well as messages in its prefix.
-    text_parts = [block["text"] for block in blocks if "text" in block]
-    if isinstance(response.message, MultipartModelMessage):
-        if text_parts != response.message.parts:
+    native_calls = (block["toolUse"] for block in blocks if "toolUse" in block)
+    for native, call in zip(native_calls, response.tool_calls.calls, strict=True):
+        # A policy can rebuild a call without carrying over its live decoded view.
+        turn = call_rounds.get(_call_key(call))
+        original = turn.calls.get(call.id, call) if turn is not None else call
+        if original is not call and not _matches_tool_use(native, original):
             return False
-    elif "".join(text_parts) != (response.content or ""):
-        return False
-    native_calls = [block["toolUse"] for block in blocks if "toolUse" in block]
-    try:
-        if response.replay_fingerprint != _replay_fingerprint(blocks) or len(native_calls) != len(response.tool_calls):
-            return False
-        for native, call in zip(native_calls, response.tool_calls.calls, strict=True):
-            # A policy can rebuild a call without carrying over its live decoded view.
-            turn = call_rounds.get(_call_key(call))
-            original = turn.calls.get(call.id, call) if turn is not None else call
-            if not _matches_tool_use(native, call) or (
-                original is not call and not _matches_tool_use(native, original)
-            ):
-                return False
-    except (KeyError, TypeError, ValueError):
-        return False
     return True
-
-
-def _matches_tool_use(native: "ToolUseBlockTypeDef | ToolUseBlockOutputTypeDef", call: ToolCallEvent) -> bool:
-    if native["toolUseId"] != call.id or native["name"] != call.name:
-        return False
-    # Compare JSON, not Python values (which equate true with 1). Reading a
-    # call's decoded view may populate its cache; leave history untouched.
-    expected = json.dumps(native["input"], sort_keys=True, allow_nan=False)
-    return (
-        json.dumps(json.loads(call.arguments or "{}"), sort_keys=True, allow_nan=False) == expected
-        and json.dumps(copy(call).serialized_arguments, sort_keys=True, allow_nan=False) == expected
-    )
 
 
 class _CallIdentity(NamedTuple):
@@ -328,6 +300,10 @@ class _ResultIdentity(NamedTuple):
     created_at: float
 
 
+def _result_key(result: ToolResultEvent) -> _ResultIdentity:
+    return _ResultIdentity(result.parent_id, result.created_at)
+
+
 @dataclass(frozen=True, slots=True)
 class _RoundResult:
     event: ToolResultEvent
@@ -335,7 +311,7 @@ class _RoundResult:
 
     @property
     def key(self) -> _ResultIdentity:
-        return _ResultIdentity(self.event.parent_id, self.event.created_at)
+        return _result_key(self.event)
 
 
 @dataclass(frozen=True, slots=True)
@@ -370,7 +346,7 @@ class _AssistantRound:
 class _History:
     turns: list[_AssistantRound | ModelRequest | CompactionSummary] = field(default_factory=list)
     active: _AssistantRound | _BedrockReplayGuard | None = None
-    signed_ids: set[str] = field(default_factory=set)
+    required_replay_ids: set[str] = field(default_factory=set)
     handoffs: dict[_CallIdentity, str] = field(default_factory=dict)
     call_rounds: dict[_CallIdentity, _AssistantRound | None] = field(default_factory=dict)
     result_sources: dict[_ResultIdentity, tuple[_AssistantRound | None, str | None]] = field(default_factory=dict)
@@ -378,19 +354,21 @@ class _History:
     def add_response(self, response: ModelResponse, guard: set[str], legacy: bool) -> _AssistantRound:
         calls = response.tool_calls.calls
         ids = Counter(call.id for call in calls)
-        signed = (
+        requires_replay = (
             bool(guard)
             or legacy
             or isinstance(response, BedrockReasoningResponse)
             or any(call.vendor_metadata.get("bedrock_requires_reasoning_replay") is True for call in calls)
         )
         turn = _AssistantRound(
-            response, ids.keys() | guard if signed else None, {call.id: call for call in calls if ids[call.id] == 1}
+            response,
+            ids.keys() | guard if requires_replay else None,
+            {call.id: call for call in calls if ids[call.id] == 1},
         )
         self.turns.append(turn)
         self.active = turn if turn.replay_ids else None
         if turn.replay_ids is not None:
-            self.signed_ids.update(turn.replay_ids)
+            self.required_replay_ids.update(turn.replay_ids)
         for call in calls:
             key = _call_key(call)
             self.call_rounds[key] = None if key in self.call_rounds else turn
@@ -406,11 +384,11 @@ class _History:
             return turn
         return None
 
-    def was_signed(self, call: ToolCallEvent) -> bool:
+    def call_requires_replay(self, call: ToolCallEvent) -> bool:
         original = self.call_rounds.get(_call_key(call))
         # An ID may be reused by an ordinary call, but an unknown occurrence
-        # cannot recast a previously signed ID as ordinary.
-        return original.replay_ids is not None if original is not None else call.id in self.signed_ids
+        # cannot recast an ID that required replay as ordinary.
+        return original.replay_ids is not None if original is not None else call.id in self.required_replay_ids
 
 
 def _fold_history(events: Iterable[BaseEvent]) -> _History:
@@ -430,7 +408,7 @@ def _fold_history(events: Iterable[BaseEvent]) -> _History:
             current = None
         elif isinstance(event, _BedrockReplayGuard):
             history.active = event if event.call_ids else None
-            history.signed_ids.update(event.call_ids)
+            history.required_replay_ids.update(event.call_ids)
             current = None
         elif isinstance(event, BedrockReasoningEvent):
             legacy = True
@@ -456,11 +434,7 @@ def _fold_history(events: Iterable[BaseEvent]) -> _History:
                 batched
                 and pending is not None
                 and {call.id for call in pending.response.tool_calls.calls}
-                <= {
-                    result.parent_id
-                    for result in batch
-                    if history.result_owner(_ResultIdentity(result.parent_id, result.created_at)) is pending
-                }
+                <= {result.parent_id for result in batch if history.result_owner(_result_key(result)) is pending}
             ):
                 pending = None
     return history
@@ -498,9 +472,9 @@ def _ordinary_blocks(
         return content  # Invalid or legacy reasoning can supply only visible text.
 
     for call in turn.response.tool_calls.calls:
-        if authority.was_signed(call):
+        if authority.call_requires_replay(call):
             matches.pop(call.id, None)
-            continue  # A policy replacement cannot replay an originally signed call as ordinary.
+            continue  # A policy replacement cannot turn a replay obligation into an ordinary call.
         if call.id not in matches:
             logger.warning(
                 "Dropping orphan toolUse id=%s name=%s (no matching toolResult). See mappers.py comment for context.",
@@ -515,7 +489,7 @@ def _ordinary_blocks(
 
 
 def _matches_in_round(turn: _AssistantRound, history: _History, stored: _History | None) -> dict[str, ToolResultEvent]:
-    signed = turn.replay_ids is not None
+    requires_replay = turn.replay_ids is not None
     batched_ids = {entry.event.parent_id for entry in turn.results if entry.batched}
     chosen: dict[str, _RoundResult] = {}
     for entry in turn.results:
@@ -526,19 +500,19 @@ def _matches_in_round(turn: _AssistantRound, history: _History, stored: _History
         call = turn.calls.get(identity.parent_id)
         if call is None or history.call_rounds[key := _call_key(call)] is not turn:
             continue
-        # Only storage can vouch for a signed result. Once an ordinary result
-        # has been stored, it also cannot migrate to a different occurrence.
-        source = stored if stored is not None and (signed or identity in stored.result_sources) else history
+        # Only storage can vouch for a result that requires replay. Once an ordinary
+        # result has been stored, it also cannot migrate to a different occurrence.
+        source = stored if stored is not None and (requires_replay or identity in stored.result_sources) else history
         owner = source.result_owner(identity)
-        if owner is None or source.call_rounds.get(key) is not owner or (signed and owner.replay_ids is None):
+        if owner is None or source.call_rounds.get(key) is not owner or (requires_replay and owner.replay_ids is None):
             continue
         if (previous := chosen.get(call.id)) is not None:
-            if signed and previous.key != identity:
+            if requires_replay and previous.key != identity:
                 return {}
             continue
         chosen[call.id] = entry
 
-    if signed and stored is not None:
+    if requires_replay and stored is not None:
         # A policy cannot hide independent submissions by retaining only one.
         for call_id, entry in chosen.items():
             original = stored.call_rounds[_call_key(turn.calls[call_id])]
@@ -578,14 +552,15 @@ def convert_messages(
         content: Sequence[ContentBlockUnionTypeDef]
         if (
             isinstance(response, BedrockReasoningResponse)
-            and (native := response.replay_blocks)
+            and response.replay_fingerprint is not None
             and replay_scope is not None
             # A native turn cannot be merged into preceding assistant text.
             and (not wire.messages or wire.messages[-1]["role"] == "user")
             and response.request_fingerprint == replay_scope.fingerprint(wire.messages)
             and turn.replay_ids is not None
             and turn.replay_ids <= turn.calls.keys() <= matches.keys()
-            and _matches_response(native, response, authority.call_rounds)
+            and (native := response._unchanged_blocks())
+            and _matches_original_calls(native, response, authority.call_rounds)
         ):
             content = native
             active_replayed |= turn.matches_obligation(authority.active)
@@ -612,6 +587,142 @@ def _tool_result_block(event: ToolResultEvent, serializer: SerializerProto) -> "
     if isinstance(event, ToolErrorEvent):
         tool_result["status"] = "error"
     return {"toolResult": tool_result}
+
+
+def convert_stream_delta(delta: "ContentBlockDeltaTypeDef") -> ModelMessageChunk | ModelReasoning | None:
+    if (text := delta.get("text")) is not None:
+        return ModelMessageChunk(text) if text else None
+    if "reasoningContent" in delta and (reasoning := delta["reasoningContent"].get("text")):
+        return ModelReasoning(reasoning)
+    return None
+
+
+def convert_response(
+    blocks: Sequence["ContentBlockOutputTypeDef"],
+    *,
+    stop_reason: str | None,
+    usage: Usage,
+    model: str,
+    request_fingerprint: str,
+    stream_arguments: Mapping[int, str] | None = None,
+    content_kinds: set[str] | None = None,
+    blocks_complete: bool = True,
+) -> tuple[ModelResponse, list[ModelReasoning]]:
+    """Map SDK blocks from either Converse operation, after stream assembly if needed.
+
+    Stream arguments are indexed by position in ``blocks``. ``content_kinds``
+    also includes stream kinds that could not be assembled into SDK blocks.
+    """
+    streaming = stream_arguments is not None
+    operation = "ConverseStream" if streaming else "Converse"
+    if content_kinds is None:
+        content_kinds = {kind for block in blocks for kind in block}
+
+    has_calls = any("toolUse" in block for block in blocks)
+    if (stop_reason == "tool_use") != has_calls:
+        raise ValueError(f"Incomplete Bedrock {operation} response: inconsistent tool calls and stopReason")
+
+    calls: list[ToolCallEvent] = []
+    observations: list[ModelReasoning] = []
+    for index, block in enumerate(blocks):
+        if "reasoningContent" in block:
+            reasoning = block["reasoningContent"]
+            if set(reasoning) not in ({"reasoningText"}, {"redactedContent"}):
+                raise ValueError("Invalid Bedrock reasoning block: expected exactly one reasoning variant")
+            if (
+                not streaming
+                and (reasoning_text := reasoning.get("reasoningText"))
+                and (text := reasoning_text["text"])
+            ):
+                observations.append(ModelReasoning(text))
+        if "toolUse" in block:
+            raw = stream_arguments[index] if stream_arguments is not None else None
+            calls.append(_tool_call(block["toolUse"], operation, raw))
+
+    preserve_blocks = "reasoningContent" in content_kinds and _can_replay_reasoning_content(content_kinds, has_calls)
+    if preserve_blocks and not blocks_complete:
+        raise ValueError("Incomplete Bedrock ConverseStream response: missing content block data")
+    text_message = _response_message(blocks, streaming=streaming)
+    tool_calls = ToolCallsEvent(calls)
+    if not preserve_blocks:
+        return ModelResponse(
+            message=text_message,
+            tool_calls=tool_calls,
+            usage=usage,
+            model=model,
+            provider="bedrock",
+            finish_reason=stop_reason,
+        ), observations
+    if calls:
+        if _is_claude_model(model):
+            _require_signed_tool_reasoning(blocks)
+        for call in calls:
+            # Keep the obligation when the executor copies the call for handoff.
+            call.vendor_metadata["bedrock_requires_reasoning_replay"] = True
+    return BedrockReasoningResponse(
+        message=text_message,
+        tool_calls=tool_calls,
+        usage=usage,
+        model=model,
+        provider="bedrock",
+        finish_reason=stop_reason,
+        replay_blocks=list(blocks),
+        request_fingerprint=request_fingerprint,
+        replay_fingerprint=_replay_fingerprint(blocks),
+    ), observations
+
+
+def _response_message(
+    blocks: Sequence["ContentBlockOutputTypeDef"], *, streaming: bool
+) -> ModelMessage | MultipartModelMessage | None:
+    parts = [text for block in blocks if (text := block.get("text")) is not None]
+    if any("reasoningContent" in block for block in blocks):
+        # Empty text blocks are significant in a native reasoning turn.
+        return MultipartModelMessage(parts) if parts else None
+    if streaming:
+        text = "".join(parts)
+        return ModelMessage(text) if text else None
+    parts = [part for part in parts if part]
+    return MultipartModelMessage(parts) if parts else None
+
+
+def _tool_call(tool_use: "ToolUseBlockOutputTypeDef", operation: str, arguments_text: str | None) -> ToolCallEvent:
+    tool_input = tool_use.get("input")
+    if not isinstance(tool_input, dict):
+        raise ValueError(f"Invalid Bedrock {operation} tool input: expected a JSON object")
+    try:
+        arguments = json.dumps(tool_input, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid Bedrock {operation} tool input: expected JSON") from exc
+    return ToolCallEvent(id=tool_use["toolUseId"], name=tool_use["name"], arguments=arguments_text or arguments)
+
+
+def _is_claude_model(model: str) -> bool:
+    # Recognize foundation model and system inference profile IDs, including
+    # their ARN forms. Opaque resources do not tell us the underlying provider.
+    resource, _, model_id = model.rpartition("/")
+    if resource and not resource.endswith((":foundation-model", ":inference-profile")):
+        return False
+    return re.match(r"(?:[a-z0-9-]+\.)?anthropic\.claude(?:[-.]|$)", model_id) is not None
+
+
+def _require_signed_tool_reasoning(blocks: Sequence["ContentBlockOutputTypeDef"]) -> None:
+    if not blocks or "reasoningContent" not in blocks[0]:
+        raise ValueError("Invalid Bedrock reasoning tool round: expected a leading reasoning block")
+    for block in blocks:
+        if "reasoningContent" not in block:
+            continue
+        reasoning = block["reasoningContent"]
+        if "reasoningText" in reasoning and not reasoning["reasoningText"].get("signature"):
+            raise ValueError("Invalid Bedrock reasoning tool round: missing reasoning signature")
+
+
+def _can_replay_reasoning_content(content_kinds: Iterable[str], has_calls: bool) -> bool:
+    unsupported = _unsupported_reasoning_content(content_kinds)
+    if unsupported and has_calls:
+        # A tool round cannot continue with a partial native assistant message.
+        raise ValueError(f"Unsupported Bedrock reasoning response content: {', '.join(sorted(unsupported))}")
+    return not unsupported
 
 
 def normalize_usage(raw: "TokenUsageTypeDef | None") -> Usage:

@@ -233,20 +233,20 @@ class TestStreaming:
         assert result.finish_reason == "end_turn"
         assert events == [ModelMessageChunk("Hello "), ModelMessageChunk("world"), ModelMessage("Hello world")]
 
-    async def test_tool_use_accumulation(self, bedrock: FakeBedrock) -> None:
+    async def test_interleaved_tool_calls_follow_block_index_order(self, bedrock: FakeBedrock) -> None:
         bedrock.stream_events = [
             ("messageStart", {"role": "assistant"}),
             (
                 "contentBlockStart",
-                {"contentBlockIndex": 0, "start": {"toolUse": {"toolUseId": "tc_1", "name": "alpha"}}},
+                {"contentBlockIndex": 1, "start": {"toolUse": {"toolUseId": "tc_2", "name": "beta"}}},
             ),
             (
                 "contentBlockStart",
-                {"contentBlockIndex": 1, "start": {"toolUse": {"toolUseId": "tc_2", "name": "beta"}}},
+                {"contentBlockIndex": 0, "start": {"toolUse": {"toolUseId": "tc_1", "name": "alpha"}}},
             ),
             ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"toolUse": {"input": '{"a"'}}}),
             ("contentBlockDelta", {"contentBlockIndex": 1, "delta": {"toolUse": {"input": '{"b": 2}'}}}),
-            ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"toolUse": {"input": ": 1}"}}}),
+            ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"toolUse": {"input": " :  1}"}}}),
             ("contentBlockStop", {"contentBlockIndex": 0}),
             ("contentBlockStop", {"contentBlockIndex": 1}),
             ("messageStop", {"stopReason": "tool_use"}),
@@ -255,7 +255,7 @@ class TestStreaming:
         result, _ = await ask(bedrock.config(streaming=True))
 
         assert [(call.id, call.name, call.arguments) for call in result.tool_calls.calls] == [
-            ("tc_1", "alpha", '{"a": 1}'),
+            ("tc_1", "alpha", '{"a" :  1}'),
             ("tc_2", "beta", '{"b": 2}'),
         ]
         assert result.finish_reason == "tool_use"
