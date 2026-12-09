@@ -10,7 +10,7 @@ wraps three of them as agent tools: web search, reading a page as markdown, and
 taking a screenshot of a page. Runs are billed per call to the AI/ML API account
 that owns the key.
 
-Maintainer: aimlapi
+Maintainer: afzalsag
 Docs: https://docs.ag2.ai/docs/user-guide/extensions/tools/search/aimlapi/
 """
 
