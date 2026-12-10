@@ -5,6 +5,7 @@
 import base64
 
 import pytest
+from fast_depends.pydantic import PydanticSerializer
 from fast_depends.use import SerializerCls
 
 from ag2 import ToolResult
@@ -18,8 +19,11 @@ from ag2.events import (
     FileIdInput,
     ImageInput,
     ModelRequest,
+    ModelResponse,
+    MultipartModelMessage,
     TextInput,
     ToolCallEvent,
+    ToolCallsEvent,
     ToolNotFoundEvent,
     ToolResultEvent,
     ToolResultsEvent,
@@ -82,6 +86,24 @@ class TestQwenVLImage:
         )
 
         assert result == [{"role": "user", "content": [{"text": "describe"}, {"image": self.IMG_URL}]}]
+
+
+def test_replay_multipart_assistant_preserves_blocks_and_tool_call() -> None:
+    arguments = '{"text": "ok"}'
+    call = ToolCallEvent(id="tc_1", name="echo", arguments=arguments)
+    response = ModelResponse(MultipartModelMessage(["First. ", "Second."]), tool_calls=ToolCallsEvent([call]))
+    tool_result = ToolResultsEvent(results=[ToolResultEvent(parent_id="tc_1", name="echo", result=ToolResult("ok"))])
+
+    messages = convert_messages([], [response, tool_result], PydanticSerializer())
+
+    assert messages == [
+        {
+            "role": "assistant",
+            "content": [{"text": "First. "}, {"text": "Second."}],
+            "tool_calls": [{"id": "tc_1", "type": "function", "function": {"name": "echo", "arguments": arguments}}],
+        },
+        {"role": "tool", "tool_call_id": "tc_1", "content": "ok"},
+    ]
 
 
 class TestToolResult:

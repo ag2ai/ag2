@@ -7,21 +7,25 @@
 ``prompt_tokens`` is the whole input: ``inputTokens`` plus both cache counts (ADR 0036).
 """
 
-from ag2.config.bedrock.mappers import normalize_usage
+import pytest
+
 from ag2.events import Usage
+from test.config.bedrock._helpers import FakeBedrock, ask
 
 
-def test_a_total_that_leaves_out_the_cache_is_recomputed() -> None:
+@pytest.mark.asyncio
+async def test_a_total_that_leaves_out_the_cache_is_recomputed(bedrock: FakeBedrock) -> None:
     """The cache counts join the input, so a reported total below input plus output is not believed."""
-    usage = normalize_usage({
+    bedrock.response["usage"] = {
         "inputTokens": 100,
         "outputTokens": 25,
         "totalTokens": 125,
         "cacheReadInputTokens": 40,
         "cacheWriteInputTokens": 10,
-    })
+    }
+    response, _ = await ask(bedrock.config())
 
-    assert usage == Usage(
+    assert response.usage == Usage(
         prompt_tokens=150,
         completion_tokens=25,
         total_tokens=175,
@@ -30,15 +34,17 @@ def test_a_total_that_leaves_out_the_cache_is_recomputed() -> None:
     )
 
 
-def test_a_total_that_already_counts_the_cache_is_kept() -> None:
-    usage = normalize_usage({
+@pytest.mark.asyncio
+async def test_a_total_that_already_counts_the_cache_is_kept(bedrock: FakeBedrock) -> None:
+    bedrock.response["usage"] = {
         "inputTokens": 4,
         "outputTokens": 236,
         "totalTokens": 1468,
         "cacheWriteInputTokens": 1228,
-    })
+    }
+    response, _ = await ask(bedrock.config())
 
-    assert usage == Usage(
+    assert response.usage == Usage(
         prompt_tokens=1232,
         completion_tokens=236,
         total_tokens=1468,
@@ -46,24 +52,27 @@ def test_a_total_that_already_counts_the_cache_is_kept() -> None:
     )
 
 
-def test_total_computed_when_missing() -> None:
-    usage = normalize_usage({"inputTokens": 3, "outputTokens": 7})
+@pytest.mark.asyncio
+async def test_total_computed_when_missing(bedrock: FakeBedrock) -> None:
+    bedrock.response["usage"] = {"inputTokens": 3, "outputTokens": 7}
+    response, _ = await ask(bedrock.config())
 
-    assert usage == Usage(prompt_tokens=3, completion_tokens=7, total_tokens=10)
-    assert usage.cache_read_input_tokens is None
-    assert usage.cache_creation_input_tokens is None
+    assert response.usage == Usage(prompt_tokens=3, completion_tokens=7, total_tokens=10)
 
 
-def test_a_reported_zero_cache_count_is_kept_apart_from_an_absent_one() -> None:
+@pytest.mark.asyncio
+async def test_a_reported_zero_cache_count_is_kept_apart_from_an_absent_one(bedrock: FakeBedrock) -> None:
     """``0`` is a measured cache miss; only a missing key means the cache was not measured."""
-    usage = normalize_usage({
+    bedrock.response["usage"] = {
         "inputTokens": 3,
         "outputTokens": 7,
+        "totalTokens": 10,
         "cacheReadInputTokens": 0,
         "cacheWriteInputTokens": 0,
-    })
+    }
+    response, _ = await ask(bedrock.config())
 
-    assert usage == Usage(
+    assert response.usage == Usage(
         prompt_tokens=3,
         completion_tokens=7,
         total_tokens=10,
@@ -72,8 +81,10 @@ def test_a_reported_zero_cache_count_is_kept_apart_from_an_absent_one() -> None:
     )
 
 
-def test_empty_usage_is_falsy() -> None:
-    usage = normalize_usage({})
+@pytest.mark.asyncio
+async def test_absent_usage_is_falsy(bedrock: FakeBedrock) -> None:
+    del bedrock.response["usage"]
+    response, _ = await ask(bedrock.config())
 
-    assert usage == Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
-    assert not usage
+    assert response.usage == Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
+    assert not response.usage

@@ -423,7 +423,7 @@ A conversation's history is written through the configured `Storage`; the regist
 
 So a conversation lives in the replica that created it. A handle minted on one replica is unknown on another, and an MCP session id resolves to a different, empty history there. Behind a load balancer, route a caller's calls back to the replica that answered the first one, or run a single replica.
 
-Passing a shared backend keeps the history itself out of process memory, which is what makes a large `max_sessions` affordable:
+Passing a shared backend keeps the history itself out of process memory, which is what makes a large `max_sessions` affordable. For JSON Redis storage, supply your application's [history decoder](/docs/user-guide/advanced/stream#basic-usage) as `decode_history`. The `decode_agent_history` function in this example must handle the agent's Anthropic response and replay events as well as common conversation events.
 
 ```python linenums="1"
 from ag2 import Agent
@@ -434,7 +434,10 @@ from ag2.streams import RedisStorage
 agent = Agent(name="assistant", config=AnthropicConfig(model="claude-haiku-4-5-20251001"))
 app = MCPServer(
     agent,
-    sessions=SessionConfig(storage=RedisStorage("redis://localhost:6379")),
+    sessions=SessionConfig(
+        storage=RedisStorage("redis://localhost:6379"),
+        decode_history=decode_agent_history,
+    ),
 )
 ```
 

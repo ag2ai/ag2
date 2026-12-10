@@ -4,14 +4,14 @@
 
 import operator
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from copy import copy
 from types import EllipsisType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, TypeAlias, get_args
 
 from typing_extensions import dataclass_transform
 
-from ._serialization import deserialize_payload, event_field_names, event_to_dict
+from ._serialization import deserialize_event_fields, event_to_dict
 from .conditions import Condition, NotCondition, OpCondition, OrCondition, TypeCondition, check_eq
 
 try:
@@ -330,13 +330,16 @@ class BaseEvent(metaclass=_ConditionMeta):
         return event_to_dict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> Self:
-        """Reconstruct an event from a serialized dictionary.
+    def from_dict(
+        cls,
+        data: dict[str, Any],
+        *,
+        field_decoders: Mapping[str, Callable[[Any], Any]] | None = None,
+    ) -> Self:
+        """Read declared fields without resolving classes from incoming type names.
 
-        Filters input to only fields known by this class (via MRO Field
-        descriptors), then constructs via ``cls(**filtered)``.
+        Each field decoder receives the original JSON value and overrides annotation-based decoding.
+        Use one when the declaration cannot select a type, such as for subclasses in ``ModelRequest.parts``.
+        If an annotation cannot be resolved at runtime, only that field is left as-is.
         """
-        # Filter to known fields first: unknown keys are never deserialized.
-        known_fields = event_field_names(cls)
-        filtered = {k: v for k, v in data.items() if k in known_fields}
-        return cls(**deserialize_payload(filtered))
+        return cls(**deserialize_event_fields(cls, data, field_decoders))

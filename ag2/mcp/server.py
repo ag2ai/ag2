@@ -79,6 +79,7 @@ def _build_session_store(sessions: "bool | SessionConfig") -> SessionStore | Non
         max_sessions=cfg.max_sessions,
         ttl=cfg.ttl,
         storage=cfg.storage,
+        decode_history=cfg.decode_history,
     )
 
 

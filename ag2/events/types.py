@@ -5,7 +5,7 @@
 from copy import copy
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
-from typing import Any, Self
+from typing import Any, Self, Union
 from uuid import uuid4
 
 from .base import BaseEvent, Field
@@ -109,6 +109,20 @@ class ModelMessage(ModelEvent):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class MultipartModelMessage(ModelEvent):
+    """One model message whose ordered text parts are retained in ``ModelResponse``."""
+
+    __transient__ = True
+
+    parts: list[str] = Field(kw_only=False)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @property
+    def content(self) -> str:
+        """The complete text without added separators."""
+        return "".join(self.parts)
+
+
 @dataclass(frozen=True, slots=True)
 class BinaryResult:
     """Binary result emitted by the model."""
@@ -128,7 +142,8 @@ class BinaryResult:
 class ModelResponse(ModelEvent):
     """Final model response produced for a given request."""
 
-    message: ModelMessage | None = Field(default=None, kw_only=False)
+    # Event classes overload `|` for the subscription DSL, not type unions.
+    message: Union[ModelMessage, MultipartModelMessage, None] = Field(default=None, kw_only=False)  # noqa: UP007
     tool_calls: ToolCallsEvent = Field(default_factory=ToolCallsEvent)
     usage: Usage = Field(default_factory=Usage)
     response_force: bool = False
