@@ -233,6 +233,33 @@ def _server_action_envelope(
 
 @pytest.mark.asyncio
 class TestServerActions:
+    async def test_undeclared_action_runs_on_click_without_entering_the_model_prompt(self) -> None:
+        @a2ui_action(declare=False)
+        def refresh_inventory(item: str, tenant: Annotated[str, Inject("tenant")]) -> dict:
+            return {"updateDataModel": {"surfaceId": "s", "path": "/item", "value": f"{tenant}:{item}"}}
+
+        @a2ui_action
+        def show_inventory() -> str:
+            return "visible"
+
+        config = _PromptCaptureConfig()
+        app = A2UIServer(
+            Agent(name="t", config=config, dependencies={"tenant": "demo"}),
+            actions=[refresh_inventory, show_inventory],
+            transport=RestTransport(encoding="jsonl"),
+            validate_responses=False,
+        )
+        await _post_turn(app, {"messages": [{"role": "user", "content": "Hello"}]})
+        prompt = "\n".join(config.prompts[0])
+        assert "show_inventory" in prompt
+        assert "refresh_inventory" not in prompt
+
+        frames = await _post_turn(app, {"a2ui": [_server_action_envelope("refresh_inventory", {"item": "A"})]})
+        assert frames == [
+            {"version": "v0.9", "updateDataModel": {"surfaceId": "s", "path": "/item", "value": "demo:A"}}
+        ]
+        assert len(config.prompts) == 1
+
     async def test_server_action_click_runs_handler_and_skips_agent(self) -> None:
         @a2ui_action
         def add_to_basket(good_id: str) -> dict:

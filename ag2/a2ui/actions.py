@@ -68,11 +68,13 @@ class A2UIEventAction:
             so the LLM knows the action exists.
         example_context: Example ``event.context`` dict shown to the LLM,
             matching the handler's parameter names.
+        declare: Include this action in the generated model prompt.
     """
 
     name: str
     description: str = ""
     example_context: dict[str, JsonValue] | None = None
+    declare: bool = True
 
     # Discriminator as a fixed instance field (``init=False`` so callers can't
     # set it), kept for forward-compatibility with additional action kinds.
@@ -193,6 +195,7 @@ def a2ui_action(
     description: str | None = None,
     example_context: dict[str, JsonValue] | None = None,
     sync_to_thread: bool = True,
+    declare: bool = True,
 ) -> A2UIAction: ...
 
 
@@ -204,6 +207,7 @@ def a2ui_action(
     description: str | None = None,
     example_context: dict[str, JsonValue] | None = None,
     sync_to_thread: bool = True,
+    declare: bool = True,
 ) -> Callable[[Callable[..., Any]], A2UIAction]: ...
 
 
@@ -214,6 +218,7 @@ def a2ui_action(
     description: str | None = None,
     example_context: dict[str, JsonValue] | None = None,
     sync_to_thread: bool = True,
+    declare: bool = True,
 ) -> A2UIAction | Callable[[Callable[..., Any]], A2UIAction]:
     """Mark a function as a clickable, **server-side** A2UI button.
 
@@ -244,6 +249,8 @@ def a2ui_action(
             a placeholder is derived from the function's parameter schema
             (e.g. ``{"good_id": "<string>"}``).
         sync_to_thread: Run a sync function in a worker thread.
+        declare: Include this action in the model prompt. Set to ``False`` for
+            a client-provided button whose click should still run this handler.
 
     Example::
 
@@ -277,6 +284,7 @@ def a2ui_action(
             name=action_name,
             description=action_description,
             example_context=ctx,
+            declare=declare,
         )
         return A2UIAction(
             action=action,
