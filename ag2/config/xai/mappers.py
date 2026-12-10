@@ -313,10 +313,18 @@ def normalize_usage(usage: usage_pb2.SamplingUsage | None) -> Usage:
     if usage is None:
         return Usage()
 
-    # xAI reports reasoning beside the completion (total = prompt + completion +
-    # reasoning); completion includes it, with thinking_tokens as the breakdown.
+    # xAI reports reasoning in one of two shapes: either beside the completion
+    # (total = prompt + completion + reasoning) or already inside it
+    # (total = prompt + completion). Only add reasoning when the total proves
+    # it is apart; otherwise completion already includes it and adding it again
+    # would double-count (AG2 Usage: completion_tokens is the whole output,
+    # including thinking_tokens).
     completion = float(usage.completion_tokens) if usage.completion_tokens else None
-    if usage.reasoning_tokens:
+    if (
+        usage.reasoning_tokens
+        and usage.total_tokens
+        and usage.total_tokens == usage.prompt_tokens + usage.completion_tokens + usage.reasoning_tokens
+    ):
         completion = (completion or 0.0) + usage.reasoning_tokens
 
     return Usage(

@@ -49,6 +49,39 @@ def test_completion_includes_reasoning_tokens() -> None:
     assert result.prompt_tokens + result.completion_tokens == result.total_tokens
 
 
+def test_reasoning_apart_from_completion_is_added() -> None:
+    # Shape A: reasoning beside the completion (total = prompt + completion + reasoning).
+    raw = usage_pb2.SamplingUsage(prompt_tokens=32, completion_tokens=9, total_tokens=135, reasoning_tokens=94)
+
+    result = normalize_usage(raw)
+
+    assert result == Usage(prompt_tokens=32.0, completion_tokens=103.0, total_tokens=135.0, thinking_tokens=94.0)
+    assert result.prompt_tokens + result.completion_tokens == result.total_tokens
+
+
+def test_reasoning_inside_completion_is_not_double_counted() -> None:
+    # Shape B: reasoning already inside the completion (total = prompt + completion).
+    # Adding reasoning again would inflate completion to 197 and break
+    # prompt + completion == total (229 vs 135).
+    raw = usage_pb2.SamplingUsage(prompt_tokens=32, completion_tokens=103, total_tokens=135, reasoning_tokens=94)
+
+    result = normalize_usage(raw)
+
+    assert result == Usage(prompt_tokens=32.0, completion_tokens=103.0, total_tokens=135.0, thinking_tokens=94.0)
+    assert result.prompt_tokens + result.completion_tokens == result.total_tokens
+
+
+def test_reasoning_without_total_tokens_is_not_added() -> None:
+    # Without a total there is no proof reasoning sits apart from the completion,
+    # so completion is kept as reported instead of guessing.
+    raw = usage_pb2.SamplingUsage(prompt_tokens=10, completion_tokens=5, reasoning_tokens=3)
+
+    result = normalize_usage(raw)
+
+    assert result.completion_tokens == 5.0
+    assert result.thinking_tokens == 3.0
+
+
 def test_reasoning_without_completion_tokens() -> None:
     raw = usage_pb2.SamplingUsage(prompt_tokens=10, total_tokens=50, reasoning_tokens=40)
 
