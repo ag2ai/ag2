@@ -9,7 +9,7 @@ through :class:`Kosa8Environment`, a backend for
 :class:`~ag2.tools.SandboxShellTool` and :class:`~ag2.tools.SandboxCodeTool`.
 It speaks the kosa8 REST API with ``httpx``, so it needs no extra package.
 
-Maintained by kosa8.
+Maintained by @drvt69talati and kosa8.
 """
 
 from .environment import Kosa8Environment
