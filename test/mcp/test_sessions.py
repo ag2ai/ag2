@@ -91,6 +91,20 @@ class TestSessionStore:
 
         assert (await store.acquire("a")).id != (await store.acquire("b")).id
 
+    @pytest.mark.parametrize("principal", ["another-principal", None])
+    async def test_only_the_owner_can_reuse_a_session(self, principal: str | None) -> None:
+        store = SessionStore()
+        original = await store.acquire("owned-session", principal="owner")
+
+        with pytest.raises(UnknownConversationError):
+            await store.acquire("owned-session", principal=principal)
+        with pytest.raises(UnknownConversationError):
+            async with store.session("owned-session", principal=principal):
+                pass
+
+        async with store.session("owned-session", principal="owner") as conversation:
+            assert conversation.stream.id == original.id
+
     async def test_lru_eviction_resets_history(self) -> None:
         store = SessionStore(max_sessions=1)
 
@@ -245,8 +259,14 @@ class TestSessionId:
     def test_reads_header(self) -> None:
         assert _session_id(_request_context("abc")) == "abc"
 
-    def test_stateless_http_returns_none(self) -> None:
+    def test_http_without_session_header_returns_none(self) -> None:
         assert _session_id(_request_context(None)) is None
+
+    def test_stateless_http_ignores_session_header(self) -> None:
+        assert _session_id(_request_context("example"), stateless_http=True) is None
+
+    def test_stateless_http_setting_does_not_change_stdio(self) -> None:
+        assert _session_id(_stdio_request_context(), stateless_http=True) == STDIO_SESSION
 
     def test_stdio_uses_process_sentinel(self) -> None:
         assert _session_id(_stdio_request_context()) == STDIO_SESSION

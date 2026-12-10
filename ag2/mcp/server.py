@@ -249,12 +249,12 @@ class MCPServer:
     to, and the handle is then the only credential for the conversation it
     names** — it travels through readable content, so treat it as one.
 
-    ``stateless`` governs the *handshake* era only: it stops the HTTP transport
-    issuing an ``mcp-session-id``, so handshake-era calls have no session to key
-    on and start fresh. Modern-era requests are single exchanges that never carry
-    a session id in the first place, so the flag does not reach them. Pairing
-    ``stateless=True`` with ``sessions=True`` is a valid configuration — no
-    transport session, conversations named explicitly.
+    ``stateless`` governs the *handshake* era only: the HTTP transport issues
+    no ``mcp-session-id`` and AG2 ignores that request header. Without an explicit
+    handle, handshake-era calls start fresh. Modern-era requests are single
+    exchanges that never carry a session id, so the flag does not reach them.
+    Pairing ``stateless=True`` with ``sessions=True`` is a valid configuration —
+    no transport session, conversations named explicitly.
 
     ``resources`` / ``resource_templates`` / ``prompts`` expose MCP resources and
     prompts alongside the conversational tool; the corresponding capability is
@@ -393,6 +393,7 @@ class MCPServer:
             stream_progress=stream_progress,
             context_provider=context_provider,
             session_store=self._session_store,
+            stateless_http=stateless,
             elicitation_policy=elicitation_policy,
             client_model=client_model,
             paused_runs=self._paused_runs,
