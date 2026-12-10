@@ -86,7 +86,7 @@ config = AnthropicConfig(
 )
 ```
 
-`ag2[anthropic]` requires `anthropic>=2.0.0,<3`. See [Anthropic Configuration](#anthropic-configuration) for the `httpx2` HTTP client and why it has no `temperature`, `top_p` or `top_k`.
+See [Anthropic Configuration](#anthropic-configuration) for the SDK requirement, the `httpx2` HTTP client, and why there is no `temperature`, `top_p` or `top_k`.
   </Tab>
 
   <Tab title="Gemini">
@@ -279,7 +279,7 @@ Cache writes are reported on `ModelResponse.usage.cache_creation_input_tokens`. 
 
 ### Anthropic Configuration
 
-`AnthropicConfig` connects to the [Claude API](https://platform.claude.com/docs/en/build-with-claude/overview){.external-link target="_blank"} through the official `anthropic` SDK. Install the optional dependency with `pip install "ag2[anthropic]"`, which requires `anthropic>=2.0.0,<3`.
+`AnthropicConfig` connects to the [Claude API](https://platform.claude.com/docs/en/build-with-claude/overview){.external-link target="_blank"} through the official `anthropic` SDK. Install the optional dependency with `pip install "ag2[anthropic]"`, which requires `anthropic>=2.9.0,<3`.
 
 If `api_key` is not passed explicitly, it is resolved from the `ANTHROPIC_API_KEY` environment variable.
 
@@ -359,6 +359,12 @@ config = AnthropicConfig(
 !!! note "`extra_body`"
 
     Pass `extra_body` to forward provider-specific keys that have no dedicated field. AG2 does not interpret it, so `#!python extra_body={"temperature": 0}` reaches the API and is answered with 400.
+
+#### Resuming Anthropic Tool Rounds
+
+Anthropic requires the original signed thinking blocks when you return tool results for a response that included them. AG2 keeps these blocks in order on the completed assistant response. The [AG2 event log](/docs/user-guide/advanced/knowledge_store#eventlogwriter-persist-stream-history) preserves them for later use with Anthropic. Use an AG2 version that can read the saved response type. An interrupted stream or a transcript rebuilt from A2A or AG-UI messages is not a substitute for the original events.
+
+Keep the original request, completed assistant response, client-tool handoff (if present), and tool results together. The handoff can contain approved arguments that differ from the original call. Do not trim history across an active round: if parts are missing, the continuation may fail or use the wrong input. When [resuming from tool results](/docs/user-guide/resume#resume-from-a-tool-result), use the `ToolResultsEvent` batch as the trigger, not an event recording that queued input was drained.
 
 ### Amazon Bedrock Authentication
 

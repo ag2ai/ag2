@@ -447,7 +447,7 @@ agent = Agent(
 
 Skills never appear as standalone entries in the provider's `tools[]` array — each client wires them into the request differently:
 
-- **Anthropic** — skills ride the `container` API parameter. They execute inside the code-execution container, so a `CodeExecutionTool` is added automatically when missing, along with the required beta headers. First-party skill ids: `pptx`, `xlsx`, `docx`, `pdf`.
+- **Anthropic** — skills use the `container` API parameter. They run in a code-execution container, so AG2 adds a `CodeExecutionTool` automatically when missing. Skills and code execution do not require beta headers. First-party skill IDs: `pptx`, `xlsx`, `docx`, `pdf`.
 - **OpenAI (Responses API)** — skills attach to the hosted shell tool's `container_auto` environment as `skill_reference` entries; a shell tool is added automatically when missing. System skill ids carry the `openai-` prefix (e.g. `openai-spreadsheets`). Combining `SkillsTool` with `ContainerReferenceEnvironment` raises an error — skills for an existing container are configured when the container is created.
 
 Version pins are strings. For Anthropic, a version date such as `"20251013"` or `"latest"` (`None` is sent as `"latest"`). For OpenAI, a positive integer such as `"2"` or `"latest"` (`None` omits the field, meaning the skill's default version).

@@ -258,7 +258,11 @@ class OpenAIClient(LLMClient):
                 name=acc["name"],
                 arguments=acc["arguments"],
             )
+            # An index gap (or a delta carrying only an index) leaves a
+            # placeholder accumulator that was never filled; it is not a
+            # call. Mistral filters the same way.
             for acc in full_tool_calls
+            if acc["id"] and acc["name"]
         ]
 
         return ModelResponse(

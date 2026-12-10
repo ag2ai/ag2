@@ -3,11 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import logging
+from collections import Counter
 from collections.abc import Iterable
 
 from ag2.context import StreamId
 from ag2.events import BaseEvent, UnknownEvent
-from ag2.events._serialization import import_event_class, qualified_name
+from ag2.events._serialization import event_record, read_event_record
 
 from .base import KnowledgeStore
 from .constants import LOG_PREFIX
@@ -42,31 +44,33 @@ class EventLogWriter:
         lines = self._serialize_events(events)
         await self._store.write(path, "\n".join(lines))
 
+    async def _list_dropped(self, stream_id: StreamId) -> list[tuple[int, str]]:
+        return _dropped_segments(await self._store.list(LOG_PREFIX), f"{stream_id}.dropped-")
+
+    async def _last_dropped_segment(self, stream_id: StreamId) -> int:
+        segments = await self._list_dropped(stream_id)
+        return segments[-1][0] if segments else 0
+
     async def persist_dropped(self, stream_id: StreamId, events: Iterable[BaseEvent]) -> None:
         """Write compaction-dropped events to /log/{stream_id}.dropped-{n}.jsonl.
 
         Discovers existing segments in the store to avoid overwriting.
         """
-        prefix = f"{stream_id}.dropped-"
-        entries = await self._store.list(LOG_PREFIX)
         # Number after the highest existing segment, not the count: once an older
         # segment is gone, the count would reuse (and overwrite) a live one.
-        segments = _dropped_segments(entries, prefix)
-        n = (segments[-1][0] if segments else 0) + 1
+        n = await self._last_dropped_segment(stream_id) + 1
         path = f"{LOG_PREFIX}{stream_id}.dropped-{n}.jsonl"
         lines = self._serialize_events(events)
         await self._store.write(path, "\n".join(lines))
 
-    async def load(self, stream_id: StreamId) -> list[BaseEvent]:
+    async def load(self, stream_id: StreamId) -> list[UnknownEvent]:
         """Load events from WAL files: all dropped segments in order, then final.
 
-        Returns typed BaseEvent instances. Unknown types become UnknownEvent.
+        Returns raw records as UnknownEvent. Malformed lines are skipped.
         """
-        all_events: list[BaseEvent] = []
+        all_events: list[UnknownEvent] = []
 
-        entries = await self._store.list(LOG_PREFIX)
-        prefix = f"{stream_id}.dropped-"
-        for _, segment in _dropped_segments(entries, prefix):
+        for _, segment in await self._list_dropped(stream_id):
             events = await self._load_file(f"{LOG_PREFIX}{segment}")
             all_events.extend(events)
 
@@ -75,37 +79,75 @@ class EventLogWriter:
 
         return all_events
 
+    async def _archive_missing_raw_records(
+        self,
+        stream_id: StreamId,
+        records: list[UnknownEvent],
+        retained: Iterable[BaseEvent],
+        *,
+        after: int,
+    ) -> None:
+        """Archive opaque records neither kept nor written by the strategy on this pass."""
+        pending = Counter(map(_record_key, records))
+        pending.subtract(_record_key(event) for event in retained if isinstance(event, UnknownEvent))
+        pending = +pending  # Ignore records added by the strategy, not from the original history.
+        if not pending:
+            return
+
+        raw_labels = {event.type_name for event in records}
+        for number, segment in await self._list_dropped(stream_id):
+            if number <= after:
+                continue
+            for event in await self._load_file(f"{LOG_PREFIX}{segment}"):
+                if event.type_name in raw_labels and (key := _record_key(event)) in pending:
+                    pending[key] -= 1
+                    if pending[key] == 0:
+                        del pending[key]
+            if not pending:
+                return
+
+        missing: list[UnknownEvent] = []
+        for event in records:
+            key = _record_key(event)
+            if pending[key] > 0:
+                missing.append(event)
+                pending[key] -= 1
+        await self.persist_dropped(stream_id, missing)
+
     def _serialize_events(self, events: Iterable[BaseEvent]) -> list[str]:
         lines: list[str] = []
         for event in events:
-            record = {
-                "type": qualified_name(event),
-                "data": event.to_dict(),
-            }
-            lines.append(json.dumps(record, default=str))
+            type_name, data = event_record(event)
+            lines.append(json.dumps({"type": type_name, "data": data}, default=str))
         return lines
 
-    async def _load_file(self, path: str) -> list[BaseEvent]:
+    async def _load_file(self, path: str) -> list[UnknownEvent]:
         content = await self._store.read(path)
         if not content:
             return []
 
-        events: list[BaseEvent] = []
+        events: list[UnknownEvent] = []
         for line in content.strip().split("\n"):
             if not line:
                 continue
-            record = json.loads(line)
-            event_type = record["type"]
-            event_data = record["data"]
+            try:
+                record = json.loads(line)
+            except (ValueError, RecursionError):
+                logging.getLogger(__name__).warning("Skipping malformed JSON in event log %s", path)
+                continue
+            if (
+                not isinstance(record, dict)
+                or not isinstance(event_type := record.get("type"), str)
+                or not event_type
+                or not isinstance(event_data := record.get("data"), dict)
+            ):
+                logging.getLogger(__name__).warning("Skipping invalid event record in %s", path)
+                continue
 
-            cls: type[BaseEvent] | None = import_event_class(event_type)
-
-            if cls is not None:
-                try:
-                    events.append(cls.from_dict(event_data))
-                except Exception:
-                    events.append(UnknownEvent(type_name=event_type, data=event_data))
-            else:
-                events.append(UnknownEvent(type_name=event_type, data=event_data))
+            events.append(read_event_record(event_type, event_data))
 
         return events
+
+
+def _record_key(event: UnknownEvent) -> str:
+    return json.dumps(event_record(event), sort_keys=True, default=str)
