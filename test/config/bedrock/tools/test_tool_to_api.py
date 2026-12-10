@@ -2,8 +2,33 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from ag2.config.bedrock.mappers import tool_to_api
-from test.config._helpers import make_parameterless_tool, make_tool
+from ag2.config.bedrock.mappers import _ensure_additional_properties_false, tool_to_api
+from ag2.tools.final import FunctionDefinition, FunctionToolSchema
+from test.config._helpers import ToolStub, make_parameterless_tool, make_tool
+
+
+def _tool_with_dict_param() -> ToolStub:
+    return ToolStub(
+        name="tally",
+        schema=FunctionToolSchema(
+            function=FunctionDefinition(
+                name="tally",
+                description="Tally counts by label.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "counts": {
+                            "type": "object",
+                            "additionalProperties": {"type": "integer"},
+                            "title": "Counts",
+                        },
+                        "label": {"type": "string"},
+                    },
+                    "required": ["counts"],
+                },
+            )
+        ),
+    )
 
 
 def test_tool_to_api() -> None:
@@ -16,6 +41,7 @@ def test_tool_to_api() -> None:
             "inputSchema": {
                 "json": {
                     "type": "object",
+                    "additionalProperties": False,
                     "properties": {
                         "query": {"type": "string"},
                         "limit": {"type": "integer", "minimum": 1},
@@ -37,8 +63,53 @@ def test_tool_to_api_parameterless() -> None:
             "inputSchema": {
                 "json": {
                     "type": "object",
+                    "additionalProperties": False,
                     "properties": {},
                 },
+            },
+        },
+    }
+
+
+def test_tool_to_api_dict_param_gets_additional_properties_false() -> None:
+    """A dict[str, int] parameter arrives with additionalProperties as a schema;
+    Converse rejects any non-false value, so it must be normalized to False."""
+    api_tool = tool_to_api(_tool_with_dict_param().schema)
+
+    assert api_tool == {
+        "toolSpec": {
+            "name": "tally",
+            "description": "Tally counts by label.",
+            "inputSchema": {
+                "json": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "counts": {"type": "object", "additionalProperties": False, "title": "Counts"},
+                        "label": {"type": "string"},
+                    },
+                    "required": ["counts"],
+                },
+            },
+        },
+    }
+
+
+def test_ensure_additional_properties_false_replaces_schema_value() -> None:
+    assert _ensure_additional_properties_false({
+        "type": "object",
+        "properties": {
+            "counts": {"type": "object", "additionalProperties": {"type": "integer"}},
+            "pair": {"type": "array", "prefixItems": [{"type": "object", "additionalProperties": {"type": "string"}}]},
+        },
+    }) == {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "counts": {"type": "object", "additionalProperties": False},
+            "pair": {
+                "type": "array",
+                "prefixItems": [{"type": "object", "additionalProperties": False}],
             },
         },
     }

@@ -120,7 +120,9 @@ def _ensure_additional_properties_false(schema: dict[str, Any]) -> dict[str, Any
     schema = dict(schema)
 
     if schema.get("type") == "object":
-        schema.setdefault("additionalProperties", False)
+        # Unconditional: a dict-typed field arrives with additionalProperties as a
+        # schema (e.g. {"type": "integer"}), which Converse rejects just the same.
+        schema["additionalProperties"] = False
 
     if "properties" in schema:
         schema["properties"] = {
@@ -141,6 +143,12 @@ def _ensure_additional_properties_false(schema: dict[str, Any]) -> dict[str, Any
 
     if "items" in schema and isinstance(schema["items"], dict):
         schema["items"] = _ensure_additional_properties_false(schema["items"])
+
+    if "prefixItems" in schema and isinstance(schema["prefixItems"], list):
+        schema["prefixItems"] = [
+            _ensure_additional_properties_false(item) if isinstance(item, dict) else item
+            for item in schema["prefixItems"]
+        ]
 
     return schema
 
@@ -182,7 +190,9 @@ def tool_to_api(t: ToolSchema) -> "ToolTypeDef":
     if isinstance(t, FunctionToolSchema):
         spec: ToolSpecificationTypeDef = {
             "name": t.function.name,
-            "inputSchema": {"json": _ensure_object_schema(t.function.parameters)},
+            # Tool parameters go through the same normalization as response
+            # schemas: Converse rejects any non-false additionalProperties.
+            "inputSchema": {"json": _ensure_additional_properties_false(_ensure_object_schema(t.function.parameters))},
         }
         # Converse rejects empty description strings
         if t.function.description:
