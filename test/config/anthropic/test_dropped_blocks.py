@@ -16,49 +16,54 @@ Replay behaviour was measured against the live API:
   within assistant turns``. It must be recorded but never replayed.
 """
 
-from collections.abc import Iterable
-from typing import Any
-
 import pytest
-from anthropic.types import ContainerUploadBlock, Message, RedactedThinkingBlock, TextBlock, Usage
+from anthropic.types import ContainerUploadBlock, RedactedThinkingBlock, ServerToolUseBlock, TextBlock
 from fast_depends.use import SerializerCls
 
 from ag2 import Context, MemoryStream
-from ag2.config.anthropic import AnthropicClient
-from ag2.config.anthropic.events import AnthropicContainerUploadEvent, AnthropicRedactedThinkingEvent
+from ag2.config.anthropic.events import (
+    AnthropicContainerUploadEvent,
+    AnthropicRedactedThinkingEvent,
+    AnthropicRedactedThinkingObservation,
+    AnthropicServerToolCallEvent,
+)
 from ag2.config.anthropic.mappers import convert_messages
-from ag2.events import BaseEvent, ModelResponse
+from ag2.policies import SlidingWindowPolicy
+from test.config.anthropic._helpers import call_with_json_blocks
 
 REDACTED = RedactedThinkingBlock(data="EroBCkYIBBgCKkA...", type="redacted_thinking")
 UPLOAD = ContainerUploadBlock(file_id="file_011CQ7", type="container_upload")
 
 
-async def _process(content: Iterable[Any]) -> tuple[ModelResponse, list[BaseEvent]]:
-    client = AnthropicClient(api_key="test", prompt_caching=False)
-    message = Message.model_construct(
-        id="m1",
-        type="message",
-        role="assistant",
-        model="claude-sonnet-5",
-        content=list(content),
-        usage=Usage(input_tokens=10, output_tokens=20),
-        stop_reason="end_turn",
-    )
-    stream = MemoryStream()
-    response = await client._process_response(message, Context(stream=stream))
-    return response, list(await stream.history.get_events())
+@pytest.mark.asyncio
+async def test_redacted_thinking_is_recorded() -> None:
+    response, events = await call_with_json_blocks([REDACTED, TextBlock(text="ok", type="text")])
+
+    assert AnthropicRedactedThinkingObservation(block=REDACTED) in events
+    assert convert_messages([*events, response], SerializerCls) == [
+        {
+            "role": "assistant",
+            "content": [{"type": "redacted_thinking", "data": REDACTED.data}, {"type": "text", "text": "ok"}],
+        }
+    ]
 
 
 @pytest.mark.asyncio
-async def test_redacted_thinking_is_recorded() -> None:
-    _, events = await _process([REDACTED, TextBlock(text="ok", type="text")])
+async def test_trim_does_not_bind_a_later_legacy_call_to_an_interrupted_observation() -> None:
+    block = ServerToolUseBlock(type="server_tool_use", id="srvtoolu_1", name="web_search", input={"query": "Paris"})
+    call = AnthropicServerToolCallEvent.from_block(block)
+    assert call is not None
+    observation = AnthropicRedactedThinkingObservation(block=REDACTED)
+    context = Context(stream=MemoryStream())
 
-    assert AnthropicRedactedThinkingEvent(block=REDACTED) in events
+    _, trimmed = await SlidingWindowPolicy(max_events=1).apply([], [observation, call], context)
+
+    assert trimmed == [call]
 
 
 @pytest.mark.asyncio
 async def test_container_upload_is_recorded() -> None:
-    _, events = await _process([UPLOAD, TextBlock(text="ok", type="text")])
+    _, events = await call_with_json_blocks([UPLOAD, TextBlock(text="ok", type="text")])
 
     [event] = [e for e in events if isinstance(e, AnthropicContainerUploadEvent)]
     assert event.file_id == "file_011CQ7"
@@ -66,11 +71,8 @@ async def test_container_upload_is_recorded() -> None:
 
 @pytest.mark.asyncio
 async def test_unrecognized_block_is_logged(caplog: pytest.LogCaptureFixture) -> None:
-    class FutureBlock:
-        type = "something_anthropic_adds_next"
-
     with caplog.at_level("WARNING"):
-        await _process([FutureBlock()])
+        await call_with_json_blocks([{"type": "something_anthropic_adds_next"}])
 
     assert "something_anthropic_adds_next" in caplog.text
 

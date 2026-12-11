@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from aiohttp import web
-from fast_depends.use import SerializerCls
+from fast_depends.pydantic import PydanticSerializer
 from multidict import CIMultiDictProxy
 
 from ag2 import Context, MemoryStream
@@ -58,7 +58,12 @@ class FakeBedrock:
         self.url = ""
         self.requests: list[BedrockRequest] = []
         self.response = make_converse_response()
-        self.stream_events: list[tuple[str, dict[str, Any]]] = []
+        self.stream_events: list[tuple[str, dict[str, Any]]] = [
+            ("messageStart", {"role": "assistant"}),
+            ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "ok"}}),
+            ("contentBlockStop", {"contentBlockIndex": 0}),
+            ("messageStop", {"stopReason": "end_turn"}),
+        ]
         self.status = 200
         self.hang = False
         self._released = asyncio.Event()
@@ -164,6 +169,6 @@ async def ask(
         context=Context(stream=stream, prompt=list(prompt)),
         tools=tools,
         response_schema=response_schema,
-        serializer=SerializerCls,
+        serializer=PydanticSerializer(),
     )
     return response, events

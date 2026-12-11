@@ -17,9 +17,19 @@ import pytest
 from dirty_equals import IsPartialDict
 from fast_depends.use import SerializerCls
 
-from ag2 import Context, MemoryStream
+from ag2 import Context, MemoryStream, ToolResult
 from ag2.config.anthropic import AnthropicClient, AnthropicConfig
-from ag2.events import ImageInput, ModelRequest, ModelResponse, TextInput
+from ag2.events import (
+    FileIdInput,
+    ImageInput,
+    ModelRequest,
+    ModelResponse,
+    TextInput,
+    ToolCallEvent,
+    ToolCallsEvent,
+    ToolResultEvent,
+    ToolResultsEvent,
+)
 from ag2.exceptions import WebFetchOptionUnsupportedError, WebFetchUrlSourceToolNotFoundError
 from ag2.tools.builtin.mcp_server import MCPServerTool
 from ag2.tools.builtin.web_fetch import ExceptTools, OnlyTools, UrlSources, WebFetchTool
@@ -78,6 +88,42 @@ async def _ask(config: AnthropicConfig, **kwargs: object) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("extra_body", [None, {"tool_choice": {"type": "auto", "disable_parallel_tool_use": True}}])
+async def test_extra_body_is_merged_into_the_request(extra_body: dict[str, Any] | None) -> None:
+    captured: _Captured = {}
+    async with _capturing_client(captured) as http_client:
+        await _ask(
+            AnthropicConfig(model="claude-sonnet-5", api_key="test", http_client=http_client, extra_body=extra_body)
+        )
+
+    body = captured["body"]
+    assert "extra_body" not in body
+    if extra_body is None:
+        assert "tool_choice" not in body
+    else:
+        assert body == IsPartialDict(extra_body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["json", "sse"])
+async def test_extra_body_overrides_unsupported_service_tier(streaming: bool) -> None:
+    captured: _Captured = {}
+    async with _capturing_client(captured, stream=streaming) as http_client:
+        await _ask(
+            AnthropicConfig(
+                model="claude-sonnet-5",
+                api_key="test",
+                http_client=http_client,
+                streaming=streaming,
+                service_tier="custom",
+                extra_body={"service_tier": "auto"},
+            )
+        )
+
+    assert captured["body"] == IsPartialDict({"service_tier": "auto"})
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("speed", ["standard", "fast", None])
 async def test_speed_reaches_the_api_when_set(speed: Literal["standard", "fast"] | None, streaming: bool) -> None:
@@ -109,19 +155,31 @@ async def test_speed_preserves_the_users_beta_header_with_mcp(
     context: Context, speed: Literal["standard", "fast"], streaming: bool
 ) -> None:
     captured: _Captured = {}
+    metadata: dict[str, str] = {"user_id": "user_demo"}
     config = AnthropicConfig(
         model="claude-opus-5",
         api_key="test",
         speed=speed,
         streaming=streaming,
+        metadata=metadata,
         default_headers={"Anthropic-Beta": "fast-mode-2026-02-01"},
         http_client=_capturing_client(captured, stream=streaming),
     )
-    schemas = await MCPServerTool(server_url="https://mcp.example.com/x", server_label="x").schemas(context)
+    mcp = MCPServerTool(server_url="https://mcp.example.com/x", server_label="x")
+    web_search = WebSearchTool(version="web_search_20250305")
+    schemas = [*await mcp.schemas(context), *await web_search.schemas(context)]
 
     await _ask(config, tools=schemas)
 
-    assert captured["body"] == IsPartialDict({"speed": speed})
+    assert captured["body"] == IsPartialDict({
+        "speed": speed,
+        "metadata": {"user_id": "user_demo"},
+        "mcp_servers": [{"type": "url", "name": "x", "url": "https://mcp.example.com/x"}],
+        "tools": [
+            {"type": "mcp_toolset", "mcp_server_name": "x"},
+            {"type": "web_search_20250305", "name": "web_search"},
+        ],
+    })
     headers = captured["headers"]
     assert headers.get_list("anthropic-beta") == ["fast-mode-2026-02-01,mcp-client-2025-11-20"]
 
@@ -187,6 +245,50 @@ async def test_default_beta_header_survives_when_nothing_is_set_per_request() ->
 
     headers = captured["headers"]
     assert headers.get_list("anthropic-beta") == ["user-beta-2026-01-01"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("caller_beta", [None, "user-beta-2026-01-01"])
+async def test_file_references_use_stable_messages(streaming: bool, caller_beta: str | None) -> None:
+    captured: _Captured = {}
+    assert SerializerCls is not None
+    image = FileIdInput(file_id="file-image", filename="photo.png")
+    document = FileIdInput(file_id="file-document", filename="report.pdf")
+    async with _capturing_client(captured, stream=streaming) as http_client:
+        config = AnthropicConfig(
+            model="claude-haiku-4-5",
+            api_key="test",
+            streaming=streaming,
+            prompt_caching=False,
+            default_headers={"Anthropic-Beta": caller_beta} if caller_beta else None,
+            http_client=http_client,
+        )
+        await config.create()(
+            messages=[
+                ModelRequest([image, document]),
+                ModelResponse(tool_calls=ToolCallsEvent(calls=[ToolCallEvent(id="toolu_1", name="get_files")])),
+                ToolResultsEvent(
+                    results=[ToolResultEvent(parent_id="toolu_1", name="get_files", result=ToolResult(image, document))]
+                ),
+            ],
+            context=Context(stream=MemoryStream()),
+            tools=[],
+            response_schema=None,
+            serializer=SerializerCls,
+        )
+
+    file_blocks = [
+        {"type": "image", "source": {"type": "file", "file_id": "file-image"}},
+        {"type": "document", "source": {"type": "file", "file_id": "file-document"}},
+    ]
+    user, _, tool_result = captured["body"]["messages"]
+    assert user == {"role": "user", "content": file_blocks}
+    assert tool_result == {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": file_blocks}],
+    }
+    assert captured["headers"].get_list("anthropic-beta") == ([caller_beta] if caller_beta else [])
 
 
 async def _ask_client(client: AnthropicClient) -> None:

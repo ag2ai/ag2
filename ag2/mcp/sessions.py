@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
-from ag2.history import MemoryStorage, Storage
+from ag2.history import HistoryDecoder, MemoryStorage, Storage
 from ag2.stream import MemoryStream
 
 from .errors import UnknownConversationError
@@ -41,11 +41,13 @@ class SessionConfig:
         storage: History backend shared across conversations. The handle-to-
             history registry is per-process either way, so a shared backend does
             not make a handle portable.
+        decode_history: Application decoder for raw history, required with JSON Redis storage.
     """
 
     max_sessions: int = 1024
     ttl: float | None = None
     storage: Storage | None = None
+    decode_history: HistoryDecoder | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,7 +80,7 @@ class _Entry:
         self.stream_id = stream_id
         self.handle = handle
         # The principal that created this conversation, revalidated on every
-        # handle lookup. ``None`` when no authentication is configured, in which
+        # lookup. ``None`` when no authentication is configured, in which
         # case the handle is the sole credential.
         self.principal = principal
         self.last = last
@@ -112,7 +114,7 @@ class SessionStore:
     per-call progress subscribers never accumulate.
     """
 
-    __slots__ = ("_storage", "_max", "_ttl", "_entries", "_by_handle", "_lock", "_clock", "on_evict")
+    __slots__ = ("_storage", "_decode_history", "_max", "_ttl", "_entries", "_by_handle", "_lock", "_clock", "on_evict")
 
     def __init__(
         self,
@@ -120,6 +122,7 @@ class SessionStore:
         max_sessions: int = 1024,
         ttl: float | None = None,
         storage: Storage | None = None,
+        decode_history: HistoryDecoder | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if max_sessions < 1:
@@ -127,6 +130,7 @@ class SessionStore:
         if ttl is not None and ttl <= 0:
             raise ValueError(f"ttl must be > 0 when set, got {ttl}.")
         self._storage = storage if storage is not None else MemoryStorage()
+        self._decode_history = decode_history
         self._max = max_sessions
         self._ttl = ttl
         self._entries: OrderedDict[str, _Entry] = OrderedDict()
@@ -145,7 +149,11 @@ class SessionStore:
 
     @asynccontextmanager
     async def session(self, session_id: str, *, principal: str | None = None) -> AsyncGenerator[Conversation]:
-        """Yield the conversation named by ``session_id``, holding its turn lock."""
+        """Yield this principal's conversation named by ``session_id``, holding its turn lock.
+
+        Raises:
+            UnknownConversationError: The conversation belongs to a different principal.
+        """
         entry = await self._entry(session_id, principal=principal)
         async with self._held(entry) as conversation:
             yield conversation
@@ -199,11 +207,16 @@ class SessionStore:
     async def acquire(self, session_id: str, *, principal: str | None = None) -> MemoryStream:
         """Return a stream carrying ``session_id``'s accumulated conversation.
 
-        Does not hold the turn lock — prefer :meth:`session` on the serving
-        path. ``principal`` is recorded when this call creates the conversation.
+        Does not hold the turn lock — prefer :meth:`session` on the serving path.
+
+        Raises:
+            UnknownConversationError: The conversation belongs to a different principal.
         """
         entry = await self._entry(session_id, principal=principal)
-        return MemoryStream(storage=self._storage, id=entry.stream_id)
+        return self._stream(entry)
+
+    def _stream(self, entry: _Entry) -> MemoryStream:
+        return MemoryStream(storage=self._storage, id=entry.stream_id, decode_history=self._decode_history)
 
     @asynccontextmanager
     async def _held(self, entry: _Entry) -> AsyncGenerator[Conversation]:
@@ -214,7 +227,7 @@ class SessionStore:
         """
         async with entry.turn_lock:
             try:
-                yield Conversation(stream=MemoryStream(storage=self._storage, id=entry.stream_id), handle=entry.handle)
+                yield Conversation(stream=self._stream(entry), handle=entry.handle)
             finally:
                 self._refresh(entry)
 
@@ -236,6 +249,8 @@ class SessionStore:
                 entry = _Entry(stream_id=uuid4(), handle=handle or str(uuid4()), principal=principal, last=now)
                 self._entries[key] = entry
                 self._by_handle[entry.handle] = key
+            elif entry.principal != principal:
+                raise UnknownConversationError()
             else:
                 entry.last = now
                 self._entries.move_to_end(key)

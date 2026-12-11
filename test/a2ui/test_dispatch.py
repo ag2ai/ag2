@@ -4,13 +4,13 @@
 
 import json
 from collections.abc import Sequence
-from typing import Any, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 import httpx
 import pytest
 from pydantic import BaseModel
 
-from ag2 import Agent, Context
+from ag2 import Agent, Context, Inject
 from ag2.a2ui import A2UIAction, A2UIClientCapabilities, A2UIServer, a2ui_action
 from ag2.a2ui._runtime import _A2UIRuntime
 from ag2.a2ui.actions import collect_action_declarations, collect_server_actions
@@ -424,10 +424,31 @@ class TestCallAgentFunction:
             },
         ]
 
+    async def test_framework_owned_arguments_are_invalid_even_with_extras(self) -> None:
+        @a2ui_action
+        def caption(label: Annotated[str, Inject(default="sample")], **extras: Any) -> str:
+            return label
+
+        messages, config = await _rpc_messages(_call_envelope("caption", {"label": "sample"}), [caption])
+
+        assert config.calls == []
+        assert messages == [
+            {
+                "version": "1.0",
+                "agentFunctionResponse": {
+                    "functionCallId": "fc-1",
+                    "error": {
+                        "code": "INVALID_FUNCTION_CALL",
+                        "message": "Invalid arguments for function 'caption'.",
+                    },
+                },
+            },
+        ]
+
     async def test_failing_handler_does_not_leak_its_message(self) -> None:
         @a2ui_action
         def boom() -> str:
-            raise RuntimeError("backend down")
+            raise ValueError("backend down")
 
         messages, config = await _rpc_messages(_call_envelope("boom", {}), [boom])
 

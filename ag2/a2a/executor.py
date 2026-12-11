@@ -22,6 +22,7 @@ from ag2.context import ConversationContext, strip_reserved_variables
 from ag2.events import (
     BaseEvent,
     ClientToolCallEvent,
+    ModelMessage,
     ModelMessageChunk,
     ModelRequest,
     ModelResponse,
@@ -52,6 +53,7 @@ logger = logging.getLogger(__name__)
 @dataclass(slots=True)
 class _Chunk:
     event: ModelMessageChunk
+    replace: bool = False
 
 
 @dataclass(slots=True)
@@ -76,6 +78,10 @@ class _Barrier:
 
 
 _Command: TypeAlias = _Chunk | _ClientCall | _PassThrough | _Transition | _Barrier
+
+
+def _is_tool_handoff(response: ModelResponse) -> bool:
+    return response.response_force and bool(response.tool_calls.calls) and response.message is None
 
 
 class _TaskWriter:
@@ -120,8 +126,10 @@ class _TaskWriter:
         # Text of every chunk written in the turn, and of those the current model call wrote.
         self._text_pieces: list[str] = []
         self._call_text: list[str] = []
+        self._finished_chunk_text = ""
         # Text the turn's last finished model call streamed.
         self.answer_text = ""
+        self._reply_text = ""
         self.pending_client_calls: list[ClientToolCallEvent] = []
         self.subscriptions = ExitStack()
         # The turn left ``working``: its remaining output is dropped.
@@ -142,10 +150,26 @@ class _TaskWriter:
         """Put a turn's AG2 event on the wire; subscribed to the request's stream."""
         if isinstance(event, ModelMessageChunk):
             await self._post(_Chunk(event))
+        elif isinstance(event, ModelMessage):
+            # A provider may finish more than one streamed message before returning
+            # a ModelResponse, e.g. when it resumes a paused server-side tool turn.
+            # Only a message matching its chunks acknowledges that text as streamed.
+            streamed = "".join(self._call_text)
+            if event.content == streamed:
+                self._finished_chunk_text = streamed
+                self._call_text.clear()
+            elif not streamed:
+                self._finished_chunk_text = ""
         elif isinstance(event, ModelResponse):
-            # Chunks precede the response of the call that streamed them.
-            self.answer_text = "".join(self._call_text)
-            self._call_text = []
+            # The tool executor can end the turn with a forced, textless response
+            # containing only pending calls. It does not replace the model's reply.
+            if not _is_tool_handoff(event):
+                self.answer_text = "".join(self._call_text) or self._finished_chunk_text
+                # No final message leaves the streamed text intact. An explicit
+                # empty message replaces it, just like any other rewrite.
+                self._reply_text = content if (content := event.content) is not None else self.answer_text
+            self._call_text.clear()
+            self._finished_chunk_text = ""
         elif isinstance(event, ClientToolCallEvent):
             await self._post(_ClientCall(event))
         elif isinstance(event, A2ATaskStatusUpdate):
@@ -156,9 +180,20 @@ class _TaskWriter:
             # inside a tool; pass them through unchanged so transports surface them as-is.
             await self._post(_PassThrough(a2a_event_to_sdk(event)))
 
-    async def add_text(self, text: str) -> None:
-        """Append text to the turn's text artifact, as a streamed chunk would."""
-        await self._post(_Chunk(ModelMessageChunk(text)))
+    async def finish_text(self, response: ModelResponse, *, only_if_streamed: bool = False) -> None:
+        """Reconcile the final answer without repeating the text already streamed."""
+        text = response.content
+        if _is_tool_handoff(response) or text is None:
+            text = self._reply_text
+        if (only_if_streamed and not self._text_pieces) or text == self.answer_text:
+            return
+        if text.startswith(self.answer_text):
+            await self._post(_Chunk(ModelMessageChunk(text[len(self.answer_text) :])))
+        else:
+            # A rewrite cannot be expressed as an append. Restate the artifact
+            # while retaining text streamed by earlier calls and pause slices.
+            prefix = "".join(self._text_pieces).removesuffix(self.answer_text)
+            await self._post(_Chunk(ModelMessageChunk(prefix + text), replace=True))
 
     async def start_work(self) -> None:
         await self._post(_Transition(TaskState.TASK_STATE_WORKING))
@@ -243,9 +278,11 @@ class _TaskWriter:
                 artifact_id=self._text_artifact_id,
                 task_id=self._updater.task_id,
                 context_id=self._updater.context_id,
-                append=bool(self._text_pieces),
+                append=bool(self._text_pieces) and not command.replace,
             )
             await self._updater.event_queue.enqueue_event(a2a_event_to_sdk(chunk))
+            if command.replace:
+                self._text_pieces.clear()
             self._text_pieces.append(command.event.content)
             self._call_text.append(command.event.content)
         elif isinstance(command, _ClientCall):
@@ -507,17 +544,14 @@ class AgentExecutor(A2AAgentExecutorBase):
         )
 
         has_pending = bool(response.tool_calls and response.tool_calls.calls and response.response_force)
-        if has_pending or writer.pending_client_calls:
+        requires_input = has_pending or bool(writer.pending_client_calls)
+        # Reconcile existing text before either transition closes the artifact, but don't open
+        # a new text artifact for a client-tool handoff with no streamed text.
+        await writer.finish_text(response, only_if_streamed=requires_input)
+        if requires_input:
             await writer.requires_input()
             return
 
-        # The final answer is the last model call's text. Results are artifacts, not messages (spec
-        # §3.7), so text that call did not stream goes into the turn's text artifact before it closes.
-        # Text it streamed is there already. Earlier calls of the turn (before a server-side tool)
-        # streamed text of their own, so compare with the last call only.
-        final_text = response.message.content if response.message else ""
-        if final_text and final_text != writer.answer_text:
-            await writer.add_text(final_text)
         await writer.complete(message=self._build_final_message(writer, final_variables))
 
     @staticmethod

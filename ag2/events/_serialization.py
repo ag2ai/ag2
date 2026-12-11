@@ -5,13 +5,23 @@
 """Event serialization utilities."""
 
 import base64
-import importlib
+import sys
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import fields, is_dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any, TypeGuard
+from functools import reduce
+from inspect import get_annotations
+from operator import or_
+from types import SimpleNamespace, UnionType
+from typing import TYPE_CHECKING, Annotated, Any, Union, get_args, get_origin, get_type_hints
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
+
+import ag2
+
+if sys.version_info >= (3, 14):
+    from annotationlib import Format
 
 if TYPE_CHECKING:
     from .base import BaseEvent
@@ -35,25 +45,14 @@ def _is_event_instance(value: Any) -> bool:
     return hasattr(type(value), "_event_fields_")
 
 
-def _is_event_class(obj: Any) -> "TypeGuard[type[BaseEvent]]":
-    return isinstance(obj, type) and hasattr(obj, "_event_fields_")
+def event_record(event: "BaseEvent") -> tuple[str, dict[str, Any]]:
+    """Keep the original envelope when writing back a raw record."""
+    if isinstance(event, ag2.events.UnknownEvent):
+        return event.type_name, event.data
+    return _qualified_name(type(event)), event.to_dict()
 
 
-def event_field_names(cls: type) -> set[str]:
-    """Names of the fields an event class declares across its MRO."""
-    names: set[str] = set()
-    for klass in cls.__mro__:
-        names.update(getattr(klass, "_event_fields_", {}))
-    return names
-
-
-def qualified_name(event: "BaseEvent") -> str:
-    """Get the fully qualified name of an event instance's class."""
-    return qualified_name_from_class(type(event))
-
-
-def qualified_name_from_class(cls: type) -> str:
-    """Get the fully qualified name of an event class."""
+def _qualified_name(cls: type) -> str:
     return f"{cls.__module__}.{cls.__qualname__}"
 
 
@@ -74,9 +73,10 @@ def event_to_dict(event: "BaseEvent") -> dict[str, Any]:
 def serialize_value(value: Any) -> Any:
     """Recursively serialize a value for JSON compatibility."""
     if _is_event_instance(value):
-        return {"__event__": qualified_name(value), **event_to_dict(value)}
+        name, data = event_record(value)
+        return {**data, "__event__": name}
     if isinstance(value, Enum):
-        return {"__enum__": qualified_name_from_class(type(value)), "value": value.value}
+        return {"__enum__": _qualified_name(type(value)), "value": value.value}
     if isinstance(value, Exception):
         return {"__exception__": type(value).__name__, "message": str(value)}
     if isinstance(value, dict):
@@ -92,133 +92,209 @@ def serialize_value(value: Any) -> Any:
         return {"__uuid__": str(value)}
     if is_dataclass(value) and not isinstance(value, type):
         return {
-            "__dataclass__": qualified_name_from_class(type(value)),
+            "__dataclass__": _qualified_name(type(value)),
             "data": {f.name: serialize_value(getattr(value, f.name)) for f in fields(value)},
         }
     if isinstance(value, BaseModel):
         return {
-            "__pydantic__": qualified_name_from_class(type(value)),
+            "__pydantic__": _qualified_name(type(value)),
             "data": serialize_value(value.model_dump(mode="python")),
         }
     # Primitives (str, int, float, bool, None) pass through
     return value
 
 
-def deserialize_payload(
-    payload: dict[str, Any],
-    event_registry: Any | None = None,
-) -> dict[str, Any]:
-    """Recursively reconstruct nested events and special types in a payload."""
-    result: dict[str, Any] = {}
-    for key, value in payload.items():
-        result[key] = deserialize_value(value, event_registry)
-    return result
+def _declared_annotations(owner: type) -> dict[str, Any]:
+    if sys.version_info >= (3, 14):
+        try:
+            return get_annotations(owner, format=Format.FORWARDREF)
+        except (NameError, AttributeError, TypeError):
+            # If a lazy declaration fails, read the expressions without evaluating them.
+            return get_annotations(owner, format=Format.STRING)
+    return get_annotations(owner)
 
 
-def deserialize_value(value: Any, event_registry: Any | None = None) -> Any:
-    """Recursively deserialize a value from wire format."""
-    if isinstance(value, dict):
-        if _DICT_MARKER in value:
-            # Escaped plain dict: restore its items without reading their keys as markers.
-            inner = value[_DICT_MARKER]
-            if not isinstance(inner, dict):
-                raise ValueError(f"{_DICT_MARKER} must wrap an object")
-            return {k: deserialize_value(v, event_registry) for k, v in inner.items()}
-        if "__event__" in value:
-            # Nested event
-            event_type_name = value["__event__"]
-            event_cls = _resolve_event_type(event_type_name, event_registry)
-            if event_cls is not None:
-                known = event_field_names(event_cls)
-                nested_data = {k: deserialize_value(v, event_registry) for k, v in value.items() if k in known}
-                return event_cls(**nested_data)
-        if "__bytes__" in value:
-            return base64.b64decode(value["__bytes__"])
-        if "__uuid__" in value:
-            return UUID(value["__uuid__"])
-        if "__enum__" in value:
-            # Fail open: an enum whose class can no longer be imported, or whose
-            # member has since been removed, degrades to its raw value rather
-            # than failing the load and taking the whole event with it.
-            try:
-                enum_cls = _resolve_class(value["__enum__"])
-                if issubclass(enum_cls, Enum):
-                    return enum_cls(value["value"])
-            except (ImportError, ValueError):
-                pass
-            return value["value"]
-        if "__exception__" in value:
-            # Reconstruct as a generic Exception with the original message
-            return Exception(value.get("message", ""))
-        if "__dataclass__" in value:
-            cls = _resolve_class(value["__dataclass__"])
-            # Check the type before calling it: the tag names a class to construct.
-            if not is_dataclass(cls):
-                raise TypeError(f"{value['__dataclass__']!r} is not a dataclass")
-            raw_data = value.get("data", {})
-            if not isinstance(raw_data, dict):
-                raise ValueError("__dataclass__ data must be an object")
-            data = {k: deserialize_value(v, event_registry) for k, v in raw_data.items()}
-            return cls(**data)
-        if "__pydantic__" in value:
-            cls = _resolve_class(value["__pydantic__"])
-            if not issubclass(cls, BaseModel):
-                raise TypeError(f"{value['__pydantic__']!r} is not a pydantic model")
-            raw = deserialize_value(value.get("data", {}), event_registry)
-            return cls.model_validate(raw)
-        return {k: deserialize_value(v, event_registry) for k, v in value.items()}
-    if isinstance(value, list):
-        return [deserialize_value(v, event_registry) for v in value]
+def _deserialize_field(cls: type, name: str, value: Any) -> Any:
+    if not isinstance(value, (list, dict)):
+        return value
+
+    for owner in cls.__mro__:
+        annotations = _declared_annotations(owner)
+        if name not in annotations:
+            continue
+
+        # Resolve only the trusted Python declaration for this field, not its wire value.
+        annotation_holder = SimpleNamespace(__annotations__={name: annotations[name]})
+        module = sys.modules.get(owner.__module__)
+        try:
+            annotation = get_type_hints(
+                annotation_holder, vars(module) if module is not None else {}, dict(vars(owner)), include_extras=True
+            )[name]
+        except (NameError, AttributeError, TypeError):
+            return value
+        return deserialize_value(value, annotation)
+
     return value
 
 
-def _resolve_class(type_path: str) -> type:
-    parts = type_path.split(".")
-    for i in range(len(parts) - 1, 0, -1):
-        module_path = ".".join(parts[:i])
-        attr_chain = parts[i:]
-        try:
-            module = importlib.import_module(module_path)
-            obj: Any = module
-            for attr in attr_chain:
-                obj = getattr(obj, attr)
-            if isinstance(obj, type):
-                return obj
-        except (ImportError, AttributeError):
+def _declared_alternatives(annotation: Any) -> Iterator[Any]:
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        yield from _declared_alternatives(get_args(annotation)[0])
+    elif origin in (Union, UnionType):
+        for member in get_args(annotation):
+            yield from _declared_alternatives(member)
+    else:
+        yield annotation
+
+
+def _container_annotation(declared: tuple[Any, ...], origins: tuple[type, ...]) -> Any:
+    matches = [annotation for annotation in declared if get_origin(annotation) in origins]
+    if len(matches) > 1:
+        raise ValueError("Ambiguous container annotation")
+    return matches[0] if matches else None
+
+
+def deserialize_event_fields(
+    cls: type,
+    payload: dict[str, Any],
+    field_decoders: Mapping[str, Callable[[Any], Any]] | None,
+) -> dict[str, Any]:
+    """Decode declared public fields using their annotations or caller-supplied decoders."""
+    known = {key for base in cls.__mro__ for key in getattr(base, "_event_fields_", ())}
+    result: dict[str, Any] = {}
+    for key, value in payload.items():
+        if key not in known or key.startswith("_"):
             continue
-    raise ImportError(f"Could not resolve class {type_path!r}")
-
-
-def _resolve_event_type(type_name: str, event_registry: Any | None = None) -> "type[BaseEvent] | None":
-    """Resolve an event type name to a class.
-
-    Tries the registry first (if provided), then falls back to import-based resolution.
-    """
-    if event_registry is not None:
-        cls: type[BaseEvent] | None = event_registry.resolve(type_name)
-        if cls is not None:
-            return cls
-    return import_event_class(type_name)
-
-
-def import_event_class(type_name: str) -> "type[BaseEvent] | None":
-    """Import an event class by its fully qualified name.
-
-    Handles nested qualnames (e.g. ``module.path.Outer.Inner``) by walking
-    attribute chains after importing the module.
-    """
-    # Try progressively shorter module paths to handle nested qualnames.
-    parts = type_name.split(".")
-    for i in range(len(parts) - 1, 0, -1):
-        module_path = ".".join(parts[:i])
-        attr_chain = parts[i:]
-        try:
-            module = importlib.import_module(module_path)
-            obj: Any = module
-            for attr in attr_chain:
-                obj = getattr(obj, attr)
-            if _is_event_class(obj):
-                return obj
-        except (ImportError, AttributeError):
+        decoder = field_decoders.get(key) if field_decoders is not None else None
+        if decoder is not None:
+            result[key] = decoder(value)
             continue
-    return None
+        try:
+            result[key] = _deserialize_field(cls, key, value)
+        except (TypeError, ValueError) as exc:
+            exc.add_note(f"While decoding {cls.__name__}.{key}; override with field_decoders[{key!r}]")
+            raise
+    return result
+
+
+def read_event_record(type_name: object, data: dict[str, Any]) -> "ag2.events.UnknownEvent":
+    """Keep a JSON record untyped when no event schema was supplied by code."""
+    if not isinstance(type_name, str) or not type_name:
+        raise ValueError("An event record must have a nonempty string type")
+    return ag2.events.UnknownEvent(type_name=type_name, data=data)
+
+
+def _deserialize_nested_event(value: dict[str, Any], declared: tuple[Any, ...]) -> "BaseEvent":
+    tag = value["__event__"]
+    data = {key: item for key, item in value.items() if key != "__event__"}
+    candidates = tuple(cls for cls in declared if isinstance(cls, type) and issubclass(cls, ag2.events.BaseEvent))
+    for cls in candidates:
+        if _qualified_name(cls) == tag:
+            return cls.from_dict(data)
+    if candidates:
+        raise ValueError(f"Event type not declared for this field: {tag!r}")
+    return read_event_record(tag, data)
+
+
+def _declared_models(declared: tuple[Any, ...]) -> tuple[type[BaseModel], ...]:
+    return tuple(cls for cls in declared if isinstance(cls, type) and issubclass(cls, BaseModel))
+
+
+def _deserialize_mapping(value: dict[str, Any], declared: tuple[Any, ...] = ()) -> dict[str, Any]:
+    models = _declared_models(declared)
+    if len(models) == 1:
+        fields = models[0].model_fields
+        return {
+            key: deserialize_value(item, fields[key].annotation if key in fields else Any)
+            for key, item in value.items()
+        }
+    mapping = _container_annotation(declared, (dict, Mapping))
+    args = get_args(mapping)
+    item_annotation = args[1] if args else Any
+    return {key: deserialize_value(item, item_annotation) for key, item in value.items()}
+
+
+def _deserialize_sequence(values: list[Any], declared: tuple[Any, ...]) -> list[Any] | tuple[Any, ...]:
+    sequence = _container_annotation(declared, (list, tuple, Sequence))
+    args = get_args(sequence)
+    if get_origin(sequence) is tuple:
+        if len(args) == 2 and args[1] is Ellipsis:
+            return tuple(deserialize_value(item, args[0]) for item in values)
+        return tuple(deserialize_value(item, args[i] if i < len(args) else Any) for i, item in enumerate(values))
+    return [deserialize_value(item, args[0] if args else Any) for item in values]
+
+
+def _deserialize_dataclass(value: dict[str, Any], declared: tuple[Any, ...]) -> Any:
+    tag = value["__dataclass__"]
+    data = value.get("data", {})
+    if not isinstance(data, dict):
+        raise ValueError("__dataclass__ data must be an object")
+    candidates = tuple(cls for cls in declared if isinstance(cls, type) and is_dataclass(cls))
+    if not candidates:
+        return _deserialize_mapping(data)
+    for cls in candidates:
+        if _qualified_name(cls) == tag:
+            return cls(**{
+                f.name: _deserialize_field(cls, f.name, data[f.name]) for f in fields(cls) if f.init and f.name in data
+            })
+    raise ValueError(f"Dataclass type not declared for this field: {tag!r}")
+
+
+def _deserialize_model(value: dict[str, Any], declared: tuple[Any, ...]) -> Any:
+    data = value.get("data", {})
+    models = _declared_models(declared)
+    if not models:
+        return deserialize_value(data)
+    for model in models:
+        # With one declared model, the label is not needed to select a schema.
+        if len(models) == 1 or _qualified_name(model) == value["__pydantic__"]:
+            return model.model_validate(deserialize_value(data, model))
+    # SDK subclasses can use other labels. Validate against the declared models, not the label.
+    return TypeAdapter[BaseModel](reduce(or_, models)).validate_python(deserialize_value(data))
+
+
+def _deserialize_enum(value: dict[str, Any], declared: tuple[Any, ...]) -> Any:
+    member = value["value"]
+    for cls in declared:
+        if isinstance(cls, type) and issubclass(cls, Enum) and _qualified_name(cls) == value["__enum__"]:
+            try:
+                return cls(member)
+            except ValueError:
+                break  # A retired member remains readable as its raw value.
+    return member
+
+
+def deserialize_value(value: Any, annotation: Any = Any) -> Any:
+    """Decode tagged values without resolving Python types from input strings."""
+    if not isinstance(value, (list, dict)):
+        return value
+
+    declared = tuple(_declared_alternatives(annotation))
+    if isinstance(value, list):
+        return _deserialize_sequence(value, declared)
+    if _DICT_MARKER in value:
+        inner = value[_DICT_MARKER]
+        if not isinstance(inner, dict):
+            raise ValueError(f"{_DICT_MARKER} must wrap an object")
+        return _deserialize_mapping(inner, declared)
+    if "__event__" in value:
+        return _deserialize_nested_event(value, declared)
+    if "__bytes__" in value:
+        return base64.b64decode(value["__bytes__"]) if bytes in declared else value
+    if "__uuid__" in value:
+        if UUID not in declared:
+            return value
+        raw_uuid = value["__uuid__"]
+        if not isinstance(raw_uuid, str):
+            raise ValueError("__uuid__ must contain a string")
+        return UUID(raw_uuid)
+    if "__enum__" in value:
+        return _deserialize_enum(value, declared)
+    if "__exception__" in value:
+        return Exception(value.get("message", "")) if Exception in declared else value
+    if "__dataclass__" in value:
+        return _deserialize_dataclass(value, declared)
+    if "__pydantic__" in value:
+        return _deserialize_model(value, declared)
+    return _deserialize_mapping(value, declared)
