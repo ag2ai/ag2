@@ -36,6 +36,8 @@ What the handler returns is mapped to the client per the A2UI spec:
 
 A turn whose only input is registered server-action interactions **skips the agent entirely** — the handlers' messages are the whole response.
 
+If your client renders a button itself, use `#!python @a2ui_action(declare=False)` to omit its name, description, and example context from the model prompt. Its clicks still invoke the registered handler.
+
 Declaring the button on the transport — not on the agent — keeps the `#!python Agent` plain and reusable across deployments. The same `#!python actions=[...]` is accepted by `#!python A2UIAgentExecutor` for the [A2A transport](/docs/user-guide/a2ui/a2a), so a button is declared the same way wherever the agent is served.
 
 ## Other Kinds of Buttons
