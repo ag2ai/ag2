@@ -61,8 +61,9 @@ Continuity stops riding on the transport and becomes something the caller names.
 5. **A conversation records its principal and revalidates on every call.** The
    access token's subject, falling back to its client id. A mismatch yields the
    same error as an unknown handle, so it does not disclose that the handle
-   exists. Session-named conversations need no check of ours: the transport
-   already refuses a session id presented with a different credential.
+   exists. Stateful HTTP already refuses session IDs presented by a different
+   principal; the conversation store also checks ownership on session lookup.
+   Stateless HTTP ignores inbound session IDs because it issues none.
 
 ## Consequences
 
