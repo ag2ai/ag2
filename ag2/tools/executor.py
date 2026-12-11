@@ -25,12 +25,16 @@ from ag2.events import (
     ToolResultEvent,
     ToolResultsEvent,
 )
-from ag2.exceptions import HumanInputError, ToolNotFoundError
+from ag2.exceptions import HumanInputError, ToolExecutionError, ToolNotFoundError
 from ag2.history import FINAL_TURN_SKIPPED_TOOL_RESULT
 from ag2.middleware import BaseMiddleware
 from ag2.stream import EventHandler
 
 from .tool import Tool
+
+_CUT_OFF_BY_OUTPUT_LIMIT = (
+    "Tool call was cut off by the output token limit and was not executed. Call it again with complete arguments."
+)
 
 
 class ToolExecutor:
@@ -60,10 +64,16 @@ class ToolExecutor:
         results: list[ToolErrorEvent | ToolResultEvent] = []
         client_calls: list[ClientToolCallEvent] = []
 
+        calls = event.calls
+        cut_off_last = bool(event.cut_off and calls)
+        executable = calls[:-1] if cut_off_last else calls
+
         # Execute called tools in parallel
-        tasks = [asyncio.ensure_future(_execute_call(context, call)) for call in event.calls]
+        tasks = [asyncio.ensure_future(_execute_call(context, call)) for call in executable]
         try:
-            outcomes = await asyncio.gather(*tasks)
+            outcomes = list(await asyncio.gather(*tasks))
+            if cut_off_last:
+                outcomes.append(ToolErrorEvent.from_call(calls[-1], ToolExecutionError(_CUT_OFF_BY_OUTPUT_LIMIT)))
         except (HumanInputError, asyncio.CancelledError):
             # ``gather`` propagates the first failure but leaves the rest of the
             # batch running detached, so a sibling would carry on — side effects
