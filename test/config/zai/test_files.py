@@ -224,7 +224,7 @@ class TestZAIFileListingErrors:
         ],
     )
     async def test_all_failed_requests_raise_sdk_error(
-        self, status_code: int, error_type: type[APIStatusError]
+        self, status_code: int, error_type: type[APIStatusError], caplog: pytest.LogCaptureFixture
     ) -> None:
         handler = partial(_file_list_error, status_code=status_code)
         with _files_api(handler) as files_api, pytest.raises(error_type, match="Cannot list batch") as exc:
@@ -234,21 +234,32 @@ class TestZAIFileListingErrors:
         response = error.response
         assert error.status_code == status_code
         assert response.json() == {"error": {"code": str(status_code), "message": "Cannot list batch"}}
+        assert caplog.records == []
 
-    async def test_all_timed_out_requests_raise_sdk_error(self) -> None:
+    async def test_all_timed_out_requests_raise_sdk_error(self, caplog: pytest.LogCaptureFixture) -> None:
         with _files_api(_file_list_timeout) as files_api, pytest.raises(APITimeoutError):
             await files_api.list()
 
+        assert caplog.records == []
+
     @pytest.mark.parametrize(
         "successful_purposes",
-        [("batch",), ("fine-tune",), ("voice-clone-input",), ("batch", "fine-tune", "voice-clone-input")],
+        [
+            ("batch",),
+            ("fine-tune",),
+            ("voice-clone-input",),
+            ("batch", "fine-tune"),
+            ("batch", "voice-clone-input"),
+            ("fine-tune", "voice-clone-input"),
+            ("batch", "fine-tune", "voice-clone-input"),
+        ],
     )
     @pytest.mark.parametrize("has_files", [False, True])
-    async def test_successful_requests_still_return_files_or_empty_list(
-        self, successful_purposes: tuple[str, ...], has_files: bool
+    async def test_successful_requests_return_files_and_warn_about_failed_purposes(
+        self, successful_purposes: tuple[str, ...], has_files: bool, caplog: pytest.LogCaptureFixture
     ) -> None:
         handler = partial(_file_list_response, successful_purposes=successful_purposes, has_files=has_files)
-        with _files_api(handler) as files_api:
+        with _files_api(handler) as files_api, caplog.at_level("WARNING"):
             result = await files_api.list()
 
         assert result == [
@@ -263,3 +274,13 @@ class TestZAIFileListingErrors:
             for purpose in successful_purposes
             if has_files
         ]
+
+        failed_purposes = {"batch", "fine-tune", "voice-clone-input"} - set(successful_purposes)
+        assert len(caplog.records) == len(failed_purposes)
+        for purpose in failed_purposes:
+            [record] = [record for record in caplog.records if purpose in record.getMessage()]
+            assert record.levelname == "WARNING"
+            assert "APIServerFlowExceedError" in record.getMessage()
+            assert "incomplete" in record.getMessage()
+
+        assert "Cannot list" not in caplog.text
