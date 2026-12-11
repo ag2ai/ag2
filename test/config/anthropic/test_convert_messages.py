@@ -34,6 +34,7 @@ from ag2.events import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    MultipartModelMessage,
     TextInput,
     ToolCallEvent,
     ToolCallsEvent,
@@ -897,6 +898,31 @@ def test_full_sequence_round_trip() -> None:
         },
         {"role": "assistant", "content": [{"type": "text", "text": "Bitcoin is $74,000."}]},
         {"role": "user", "content": "What was the exact price?"},
+    ]
+
+
+def test_multipart_model_message_replays_as_separate_text_blocks() -> None:
+    """A multi-block answer replays as one text block per part, before tool_use."""
+    response = ModelResponse(
+        MultipartModelMessage(["The capital of Iceland is Reykjavík.", " It sits on Faxa Bay."]),
+        tool_calls=ToolCallsEvent([ToolCallEvent(id="tc_1", name="list_items", arguments='{"category": "books"}')]),
+    )
+
+    result = convert_messages(
+        [ModelRequest([TextInput("List books")]), response, _matching_tool_result()], SerializerCls
+    )
+
+    assert result == [
+        {"role": "user", "content": "List books"},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "The capital of Iceland is Reykjavík."},
+                {"type": "text", "text": " It sits on Faxa Bay."},
+                {"type": "tool_use", "id": "tc_1", "name": "list_items", "input": {"category": "books"}},
+            ],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tc_1", "content": "ok"}]},
     ]
 
 

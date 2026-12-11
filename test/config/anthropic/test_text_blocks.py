@@ -2,7 +2,24 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Anthropic's text parts survive normalization in both wire modes."""
+"""Anthropic splits one answer across several ``TextBlock``s whenever citations
+are on, which web search always is. ``ModelResponse.message`` holds a single
+``ModelMessage``, so only the last block survives and ``reply.body`` returns a
+trailing fragment instead of the answer.
+
+Measured against the live API: asked for the capital of Iceland with
+``WebSearchTool``, Anthropic returned 5 text blocks totalling 350 characters
+starting "The capital of Iceland is Reykjavík"; ``reply.body`` was the 84-character
+block "The city and its suburbs account for about two-thirds of Iceland's total
+population."
+
+The assertion below states the requirement: no text the provider sent may be
+missing from the durable record. A multi-block answer is kept as a
+``MultipartModelMessage`` (one part per block); a single block stays a plain
+``ModelMessage``. The same defect is in ``openai_responses_client.py`` (last
+``part`` wins) while ``gemini_client.py`` and ``mistral_client.py`` concatenate
+in the client instead.
+"""
 
 import httpx2
 import pytest
