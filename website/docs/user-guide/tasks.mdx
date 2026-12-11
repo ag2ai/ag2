@@ -135,6 +135,31 @@ CREATED -> RUNNING -> COMPLETED   (terminal, success)
 
 The terminal states are immutable — once set, further `#!python complete() / fail() / progress()` calls are silent no-ops. The set is exported as `#!python ag2.task.TERMINAL_TASK_STATES`.
 
+## Shared Task Board
+
+Use `#!python TaskBoard` to track handoffs among agents working in the same process.
+A board entry records the owner, status, and next agent. The application calls the
+agent returned by a status change.
+
+```python linenums="1"
+from ag2.board import TaskBoard
+
+board = TaskBoard()
+board.add("notice", owner="researcher", title="Write a library notice", watchers=["lead"])
+board.set("notice", status="doing")
+recipient = board.set("notice", status="todo", next="writer", note="Research complete.")
+
+assert recipient == "writer"
+[handoff] = board.inbox(recipient)
+assert handoff.note == "Research complete."
+```
+
+`#!python inbox(agent)` and `#!python scope(lead, members)` show open tasks by owner or
+next agent. Watchers are recorded for callers and do not receive an automatic
+notification. Repeating the current status returns no recipient, even when
+editing the note or next agent. Board history and entries live in memory, so keep
+the board alive for the duration of the workflow.
+
 ## API Reference
 
 ### `#!python Task(...)`
