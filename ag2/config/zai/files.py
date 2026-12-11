@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import logging
 from io import BytesIO
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -121,8 +122,9 @@ class ZAIFilesClient:
         each purpose that is listable without extra params and merge the results;
         "retrieval" files are not enumerable here.
 
-        Failed purposes are ignored if any request succeeds, even with an empty
-        result. If all requests fail, raise the first error in purpose order.
+        Failed purposes are logged as warnings and ignored if any request succeeds,
+        even with an empty result. If all requests fail, raise the first error in
+        purpose order.
         """
         results = await asyncio.gather(
             *(asyncio.to_thread(self._client.files.list, purpose=p) for p in _LISTABLE_PURPOSES),
@@ -131,6 +133,13 @@ class ZAIFilesClient:
         errors = [result for result in results if isinstance(result, BaseException)]
         if len(errors) == len(results):
             raise errors[0]
+        for purpose, result in zip(_LISTABLE_PURPOSES, results, strict=True):
+            if isinstance(result, BaseException):
+                logging.getLogger(__name__).warning(
+                    "Failed to list Z.AI files for purpose %r (%s); returning an incomplete file list.",
+                    purpose,
+                    type(result).__name__,
+                )
         return [
             UploadedFile(
                 file_id=_file_id(f),
