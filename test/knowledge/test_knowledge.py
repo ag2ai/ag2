@@ -113,6 +113,26 @@ class TestMemoryKnowledgeStore:
         await store.write("/watched/file.txt", "second")
         assert received == ["/watched/file.txt"]
 
+    async def test_failing_subscriber_does_not_break_write_or_starve_others(self) -> None:
+        """One throwing change callback must not fail the write that
+        triggered it, nor prevent the other subscribers from firing."""
+        store = MemoryKnowledgeStore()
+        received: list[str] = []
+
+        async def failing(path: str) -> None:
+            raise RuntimeError("subscriber exploded")
+
+        async def good(path: str) -> None:
+            received.append(path)
+
+        await store.on_change("/watched", failing)
+        await store.on_change("/watched", good)
+
+        await store.write("/watched/file.txt", "data")
+
+        assert await store.read("/watched/file.txt") == "data"
+        assert received == ["/watched/file.txt"]
+
 
 def _raw_event(event: BaseEvent) -> UnknownEvent:
     cls = type(event)
