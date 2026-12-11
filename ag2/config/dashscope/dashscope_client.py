@@ -55,7 +55,9 @@ class DashScopeClient(LLMClient):
         create_options: CreateOptions | None = None,
     ) -> None:
         self._model = model
-        self._api_key = api_key
+        # An empty string is the same as "not provided": the SDK only falls
+        # back to the environment variable when api_key is None.
+        self._api_key = api_key or None
         self._base_url = base_url
         self._streaming = streaming
         self._create_options = {k: v for k, v in (create_options or {}).items() if v is not None}

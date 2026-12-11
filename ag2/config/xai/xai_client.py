@@ -79,6 +79,9 @@ class XAIClient(LLMClient):
         streaming: bool = False,
         create_options: CreateOptions | None = None,
     ) -> None:
+        # An empty string is the same as "not provided": the SDK only falls
+        # back to the environment variable when api_key is None.
+        api_key = api_key or None
         self._client = AsyncClient(
             api_key=api_key,
             api_host=api_host,
