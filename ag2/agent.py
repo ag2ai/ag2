@@ -50,6 +50,7 @@ from .events import (
     ModelResponse,
     ProviderReplay,
     StatusObservation,
+    ToolCallsEvent,
     ToolResultsEvent,
     UsageEvent,
     is_conversational,
@@ -1863,6 +1864,9 @@ class Agent(PluginTarget, Generic[TResult]):
         )
 
 
+_OUTPUT_LIMIT_FINISH_REASONS = frozenset({"length", "max_tokens", "max_output_tokens", "model_length"})
+
+
 async def _execute_turn(event: BaseEvent, context: Context) -> ModelResponse:
     # Drain stream-level inbox before the first model call: any messages
     # enqueued by background tasks from a previous ``ask`` (or any other
@@ -1893,8 +1897,13 @@ async def _execute_turn(event: BaseEvent, context: Context) -> ModelResponse:
             # directly). _call_client (auto-subscribed to ToolResultsEvent)
             # drains pending input and calls the LLM; we capture whichever
             # ModelResponse lands first.
+            calls = message.tool_calls
+            if message.finish_reason in _OUTPUT_LIMIT_FINISH_REASONS:
+                # The output limit may have cut the last call off mid-arguments, and
+                # empty or partial arguments must not run the tool with its defaults.
+                calls = ToolCallsEvent(calls.calls, truncated_call_id=calls.calls[-1].id)
             async with context.stream.get(ModelResponse) as result:
-                await context.send(message.tool_calls)
+                await context.send(calls)
                 message = await result
             continue
 
