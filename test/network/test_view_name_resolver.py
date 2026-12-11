@@ -30,7 +30,7 @@ import pytest
 
 from ag2 import Agent
 from ag2.compact import CompactionSummary
-from ag2.events import BaseEvent, ImageInput, ModelMessage, ModelRequest, TextInput
+from ag2.events import BaseEvent, ImageInput, ModelMessage, ModelRequest, ModelResponse, TextInput
 from ag2.knowledge import MemoryKnowledgeStore
 from ag2.network import (
     FullTranscript,
@@ -83,7 +83,7 @@ async def test_full_transcript_accepts_name_for_kwarg() -> None:
     # Built-ins ignore name_for today — same shape as without it.
     assert projection == [
         ModelRequest([TextInput("hi")]),
-        ModelMessage("hello"),
+        ModelResponse(ModelMessage("hello")),
     ]
 
 
@@ -107,7 +107,7 @@ async def test_windowed_summary_accepts_name_for_kwarg() -> None:
 
     assert projection == [
         ModelRequest([TextInput("hi")]),
-        ModelMessage("hello"),
+        ModelResponse(ModelMessage("hello")),
     ]
 
 
@@ -223,7 +223,7 @@ async def test_named_transcript_prefixes_non_self_envelopes() -> None:
 
     assert projection == [
         ModelRequest([TextInput("[Alice]: hi bob")]),
-        ModelMessage("hi alice"),
+        ModelResponse(ModelMessage("hi alice")),
         ModelRequest([TextInput("[Alice]: how's it going")]),
     ]
 
@@ -264,7 +264,7 @@ async def test_named_windowed_summary_short_history_labels_recents() -> None:
 
     assert projection == [
         ModelRequest([TextInput("[Alice]: hi")]),
-        ModelMessage("hello"),
+        ModelResponse(ModelMessage("hello")),
     ]
 
 

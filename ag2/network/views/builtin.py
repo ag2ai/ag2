@@ -32,7 +32,7 @@ label both history and the triggering message consistently.
 from collections.abc import Sequence
 
 from ag2.compact import CompactionSummary
-from ag2.events import BaseEvent, Input, ModelMessage, ModelRequest, TextInput
+from ag2.events import BaseEvent, Input, ModelMessage, ModelRequest, ModelResponse, TextInput
 
 from ..channel import ChannelMetadata
 from ..envelope import Envelope, visible_to
@@ -57,7 +57,7 @@ class FullTranscript:
     metadata into the prompt prefix instead.
 
     Inbound envelopes (sender != participant) become ``ModelRequest``
-    (a "user turn"); own past envelopes become ``ModelMessage``. The
+    (a "user turn"); own past envelopes become ``ModelResponse``. The
     assistant/user role bit is the speaker disambiguator — sufficient
     for 2-party channels where there's only one possible "other".
     Use :class:`NamedTranscript` for N-party channels.
@@ -150,7 +150,7 @@ class NamedTranscript:
     ``ModelRequest([TextInput(f"[{sender_name}]: {body}")])`` so the
     LLM sees a name-prefixed stream instead of an unattributed collapse.
 
-    Self envelopes still project as ``ModelMessage(text)`` — the
+    Self envelopes still project as ``ModelResponse(ModelMessage(text))`` — the
     assistant role already says "I said this," no label needed.
     """
 
@@ -231,12 +231,14 @@ class NamedWindowedSummary:
 
 
 def _to_events(envelope: Envelope, parts: Sequence[Input], participant_id: str) -> list[BaseEvent]:
-    """Own envelopes become one ``ModelMessage`` per text part; inbound ones a single ``ModelRequest``.
+    """Own envelopes become one ``ModelResponse`` per text part; inbound ones a single ``ModelRequest``.
 
     An assistant message is text, so own parts of any other kind are not projected.
+    ``ModelResponse`` (rather than bare ``ModelMessage``) is required so that
+    ``is_conversational`` keeps the participant's own turns during replay in ``Agent.ask``.
     """
     if envelope.sender_id == participant_id:
-        return [ModelMessage(part.content) for part in parts if isinstance(part, TextInput)]
+        return [ModelResponse(ModelMessage(part.content)) for part in parts if isinstance(part, TextInput)]
     return [ModelRequest(list(parts))]
 
 
