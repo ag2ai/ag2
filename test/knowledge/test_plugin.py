@@ -271,6 +271,46 @@ async def test_concurrent_calls_wait_for_custom_bootstrap_before_schema_resoluti
     assert bootstrap.calls == 1
 
 
+class FailingBootstrap:
+    """Fails on the first call, succeeds afterwards."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def bootstrap(self, store: KnowledgeStore, actor_name: str) -> None:
+        self.calls += 1
+        if self.calls == 1:
+            await store.write("/partial", "half-initialized")
+            raise RuntimeError("bootstrap failed midway")
+        await store.write("/custom", actor_name)
+
+
+@pytest.mark.asyncio
+async def test_failed_bootstrap_does_not_leave_initialized_sentinel() -> None:
+    """A bootstrap that fails midway must not leave the store marked
+    initialized: the next run must bootstrap again instead of running
+    forever on a half-initialized store."""
+    bootstrap = FailingBootstrap()
+    store = MemoryKnowledgeStore()
+    agent = Agent(
+        "booter",
+        config=TestConfig("done"),
+        plugins=[KnowledgePlugin(store, bootstrap=bootstrap)],
+    )
+
+    with pytest.raises(RuntimeError, match="bootstrap failed midway"):
+        await agent.ask("first")
+
+    assert not await store.exists("/.initialized")
+    assert await store.read("/partial") == "half-initialized"
+
+    await agent.ask("second")
+
+    assert bootstrap.calls == 2
+    assert await store.exists("/.initialized")
+    assert await store.read("/custom") == "booter"
+
+
 class ApproveKnowledge(BaseMiddleware):
     async def on_tool_execution(
         self, call_next: ToolExecution, event: ToolCallEvent, context: Context
