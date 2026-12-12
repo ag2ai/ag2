@@ -13,7 +13,7 @@ import asyncio
 import pytest
 
 from ag2 import Agent
-from ag2.events import ModelMessage, ModelRequest, TextInput
+from ag2.events import ModelMessage, ModelRequest, ModelResponse, TextInput
 from ag2.knowledge import MemoryKnowledgeStore
 from ag2.network import (
     EV_PACKET,
@@ -127,7 +127,10 @@ async def test_an_own_packet_projects_to_one_message_per_part(handoff: dict[str,
         render_envelope=WorkflowAdapter().render_envelope,
     )
 
-    assert projection == [ModelMessage("[Handed off via to_reviewer] needs a check"), ModelMessage("draft")]
+    assert projection == [
+        ModelResponse(ModelMessage("[Handed off via to_reviewer] needs a check")),
+        ModelResponse(ModelMessage("draft")),
+    ]
 
 
 @pytest.mark.asyncio
