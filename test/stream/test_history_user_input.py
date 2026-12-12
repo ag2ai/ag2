@@ -4,6 +4,7 @@
 
 import json
 from collections.abc import Iterable
+from typing import Any
 
 import pytest
 
@@ -17,7 +18,9 @@ from ag2.events import (
     ModelResponse,
     TextInput,
     ToolCallEvent,
+    ToolResult,
     ToolResultEvent,
+    ToolResultsEvent,
 )
 from ag2.history import MemoryStorage
 from ag2.testing import TestConfig
@@ -41,6 +44,29 @@ async def queue_after_answer(event: ModelResponse, context: Context) -> None:
         context.enqueue("final inbox update")
 
 
+def _decode_text_parts(parts: list[dict[str, Any]]) -> list[TextInput]:
+    return [TextInput.from_dict(part) for part in parts]
+
+
+def _decode_tool_result(wrapper: dict[str, Any]) -> ToolResult:
+    data = wrapper["data"]
+    return ToolResult(parts=_decode_text_parts(data["parts"]), final=data["final"], metadata=data["metadata"])
+
+
+def _decode_tool_results(records: list[dict[str, Any]]) -> list[ToolResultEvent]:
+    return [ToolResultEvent.from_dict(record, field_decoders={"result": _decode_tool_result}) for record in records]
+
+
+def _decode_stored_event(event_type: type[BaseEvent], data: dict[str, Any]) -> BaseEvent:
+    if issubclass(event_type, ModelRequest):
+        return event_type.from_dict(data, field_decoders={"parts": _decode_text_parts})
+    if event_type is ToolResultEvent:
+        return event_type.from_dict(data, field_decoders={"result": _decode_tool_result})
+    if event_type is ToolResultsEvent:
+        return event_type.from_dict(data, field_decoders={"results": _decode_tool_results})
+    return event_type.from_dict(data)
+
+
 class JsonStorage:
     def __init__(self) -> None:
         self.records: dict[StreamId, list[tuple[type[BaseEvent], str]]] = {}
@@ -51,7 +77,9 @@ class JsonStorage:
 
     async def get_history(self, stream_id: StreamId) -> Iterable[BaseEvent]:
         self.reads += 1
-        return [event_type.from_dict(json.loads(data)) for event_type, data in self.records.get(stream_id, [])]
+        return [
+            _decode_stored_event(event_type, json.loads(data)) for event_type, data in self.records.get(stream_id, [])
+        ]
 
     async def set_history(self, stream_id: StreamId, events: Iterable[BaseEvent]) -> None:
         self.records[stream_id] = [(type(event), json.dumps(event.to_dict())) for event in events]
@@ -182,7 +210,7 @@ class TestStoredHistory:
     async def test_legacy_requests_establish_a_boundary(self) -> None:
         old_request = ModelRequest([TextInput("old question")]).to_dict()
         old_request.pop("origin")
-        restored = ModelRequest.from_dict(old_request)
+        restored = ModelRequest.from_dict(old_request, field_decoders={"parts": _decode_text_parts})
         call = ToolCallEvent(name="lookup", arguments="{}")
         stream = MemoryStream()
         await stream.history.replace([restored, call])
@@ -192,7 +220,7 @@ class TestStoredHistory:
     async def test_legacy_drained_requests_do_not_establish_a_boundary(self) -> None:
         old_drain = DrainedModelRequest([TextInput("background update")]).to_dict()
         old_drain.pop("origin")
-        restored = DrainedModelRequest.from_dict(old_drain)
+        restored = DrainedModelRequest.from_dict(old_drain, field_decoders={"parts": _decode_text_parts})
         first_call = ToolCallEvent(name="lookup", arguments="{}")
         second_call = ToolCallEvent(name="queue_update", arguments="{}")
         stream = MemoryStream()

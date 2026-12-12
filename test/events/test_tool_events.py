@@ -117,3 +117,12 @@ class TestReplayArgumentsMalformedJson:
     def test_replay_arguments_round_trips_valid_json(self) -> None:
         tc = ToolCallEvent(name="tool", arguments='{"a": 1}')
         assert tc.replay_arguments() == '{"a": 1}'
+
+
+def test_object_replay_uses_current_arguments_after_an_edit() -> None:
+    call = ToolCallEvent(name="tool", arguments='{"a": 1}')
+    assert call.serialized_arguments == {"a": 1}
+
+    call.arguments = '{"a": 2}'
+
+    assert call.replay_arguments_dict() == {"a": 2}

@@ -114,12 +114,13 @@ class ToolCallEvent(ToolEvent):
     def replay_arguments_dict(self) -> dict[str, Any]:
         """Arguments for replay to a provider that requires a JSON object.
 
-        Use an empty object when the arguments are malformed or are not a
-        JSON object. This fallback is for history only, never for execution.
+        Use the current raw arguments, not a decoded value cached before
+        middleware edited them. Missing, malformed, or non-object arguments
+        replay as an empty object; this fallback is never used for execution.
         """
         try:
-            arguments = self.serialized_arguments
-        except json.JSONDecodeError:
+            arguments: object = json.loads(self.arguments or "{}")
+        except (ValueError, RecursionError):
             return {}
         return arguments if isinstance(arguments, dict) else {}
 

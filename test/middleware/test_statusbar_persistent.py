@@ -15,6 +15,7 @@ from ag2.assembly import AssemblerMiddleware
 from ag2.compact import CompactTrigger, SummarizeCompact, TailWindowCompact
 from ag2.events import (
     BaseEvent,
+    BinaryInput,
     BuiltinToolCallEvent,
     BuiltinToolResultEvent,
     ModelMessage,
@@ -177,15 +178,29 @@ async def test_new_conversation_on_shared_agent_has_no_old_status_trail() -> Non
     ]
 
 
+def _decode_status_parts(parts: list[dict[str, Any]]) -> list[TextInput | DataInput | BinaryInput]:
+    text, data, image = parts
+    return [TextInput.from_dict(text), DataInput.from_dict(data), BinaryInput.from_dict(image)]
+
+
+def _decode_text_parts(parts: list[dict[str, Any]]) -> list[TextInput]:
+    return [TextInput.from_dict(part) for part in parts]
+
+
 class JsonStorage(MemoryStorage):
     def __init__(self) -> None:
         super().__init__()
         self.observation_saves = 0
 
     async def save_event(self, event: BaseEvent, context: Context) -> None:
+        data = json.loads(json.dumps(event.to_dict()))
         if isinstance(event, StatusObservation):
             self.observation_saves += 1
-        restored = type(event).from_dict(json.loads(json.dumps(event.to_dict())))
+            restored: BaseEvent = type(event).from_dict(data, field_decoders={"parts": _decode_status_parts})
+        elif isinstance(event, ModelRequest):
+            restored = type(event).from_dict(data, field_decoders={"parts": _decode_text_parts})
+        else:
+            restored = type(event).from_dict(data)
         await super().save_event(restored, context)
 
 

@@ -54,7 +54,7 @@ def background_agent_tool(
         context: str = "",
     ) -> str:
         task_id = uuid4().hex
-        task_stream = stream_factory(agent, ctx) if stream_factory else MemoryStream(storage=ctx.stream.history.storage)
+        task_stream = stream_factory(agent, ctx) if stream_factory else MemoryStream(history_source=ctx.stream.history)
 
         ctx.spawn_background(
             _run_and_deliver(

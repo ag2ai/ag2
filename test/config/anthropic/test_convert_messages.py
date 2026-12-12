@@ -1079,6 +1079,29 @@ class TestLooseToolResultEvent:
         assert len(results) == 1
 
 
+def test_tool_results_do_not_pair_across_a_user_turn() -> None:
+    first = _model_response_with_tool_call('{"round": 1}')
+    first.message = ModelMessage("First reply")
+    assert SerializerCls is not None
+    assert convert_messages([first, ModelRequest([TextInput("Next")]), _matching_tool_result()], SerializerCls) == [
+        {"role": "assistant", "content": [{"type": "text", "text": "First reply"}]},
+        {"role": "user", "content": "Next"},
+    ]
+
+
+def test_reused_tool_id_is_paired_only_with_its_own_round() -> None:
+    first = _model_response_with_tool_call('{"round": 1}')
+    second = _model_response_with_tool_call('{"round": 2}')
+    assert SerializerCls is not None
+    assert convert_messages([first, second, _matching_tool_result()], SerializerCls) == [
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "tc_1", "name": "list_items", "input": {"round": 2}}],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tc_1", "content": "ok"}]},
+    ]
+
+
 class TestToolErrorIsError:
     """A failed tool must reach the model as ``is_error``, not as a successful result."""
 
