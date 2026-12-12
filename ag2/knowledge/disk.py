@@ -204,6 +204,8 @@ def _linux_mount_points() -> Generator[Path]:
 
 
 def _crosses_mount(root: Path, target: Path, *, recursive: bool) -> bool:
+    if sys.platform == "win32":
+        raise NotImplementedError("Scoped disk mutations are only supported on POSIX systems.")
     if sys.platform == "linux":
         return any(
             len(mount.parts) > len(root.parts)

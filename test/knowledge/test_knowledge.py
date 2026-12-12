@@ -434,8 +434,9 @@ class TestDiskKnowledgeStore:
         assert await store.read("/test.txt") == "hello"
         assert (tmp_path / "test.txt").read_text() == "hello"
 
-    @pytest.mark.skipif(sys.platform != "linux", reason="requires a Linux /dev/shm mount")
     async def test_scoped_mutations_stay_on_the_store_mount(self) -> None:
+        if sys.platform != "linux":
+            pytest.skip("requires a Linux /dev/shm mount")
         mount = Path("/dev/shm")
         if not mount.is_mount():
             pytest.skip("/dev/shm is not mounted")
