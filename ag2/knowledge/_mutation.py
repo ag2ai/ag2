@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+"""Scope checks and explicit opt-in for model-facing knowledge mutations."""
+
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -19,10 +21,20 @@ class KnowledgeMutationScope:
             raise ValueError("The protected path cannot contain '.' or '..' segments.")
 
     def check_path(self, path: str, *, recursive: bool = False) -> str:
-        """Return a normalized virtual path, or raise PermissionError if denied."""
+        """Return the checked key for a store that uses virtual paths literally.
+
+        Dot segments are preserved as literal key components. Filesystem stores
+        must separately validate and check the actual destination.
+
+        Args:
+            path: The virtual path to normalize and check.
+            recursive: Whether the mutation also applies to descendants.
+
+        Raises:
+            PermissionError: If the path is protected, or if a recursive mutation
+                targets an ancestor of the protected path or the store root.
+        """
         normalized = _normalize(path)
-        if {".", ".."}.intersection(normalized.split("/")):
-            raise PermissionError("Use a path without '.' or '..' segments.")
         if recursive and normalized == "/":
             raise PermissionError("The knowledge store root cannot be deleted through this tool.")
         protected = _normalize(self.protected_path).casefold()
@@ -41,9 +53,9 @@ class KnowledgeMutationScope:
 class ScopedKnowledgeStore(Protocol):
     """Optional mutation capability for a KnowledgeStore exposed to model tools.
 
-    The tool requires both scoped methods to be declared on the concrete store class.
-    Inheriting them alone does not grant mutation access: a subclass may change how
-    the store maps paths or applies policy.
+    The tool requires both scoped methods to be callable and declared on the
+    concrete store class. Inheriting them alone does not grant mutation access:
+    a subclass may change how the store maps paths or applies policy.
 
     Implementations must enforce the scope on the actual mutation target, including
     backend-specific aliases. They must raise PermissionError rather than mutate
@@ -62,6 +74,12 @@ class ScopedKnowledgeStore(Protocol):
 def _require_scoped_store(store: KnowledgeStore) -> ScopedKnowledgeStore:
     # Inspect the concrete class, not its MRO: inherited methods are not an opt-in.
     declared = vars(type(store))
-    if "write_scoped" in declared and "delete_scoped" in declared and isinstance(store, ScopedKnowledgeStore):
+    if (
+        "write_scoped" in declared
+        and "delete_scoped" in declared
+        and isinstance(store, ScopedKnowledgeStore)
+        and callable(store.write_scoped)
+        and callable(store.delete_scoped)
+    ):
         return store
     raise PermissionError("This knowledge store does not support writes or deletes through this tool.")

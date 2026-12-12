@@ -325,12 +325,19 @@ class ScopedWriteOnceMemoryStore(WriteOnceMemoryStore):
         await super().delete(scope.check_path(path, recursive=True))
 
 
-@pytest.fixture(params=["custom", "memory-subclass", "disk-subclass", "partial-opt-in"])
+class NonCallableScopedStore(UnscopedKnowledgeStore):
+    write_scoped = False
+    delete_scoped = False
+
+
+@pytest.fixture(params=["custom", "memory-subclass", "disk-subclass", "partial-opt-in", "non-callable-opt-in"])
 def custom_store(request: pytest.FixtureRequest, tmp_path: Path) -> KnowledgeStore:
     if request.param == "memory-subclass":
         return WriteOnceMemoryStore()
     if request.param == "partial-opt-in":
         return PartiallyScopedMemoryStore()
+    if request.param == "non-callable-opt-in":
+        return NonCallableScopedStore()
     if request.param == "disk-subclass":
         _require_disk_backend()
         return NoDeleteDiskStore(tmp_path)

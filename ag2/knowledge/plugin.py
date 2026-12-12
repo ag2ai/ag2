@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator, Iterable
 from contextlib import asynccontextmanager, suppress
+from typing import Literal
 from weakref import WeakValueDictionary
 
 from ag2 import aggregate as aggregation
@@ -26,17 +27,19 @@ from .constants import LOG_PREFIX
 from .log import EventLogWriter
 
 
-async def _mutate_knowledge(store: KnowledgeStore, action: str, path: str, content: str) -> str:
+async def _mutate_knowledge(store: KnowledgeStore, action: Literal["write", "delete"], path: str, content: str) -> str:
     scope = KnowledgeMutationScope(LOG_PREFIX)
     try:
         scoped = _require_scoped_store(store)
-        if action == "write":
-            if not content:
-                return "Error: content is required for write action."
-            await scoped.write_scoped(path, content, scope=scope)
-            return f"Written to {path}"
-        await scoped.delete_scoped(path, scope=scope)
-        return f"Deleted: {path}"
+        match action:
+            case "write":
+                if not content:
+                    return "Error: content is required for write action."
+                await scoped.write_scoped(path, content, scope=scope)
+                return f"Written to {path}"
+            case "delete":
+                await scoped.delete_scoped(path, scope=scope)
+                return f"Deleted: {path}"
     except PermissionError as exc:
         return f"Error: {exc.strerror or exc}"
 
@@ -54,8 +57,9 @@ class _KnowledgeTool:
         The /log/ directory is read-only. Deleting the store root is not allowed.
         """
         store = _effective_store(ctx)
-        if action in ("write", "delete"):
-            return await _mutate_knowledge(store, action, path, content)
+        match action:
+            case "write" | "delete" as mutation:
+                return await _mutate_knowledge(store, mutation, path, content)
         if action == "read":
             result = await store.read(path)
             return result if result is not None else f"Not found: {path}"
@@ -122,7 +126,9 @@ class KnowledgePlugin(Plugin):
 
     Args:
         store: Backing knowledge store, contributed as a dependency default.
-        expose_tool: Expose the model's read/write/list/delete tool (default True).
+        expose_tool: Expose the model's knowledge tool (default True). Reads and
+            listings are always supported; writes and deletes require explicit
+            scoped mutation support from the store.
         write_event_log: Persist the final stream log (default True).
         bootstrap: Custom store initialization, or the default layout when None.
         compact: Optional history compaction strategy.
