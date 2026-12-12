@@ -184,8 +184,8 @@ class TestModelResponse:
             {"role": "user", "content": [{"toolResult": {"toolUseId": "tc_1", "content": [{"text": "ok"}]}}]},
         ]
 
-    @pytest.mark.parametrize("arguments", ["", None])
-    def test_empty_arguments_produce_empty_dict(self, arguments: str | None) -> None:
+    @pytest.mark.parametrize("arguments", ["", None, '{"category": ', "[]"])
+    def test_missing_or_invalid_arguments_replay_as_empty_dict(self, arguments: str | None) -> None:
         response = _model_response_with_tool_call(arguments)
         result = convert_messages([response, _matching_tool_result()], SerializerCls)
 

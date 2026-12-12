@@ -65,7 +65,6 @@ from ag2.config.anthropic.events import (
     AnthropicServerToolCallEvent,
     AnthropicServerToolResultEvent,
     AnthropicThinkingEvent,
-    decode_tool_input,
     message_parts,
 )
 from ag2.events import (
@@ -706,11 +705,9 @@ def serialize_assistant_blocks(
 def _tool_use_block(
     call: ToolCallEvent, toolset_name: str | None, *, native: ToolUseBlockParam | None = None
 ) -> ToolUseBlockParam:
-    arguments = decode_tool_input(call.arguments)
-    if arguments is None:
-        # The error result needs a replayable block, but falling back to native
-        # input would reintroduce arguments that middleware may have removed.
-        arguments = {}
+    # The error result needs a replayable block. Use the current call rather
+    # than falling back to native input that middleware may have removed.
+    arguments = call.replay_arguments_dict()
     block: ToolUseBlockParam = (
         native.copy()
         if native is not None

@@ -482,9 +482,7 @@ def _ordinary_blocks(
                 call.name,
             )
             continue
-        content.append({
-            "toolUse": {"toolUseId": call.id, "name": call.name, "input": json.loads(call.arguments or "{}")}
-        })
+        content.append({"toolUse": {"toolUseId": call.id, "name": call.name, "input": call.replay_arguments_dict()}})
     return content
 
 

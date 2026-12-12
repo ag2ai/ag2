@@ -74,11 +74,9 @@ def _tool_results(result: ToolResult) -> ToolResultsEvent:
     return ToolResultsEvent(results=[ToolResultEvent(parent_id="tc_1", name="t", result=result)])
 
 
-class TestConvertMessagesEmptyArguments:
-    """json.loads must not crash on empty or None tool call arguments."""
-
-    @pytest.mark.parametrize("arguments", ["", None])
-    def test_empty_arguments_produce_empty_dict(self, arguments: str | None) -> None:
+class TestReplayToolArguments:
+    @pytest.mark.parametrize("arguments", ["", None, '{"category": ', "[]"])
+    def test_missing_or_invalid_arguments_replay_as_empty_dict(self, arguments: str | None) -> None:
         response = _model_response_with_tool_call(arguments)
         result = convert_messages([response, _matching_tool_result()], SerializerCls)
 

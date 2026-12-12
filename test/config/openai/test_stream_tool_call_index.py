@@ -4,14 +4,19 @@
 
 """Assemble streamed tool calls with or without an index."""
 
+import json
 from functools import partial
 from typing import Any
 
 import httpx2
 import pytest
+from dirty_equals import IsPartialDict, IsStr
+from fast_depends.use import SerializerCls
 
+from ag2 import Agent, Context, MemoryStream
 from ag2.config.openai import OpenAIClient
-from ag2.events import ModelResponse, ToolCallEvent, ToolCallsEvent
+from ag2.events import ModelMessage, ModelResponse, ToolCallEvent, ToolCallsEvent
+from ag2.testing import TestConfig, TrackingConfig
 
 from ._helpers import ask_client, completion_chunk, completion_sse
 
@@ -35,7 +40,11 @@ def _tool_delta(
     return completion_chunk({"tool_calls": [call]})
 
 
-def _stream_response(_request: httpx2.Request, *, body: bytes) -> httpx2.Response:
+def _stream_response(
+    request: httpx2.Request, *, body: bytes, bodies: list[dict[str, Any]] | None = None
+) -> httpx2.Response:
+    if bodies is not None:
+        bodies.append(json.loads(request.content))
     return httpx2.Response(200, content=body, headers={"content-type": "text/event-stream"})
 
 
@@ -142,3 +151,47 @@ class TestStreamedToolCalls:
         assert result.tool_calls == ToolCallsEvent([
             ToolCallEvent(id="call_a", name="get_time", arguments='{"tz": "UTC"}'),
         ])
+
+
+def get_weather(city: str) -> str:
+    return f"Sunny in {city}"
+
+
+@pytest.mark.asyncio
+async def test_openai_request_replays_agent_tool_error_after_malformed_arguments() -> None:
+    arguments = '{"city": "Par'
+    call = ToolCallEvent(id="call_a", name="get_weather", arguments=arguments)
+    config = TrackingConfig(TestConfig(call, "Retry received.", raise_tool_errors=False))
+    agent = Agent("assistant", config=config, tools=[get_weather])
+
+    await agent.ask("Weather in Paris?")
+
+    _, retry = config.calls
+    bodies: list[dict[str, Any]] = []
+    body = completion_sse([completion_chunk({"content": "Retry received."}, "stop")])
+    transport = httpx2.MockTransport(partial(_stream_response, body=body, bodies=bodies))
+    async with httpx2.AsyncClient(transport=transport) as http_client:
+        client = OpenAIClient(
+            api_key="test",
+            http_client=http_client,
+            create_options={"model": "test-model", "stream": True},
+        )
+        response = await client(
+            messages=retry.messages,
+            context=Context(stream=MemoryStream()),
+            tools=retry.tools,
+            response_schema=None,
+            serializer=SerializerCls,
+        )
+
+    assert response.message == ModelMessage("Retry received.")
+    [request] = bodies
+    assert request["messages"][-2:] == [
+        IsPartialDict({
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "call_a", "type": "function", "function": {"name": "get_weather", "arguments": arguments}},
+            ],
+        }),
+        {"role": "tool", "tool_call_id": "call_a", "content": IsStr(regex=r"(?s).*JSONDecodeError:.*")},
+    ]
