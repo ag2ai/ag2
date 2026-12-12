@@ -102,15 +102,26 @@ class ToolCallEvent(ToolEvent):
     def replay_arguments(self) -> str:
         """Arguments as a JSON string for replaying this call to a provider.
 
-        Falls back to the raw arguments string when the model emitted
-        malformed JSON: the execution side already turned that into a
-        ``ToolErrorEvent``, so re-parsing here must not brick the whole
-        conversation on every subsequent replay.
+        If parsing fails, preserve the original string so the call and its
+        error result can still be sent together. Execution uses
+        :attr:`serialized_arguments` instead and reports the parse error.
         """
         try:
             return json.dumps(self.serialized_arguments)
         except json.JSONDecodeError:
             return self.arguments
+
+    def replay_arguments_dict(self) -> dict[str, Any]:
+        """Arguments for replay to a provider that requires a JSON object.
+
+        Use an empty object when the arguments are malformed or are not a
+        JSON object. This fallback is for history only, never for execution.
+        """
+        try:
+            arguments = self.serialized_arguments
+        except json.JSONDecodeError:
+            return {}
+        return arguments if isinstance(arguments, dict) else {}
 
     def __repr__(self) -> str:
         text = f"id={self.id}, name='{self.name}'"

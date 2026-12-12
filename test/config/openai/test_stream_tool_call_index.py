@@ -14,13 +14,14 @@ from typing import Any
 
 import httpx2
 import pytest
-from dirty_equals import IsPartialDict
+from dirty_equals import IsPartialDict, IsStr
 from fast_depends.use import SerializerCls
 
 from ag2 import Agent, Context, MemoryStream
 from ag2.config import OpenAICompletionsConfig
 from ag2.config.openai import OpenAIClient
-from ag2.events import ModelRequest, ModelResponse, TextInput, ToolCallEvent
+from ag2.events import ModelMessage, ModelRequest, ModelResponse, TextInput, ToolCallEvent
+from ag2.testing import TestConfig, TrackingConfig
 
 from ._helpers import completion_chunk, completion_sse
 
@@ -171,4 +172,40 @@ async def test_agent_runs_parallel_tools_streamed_without_index() -> None:
     assert [m for m in bodies[1]["messages"] if m["role"] == "tool"] == [
         IsPartialDict({"tool_call_id": "call_a", "content": "Sunny in Paris"}),
         IsPartialDict({"tool_call_id": "call_b", "content": "12:00 UTC"}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_openai_request_replays_agent_tool_error_after_malformed_arguments() -> None:
+    arguments = '{"city": "Par'
+    call = ToolCallEvent(id="call_a", name="get_weather", arguments=arguments)
+    config = TrackingConfig(TestConfig(call, "Retry received.", raise_tool_errors=False))
+    agent = Agent("assistant", config=config, tools=[get_weather])
+
+    await agent.ask("Weather in Paris?")
+
+    _, retry = config.calls
+    bodies: list[dict[str, Any]] = []
+    async with _streaming_http_client(
+        [completion_chunk({"content": "Retry received."}, "stop")], bodies=bodies
+    ) as http_client:
+        client = OpenAICompletionsConfig(api_key="test", model="test-model", streaming=True, http_client=http_client)
+        response = await client.create()(
+            messages=retry.messages,
+            context=Context(stream=MemoryStream()),
+            tools=retry.tools,
+            response_schema=None,
+            serializer=SerializerCls,
+        )
+
+    assert response.message == ModelMessage("Retry received.")
+    [body] = bodies
+    assert body["messages"][-2:] == [
+        IsPartialDict({
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "call_a", "type": "function", "function": {"name": "get_weather", "arguments": arguments}},
+            ],
+        }),
+        {"role": "tool", "tool_call_id": "call_a", "content": IsStr(regex=r"(?s).*JSONDecodeError:.*")},
     ]
