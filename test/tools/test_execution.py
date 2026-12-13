@@ -26,8 +26,8 @@ from ag2 import (
 from ag2.assembly import AssemblerMiddleware
 from ag2.events import ToolResultsEvent
 from ag2.exceptions import ToolNotFoundError
-from ag2.middleware import Middleware, ToolExecution
-from ag2.policies import SlidingWindowPolicy
+from ag2.middleware import HistoryLimiter, Middleware, TokenLimiter, ToolExecution
+from ag2.policies import SlidingWindowPolicy, TokenBudgetPolicy
 from ag2.tools.subagents import subagent_tool
 from ag2.tools.types import ClientTool
 
@@ -444,9 +444,10 @@ async def test_execute_tools_isolates_a_call_a_middleware_guard_rejects() -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("persist_all", [False, True])
-@pytest.mark.parametrize("window_size", [None, 1])
+@pytest.mark.parametrize("reducer", [None, "window", "limiter"])
+@pytest.mark.parametrize("queued_input", [False, True])
 async def test_resume_replays_mixed_tool_batch_once_with_both_results(
-    persist_all: bool, window_size: int | None
+    persist_all: bool, reducer: str | None, queued_input: bool
 ) -> None:
     @tool(name="local_tool")
     def local_tool() -> str:
@@ -473,21 +474,55 @@ async def test_resume_replays_mixed_tool_batch_once_with_both_results(
         [reply.response] if persist_all else []
     )
 
+    if queued_input:
+        stream.enqueue("One more detail")
     resumed_config = testing.TrackingConfig(testing.TestConfig("Both tools answered"))
-    middleware = (
-        [Middleware(AssemblerMiddleware, policies=[SlidingWindowPolicy(max_events=window_size)])]
-        if window_size is not None
-        else []
-    )
+    middleware: list[Middleware | HistoryLimiter] = []
+    if reducer == "window":
+        middleware.append(Middleware(AssemblerMiddleware, policies=[SlidingWindowPolicy(max_events=1)]))
+    elif reducer == "limiter":
+        middleware.append(HistoryLimiter(max_events=1))
     resumed = await agent.resume(*history, client_results, stream=stream, config=resumed_config, middleware=middleware)
 
     assert resumed.body == "Both tools answered"
     [model_call] = resumed_config.calls
-    assert [event for event in model_call.messages if isinstance(event, (events.ModelResponse, ToolResultsEvent))] == [
+    expected: list[events.BaseEvent] = [
         events.ModelResponse(tool_calls=events.ToolCallsEvent([local_call, client_call])),
         local_results,
         client_results,
     ]
+    if queued_input:
+        expected.append(events.DrainedModelRequest([TextInput("One more detail")], origin="service"))
+    assert [
+        event
+        for event in model_call.messages
+        if isinstance(event, (events.ModelResponse, ToolResultsEvent, events.DrainedModelRequest))
+    ] == expected
+
+
+async def _large_local_result(context: Context) -> str:
+    context.enqueue("follow-up")
+    return "x" * 10_000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reducer", ["policy", "middleware"])
+async def test_token_budget_does_not_restore_oversized_local_result_with_queued_input(reducer: str) -> None:
+    call = events.ToolCallEvent(name="large_local_result")
+    model = testing.TrackingConfig(testing.TestConfig(call, "Done."))
+    agent = Agent("", config=model, tools=[tool(_large_local_result, name="large_local_result")])
+    limiter = (
+        Middleware(AssemblerMiddleware, policies=[TokenBudgetPolicy(max_tokens=32)])
+        if reducer == "policy"
+        else TokenLimiter(max_tokens=32)
+    )
+
+    reply = await agent.ask("Call the tool", middleware=[limiter])
+
+    assert reply.body == "Done."
+    _, final = model.calls
+    assert final.messages[-1] == events.DrainedModelRequest([TextInput("follow-up")])
+    assert not any(isinstance(event, (events.ModelResponse, ToolResultsEvent)) for event in final.messages)
 
 
 @pytest.mark.asyncio

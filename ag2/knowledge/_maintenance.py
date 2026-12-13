@@ -7,6 +7,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
+from ag2._replay import is_tool_round_boundary
 from ag2.annotations import Context
 from ag2.events import (
     AggregationCompleted,
@@ -212,20 +213,70 @@ class _CompactionMiddlewareFactory:
         )
 
 
+def _starts_turn(event: BaseEvent) -> bool:
+    return isinstance(event, ModelRequest) and event.starts_turn and is_conversational(event)
+
+
+class _DeferredAggregation(BaseEvent):
+    """Durable work-event baseline for a suspended aggregation interval."""
+
+    __conversational__ = False
+
+    pending_call_ids: list[str]
+    work_events_before: int
+
+
+def _work_event_count(history: list[BaseEvent]) -> int:
+    countable = (ModelRequest, ModelResponse, ToolCallsEvent, ToolResultsEvent)
+    return sum(1 for event in history if isinstance(event, countable) and is_conversational(event))
+
+
+def _deferred_aggregation(history: list[BaseEvent], trigger: BaseEvent) -> _DeferredAggregation | None:
+    if not isinstance(trigger, ToolResultsEvent) or not is_conversational(trigger):
+        return None
+
+    # Only the incoming results can resume a checkpoint in the current round.
+    unanswered = {result.parent_id for result in trigger.results}
+    for event in reversed(history):
+        if isinstance(event, _DeferredAggregation):
+            if not unanswered.isdisjoint(event.pending_call_ids):
+                return event
+        elif is_tool_round_boundary(event):
+            break
+        elif isinstance(event, ToolResultsEvent) and is_conversational(event):
+            unanswered.difference_update(result.parent_id for result in event.results)
+    return None
+
+
+async def _advance_deferred_aggregation(
+    context: Context, history: list[BaseEvent], checkpoint: _DeferredAggregation, work_event_count: int
+) -> None:
+    # Keep the updated checkpoint before the client result so retrying from
+    # that result restores the new baseline, even if later events are omitted.
+    for index in range(len(history) - 1, -1, -1):
+        event = history[index]
+        if isinstance(event, _DeferredAggregation) and event == checkpoint:
+            history[index] = _DeferredAggregation(
+                pending_call_ids=event.pending_call_ids,
+                work_events_before=work_event_count,
+                created_at=event.created_at,
+            )
+            await context.stream.history.replace(history)
+            return
+
+
 class _AggregationMiddleware(BaseMiddleware):
     """Triggers aggregation after agent turns when thresholds are exceeded.
 
-    Counts are derived from stream history — this middleware holds no
-    state of its own. That matters because ``_execute`` builds a fresh
-    middleware instance on every ``ask()``; any per-instance counter
-    would reset between turns and make ``every_n_turns=N`` for ``N>1``
-    effectively dead.
+    Counts and deferred baselines live in stream history. Each ``ask()`` and
+    ``resume()`` builds a fresh middleware instance.
 
-    ``every_n_turns`` counts :class:`ModelRequest` events in history
-    (one per user ask). ``every_n_events`` fires when the total history
+    ``every_n_turns`` counts the requests that open logical turns, not inbox
+    drains within those turns. ``every_n_events`` fires when the work event
     count crosses a multiple of the threshold during the current turn,
     which handles non-uniform growth (e.g. tool-heavy turns). ``on_end``
-    fires unconditionally once the turn completes.
+    fires unconditionally once the turn completes. A client handoff suspends
+    the turn; thresholds crossed before the handoff are processed when it completes.
     """
 
     def __init__(
@@ -250,68 +301,89 @@ class _AggregationMiddleware(BaseMiddleware):
         event: BaseEvent,
         context: Context,
     ) -> Any:
-        events_before = list(await context.stream.history.get_events())
+        threshold = self._trigger.every_n_events
+        checkpoint = None
+        work_event_baseline = 0
+        if threshold > 0:
+            history = list(await context.stream.history.get_events())
+            checkpoint = _deferred_aggregation(history, event)
+            work_event_baseline = _work_event_count(history) if checkpoint is None else checkpoint.work_events_before
 
+        result: Any = None
         try:
             result = await call_next(event, context)
         finally:
-            events_after = list(await context.stream.history.get_events())
-            count_after = len(events_after)
-
-            should_aggregate = False
-
-            if self._trigger.on_end:
-                should_aggregate = True
-
-            if self._trigger.every_n_turns > 0:
-                turn_count = sum(1 for e in events_after if isinstance(e, ModelRequest))
-                if turn_count > 0 and turn_count % self._trigger.every_n_turns == 0:
-                    should_aggregate = True
-
-            if self._trigger.every_n_events > 0:
-                threshold = self._trigger.every_n_events
-                # Dispatch-only responses do not count as work, even if retained.
-                _countable = (ModelRequest, ModelResponse, ToolCallsEvent, ToolResultsEvent)
-                n_before = sum(1 for e in events_before if isinstance(e, _countable) and is_conversational(e))
-                n_after = sum(1 for e in events_after if isinstance(e, _countable) and is_conversational(e))
-                if n_after // threshold > n_before // threshold:
-                    should_aggregate = True
-
-            if should_aggregate:
-                strategy_name = type(self._strategy).__name__
-                with suppress(Exception):
-                    await context.send(
-                        AggregationStarted(
-                            agent=self._actor_name,
-                            strategy=strategy_name,
-                            event_count=count_after,
-                        )
+            if isinstance(result, ClientToolHandoff):
+                if threshold > 0:
+                    # Save the actual baseline, not the logical turn start: a retry
+                    # may already have aggregated part of that turn on failure.
+                    await context.stream.history.append(
+                        _DeferredAggregation(
+                            pending_call_ids=[call.id for call in result.tool_calls.calls],
+                            work_events_before=work_event_baseline,
+                        ),
+                        context,
                     )
-                try:
-                    await self._strategy.aggregate(events_after, context, self._store)
-                    usage = getattr(self._strategy, "last_usage", {})
-                    await context.send(
-                        AggregationCompleted(
-                            agent=self._actor_name,
-                            strategy=strategy_name,
-                            event_count=count_after,
-                            llm_calls=1 if usage else 0,
-                            usage=usage,
-                        )
-                    )
-                except Exception as exc:
-                    logging.getLogger(__name__).exception("Aggregation failed for %s", self._actor_name)
-                    with suppress(Exception):
-                        await context.send(
-                            AggregationFailed(
-                                agent=self._actor_name,
-                                strategy=strategy_name,
-                                error_type=type(exc).__name__,
-                                error=str(exc),
-                            )
-                        )
+            else:
+                await self._aggregate_if_due(context, work_event_baseline, checkpoint)
 
         return result
+
+    async def _aggregate_if_due(
+        self, context: Context, work_event_baseline: int, checkpoint: _DeferredAggregation | None
+    ) -> None:
+        history = list(await context.stream.history.get_events())
+        events = [e for e in history if not isinstance(e, _DeferredAggregation)]
+        should_aggregate = self._trigger.on_end
+
+        if self._trigger.every_n_turns > 0:
+            turn_count = sum(1 for e in events if _starts_turn(e))
+            if turn_count > 0 and turn_count % self._trigger.every_n_turns == 0:
+                should_aggregate = True
+
+        threshold = self._trigger.every_n_events
+        if threshold > 0:
+            work_events_after = _work_event_count(events)
+            if work_events_after // threshold > work_event_baseline // threshold:
+                should_aggregate = True
+                if checkpoint is not None:
+                    await _advance_deferred_aggregation(context, history, checkpoint, work_events_after)
+
+        if not should_aggregate:
+            return
+
+        strategy_name = type(self._strategy).__name__
+        with suppress(Exception):
+            await context.send(
+                AggregationStarted(
+                    agent=self._actor_name,
+                    strategy=strategy_name,
+                    event_count=len(events),
+                )
+            )
+        try:
+            await self._strategy.aggregate(events, context, self._store)
+            usage = getattr(self._strategy, "last_usage", {})
+            await context.send(
+                AggregationCompleted(
+                    agent=self._actor_name,
+                    strategy=strategy_name,
+                    event_count=len(events),
+                    llm_calls=1 if usage else 0,
+                    usage=usage,
+                )
+            )
+        except Exception as exc:
+            logging.getLogger(__name__).exception("Aggregation failed for %s", self._actor_name)
+            with suppress(Exception):
+                await context.send(
+                    AggregationFailed(
+                        agent=self._actor_name,
+                        strategy=strategy_name,
+                        error_type=type(exc).__name__,
+                        error=str(exc),
+                    )
+                )
 
 
 class _AggregationMiddlewareFactory:

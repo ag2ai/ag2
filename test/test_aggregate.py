@@ -4,6 +4,10 @@
 
 """Tests for AggregateStrategy, AggregateTrigger, and built-in strategies."""
 
+import json
+import pickle
+from functools import partial
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -16,25 +20,76 @@ from ag2.aggregate import (
     ConversationSummaryAggregate,
     WorkingMemoryAggregate,
 )
+from ag2.config import ModelConfig
 from ag2.events import (
     AggregationCompleted,
     AggregationFailed,
     AggregationStarted,
     BaseEvent,
+    ClientToolHandoff,
+    DrainedModelRequest,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     TextInput,
     ToolCallEvent,
+    ToolCallsEvent,
     ToolResultEvent,
     ToolResultsEvent,
     Usage,
 )
-from ag2.knowledge import KnowledgePlugin, MemoryKnowledgeStore
+from ag2.events._serialization import deserialize_value, serialize_value
+from ag2.knowledge import EventLogWriter, KnowledgePlugin, MemoryKnowledgeStore
 from ag2.stream import MemoryStream
-from ag2.testing import TestConfig
+from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import tool
 from ag2.tools.types import ClientTool
+from ag2.types import RequestOrigin
+
+
+def _local_tool() -> str:
+    return "amber"
+
+
+async def _queue_follow_up(origin: RequestOrigin, event: ModelResponse, context: Context) -> None:
+    if event.content == "Answer before inbox.":
+        context.stream.enqueue("follow-up", origin=origin)
+
+
+def _agent_with_mixed_tools(config: ModelConfig, trigger: AggregateTrigger) -> tuple[Agent, TrackingConfig]:
+    summary = TrackingConfig(TestConfig("Summary"))
+    client_tool = ClientTool({"function": {"name": "remote", "description": "Remote tool", "parameters": {}}})
+    agent = Agent(
+        "counter",
+        config=config,
+        tools=[tool(_local_tool, name="local"), client_tool],
+        plugins=[
+            KnowledgePlugin(
+                store=MemoryKnowledgeStore(),
+                aggregate=ConversationSummaryAggregate(summary),
+                aggregate_trigger=trigger,
+            )
+        ],
+    )
+    return agent, summary
+
+
+async def _history_through_first_tool_results(stream: MemoryStream) -> list[BaseEvent]:
+    events = list(await stream.history.get_events())
+    for index, event in enumerate(events):
+        if isinstance(event, ToolResultsEvent):
+            return events[: index + 1]
+    raise AssertionError("Expected a tool results batch to retry from")
+
+
+async def _history_from_json(stream: MemoryStream) -> list[BaseEvent]:
+    payload = json.dumps(serialize_value(list(await stream.history.get_events())))
+    return cast("list[BaseEvent]", deserialize_value(json.loads(payload)))
+
+
+async def _count_work_events(stream: MemoryStream) -> int:
+    work_events = stream.history.where(ModelRequest | ModelResponse | ToolCallsEvent | ToolResultsEvent)
+    return await work_events.where(~ClientToolHandoff).count()
 
 
 class TestAggregateTrigger:
@@ -383,36 +438,280 @@ class TestAggregationWiredOnAgent:
         assert len(completions) == 2
 
     @pytest.mark.parametrize("persist_all", [False, True])
-    async def test_every_n_events_does_not_count_client_tool_handoff(self, persist_all: bool) -> None:
-        @tool(name="local")
-        def local_tool() -> str:
-            return "amber"
-
+    @pytest.mark.parametrize(
+        ("trigger", "expected_calls"),
+        [
+            (AggregateTrigger(every_n_events=4), 1),
+            (AggregateTrigger(every_n_events=5), 1),
+            (AggregateTrigger(every_n_events=7), 0),  # Only 6 work events; the handoff does not count.
+            (AggregateTrigger(on_end=True), 1),
+        ],
+    )
+    async def test_aggregation_waits_for_client_tool_result(
+        self, persist_all: bool, trigger: AggregateTrigger, expected_calls: int
+    ) -> None:
         local = ToolCallEvent(name="local")
         remote = ToolCallEvent(name="remote")
-        client_tool = ClientTool({"function": {"name": "remote", "description": "Remote tool", "parameters": {}}})
         stream = MemoryStream(persist_all=persist_all)
-        strategy = _RecordingAggregate()
-        agent = Agent(
-            "counter",
-            config=TestConfig([local, remote]),
-            tools=[local_tool, client_tool],
-            plugins=[
-                KnowledgePlugin(
-                    store=MemoryKnowledgeStore(),
-                    aggregate=strategy,
-                    aggregate_trigger=AggregateTrigger(every_n_events=5),
-                )
-            ],
-        )
+        agent, summary = _agent_with_mixed_tools(TestConfig([local, remote]), trigger)
 
         await agent.ask("Call both tools", stream=stream)
-        assert strategy.calls == 0
+        assert summary.calls == []
 
-        history = await stream.history.get_events()
+        history = list(await stream.history.get_events())
         result = ToolResultsEvent([ToolResultEvent.from_call(remote, "indigo")])
-        await agent.resume(*history, result, stream=stream, config=TestConfig("Done."))
-        assert strategy.calls == 1
+        await agent.resume(*history, result, config=TestConfig("Done."))
+        assert len(summary.calls) == expected_calls
+
+    @pytest.mark.parametrize("persist_all", [False, True])
+    @pytest.mark.parametrize("origin", ["service", "user"])
+    @pytest.mark.parametrize(
+        ("trigger", "first_turn_calls"),
+        [(AggregateTrigger(every_n_events=8), 0), (AggregateTrigger(on_end=True), 1)],
+    )
+    async def test_aggregation_waits_for_logical_turn_after_two_handoffs(
+        self, persist_all: bool, origin: RequestOrigin, trigger: AggregateTrigger, first_turn_calls: int
+    ) -> None:
+        first_remote = ToolCallEvent(name="remote")
+        second_remote = ToolCallEvent(name="remote")
+        stream = MemoryStream(persist_all=persist_all)
+        model = TrackingConfig(
+            TestConfig(
+                "First answer.",
+                [ToolCallEvent(name="local"), first_remote],
+                "Answer before inbox.",
+                [ToolCallEvent(name="local"), second_remote],
+                "Done.",
+                persistent=True,
+            )
+        )
+        agent, summary = _agent_with_mixed_tools(model, trigger)
+        stream.where(ModelResponse).subscribe(partial(_queue_follow_up, origin))
+
+        await agent.ask("First question", stream=stream)
+        assert len(summary.calls) == first_turn_calls
+        first = await agent.ask("Call both tools", stream=stream)
+        assert isinstance(first.response, ClientToolHandoff)
+        assert first.response.tool_calls == ToolCallsEvent([first_remote])
+        assert len(summary.calls) == first_turn_calls
+
+        # At the follow-up, the turn has already crossed 8 work events. Its
+        # second handoff must not reset that baseline or aggregate prematurely.
+        first_result = ToolResultsEvent([ToolResultEvent.from_call(first_remote, "indigo")])
+        second = await agent.resume(*await stream.history.get_events(), first_result, stream=stream)
+        assert isinstance(second.response, ClientToolHandoff)
+        assert second.response.tool_calls == ToolCallsEvent([second_remote])
+        follow_up = model.calls[-1].messages[-1]
+        assert isinstance(follow_up, ModelRequest) and not isinstance(follow_up, DrainedModelRequest)
+        assert follow_up.parts == [TextInput("follow-up")]
+        assert follow_up.origin == origin
+        assert len(summary.calls) == first_turn_calls
+
+        # The last resume needs only the recorded trajectory, not the old stream.
+        history = await _history_from_json(stream)
+        second_result = ToolResultsEvent([ToolResultEvent.from_call(second_remote, "violet")])
+        reply = await agent.resume(*history, second_result, stream=MemoryStream(persist_all=persist_all))
+        assert reply.body == "Done."
+        assert len(model.calls) == 5
+        assert len(summary.calls) == first_turn_calls + 1
+
+    @pytest.mark.parametrize("persist_all", [False, True])
+    @pytest.mark.parametrize("restore_history", [False, True])
+    @pytest.mark.parametrize("client_resume_fails", [False, True])
+    async def test_crossed_event_threshold_is_aggregated_once_across_two_handoffs(
+        self, persist_all: bool, restore_history: bool, client_resume_fails: bool
+    ) -> None:
+        stream = MemoryStream(persist_all=persist_all)
+        first_remote, second_remote = ToolCallEvent(name="remote"), ToolCallEvent(name="remote")
+        model = TestConfig(
+            "First answer.",
+            "Second answer.",
+            [ToolCallEvent(name="local"), first_remote],
+            [ToolCallEvent(name="local"), second_remote],
+            "Done.",
+            persistent=True,
+        )
+        agent, summary = _agent_with_mixed_tools(model, AggregateTrigger(every_n_events=8))
+        await agent.ask("First question", stream=stream)
+        await agent.ask("Second question", stream=stream)
+
+        first = await agent.ask("Call both tools", stream=stream)
+        assert isinstance(first.response, ClientToolHandoff)
+        assert await _count_work_events(stream) == 8
+        assert summary.calls == []
+
+        first_result = ToolResultsEvent([ToolResultEvent.from_call(first_remote, "indigo")])
+        second = await agent.resume(*await stream.history.get_events(), first_result, stream=stream)
+        assert isinstance(second.response, ClientToolHandoff)
+        assert await _count_work_events(stream) == 12
+        assert summary.calls == []
+
+        second_result = ToolResultsEvent([ToolResultEvent.from_call(second_remote, "violet")])
+        history = list(await stream.history.get_events())
+        if client_resume_fails:
+            with pytest.raises(RuntimeError, match="model failed after client result"):
+                await agent.resume(
+                    *history,
+                    second_result,
+                    stream=stream,
+                    config=TestConfig(RuntimeError("model failed after client result")),
+                )
+            assert await _count_work_events(stream) == 13
+            assert len(summary.calls) == 1
+
+            # Retry from the saved result, not from later telemetry in persist_all mode.
+            history = list(await stream.history.get_events())
+            history = history[: history.index(second_result) + 1]
+        else:
+            history.append(second_result)
+
+        if restore_history:
+            log = EventLogWriter(MemoryKnowledgeStore())
+            await log.persist(stream.id, history)
+            history = await log.load(stream.id)
+            stream = MemoryStream(persist_all=persist_all)
+
+        reply = await agent.resume(*history, stream=stream)
+        assert reply.body == "Done."
+        assert await _count_work_events(stream) == 14
+        assert len(summary.calls) == 1  # No new crossing between 8 and 14.
+
+        await agent.ask("Next question", stream=stream, config=TestConfig("Next answer."))
+        assert await _count_work_events(stream) == 16
+        assert len(summary.calls) == 2
+
+    @pytest.mark.parametrize("persist_all", [False, True])
+    async def test_queued_input_does_not_count_as_another_turn(self, persist_all: bool) -> None:
+        remote = ToolCallEvent(name="remote")
+        stream = MemoryStream(persist_all=persist_all)
+        model = TrackingConfig(
+            TestConfig("First answer.", [ToolCallEvent(name="local"), remote], "Done.", persistent=True)
+        )
+        agent, summary = _agent_with_mixed_tools(model, AggregateTrigger(every_n_turns=2))
+
+        await agent.ask("First question", stream=stream)
+        paused = await agent.ask("Call both tools", stream=stream)
+        assert isinstance(paused.response, ClientToolHandoff)
+        assert paused.response.tool_calls == ToolCallsEvent([remote])
+        assert summary.calls == []
+
+        stream.enqueue("follow-up")
+        result = ToolResultsEvent([ToolResultEvent.from_call(remote, "indigo")])
+        reply = await agent.resume(*await stream.history.get_events(), result, stream=stream)
+        assert reply.body == "Done."
+        assert len(model.calls) == 3
+        assert model.calls[-1].messages[-1] == DrainedModelRequest([TextInput("follow-up")])
+        assert len(summary.calls) == 1
+
+    @pytest.mark.parametrize("persist_all", [False, True])
+    @pytest.mark.parametrize("origin", ["service", "user"])
+    async def test_inbox_drained_after_text_reply_does_not_start_a_turn(
+        self, persist_all: bool, origin: RequestOrigin
+    ) -> None:
+        stream = MemoryStream(persist_all=persist_all)
+        stream.where(ModelResponse).subscribe(partial(_queue_follow_up, origin))
+        model = TestConfig("Answer before inbox.", "Follow-up answer.", "Done.", persistent=True)
+        agent, summary = _agent_with_mixed_tools(model, AggregateTrigger(every_n_turns=2))
+
+        reply = await agent.ask("First question", stream=stream)
+        assert reply.body == "Follow-up answer."
+        assert summary.calls == []
+
+        await agent.ask("Second question", stream=stream)
+        assert len(summary.calls) == 1
+
+    @pytest.mark.parametrize("request_type, expected_calls", [(ModelRequest, 1), (DrainedModelRequest, 0)])
+    async def test_restoring_pickled_requests_without_turn_marker(
+        self, request_type: type[ModelRequest], expected_calls: int
+    ) -> None:
+        legacy_request = request_type([TextInput("Old input")])
+        del vars(legacy_request)["starts_turn"]  # Match the saved state from before this field existed.
+        restored = pickle.loads(pickle.dumps(legacy_request))  # noqa: S301
+        stream = MemoryStream()
+        await stream.history.replace([restored, ModelResponse(ModelMessage("Old answer"))])
+        agent, summary = _agent_with_mixed_tools(TestConfig("Done."), AggregateTrigger(every_n_turns=2))
+
+        await agent.ask("New input", stream=stream)
+
+        assert len(summary.calls) == expected_calls
+
+    @pytest.mark.parametrize("answers_client_call", [False, True])
+    async def test_only_pending_client_result_restores_event_threshold_on_error(
+        self, answers_client_call: bool
+    ) -> None:
+        local = ToolCallEvent(name="local")
+        remote = ToolCallEvent(name="remote")
+        stream = MemoryStream()
+        agent, summary = _agent_with_mixed_tools(TestConfig([local, remote]), AggregateTrigger(every_n_events=4))
+        paused = await agent.ask("Call both tools", stream=stream)
+        assert isinstance(paused.response, ClientToolHandoff)
+        assert summary.calls == []
+
+        # Re-supplying the local result does not answer the pending client call.
+        call = remote if answers_client_call else local
+        result = ToolResultsEvent([ToolResultEvent.from_call(call, "indigo")])
+        with pytest.raises(RuntimeError, match="model failed"):
+            await agent.resume(
+                *await stream.history.get_events(), result, config=TestConfig(RuntimeError("model failed"))
+            )
+        assert len(summary.calls) == int(answers_client_call)
+
+    @pytest.mark.parametrize("persist_all", [False, True])
+    async def test_retry_after_local_tool_model_error_does_not_repeat_event_threshold(self, persist_all: bool) -> None:
+        stream = MemoryStream(persist_all=persist_all)
+        failed_model = TestConfig(ToolCallEvent(name="local"), RuntimeError("model failed"))
+        agent, summary = _agent_with_mixed_tools(failed_model, AggregateTrigger(every_n_events=3))
+
+        with pytest.raises(RuntimeError, match="model failed"):
+            await agent.ask("Call the local tool", stream=stream)
+        assert len(summary.calls) == 1
+
+        history = await _history_through_first_tool_results(stream)
+        reply = await agent.resume(*history, stream=stream, config=TestConfig("Done."))
+        assert reply.body == "Done."
+        assert len(summary.calls) == 1
+
+    @pytest.mark.parametrize("persist_all", [False, True])
+    @pytest.mark.parametrize("restore_history", [False, True])
+    async def test_handoff_during_retry_does_not_repeat_an_already_crossed_threshold(
+        self, persist_all: bool, restore_history: bool
+    ) -> None:
+        stream = MemoryStream(persist_all=persist_all)
+        remote = ToolCallEvent(name="remote")
+        agent, summary = _agent_with_mixed_tools(TestConfig("Done."), AggregateTrigger(every_n_events=7))
+
+        await agent.ask("First question", stream=stream)
+        await agent.ask("Second question", stream=stream)
+        assert summary.calls == []
+
+        failure = TestConfig(ToolCallEvent(name="local"), RuntimeError("model failed"))
+        with pytest.raises(RuntimeError, match="model failed"):
+            await agent.ask("Call the local tool", stream=stream, config=failure)
+        assert await _count_work_events(stream) == 8
+        assert len(summary.calls) == 1
+
+        history = await _history_through_first_tool_results(stream)
+        mixed_batch = TestConfig([ToolCallEvent(name="local"), remote])
+        paused = await agent.resume(*history, stream=stream, config=mixed_batch)
+        assert isinstance(paused.response, ClientToolHandoff)
+        assert len(summary.calls) == 1
+
+        if restore_history:
+            history = await _history_from_json(stream)
+            stream = MemoryStream(persist_all=persist_all)
+        else:
+            history = list(await stream.history.get_events())
+        result = ToolResultsEvent([ToolResultEvent.from_call(remote, "indigo")])
+        reply = await agent.resume(*history, result, stream=stream)
+        assert reply.body == "Done."
+        assert await _count_work_events(stream) == 13
+        assert len(summary.calls) == 1
+
+        # Append just the request so the test cannot pass by reaching 15 events.
+        with pytest.raises(RuntimeError, match="model failed at 14"):
+            await agent.ask("Next question", stream=stream, config=TestConfig(RuntimeError("model failed at 14")))
+        assert await _count_work_events(stream) == 14
+        assert len(summary.calls) == 2
 
     async def test_on_end_runs_even_when_turn_raises(self) -> None:
         """If the LLM call errors, ``on_end`` aggregation still fires.

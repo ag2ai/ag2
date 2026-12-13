@@ -32,6 +32,7 @@ from ag2.events import (
     BaseEvent,
     BuiltinToolCallEvent,
     ClientToolCallEvent,
+    DrainedModelRequest,
     ModelRequest,
     ModelResponse,
     ProviderReplay,
@@ -156,22 +157,54 @@ def _announced_ids(event: BaseEvent) -> set[str]:
     return set()
 
 
-def replayable_span(events: Sequence[BaseEvent], cut: int) -> list[BaseEvent]:
+def is_tool_round_boundary(event: BaseEvent) -> bool:
+    """Whether the event moves on from the current batch of tool results."""
+    return (
+        isinstance(event, (ModelRequest, ModelResponse))
+        and not isinstance(event, DrainedModelRequest)
+        and is_conversational(event)
+    )
+
+
+def _active_tool_round_start(events: Sequence[BaseEvent]) -> int | None:
+    """Find the start of the round whose tool results are about to be sent to the model.
+
+    An inbox drain rides along with the tool results; only a new request or
+    another model response moves on from the tool round.
+    """
+    result_ids: set[str] = set()
+    for i in range(len(events) - 1, -1, -1):
+        event = events[i]
+        if isinstance(event, ToolResultsEvent) and is_conversational(event):
+            result_ids.update(_required_ids(event))
+        elif is_tool_round_boundary(event):
+            if not isinstance(event, ModelResponse) or not any(
+                call.id in result_ids for call in event.tool_calls.calls
+            ):
+                return None
+            # Retain any provider turn items and builtin anchors before the response.
+            for previous in range(i - 1, -1, -1):
+                boundary = events[previous]
+                if isinstance(boundary, (ModelRequest, ModelResponse)) and is_conversational(boundary):
+                    return previous + 1
+            return 0
+    return None
+
+
+def replayable_span(
+    events: Sequence[BaseEvent], cut: int, *, allow_empty: bool = False, keep_active_tool_round: bool = False
+) -> list[BaseEvent]:
     """Return ``events[cut:]`` reduced to what a provider will accept on its own.
 
-    Drops orphans rather than moving the cut, so a window loses only the events
-    that cannot be replayed. Retreats the cut only to avoid the one outcome no
-    provider accepts either — a request with nothing in it — which is what a
-    window narrower than the turn it lands in reduces to once its orphans are
-    gone. Overshooting a window to reach the turn is recoverable; sending
-    nothing is not.
-
-    A span left with only non-conversational events (status views, telemetry)
-    counts as empty too: such events ride along with a turn but cannot stand in
-    for one, and stopping there would silently drop the tool round they follow.
+    Drop orphans rather than widening to retain them. Event-count reducers can
+    opt in to keeping the active tool round; token budgets otherwise keep their
+    original cut. If pruning leaves no conversation, widen to avoid an empty
+    request unless the caller already retains a separate conversational prefix.
     """
+    if keep_active_tool_round and (active_start := _active_tool_round_start(events)) is not None:
+        cut = min(cut, active_start)
     kept = _prune(events, cut)
-    while not any(map(is_conversational, kept)) and cut > 0:
+    while not allow_empty and not any(map(is_conversational, kept)) and cut > 0:
         cut -= 1
         kept = _prune(events, cut)
     return kept
