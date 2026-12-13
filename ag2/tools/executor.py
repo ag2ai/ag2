@@ -13,6 +13,7 @@ from fast_depends.library.serializer import SerializerProto
 from ag2.annotations import Context
 from ag2.events import (
     ClientToolCallEvent,
+    ClientToolHandoff,
     DataInput,
     ModelMessage,
     ModelResponse,
@@ -144,7 +145,7 @@ class ToolExecutor:
             # the names and arguments that tool middleware actually approved.
             pending = {call.id: call for call in client_calls}
             await context.send(
-                ModelResponse(
+                ClientToolHandoff(
                     tool_calls=ToolCallsEvent([
                         _client_call_for_response(call, pending[call.id]) for call in event.calls if call.id in pending
                     ]),

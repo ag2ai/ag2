@@ -441,43 +441,41 @@ async def test_execute_tools_isolates_a_call_a_middleware_guard_rejects() -> Non
 
 
 @pytest.mark.asyncio
-async def test_execute_tools_mixed_batch_keeps_normal_tool_results() -> None:
-    """A batch mixing a client tool with a normal tool must not drop the
-    normal tool's result: the result is recorded in history so the next
-    turn's replay has an answer for every call in the assistant message.
-
-    Driven through the public ``Agent`` + ``TestConfig`` seam: one turn
-    issues a local tool call and a client tool call together.
-    """
-
+@pytest.mark.parametrize("persist_all", [False, True])
+async def test_resume_replays_mixed_tool_batch_once_with_both_results(persist_all: bool) -> None:
     @tool(name="local_tool")
     def local_tool() -> str:
         return "local result"
 
     client_tool = ClientTool(schema={"function": {"name": "remote_tool", "description": "desc", "parameters": {}}})
-
-    stream = MemoryStream()
-    agent = Agent(
-        "",
-        config=testing.TestConfig([
-            events.ToolCallEvent(name="local_tool"),
-            events.ToolCallEvent(name="remote_tool"),
-        ]),
-        tools=[local_tool, client_tool],
-    )
+    local_call = events.ToolCallEvent(name="local_tool")
+    client_call = events.ToolCallEvent(name="remote_tool")
+    stream = MemoryStream(persist_all=persist_all)
+    agent = Agent("", config=testing.TestConfig([local_call, client_call]), tools=[local_tool, client_tool])
 
     reply = await agent.ask("Call both tools", stream=stream)
 
-    # The client call is handed back to the client, as before.
-    assert reply.response.tool_calls is not None
-    assert [call.name for call in reply.response.tool_calls.calls] == ["remote_tool"]
-
-    # The normal tool's result is recorded in history — before the fix it
-    # was silently dropped, and the next turn's replay 400d.
+    assert not events.is_conversational(reply.response)
+    assert isinstance(reply.response, events.ClientToolHandoff)
+    assert reply.response.tool_calls.calls == [client_call]
+    local_results = ToolResultsEvent([events.ToolResultEvent.from_call(local_call, "local result")])
+    client_results = ToolResultsEvent([events.ToolResultEvent.from_call(client_call, "remote result")])
     history = await stream.history.get_events()
-    [results_event] = [e for e in history if isinstance(e, ToolResultsEvent)]
-    assert len(results_event.results) == 1
-    assert results_event.results[0].name == "local_tool"
+    assert [event for event in history if isinstance(event, ToolResultsEvent)] == [local_results]
+    assert [event for event in history if isinstance(event, events.ClientToolHandoff)] == (
+        [reply.response] if persist_all else []
+    )
+
+    resumed_config = testing.TrackingConfig(testing.TestConfig("Both tools answered"))
+    resumed = await agent.resume(*history, client_results, stream=stream, config=resumed_config)
+
+    assert resumed.body == "Both tools answered"
+    [model_call] = resumed_config.calls
+    assert [event for event in model_call.messages if isinstance(event, (events.ModelResponse, ToolResultsEvent))] == [
+        events.ModelResponse(tool_calls=events.ToolCallsEvent([local_call, client_call])),
+        local_results,
+        client_results,
+    ]
 
 
 @pytest.mark.asyncio
