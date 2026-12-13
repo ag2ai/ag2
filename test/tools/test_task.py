@@ -423,6 +423,7 @@ class TestLifecycleEvents:
         coordinator_config = TestConfig(
             ToolCallEvent(name="task_broken", arguments='{"objective": "Do impossible thing"}'),
             ModelResponse(ModelMessage("It failed.")),
+            raise_tool_errors=False,
         )
 
         parent_stream = MemoryStream()

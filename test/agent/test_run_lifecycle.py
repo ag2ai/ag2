@@ -192,12 +192,13 @@ async def index_documents(ctx: Context, tool: SlowTool) -> None:
         await tool.wait()
 
 
-def delegating_lead(worker: Agent, *replies: str) -> Agent:
+def delegating_lead(worker: Agent, *replies: str, raise_tool_errors: bool = True) -> Agent:
     return Agent(
         "lead",
         config=TestConfig(
             ToolCallEvent(id="call-1", name="task_worker", arguments='{"objective": "summarise the report"}'),
             *replies,
+            raise_tool_errors=raise_tool_errors,
         ),
         tools=[worker.as_tool(description="Summarise documents")],
     )
@@ -453,7 +454,7 @@ async def test_tagged_parent_terminal_includes_the_workers_usage() -> None:
 @pytest.mark.asyncio
 async def test_failed_delegation_is_reported_and_the_parent_continues() -> None:
     worker = Agent("worker", config=TestConfig(ToolCallEvent(name="fail")), tools=[fail])
-    lead = delegating_lead(worker, "recovered")
+    lead = delegating_lead(worker, "recovered", raise_tool_errors=False)
 
     reply = await lead.ask("handle the report")
 
@@ -591,7 +592,7 @@ async def test_unrecordable_worker_usage_fails_the_delegation_and_the_parent_con
 ) -> None:
     stream = MemoryStream(storage=storage())
     worker = Agent("worker", config=TestConfig(ModelResponse(ModelMessage("summary"), usage=Usage(prompt_tokens=3))))
-    lead = delegating_lead(worker, "recovered")
+    lead = delegating_lead(worker, "recovered", raise_tool_errors=False)
 
     reply = await asyncio.wait_for(lead.ask("handle the report", stream=stream), 1)
 

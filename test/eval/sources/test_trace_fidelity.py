@@ -20,11 +20,13 @@ pytest.importorskip("opentelemetry.sdk")
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
 
 from ag2 import Agent
 from ag2.eval import readable_spans_to_trace
+from ag2.eval.dataset.task import Task
 from ag2.eval.runtime._capture import EventCapture
-from ag2.eval.scorers import no_tool_errors, tool_called
+from ag2.eval.scorers import failure_attribution, no_tool_errors, tool_called
 from ag2.eval.trace import TokenUsage, Trace
 from ag2.events import (
     ModelMessage,
@@ -345,3 +347,47 @@ async def test_public_bridge_reconstructs_a_tool_run_end_to_end(otel_provider) -
     assert results[0].name == "lookup_order"
     assert "A-42 shipped" in str(results[0].result)
     assert len(trace.events_of(ToolErrorEvent)) == 0
+
+
+@pytest.mark.asyncio()
+async def test_failed_subagent_delegation_marks_span_error_and_matches_live_trace(otel_provider) -> None:
+    exporter, provider = otel_provider
+    worker = Agent("worker", config=TestConfig(RuntimeError("model down")))
+    coordinator = Agent(
+        "coordinator",
+        config=TestConfig(
+            [ToolCallEvent(name="task_worker", arguments='{"objective": "research X"}')],
+            ModelResponse(message=None),
+            raise_tool_errors=False,
+        ),
+        tools=[worker.as_tool(description="Delegate research")],
+        middleware=[TelemetryMiddleware(tracer_provider=provider, agent_name="coordinator", model_name="mock")],
+    )
+    capture = EventCapture()
+
+    await coordinator.ask("Tell me about X", observers=[capture])
+
+    finished = exporter.get_finished_spans()
+    tool_spans = [s for s in finished if s.attributes and s.attributes.get("gen_ai.tool.name") == "task_worker"]
+    assert len(tool_spans) == 1
+    assert tool_spans[0].status.status_code == StatusCode.ERROR
+    assert any(
+        e.name == "exception"
+        and "Sub-task 'worker' failed: model down" in str((e.attributes or {}).get("exception.message"))
+        for e in tool_spans[0].events
+    )
+
+    live = _live_trace(capture)
+    spans = readable_spans_to_trace(finished)
+    assert len(spans.events_of(ToolErrorEvent, name="task_worker")) == 1
+    assert spans.events_of(ToolErrorEvent, name="task_worker") == live.events_of(ToolErrorEvent, name="task_worker")
+    assert no_tool_errors()._fn(trace=spans) == no_tool_errors()._fn(trace=live) is False
+
+    task = Task(task_id="t1", inputs={"input": "Tell me about X"})
+    [live_fb] = await failure_attribution()(
+        inputs={"input": "Tell me about X"}, outputs={}, reference_outputs=None, trace=live, task=task
+    )
+    [span_fb] = await failure_attribution()(
+        inputs={"input": "Tell me about X"}, outputs={}, reference_outputs=None, trace=spans, task=task
+    )
+    assert live_fb.value == span_fb.value == "tool_failure"

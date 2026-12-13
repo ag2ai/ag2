@@ -191,6 +191,7 @@ async def test_targeted_halt_cancels_running_tool_without_aborting_parent_or_sib
                 ToolCallEvent(name="keep_work", arguments='{"objective":"work"}'),
             ],
             "root survived",
+            raise_tool_errors=False,
         ),
         tools=[
             child.as_tool(description="Work", name="cancel_work"),
