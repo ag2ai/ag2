@@ -177,12 +177,8 @@ class DashScopeClient(LLMClient):
         full_content: str = ""
         usage = Usage()
         finish_reason: str | None = None
-        # Keyed by call id: with incremental_output=True DashScope sends the
-        # tool name in the first chunk and the arguments incrementally across
-        # subsequent chunks, so accumulate fragments per call and emit one
-        # ToolCallEvent per call once the stream ends.
-        tool_accs: dict[str, dict[str, str]] = {}
-        last_call_id: str | None = None
+        calls_by_id: dict[str, ToolCallEvent] = {}
+        call_ids_by_index: dict[int, str] = {}
 
         async for chunk in responses:
             if chunk.status_code != 200:
@@ -212,33 +208,41 @@ class DashScopeClient(LLMClient):
                             full_content += text
                             await context.send(ModelMessageChunk(text))
 
-                for tc in msg.get("tool_calls") or []:
-                    fn = tc.get("function") or {}
-                    # Later fragments may omit the id (and name); attribute
-                    # them to the most recent call.
-                    call_id = tc.get("id") or last_call_id
-                    if call_id is None:
-                        continue
-                    last_call_id = call_id
-                    acc = tool_accs.setdefault(call_id, {"name": "", "arguments": ""})
-                    if fn.get("name"):
-                        acc["name"] = fn["name"]
-                    args = fn.get("arguments")
-                    if isinstance(args, str):
-                        acc["arguments"] += args
-                    elif args is not None:
-                        acc["arguments"] += json.dumps(args)
+                for tool_call in msg.get("tool_calls") or []:
+                    call_id = tool_call.get("id")
+                    index = tool_call.get("index")
+                    # DashScope sends an empty ID on continuations, but keeps the call's index.
+                    if index is not None:
+                        if call_id:
+                            call_ids_by_index[index] = call_id
+                        else:
+                            call_id = call_ids_by_index.get(index)
+                    if not call_id:
+                        raise RuntimeError("DashScope streamed a tool call fragment without an ID or a known index")
+
+                    call = calls_by_id.get(call_id)
+                    if call is None:
+                        call = calls_by_id[call_id] = ToolCallEvent(id=call_id, name="", arguments="")
+                    function = tool_call.get("function") or {}
+                    if not call.name and (name := function.get("name")):
+                        call.name = name
+                    arguments = function.get("arguments")
+                    if isinstance(arguments, str):
+                        call.arguments += arguments
+                    elif arguments is not None:
+                        call.arguments += json.dumps(arguments)
 
         message: ModelMessage | None = None
         if full_content:
             message = ModelMessage(full_content)
             await context.send(message)
 
-        calls = [
-            ToolCallEvent(id=call_id, name=acc["name"], arguments=acc["arguments"] or "{}")
-            for call_id, acc in tool_accs.items()
-            if acc["name"]
-        ]
+        calls = list(calls_by_id.values())
+        for call in calls:
+            if not call.name:
+                raise RuntimeError(f"DashScope streamed tool call {call.id!r} without a name")
+            if not call.arguments:
+                call.arguments = "{}"
 
         return ModelResponse(
             message=message,
