@@ -16,6 +16,7 @@ from ag2.compact import CompactionSummary
 from ag2.config.bedrock import BedrockReasoningEvent, BedrockReasoningResponse
 from ag2.events import (
     BaseEvent,
+    ClientToolHandoff,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -431,13 +432,14 @@ class TestBedrockReasoningReplay:
             ]
         agent = Agent("weather", config=fake.config(streaming=streaming), tools=[_client_tool(), weather_units])
         stream = MemoryStream()
-        await agent.ask("Weather in Paris?", stream=stream, middleware=[Middleware(ApproveClientToolCall)])
+        reply = await agent.ask("Weather in Paris?", stream=stream, middleware=[Middleware(ApproveClientToolCall)])
         history = _restore(await stream.history.get_events())
         [original] = [event for event in history if isinstance(event, BedrockReasoningResponse)]
         raw_arguments = '{"city" :  "Paris"}' if streaming else '{"city": "Paris"}'
         assert [call.arguments for call in original.tool_calls.calls] == [raw_arguments, "{}"]
-        handoff = history[-1]
-        assert isinstance(handoff, ModelResponse)
+        assert not any(isinstance(event, ClientToolHandoff) for event in history)
+        handoff = reply.response
+        assert isinstance(handoff, ClientToolHandoff)
         [call] = handoff.tool_calls.calls
         assert handoff.tool_calls.to_api() == [
             {
@@ -484,7 +486,7 @@ class TestBedrockReasoningReplay:
         middleware = [Middleware(ApproveClientToolCall)]
         reply = await agent.ask("Weather in Paris and Madrid?", stream=stream, middleware=middleware)
         [first_call] = reply.response.tool_calls.calls
-        await agent.resume(
+        second_reply = await agent.resume(
             *_restore(await stream.history.get_events()),
             ToolResultsEvent([ToolResultEvent.from_call(first_call, "Paris")]),
             stream=stream,
@@ -492,12 +494,13 @@ class TestBedrockReasoningReplay:
         )
 
         saved = _restore(await stream.history.get_events())
-        handoff = saved[-1]
-        assert isinstance(handoff, ModelResponse) and handoff.response_force
+        handoff = second_reply.response
+        assert isinstance(handoff, ClientToolHandoff)
         [current_call] = handoff.tool_calls.calls
         [first_batch] = [event for event in saved if isinstance(event, ToolResultsEvent)]
-        saved[-1:-1] = _restore([first_batch])
-        await agent.resume(*saved, ToolResultsEvent([ToolResultEvent.from_call(current_call, "Madrid")]))
+        await agent.resume(
+            *saved, _restore_event(first_batch), ToolResultsEvent([ToolResultEvent.from_call(current_call, "Madrid")])
+        )
 
         _, first_follow_up, second_follow_up = fake.requests
         assert second_follow_up.body["messages"] == [
