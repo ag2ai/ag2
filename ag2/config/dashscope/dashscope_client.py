@@ -3,12 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
-from collections.abc import AsyncGenerator, Iterable, Sequence
+from collections.abc import AsyncIterable, Iterable, Sequence
 from itertools import chain
-from typing import TYPE_CHECKING, Any, TypedDict, cast
+from typing import Any, TypedDict, cast
 
 import dashscope
 from dashscope import AioMultiModalConversation
+from dashscope.legacy_1x.api_entities.dashscope_response import MultiModalConversationResponse
 from fast_depends.library.serializer import SerializerProto
 
 from ag2.config.client import LLMClient
@@ -28,9 +29,6 @@ from ag2.response import ResponseProto
 from ag2.tools.schemas import ToolSchema
 
 from .mappers import convert_messages, normalize_usage, response_proto_to_format, tool_to_api
-
-if TYPE_CHECKING:
-    from dashscope import MultiModalConversationResponse
 
 DASHSCOPE_INTL_BASE_URL = "https://dashscope-intl.aliyuncs.com/api/v1"
 
@@ -101,17 +99,14 @@ class DashScopeClient(LLMClient):
         kwargs: dict[str, Any],
         context: "ConversationContext",
     ) -> ModelResponse:
-        # Without `stream` the SDK answers one response; its stub declares the stream arm regardless.
-        response = cast(
-            "MultiModalConversationResponse",
-            await AioMultiModalConversation.call(
-                model=self._model,
-                messages=messages,
-                api_key=self._api_key,
-                **kwargs,
-            ),
+        response = await AioMultiModalConversation.call(
+            model=self._model,
+            messages=messages,
+            api_key=self._api_key,
+            **kwargs,
         )
-
+        if not isinstance(response, MultiModalConversationResponse):
+            raise RuntimeError("DashScope returned a stream for a non-streaming request")
         if response.status_code != 200:
             raise RuntimeError(f"DashScope error: {response.code} - {response.message}")
 
@@ -161,9 +156,9 @@ class DashScopeClient(LLMClient):
         kwargs: dict[str, Any],
         context: "ConversationContext",
     ) -> ModelResponse:
-        # The SDK's stub declares a synchronous `Generator` here; the async call yields an async one.
+        # The SDK's public stub declares a synchronous generator; stream=True yields an async one.
         responses = cast(
-            "AsyncGenerator[MultiModalConversationResponse]",
+            AsyncIterable[MultiModalConversationResponse],
             await AioMultiModalConversation.call(
                 model=self._model,
                 messages=messages,
