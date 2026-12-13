@@ -136,10 +136,9 @@ class EventLogFailed(BaseEvent):
 
 
 class UnknownEvent(BaseEvent):
-    """Placeholder for events whose type cannot be resolved during deserialization.
+    """A raw event record, preserving its original type label and fields."""
 
-    Preserves the raw data so nothing is lost.
-    """
+    __conversational__ = False
 
     type_name: str
     data: dict[str, Any] = Field(default_factory=dict)

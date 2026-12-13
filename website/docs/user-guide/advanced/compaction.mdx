@@ -77,7 +77,7 @@ retained = await compact.compact(events, ctx, store)
 # (and persisted to /log/{stream_id}.dropped-{n}.jsonl if store is passed)
 ```
 
-Passing a `KnowledgeStore` is optional. If provided, dropped events are persisted to `/log/` as a numbered segment — see the [KnowledgeStore docs](/docs/user-guide/advanced/knowledge_store) — so they can be replayed later via `EventLogWriter.load()`. If omitted, dropped events are discarded.
+Passing a `KnowledgeStore` is optional. If provided, dropped events are persisted to `/log/` as a numbered segment — see the [KnowledgeStore docs](/docs/user-guide/advanced/knowledge_store) — so they can be read later as raw records via `EventLogWriter.load()`. [Decode the records before replay](/docs/user-guide/resume#capture-persist-resume). If omitted, dropped events are discarded.
 
 ### SummarizeCompact
 

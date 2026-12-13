@@ -20,6 +20,7 @@ from ag2.events import (
     ModelResponse,
     ToolCallsEvent,
     ToolResultsEvent,
+    UnknownEvent,
     UsageEvent,
     estimated_tokens,
     is_conversational,
@@ -29,6 +30,7 @@ from ag2.usage import collect_usage_events, usage_event_from
 from ag2.utils import AGENT_CONTEXT_DEPENDENCY_KEY
 
 from .base import KnowledgeStore
+from .log import EventLogWriter
 
 if TYPE_CHECKING:
     from ag2.aggregate import AggregateStrategy, AggregateTrigger
@@ -100,7 +102,7 @@ class _CompactionMiddleware(BaseMiddleware):
             spent_during: list[UsageEvent] = []
             try:
                 with context.stream.where(UsageEvent).sub_scope(collect_usage_events(spent_during)):
-                    compacted = await self._strategy.compact(events, context, self._store)
+                    compacted = await self._compact_and_archive(events, context)
             except Exception as exc:
                 logging.getLogger(__name__).exception("Compaction failed for %s", self._actor_name)
                 with suppress(Exception):
@@ -132,6 +134,18 @@ class _CompactionMiddleware(BaseMiddleware):
             )
 
         return result
+
+    async def _compact_and_archive(self, events: list[BaseEvent], context: Context) -> list[BaseEvent]:
+        raw = [event for event in events if isinstance(event, UnknownEvent)]
+        if self._store is None or not raw:
+            return await self._strategy.compact(events, context, self._store)
+
+        writer = EventLogWriter(self._store)
+        stream_id = context.stream.id
+        last_segment = await writer._last_dropped_segment(stream_id)
+        compacted = await self._strategy.compact(events, context, self._store)
+        await writer._archive_missing_raw_records(stream_id, raw, compacted, after=last_segment)
+        return compacted
 
 
 def _with_usage_events(

@@ -3,15 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import traceback
-from typing import TYPE_CHECKING, Any
+from typing import Any
+
+import ag2
 
 from .base import Field
 from .delegation import InertEvent
 from .types import Usage
-
-if TYPE_CHECKING:
-    from ag2.context import StreamId
-    from ag2.task import TaskSpec
 
 
 class TaskEvent(InertEvent):
@@ -28,7 +26,7 @@ class TaskStarted(TaskEvent):
     parent_tool_call_id: str | None = None
     # TaskSpec is populated by standalone Tasks and model-run lifecycle.
     # None remains readable for archived events without a spec.
-    spec: "TaskSpec | None" = Field(default=None)
+    spec: "ag2.TaskSpec | None" = Field(default=None)
     # Absolute ISO deadline (start + ttl_seconds) if the task was created
     # with a TTL, else ``None``. Carried on the event so the network's
     # ``TaskMirror`` can hand it to the hub, whose TTL sweeper expires
@@ -61,7 +59,7 @@ class TaskCompleted(TaskEvent):
     result: Any = Field(default=None)
     # Stream reference for inspection. Resolves against the parent's storage
     # only when the sub-task's stream shares it, as `stream=None` builds it to.
-    task_stream: "StreamId"
+    task_stream: "ag2.context.StreamId"
     # Cumulative snapshot of the sub-task's stream, for a holder of this one
     # event to inspect. Never sum these: on a reused stream each snapshot
     # re-reports everything spent before it. Anything that accumulates reads
