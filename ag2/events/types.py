@@ -5,7 +5,7 @@
 from copy import copy
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
-from typing import Any, Self
+from typing import Any, Self, Union
 from uuid import uuid4
 
 from .base import BaseEvent, Field
@@ -142,7 +142,8 @@ class BinaryResult:
 class ModelResponse(ModelEvent):
     """Final model response produced for a given request."""
 
-    message: ModelMessage | MultipartModelMessage | None = Field(default=None, kw_only=False)
+    # Event classes overload `|` for the subscription DSL, not type unions.
+    message: Union[ModelMessage, MultipartModelMessage, None] = Field(default=None, kw_only=False)  # noqa: UP007
     tool_calls: ToolCallsEvent = Field(default_factory=ToolCallsEvent)
     usage: Usage = Field(default_factory=Usage)
     response_force: bool = False

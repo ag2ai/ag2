@@ -195,13 +195,19 @@ How far that reaches is decided by two settings on `#!python SessionConfig`:
   storage, retention is the host's to manage — expire or cap it in the storage itself, or
   close sessions whose conversations are over.
 
+With JSON Redis storage, pass a [history decoder](/docs/user-guide/advanced/stream#basic-usage) that matches your existing agent's event types. Here, `decode_agent_history` is the application's decoder, not a setting on the model provider:
+
 ```python linenums="1"
 from ag2.acp import ACPAgent, SessionConfig
 from ag2.streams.redis import RedisStorage
 
 acp_agent = ACPAgent(
     agent,
-    sessions=SessionConfig(storage=RedisStorage("redis://localhost:6379"), retain_history=True),
+    sessions=SessionConfig(
+        storage=RedisStorage("redis://localhost:6379"),
+        retain_history=True,
+        decode_history=decode_agent_history,
+    ),
 )
 ```
 

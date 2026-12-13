@@ -10,13 +10,18 @@ conversational tool's, which is why the two live apart: a resolver runs again on
 every round, while a held turn resumes where it stopped and re-runs nothing.
 """
 
+import asyncio
+from inspect import isawaitable
 from typing import Annotated, Any
 
 import pytest
+from dirty_equals import IsPartialDict
+from mcp.client.extension import advertise
 from mcp.client.session import ClientRequestContext
 from mcp.server.apps import APP_MIME_TYPE, EXTENSION_ID
 from mcp.server.mcpserver import Elicit, ListRoots, Resolve
 from mcp.types import (
+    CallToolResult,
     ElicitRequest,
     ElicitRequestParams,
     ElicitResult,
@@ -28,7 +33,8 @@ from mcp.types import (
 )
 from pydantic import BaseModel
 
-from ag2.mcp import MCPApp, MCPServer, mcp_tool
+from ag2 import Depends
+from ag2.mcp import MCPApp, MCPFunctionTool, MCPServer, mcp_tool
 from ag2.mcp.testing import connect, connect_modern
 
 from ._helpers import greeter, outstanding
@@ -182,19 +188,139 @@ async def test_the_handshake_era_answers_the_question_inline_with_no_second_roun
 
 
 @pytest.mark.asyncio
-async def test_an_app_bound_tool_retains_its_resolver() -> None:
-    """MCP Apps decoration must preserve a deterministic tool's private resolver plan."""
+@pytest.mark.parametrize("modern", [False, True])
+async def test_an_app_bound_tool_retains_its_resolver(modern: bool) -> None:
+    """An app stamps the answer, not the request for input."""
     app = MCPApp("ui://paint/card", "<p>Paint</p>")
     app.tool(paint)
     server = MCPServer(greeter("unused", name="host"), apps=[app])
 
-    async with connect(
-        server,
-        elicitation_callback=accepts_blue,
-        extensions={EXTENSION_ID: {"mimeTypes": [APP_MIME_TYPE]}},
-    ) as session:
+    extension = {"mimeTypes": [APP_MIME_TYPE]}
+    connection = (
+        connect_modern(server, elicitation_callback=accepts_blue, extensions=[advertise(EXTENSION_ID, extension)])
+        if modern
+        else connect(server, elicitation_callback=accepts_blue, extensions={EXTENSION_ID: extension})
+    )
+    async with connection as session:
         listed = {tool.name: tool for tool in (await session.list_tools()).tools}
-        result = await session.call_tool("paint", {"room": "kitchen"})
+        if modern:
+            first = await _call(session)
+            assert isinstance(first, InputRequiredResult)
+            assert "ai.ag2/tool" not in (first.meta or {})
+            result = await _answer(session, first, accepts("blue"))
+        else:
+            result = await session.call_tool("paint", {"room": "kitchen"})
 
     assert listed["paint"].meta == {"ui": {"resourceUri": "ui://paint/card"}}
     assert result.content == [TextContent(type="text", text="painted kitchen blue")]
+    assert result.meta == IsPartialDict({"ai.ag2/tool": "paint"})
+
+
+@pytest.mark.asyncio
+async def test_resolver_wait_keeps_caller_bindings_and_di_separate() -> None:
+    started = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def choose_colour(room: str) -> str:
+        started.set()
+        await resume.wait()
+        return f"blue for {room}"
+
+    def finish() -> str:
+        return "matte"
+
+    @mcp_tool
+    def decorate(
+        room: str, colour: Annotated[str, Resolve(choose_colour)], texture: Annotated[str, Depends(finish)]
+    ) -> str:
+        return f"{room}: {colour}, {texture}"
+
+    arguments = {"room": "kitchen"}
+    async with asyncio.TaskGroup() as tasks:
+        pending = tasks.create_task(decorate.call(arguments))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        arguments["room"] = "hall"
+        resume.set()
+
+    result = pending.result()
+    assert not isinstance(result, InputRequiredResult)
+    assert result.content == [TextContent(type="text", text="kitchen: blue for kitchen, matte")]
+
+
+@pytest.mark.asyncio
+async def test_resolve_parameters_are_not_public_inputs() -> None:
+    arguments = {"room": "kitchen", "colour": "blue"}
+    with pytest.raises(ValueError, match="reserved parameter names: colour"):
+        await paint.call(arguments)
+
+    async with connect(served()) as session:
+        result = await session.call_tool("paint", arguments)
+
+    assert result.is_error is True
+    assert RESOLVER_RUNS == []
+    assert BODY_RUNS == []
+
+
+@pytest.mark.asyncio
+async def test_resolve_and_dependencies_must_have_distinct_bindings() -> None:
+    def shade() -> str:
+        return "blue"
+
+    def format_label(colour: Annotated[str, Depends(shade)]) -> str:
+        return colour.upper()
+
+    @mcp_tool
+    def caption(colour: Annotated[str, Resolve(shade)], label: Annotated[str, Depends(format_label)]) -> str:
+        return f"{colour}: {label}"
+
+    with pytest.raises(ValueError, match="conflict with dependency injection: colour"):
+        await caption.call({})
+
+
+@pytest.mark.asyncio
+async def test_handlers_remain_callable_for_manual_and_decorated_tools() -> None:
+    def caption(label: str) -> str:
+        return label.upper()
+
+    def handle(arguments: dict[str, Any], context: object) -> str:
+        return caption(arguments["label"])
+
+    manual = MCPFunctionTool("caption", "A caption", handle)
+    decorated = mcp_tool(caption)
+    arguments = {"label": "sample"}
+
+    assert manual.handler(arguments, None) == "SAMPLE"
+    outcome = decorated.handler(arguments, None)
+    assert (await outcome if isawaitable(outcome) else outcome) == "SAMPLE"
+    result = await manual.call(arguments)
+    assert not isinstance(result, InputRequiredResult)
+    assert result.content == [TextContent(type="text", text="SAMPLE")]
+
+    app = MCPApp("ui://caption/card", "<p>Caption</p>")
+    bound = app.tool(manual)
+    outcome = bound.handler(arguments, None)
+    assert (await outcome if isawaitable(outcome) else outcome) == CallToolResult(
+        content=[TextContent(type="text", text="SAMPLE")], _meta={"ai.ag2/tool": "caption"}
+    )
+    assert manual.handler(arguments, None) == "SAMPLE"
+
+
+@pytest.mark.asyncio
+async def test_handler_accepts_an_already_resolved_value() -> None:
+    def shade() -> str:
+        pytest.fail("Calling handler directly must not run a resolver")
+
+    @mcp_tool
+    def caption(colour: Annotated[str, Resolve(shade)]) -> str:
+        return colour.upper()
+
+    arguments = {"colour": "blue"}
+    outcome = caption.handler(arguments, None)
+    assert (await outcome if isawaitable(outcome) else outcome) == "BLUE"
+
+    app = MCPApp("ui://caption/card", "<p>Caption</p>")
+    bound = app.tool(caption)
+    outcome = bound.handler(arguments, None)
+    assert (await outcome if isawaitable(outcome) else outcome) == CallToolResult(
+        content=[TextContent(type="text", text="BLUE")], _meta={"ai.ag2/tool": "caption"}
+    )

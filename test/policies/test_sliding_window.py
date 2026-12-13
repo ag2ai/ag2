@@ -4,9 +4,10 @@
 
 import pytest
 
-from ag2 import Context, ToolResult
+from ag2 import Agent, Context, ToolResult
 from ag2.events import (
     BaseEvent,
+    DrainedModelRequest,
     ModelRequest,
     ModelResponse,
     TextInput,
@@ -16,6 +17,12 @@ from ag2.events import (
     ToolResultsEvent,
 )
 from ag2.policies.sliding_window import SlidingWindowPolicy
+from ag2.testing import TestConfig, TrackingConfig
+
+
+def _queue_user_input(context: Context) -> str:
+    context.enqueue("And tomorrow?", origin="user")
+    return "ok"
 
 
 def _tool_response(call_id: str = "tc_1", name: str = "get") -> ModelResponse:
@@ -75,10 +82,20 @@ class TestTrimming:
         assert "2" in prompts[1] and "5" in prompts[1]
 
 
+@pytest.mark.asyncio
 class TestOrphanedToolResults:
     """After trimming, leading ToolResultsEvents without a matching tool_use should be dropped."""
 
-    @pytest.mark.asyncio
+    async def test_one_event_window_can_leave_only_drained_user_input(self) -> None:
+        config = TrackingConfig(TestConfig(ToolCallEvent(name="_queue_user_input", id="tc_1"), "done"))
+        agent = Agent("agent", config=config, tools=[_queue_user_input])
+        agent.add_policy(SlidingWindowPolicy(max_events=1))
+
+        await agent.ask("What about today?")
+
+        _, follow_up = config.calls
+        assert follow_up.messages == (DrainedModelRequest([TextInput("And tomorrow?")], origin="user"),)
+
     async def test_leading_orphaned_tool_result_is_skipped(self, context: Context) -> None:
         events = [
             _tool_response("tc_1"),  # will be trimmed
@@ -93,7 +110,6 @@ class TestOrphanedToolResults:
         # The ToolResultsEvent should be dropped, leaving 2 events
         assert result == events[2:]
 
-    @pytest.mark.asyncio
     async def test_multiple_leading_orphaned_tool_results_are_skipped(self, context: Context) -> None:
         events = [
             _tool_response("tc_1"),
@@ -110,7 +126,6 @@ class TestOrphanedToolResults:
         assert len(result) == 1
         assert isinstance(result[0], ModelRequest)
 
-    @pytest.mark.asyncio
     async def test_non_leading_tool_result_is_kept(self, context: Context) -> None:
         """ToolResultsEvent after a non-ToolResultsEvent should be preserved."""
         events = [
@@ -129,7 +144,6 @@ class TestOrphanedToolResults:
         assert isinstance(result[1], ToolResultsEvent)
         assert isinstance(result[2], ModelRequest)
 
-    @pytest.mark.asyncio
     async def test_transparent_count_reflects_skipped_orphans(self, context: Context) -> None:
         events = [
             _tool_response("tc_1"),
@@ -145,7 +159,6 @@ class TestOrphanedToolResults:
         # Prompt should reflect actual count after orphan removal
         assert "2" in prompts[-1] and "4" in prompts[-1]
 
-    @pytest.mark.asyncio
     async def test_mid_window_orphaned_tool_result_is_dropped(self, context: Context) -> None:
         """An orphaned ToolResultsEvent at any position must be dropped, not only at the head."""
         events = [
@@ -160,7 +173,6 @@ class TestOrphanedToolResults:
 
         assert result == [events[1], events[3]]
 
-    @pytest.mark.asyncio
     async def test_paired_tool_call_and_result_within_window_are_kept(self, context: Context) -> None:
         """When the matching ToolCallsEvent survives the window, its results stay."""
         events = [
@@ -175,7 +187,6 @@ class TestOrphanedToolResults:
 
         assert result == events[1:]
 
-    @pytest.mark.asyncio
     async def test_orphan_results_at_multiple_positions_are_dropped(self, context: Context) -> None:
         """Orphans at head, middle, and elsewhere must all be removed in one pass."""
         events = [

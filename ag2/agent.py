@@ -59,7 +59,13 @@ from .events.lifecycle import (
     ObserverStarted,
 )
 from .exceptions import ConfigNotProvidedError, HumanInputError
-from .history import CANCELLED_TOOL_RESULT, HUMAN_INPUT_ABANDONED_TOOL_RESULT, History, close_unanswered_tool_calls
+from .history import (
+    CANCELLED_TOOL_RESULT,
+    HUMAN_INPUT_ABANDONED_TOOL_RESULT,
+    History,
+    _require_decoded_events,
+    close_unanswered_tool_calls,
+)
 from .hitl import HumanHook, default_hitl_hook, wrap_hitl
 from .knowledge.config import KnowledgeConfig as KnowledgeConfig
 from .knowledge.plugin import validate_knowledge_middleware
@@ -1356,6 +1362,8 @@ class Agent(PluginTarget, Generic[TResult]):
         """
         stream = stream or MemoryStream()
         *history, trigger = events
+        _require_decoded_events(events)
+        stream.history._require_replayable()
         await stream.history.replace(history)
 
         context = self.__build_context(
@@ -1497,6 +1505,7 @@ class Agent(PluginTarget, Generic[TResult]):
         response_schema: ResponseProto[Any] | type | None | Omit = omit,
     ) -> AsyncGenerator[tuple[Callable[[], Awaitable[AgentReply[Any, Any]]], RunLifecycle | None]]:
         """Resolve invocation plugins and bracket their context contributions."""
+        context.stream.history._require_replayable()
         plugins = _TurnPlugins(additional_plugins)
         additional_middleware = tuple(additional_middleware)
         validate_knowledge_middleware(chain(self._middleware, plugins.middleware, additional_middleware))
@@ -1692,7 +1701,7 @@ class Agent(PluginTarget, Generic[TResult]):
 
                 messages = [
                     message
-                    for message in await context.stream.history.get_events()
+                    for message in await context.stream.history._get_replay_events()
                     if is_conversational(message)
                     or isinstance(message, (ModelReasoning, ProviderReplay, StatusObservation))
                 ]

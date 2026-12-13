@@ -11,6 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TypeVar
 
+from ._mutation import KnowledgeMutationScope
 from .base import ChangeCallback, ChangeSubscription, _normalize
 from .polling import PollingChangeWatcher
 
@@ -191,6 +192,10 @@ class SqliteKnowledgeStore:
             version = self._next_version()
             await self._run(functools.partial(self._sync_write, normalized, payload, version))
 
+    async def write_scoped(self, path: str, content: str, *, scope: KnowledgeMutationScope) -> None:
+        """Write content at the checked SQLite-backed path."""
+        await self.write(scope.check_path(path), content)
+
     async def list(self, path: str = "/") -> list[str]:
         prefix = _normalize(path).rstrip("/") + "/"
         async with self._lock:
@@ -201,6 +206,10 @@ class SqliteKnowledgeStore:
         prefix = normalized.rstrip("/") + "/"
         async with self._lock:
             await self._run(functools.partial(self._sync_delete, normalized, prefix))
+
+    async def delete_scoped(self, path: str, *, scope: KnowledgeMutationScope) -> None:
+        """Delete a SQLite-backed subtree after checking the scope."""
+        await self.delete(scope.check_path(path, recursive=True))
 
     async def exists(self, path: str) -> bool:
         normalized = _normalize(path)
