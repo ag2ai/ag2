@@ -13,6 +13,7 @@ from ag2.events import (
     AggregationFailed,
     AggregationStarted,
     BaseEvent,
+    ClientToolHandoff,
     CompactionCompleted,
     CompactionFailed,
     CompactionStarted,
@@ -62,6 +63,10 @@ class _CompactionMiddleware(BaseMiddleware):
         context: Context,
     ) -> Any:
         result = await call_next(event, context)
+
+        # Keep the original calls and local results until the client can resume the batch.
+        if isinstance(result, ClientToolHandoff):
+            return result
 
         events = list(await context.stream.history.get_events())
         # Count only conversational events — transient artifacts and persisted
@@ -265,10 +270,10 @@ class _AggregationMiddleware(BaseMiddleware):
 
             if self._trigger.every_n_events > 0:
                 threshold = self._trigger.every_n_events
-                # Count conversational/work events only, not telemetry (e.g. UsageEvent).
+                # Dispatch-only responses do not count as work, even if retained.
                 _countable = (ModelRequest, ModelResponse, ToolCallsEvent, ToolResultsEvent)
-                n_before = sum(1 for e in events_before if isinstance(e, _countable))
-                n_after = sum(1 for e in events_after if isinstance(e, _countable))
+                n_before = sum(1 for e in events_before if isinstance(e, _countable) and is_conversational(e))
+                n_after = sum(1 for e in events_after if isinstance(e, _countable) and is_conversational(e))
                 if n_after // threshold > n_before // threshold:
                     should_aggregate = True
 

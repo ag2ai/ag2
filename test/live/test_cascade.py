@@ -18,6 +18,7 @@ from ag2.events import (
     AudioPlaybackCompletedEvent,
     AudioPlaybackStartedEvent,
     BaseEvent,
+    ClientToolHandoff,
     ModelMessage,
     ModelMessageChunk,
     ModelRequest,
@@ -28,14 +29,17 @@ from ag2.events import (
     TextInput,
     ToolCallEvent,
     ToolCallsEvent,
+    ToolResultEvent,
+    ToolResultsEvent,
     TranscriptionCompletedEvent,
     Usage,
 )
 from ag2.live import CascadeConfig, LiveAgent, SilenceTurnDetector
 from ag2.live.stt import STTConfig, VoiceInput
 from ag2.stream import MemoryStream
-from ag2.testing import TestConfig
+from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import tool
+from ag2.tools.types import ClientTool
 
 SAMPLE_RATE = 24000
 
@@ -550,6 +554,44 @@ class TestHalfDuplex:
 
 @pytest.mark.asyncio
 class TestLiveAgentIntegration:
+    async def test_next_utterance_replays_mixed_tool_batch_without_handoff(self) -> None:
+        @tool(name="local")
+        def local_tool() -> str:
+            return "amber"
+
+        local = ToolCallEvent(name="local")
+        remote = ToolCallEvent(name="remote")
+        response = ModelResponse(tool_calls=ToolCallsEvent([local, remote]))
+        local_result = ToolResultsEvent([ToolResultEvent.from_call(local, "amber")])
+        remote_result = ToolResultsEvent([ToolResultEvent.from_call(remote, "indigo")])
+        client_tool = ClientTool({"function": {"name": "remote", "description": "Remote tool", "parameters": {}}})
+        model = TrackingConfig(TestConfig(response, "Done."))
+        stream = MemoryStream(persist_all=True)
+        agent = LiveAgent(
+            "voice",
+            config=cascade(model, FakeSTT(), FakeTTS()),
+            tools=[local_tool, client_tool],
+            stream=stream,
+        )
+
+        async with agent.run() as context:
+            async with stream.get(ClientToolHandoff) as handoff:
+                await speak_one_turn(context)
+                await asyncio.wait_for(handoff, timeout=1)
+
+            assert len(model.calls) == 1
+            await context.send(remote_result)
+            async with stream.get(ModelResponse) as next_response:
+                await speak_one_turn(context)
+                await asyncio.wait_for(next_response, timeout=1)
+
+        _, second_call = model.calls
+        assert [event for event in second_call.messages if isinstance(event, (ModelResponse, ToolResultsEvent))] == [
+            response,
+            local_result,
+            remote_result,
+        ]
+
     async def test_tool_call_round_trip(self) -> None:
         """Tool calls run through the executor `LiveAgent` registered, and the
         result feeds a second model call whose answer is spoken."""

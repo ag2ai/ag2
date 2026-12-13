@@ -23,11 +23,13 @@ from ag2 import (
     testing,
     tool,
 )
+from ag2.assembly import AssemblerMiddleware
 from ag2.events import ToolResultsEvent
 from ag2.exceptions import ToolNotFoundError
-from ag2.middleware import ToolExecution
-from ag2.tools.final.client_tool import ClientTool
+from ag2.middleware import Middleware, ToolExecution
+from ag2.policies import SlidingWindowPolicy
 from ag2.tools.subagents import subagent_tool
+from ag2.tools.types import ClientTool
 
 
 @pytest.mark.asyncio
@@ -442,7 +444,10 @@ async def test_execute_tools_isolates_a_call_a_middleware_guard_rejects() -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("persist_all", [False, True])
-async def test_resume_replays_mixed_tool_batch_once_with_both_results(persist_all: bool) -> None:
+@pytest.mark.parametrize("window_size", [None, 1])
+async def test_resume_replays_mixed_tool_batch_once_with_both_results(
+    persist_all: bool, window_size: int | None
+) -> None:
     @tool(name="local_tool")
     def local_tool() -> str:
         return "local result"
@@ -451,13 +456,15 @@ async def test_resume_replays_mixed_tool_batch_once_with_both_results(persist_al
     local_call = events.ToolCallEvent(name="local_tool")
     client_call = events.ToolCallEvent(name="remote_tool")
     stream = MemoryStream(persist_all=persist_all)
-    agent = Agent("", config=testing.TestConfig([local_call, client_call]), tools=[local_tool, client_tool])
+    initial_config = testing.TrackingConfig(testing.TestConfig([local_call, client_call]))
+    agent = Agent("", config=initial_config, tools=[local_tool, client_tool])
 
     reply = await agent.ask("Call both tools", stream=stream)
 
+    assert len(initial_config.calls) == 1
     assert not events.is_conversational(reply.response)
     assert isinstance(reply.response, events.ClientToolHandoff)
-    assert reply.response.tool_calls.calls == [client_call]
+    assert reply.response.tool_calls == events.ToolCallsEvent([client_call])
     local_results = ToolResultsEvent([events.ToolResultEvent.from_call(local_call, "local result")])
     client_results = ToolResultsEvent([events.ToolResultEvent.from_call(client_call, "remote result")])
     history = await stream.history.get_events()
@@ -467,7 +474,12 @@ async def test_resume_replays_mixed_tool_batch_once_with_both_results(persist_al
     )
 
     resumed_config = testing.TrackingConfig(testing.TestConfig("Both tools answered"))
-    resumed = await agent.resume(*history, client_results, stream=stream, config=resumed_config)
+    middleware = (
+        [Middleware(AssemblerMiddleware, policies=[SlidingWindowPolicy(max_events=window_size)])]
+        if window_size is not None
+        else []
+    )
+    resumed = await agent.resume(*history, client_results, stream=stream, config=resumed_config, middleware=middleware)
 
     assert resumed.body == "Both tools answered"
     [model_call] = resumed_config.calls

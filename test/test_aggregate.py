@@ -25,11 +25,16 @@ from ag2.events import (
     ModelRequest,
     ModelResponse,
     TextInput,
+    ToolCallEvent,
+    ToolResultEvent,
+    ToolResultsEvent,
     Usage,
 )
 from ag2.knowledge import KnowledgePlugin, MemoryKnowledgeStore
 from ag2.stream import MemoryStream
 from ag2.testing import TestConfig
+from ag2.tools import tool
+from ag2.tools.types import ClientTool
 
 
 class TestAggregateTrigger:
@@ -274,10 +279,10 @@ class _RecordingAggregate:
         await store.write(f"/memory/runs/{self.calls}.md", "rolled up")
 
 
+@pytest.mark.asyncio
 class TestAggregationWiredOnAgent:
     """End-to-end behaviour of the aggregation middleware on an Agent."""
 
-    @pytest.mark.asyncio
     async def test_on_end_fires_once_per_ask(self) -> None:
         store = MemoryKnowledgeStore()
         strategy = _RecordingAggregate()
@@ -302,7 +307,6 @@ class TestAggregationWiredOnAgent:
         assert len(completions) == 1
         assert completions[0].agent == "roller"
 
-    @pytest.mark.asyncio
     async def test_completion_reports_the_summarization_usage_as_a_dict(self) -> None:
         stream = MemoryStream()
         completions: list[AggregationCompleted] = []
@@ -325,7 +329,6 @@ class TestAggregationWiredOnAgent:
 
         assert completions == [HasAttributes(llm_calls=1, usage=IsPartialDict({"total_tokens": 30}))]
 
-    @pytest.mark.asyncio
     async def test_on_end_does_not_double_fire_with_other_triggers(self) -> None:
         """``on_end=True`` plus ``every_n_turns=1`` still aggregates once per ask."""
         store = MemoryKnowledgeStore()
@@ -345,7 +348,6 @@ class TestAggregationWiredOnAgent:
 
         assert strategy.calls == 1
 
-    @pytest.mark.asyncio
     async def test_every_n_events_counts_work_events_not_telemetry(self) -> None:
         """every_n_events must ignore telemetry (UsageEvent) on the stream.
 
@@ -380,7 +382,38 @@ class TestAggregationWiredOnAgent:
         assert strategy.calls == 2
         assert len(completions) == 2
 
-    @pytest.mark.asyncio
+    @pytest.mark.parametrize("persist_all", [False, True])
+    async def test_every_n_events_does_not_count_client_tool_handoff(self, persist_all: bool) -> None:
+        @tool(name="local")
+        def local_tool() -> str:
+            return "amber"
+
+        local = ToolCallEvent(name="local")
+        remote = ToolCallEvent(name="remote")
+        client_tool = ClientTool({"function": {"name": "remote", "description": "Remote tool", "parameters": {}}})
+        stream = MemoryStream(persist_all=persist_all)
+        strategy = _RecordingAggregate()
+        agent = Agent(
+            "counter",
+            config=TestConfig([local, remote]),
+            tools=[local_tool, client_tool],
+            plugins=[
+                KnowledgePlugin(
+                    store=MemoryKnowledgeStore(),
+                    aggregate=strategy,
+                    aggregate_trigger=AggregateTrigger(every_n_events=5),
+                )
+            ],
+        )
+
+        await agent.ask("Call both tools", stream=stream)
+        assert strategy.calls == 0
+
+        history = await stream.history.get_events()
+        result = ToolResultsEvent([ToolResultEvent.from_call(remote, "indigo")])
+        await agent.resume(*history, result, stream=stream, config=TestConfig("Done."))
+        assert strategy.calls == 1
+
     async def test_on_end_runs_even_when_turn_raises(self) -> None:
         """If the LLM call errors, ``on_end`` aggregation still fires.
 
