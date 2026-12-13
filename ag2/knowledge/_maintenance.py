@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from ag2._replay import is_tool_round_boundary
 from ag2.annotations import Context
 from ag2.events import (
+    AggregationCheckpoint,
     AggregationCompleted,
     AggregationFailed,
     AggregationStarted,
@@ -22,15 +23,18 @@ from ag2.events import (
     ModelResponse,
     ToolCallsEvent,
     ToolResultsEvent,
+    UnknownEvent,
     UsageEvent,
     estimated_tokens,
     is_conversational,
 )
+from ag2.events._serialization import event_record
 from ag2.middleware.base import BaseMiddleware
 from ag2.usage import collect_usage_events, usage_event_from
 from ag2.utils import AGENT_CONTEXT_DEPENDENCY_KEY
 
 from .base import KnowledgeStore
+from .log import EventLogWriter
 
 if TYPE_CHECKING:
     from ag2.aggregate import AggregateStrategy, AggregateTrigger
@@ -106,7 +110,7 @@ class _CompactionMiddleware(BaseMiddleware):
             spent_during: list[UsageEvent] = []
             try:
                 with context.stream.where(UsageEvent).sub_scope(collect_usage_events(spent_during)):
-                    compacted = await self._strategy.compact(events, context, self._store)
+                    compacted = await self._compact_and_archive(events, context)
             except Exception as exc:
                 logging.getLogger(__name__).exception("Compaction failed for %s", self._actor_name)
                 with suppress(Exception):
@@ -138,6 +142,18 @@ class _CompactionMiddleware(BaseMiddleware):
             )
 
         return result
+
+    async def _compact_and_archive(self, events: list[BaseEvent], context: Context) -> list[BaseEvent]:
+        raw = [event for event in events if isinstance(event, UnknownEvent)]
+        if self._store is None or not raw:
+            return await self._strategy.compact(events, context, self._store)
+
+        writer = EventLogWriter(self._store)
+        stream_id = context.stream.id
+        last_segment = await writer._last_dropped_segment(stream_id)
+        compacted = await self._strategy.compact(events, context, self._store)
+        await writer._archive_missing_raw_records(stream_id, raw, compacted, after=last_segment)
+        return compacted
 
 
 def _with_usage_events(
@@ -217,28 +233,19 @@ def _starts_turn(event: BaseEvent) -> bool:
     return isinstance(event, ModelRequest) and event.starts_turn and is_conversational(event)
 
 
-class _DeferredAggregation(BaseEvent):
-    """Durable work-event baseline for a suspended aggregation interval."""
-
-    __conversational__ = False
-
-    pending_call_ids: list[str]
-    work_events_before: int
-
-
 def _work_event_count(history: list[BaseEvent]) -> int:
     countable = (ModelRequest, ModelResponse, ToolCallsEvent, ToolResultsEvent)
     return sum(1 for event in history if isinstance(event, countable) and is_conversational(event))
 
 
-def _deferred_aggregation(history: list[BaseEvent], trigger: BaseEvent) -> _DeferredAggregation | None:
+def _deferred_aggregation(history: list[BaseEvent], trigger: BaseEvent) -> AggregationCheckpoint | None:
     if not isinstance(trigger, ToolResultsEvent) or not is_conversational(trigger):
         return None
 
     # Only the incoming results can resume a checkpoint in the current round.
     unanswered = {result.parent_id for result in trigger.results}
     for event in reversed(history):
-        if isinstance(event, _DeferredAggregation):
+        if isinstance(event, AggregationCheckpoint):
             if not unanswered.isdisjoint(event.pending_call_ids):
                 return event
         elif is_tool_round_boundary(event):
@@ -249,17 +256,19 @@ def _deferred_aggregation(history: list[BaseEvent], trigger: BaseEvent) -> _Defe
 
 
 async def _advance_deferred_aggregation(
-    context: Context, history: list[BaseEvent], checkpoint: _DeferredAggregation, work_event_count: int
+    context: Context, checkpoint: AggregationCheckpoint, work_event_count: int
 ) -> None:
-    # Keep the updated checkpoint before the client result so retrying from
-    # that result restores the new baseline, even if later events are omitted.
+    # Update the record before the client result so it survives a retry from
+    # that result. Preserve the raw archives of every other history record.
+    history = list(await context.stream.history._get_archive_events())
+    previous_record = event_record(checkpoint)
     for index in range(len(history) - 1, -1, -1):
         event = history[index]
-        if isinstance(event, _DeferredAggregation) and event == checkpoint:
-            history[index] = _DeferredAggregation(
-                pending_call_ids=event.pending_call_ids,
+        if isinstance(event, (AggregationCheckpoint, UnknownEvent)) and event_record(event) == previous_record:
+            history[index] = AggregationCheckpoint(
+                pending_call_ids=checkpoint.pending_call_ids,
                 work_events_before=work_event_count,
-                created_at=event.created_at,
+                created_at=checkpoint.created_at,
             )
             await context.stream.history.replace(history)
             return
@@ -318,7 +327,7 @@ class _AggregationMiddleware(BaseMiddleware):
                     # Save the actual baseline, not the logical turn start: a retry
                     # may already have aggregated part of that turn on failure.
                     await context.stream.history.append(
-                        _DeferredAggregation(
+                        AggregationCheckpoint(
                             pending_call_ids=[call.id for call in result.tool_calls.calls],
                             work_events_before=work_event_baseline,
                         ),
@@ -330,10 +339,9 @@ class _AggregationMiddleware(BaseMiddleware):
         return result
 
     async def _aggregate_if_due(
-        self, context: Context, work_event_baseline: int, checkpoint: _DeferredAggregation | None
+        self, context: Context, work_event_baseline: int, checkpoint: AggregationCheckpoint | None
     ) -> None:
-        history = list(await context.stream.history.get_events())
-        events = [e for e in history if not isinstance(e, _DeferredAggregation)]
+        events = [e for e in await context.stream.history.get_events() if not isinstance(e, AggregationCheckpoint)]
         should_aggregate = self._trigger.on_end
 
         if self._trigger.every_n_turns > 0:
@@ -347,7 +355,7 @@ class _AggregationMiddleware(BaseMiddleware):
             if work_events_after // threshold > work_event_baseline // threshold:
                 should_aggregate = True
                 if checkpoint is not None:
-                    await _advance_deferred_aggregation(context, history, checkpoint, work_events_after)
+                    await _advance_deferred_aggregation(context, checkpoint, work_events_after)
 
         if not should_aggregate:
             return

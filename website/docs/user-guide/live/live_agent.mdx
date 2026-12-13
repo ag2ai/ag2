@@ -246,6 +246,8 @@ config = gemini.RealTimeConfig(
 )
 ```
 
+Gemini Live is only available on `v1beta` in the Gemini Developer API. When AG2 creates a Developer API client, it uses `v1beta` for Live sessions unless you set `GOOGLE_GENAI_API_VERSION` or specify `api_version` in `config["http_options"]`. AG2 leaves the default version unchanged for Vertex AI and for clients you pass as `client=`.
+
 Available voices: `Aoede`, `Charon`, `Fenrir`, `Kore`, `Leda`, `Orus`, `Puck`, `Zephyr`.
 
 !!! warning

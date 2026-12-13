@@ -30,9 +30,9 @@ class HistoryLimiter(MiddlewareFactory):
 class _HistoryLimiter(BaseMiddleware):
     """Truncate message history to a maximum number of events.
 
-    ``max_events`` is a target, not a guarantee: the active tool round stays
-    intact, orphaned older events are dropped, and a tail that would reduce to
-    nothing can widen instead (see :mod:`ag2._replay`).
+    ``max_events`` is a target, not a guarantee: split batches of results in
+    the active tool round stay together, orphaned older events are dropped, and
+    a tail that would reduce to nothing can widen instead (see :mod:`ag2._replay`).
     """
 
     def __init__(self, event: "BaseEvent", context: "Context", max_events: int) -> None:
@@ -58,10 +58,10 @@ class _HistoryLimiter(BaseMiddleware):
                     tail,
                     len(events) - self._max_events,
                     allow_empty=self._max_events == 1,
-                    keep_active_tool_round=True,
+                    keep_split_tool_round=True,
                 ),
             ]
         else:
-            trimmed = replayable_span(events, len(events) - self._max_events, keep_active_tool_round=True)
+            trimmed = replayable_span(events, len(events) - self._max_events, keep_split_tool_round=True)
 
         return await call_next(trimmed, context)

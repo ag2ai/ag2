@@ -166,21 +166,23 @@ def is_tool_round_boundary(event: BaseEvent) -> bool:
     )
 
 
-def _active_tool_round_start(events: Sequence[BaseEvent]) -> int | None:
-    """Find the start of the round whose tool results are about to be sent to the model.
+def _split_tool_round_start(events: Sequence[BaseEvent]) -> int | None:
+    """Find the active round when its results arrived in separate batches.
 
-    An inbox drain rides along with the tool results; only a new request or
-    another model response moves on from the tool round.
+    A mixed client handoff records local results first and client results on
+    resume. Keep those batches together; a single batch keeps the usual window
+    behavior, including a window that keeps only drained input.
     """
-    result_ids: set[str] = set()
+    result_batches: list[set[str]] = []
     for i in range(len(events) - 1, -1, -1):
         event = events[i]
         if isinstance(event, ToolResultsEvent) and is_conversational(event):
-            result_ids.update(_required_ids(event))
+            result_batches.append(_required_ids(event))
         elif is_tool_round_boundary(event):
-            if not isinstance(event, ModelResponse) or not any(
-                call.id in result_ids for call in event.tool_calls.calls
-            ):
+            if not isinstance(event, ModelResponse):
+                return None
+            call_ids = {call.id for call in event.tool_calls.calls}
+            if sum(not call_ids.isdisjoint(batch) for batch in result_batches) < 2:
                 return None
             # Retain any provider turn items and builtin anchors before the response.
             for previous in range(i - 1, -1, -1):
@@ -192,16 +194,16 @@ def _active_tool_round_start(events: Sequence[BaseEvent]) -> int | None:
 
 
 def replayable_span(
-    events: Sequence[BaseEvent], cut: int, *, allow_empty: bool = False, keep_active_tool_round: bool = False
+    events: Sequence[BaseEvent], cut: int, *, allow_empty: bool = False, keep_split_tool_round: bool = False
 ) -> list[BaseEvent]:
     """Return ``events[cut:]`` reduced to what a provider will accept on its own.
 
     Drop orphans rather than widening to retain them. Event-count reducers can
-    opt in to keeping the active tool round; token budgets otherwise keep their
-    original cut. If pruning leaves no conversation, widen to avoid an empty
-    request unless the caller already retains a separate conversational prefix.
+    opt in to keeping a split tool round; token budgets keep their original cut.
+    If pruning leaves no conversation, widen to avoid an empty request unless
+    the caller already retains a separate conversational prefix.
     """
-    if keep_active_tool_round and (active_start := _active_tool_round_start(events)) is not None:
+    if keep_split_tool_round and (active_start := _split_tool_round_start(events)) is not None:
         cut = min(cut, active_start)
     kept = _prune(events, cut)
     while not allow_empty and not any(map(is_conversational, kept)) and cut > 0:

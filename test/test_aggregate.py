@@ -4,10 +4,9 @@
 
 """Tests for AggregateStrategy, AggregateTrigger, and built-in strategies."""
 
-import json
 import pickle
 from functools import partial
-from typing import cast
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -34,11 +33,11 @@ from ag2.events import (
     TextInput,
     ToolCallEvent,
     ToolCallsEvent,
+    ToolResult,
     ToolResultEvent,
     ToolResultsEvent,
     Usage,
 )
-from ag2.events._serialization import deserialize_value, serialize_value
 from ag2.knowledge import EventLogWriter, KnowledgePlugin, MemoryKnowledgeStore
 from ag2.stream import MemoryStream
 from ag2.testing import TestConfig, TrackingConfig
@@ -82,9 +81,38 @@ async def _history_through_first_tool_results(stream: MemoryStream) -> list[Base
     raise AssertionError("Expected a tool results batch to retry from")
 
 
-async def _history_from_json(stream: MemoryStream) -> list[BaseEvent]:
-    payload = json.dumps(serialize_value(list(await stream.history.get_events())))
-    return cast("list[BaseEvent]", deserialize_value(json.loads(payload)))
+def _decode_text_parts(parts: list[dict[str, Any]]) -> list[TextInput]:
+    return [TextInput.from_dict(part) for part in parts]
+
+
+def _decode_text_tool_result(payload: dict[str, Any]) -> ToolResult:
+    fields = payload["data"]
+    return ToolResult(parts=_decode_text_parts(fields["parts"]), final=fields["final"], metadata=fields["metadata"])
+
+
+def _decode_tool_results(results: list[dict[str, Any]]) -> list[ToolResultEvent]:
+    return [
+        ToolResultEvent.from_dict(result, field_decoders={"result": _decode_text_tool_result}) for result in results
+    ]
+
+
+async def _history_from_json(stream: MemoryStream, events: list[BaseEvent]) -> list[BaseEvent]:
+    log = EventLogWriter(MemoryKnowledgeStore())
+    await log.persist(stream.id, events)
+    records = await log.load(stream.id)
+    # Select schemas from the trusted in-process fixture, not from wire labels.
+    schemas = {f"{type(event).__module__}.{type(event).__qualname__}": type(event) for event in events}
+    return [
+        schemas[record.type_name].from_dict(
+            record.data,
+            field_decoders={
+                "parts": _decode_text_parts,
+                "result": _decode_text_tool_result,
+                "results": _decode_tool_results,
+            },
+        )
+        for record in records
+    ]
 
 
 async def _count_work_events(stream: MemoryStream) -> int:
@@ -508,7 +536,7 @@ class TestAggregationWiredOnAgent:
         assert len(summary.calls) == first_turn_calls
 
         # The last resume needs only the recorded trajectory, not the old stream.
-        history = await _history_from_json(stream)
+        history = await _history_from_json(stream, list(await stream.history.get_events()))
         second_result = ToolResultsEvent([ToolResultEvent.from_call(second_remote, "violet")])
         reply = await agent.resume(*history, second_result, stream=MemoryStream(persist_all=persist_all))
         assert reply.body == "Done."
@@ -566,9 +594,7 @@ class TestAggregationWiredOnAgent:
             history.append(second_result)
 
         if restore_history:
-            log = EventLogWriter(MemoryKnowledgeStore())
-            await log.persist(stream.id, history)
-            history = await log.load(stream.id)
+            history = await _history_from_json(stream, history)
             stream = MemoryStream(persist_all=persist_all)
 
         reply = await agent.resume(*history, stream=stream)
@@ -697,7 +723,7 @@ class TestAggregationWiredOnAgent:
         assert len(summary.calls) == 1
 
         if restore_history:
-            history = await _history_from_json(stream)
+            history = await _history_from_json(stream, list(await stream.history.get_events()))
             stream = MemoryStream(persist_all=persist_all)
         else:
             history = list(await stream.history.get_events())

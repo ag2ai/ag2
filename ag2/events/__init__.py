@@ -24,6 +24,7 @@ from .input_events import (
     VideoInput,
 )
 from .lifecycle import (
+    AggregationCheckpoint,
     AggregationCompleted,
     AggregationFailed,
     AggregationStarted,
@@ -83,6 +84,7 @@ from .voice import (
 )
 
 __all__ = (
+    "AggregationCheckpoint",
     "AggregationCompleted",
     "AggregationFailed",
     "AggregationStarted",

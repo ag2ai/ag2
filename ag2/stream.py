@@ -19,7 +19,7 @@ from .context import ConversationContext, Stream, StreamId, SubId, _EventT, drop
 from .events import BaseEvent, Input, ModelRequest
 from .events.conditions import Condition, TypeCondition
 from .events.delegation import delivery_of
-from .history import History, MemoryStorage, Storage
+from .history import History, HistoryDecoder, MemoryStorage, Storage
 from .utils import CONTEXT_OPTION_NAME, _validate_timeout, build_model
 
 __all__ = ("MemoryStream", "Stream")
@@ -198,7 +198,15 @@ class MemoryStream(ABCStream):
         *,
         id: StreamId | None = None,
         persist_all: bool = False,
+        history_source: History | None = None,
+        decode_history: HistoryDecoder | None = None,
     ) -> None:
+        """Configure storage and its decoder, or inherit both from ``history_source``."""
+        if history_source is not None:
+            if storage is not None or decode_history is not None:
+                raise ValueError("history_source cannot be combined with storage or decode_history")
+            storage = history_source.storage
+            decode_history = history_source._decode_history
         self.id: StreamId = id or uuid4()
 
         self._subscribers: dict[SubId, _Subscription] = {}
@@ -206,7 +214,7 @@ class MemoryStream(ABCStream):
         self._interrupters: dict[SubId, _Subscription] = {}
 
         storage = storage if storage is not None else MemoryStorage()
-        self.history = History(self.id, storage)
+        self.history = History(self.id, storage, decode_history=decode_history)
 
         # Stream-scoped inbox + background task set. The inbox outlives any
         # single ``ask`` so a background task that finishes after ``ask``

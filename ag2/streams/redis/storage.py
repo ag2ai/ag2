@@ -38,6 +38,11 @@ class RedisStorage(Storage):
         self._prefix = prefix
         self._serializer = serializer
 
+    @property
+    def returns_raw_events(self) -> bool:
+        """Whether history reads return opaque records rather than concrete events."""
+        return self._serializer is Serializer.JSON
+
     def _key(self, stream_id: StreamId) -> str:
         return f"{self._prefix}:{stream_id}"
 

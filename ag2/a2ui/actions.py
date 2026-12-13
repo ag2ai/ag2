@@ -22,7 +22,6 @@ deterministic server logic on click.
 """
 
 from collections.abc import Callable, Iterable
-from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, overload
 
@@ -30,6 +29,7 @@ from fast_depends.core import CallModel
 from fast_depends.dependencies import Provider
 from fast_depends.pydantic.schema import get_schema
 
+from ag2._invocation import guarded_call
 from ag2.tools.final import FunctionParameters
 from ag2.utils import CONTEXT_OPTION_NAME, build_model
 
@@ -161,15 +161,7 @@ class A2UIAction:
             Whatever the handler returns (opaque user value; the caller maps it
             onto the wire).
         """
-        # `asolve` annotates each keyword as a `dict[str, Any]`; the values really are arbitrary.
-        options: dict[str, Any] = click.arguments | {CONTEXT_OPTION_NAME: context}
-        async with AsyncExitStack() as stack:
-            return await self.model.asolve(
-                **options,
-                stack=stack,
-                cache_dependencies={},
-                dependency_provider=context.dependency_provider,
-            )
+        return await guarded_call(self.model, click.arguments, context, provider=context.dependency_provider)
 
 
 def collect_action_declarations(actions: Iterable[object]) -> tuple[A2UIEventAction, ...]:
