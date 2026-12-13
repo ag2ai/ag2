@@ -7,9 +7,13 @@
 import asyncio
 import json
 import sys
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
+from typing import Self
 from uuid import uuid4
 
 import pytest
@@ -38,6 +42,17 @@ class TestMemoryKnowledgeStore:
         store = MemoryKnowledgeStore()
         await store.write("/test.txt", "hello")
         assert await store.read("/test.txt") == "hello"
+
+    @pytest.mark.parametrize("path", ["/drafts/./note.md", "/drafts/../note.md"])
+    async def test_scoped_mutations_accept_literal_dot_segments(self, path: str) -> None:
+        store = MemoryKnowledgeStore()
+        scope = KnowledgeMutationScope("/log/")
+
+        await store.write_scoped(path, "draft", scope=scope)
+        assert await store.read(path) == "draft"
+
+        await store.delete_scoped(path, scope=scope)
+        assert await store.read(path) is None
 
     async def test_read_nonexistent(self) -> None:
         store = MemoryKnowledgeStore()
@@ -419,13 +434,14 @@ class TestDiskKnowledgeStore:
         assert await store.read("/test.txt") == "hello"
         assert (tmp_path / "test.txt").read_text() == "hello"
 
-    @pytest.mark.skipif(sys.platform != "linux", reason="requires a Linux /dev/shm mount")
     async def test_scoped_mutations_stay_on_the_store_mount(self) -> None:
+        if sys.platform != "linux":
+            pytest.skip("requires a Linux /dev/shm mount")
         mount = Path("/dev/shm")
         if not mount.is_mount():
             pytest.skip("/dev/shm is not mounted")
         root = mount.parent
-        scope = KnowledgeMutationScope("/log/")
+        scope = KnowledgeMutationScope(f"/{uuid4()}/")
         with TemporaryDirectory(dir=mount) as tmp:
             workspace = Path(tmp)
             local_store = DiskKnowledgeStore(workspace)
@@ -433,9 +449,9 @@ class TestDiskKnowledgeStore:
             mounted_store = DiskKnowledgeStore(root)
             note = "/" + (workspace / "notes/draft.md").relative_to(root).as_posix()
             notes = "/" + (workspace / "notes").relative_to(root).as_posix()
-            with pytest.raises(PermissionError, match="cannot cross mounts inside the store"):
+            with pytest.raises(PermissionError, match="cross mounts"):
                 await mounted_store.write_scoped(note, "new", scope=scope)
-            with pytest.raises(PermissionError, match="cannot cross mounts inside the store"):
+            with pytest.raises(PermissionError, match="cross mounts"):
                 await mounted_store.delete_scoped(notes, scope=scope)
             assert await local_store.read("/notes/draft.md") == "draft"
 
@@ -917,6 +933,82 @@ class _ExplodingStore(MemoryKnowledgeStore):
 
     async def write(self, path: str, content: str) -> None:
         raise ValueError("boom")
+
+
+class _PausedText(str):
+    _started: Callable[[], object]
+    _resume: Event
+
+    def __new__(cls, started: Callable[[], object], resume: Event) -> Self:
+        text = super().__new__(cls, "scoped")
+        text._started = started
+        text._resume = resume
+        return text
+
+    def encode(self, encoding: str = "utf-8", errors: str = "strict") -> bytes:
+        self._started()
+        if not self._resume.wait(timeout=5):
+            raise TimeoutError("Test did not resume the write")
+        return super().encode(encoding, errors)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="DiskKnowledgeStore is POSIX-only")
+@pytest.mark.asyncio
+class TestLockedScopedDiskMutations:
+    async def test_cancellation_discards_a_queued_write(self, tmp_path: Path) -> None:
+        inner = DiskKnowledgeStore(tmp_path)
+        lock = _FakeLock()
+        store = LockedKnowledgeStore(inner, lock)
+        scope = KnowledgeMutationScope("/log/")
+        loop = asyncio.get_running_loop()
+        resume = Event()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            loop.set_default_executor(pool)
+            occupying_worker = loop.run_in_executor(None, resume.wait, 5)
+            writer = asyncio.create_task(store.write_scoped("/note.md", "scoped", scope=scope))
+            try:
+                await asyncio.sleep(0)
+                assert lock.acquired == [("store:write:/note.md", 30.0)]
+                writer.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(writer, timeout=1)
+                assert lock.released == ["store:write:/note.md"]
+            finally:
+                resume.set()
+                await occupying_worker
+
+        assert await store.read("/note.md") is None
+
+    async def test_cancellation_keeps_a_running_write_serialized(self, tmp_path: Path) -> None:
+        inner = DiskKnowledgeStore(tmp_path)
+        lock = _FakeLock()
+        store = LockedKnowledgeStore(inner, lock)
+        scope = KnowledgeMutationScope("/log/")
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        resume = Event()
+        text = _PausedText(partial(loop.call_soon_threadsafe, started.set), resume)
+        writer = asyncio.create_task(store.write_scoped("/note.md", text, scope=scope))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=3)
+            writer.cancel()
+            reader = asyncio.create_task(inner.read("/note.md"))
+            next_writer = asyncio.create_task(inner.write("/note.md", "next"))
+            await asyncio.sleep(0)
+            assert lock.released == []
+            assert not writer.done()
+            assert not reader.done()
+            assert not next_writer.done()
+        finally:
+            resume.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await writer
+        assert await reader == "scoped"
+        await next_writer
+        assert await inner.read("/note.md") == "next"
+        assert lock.released == ["store:write:/note.md"]
 
 
 @pytest.mark.asyncio

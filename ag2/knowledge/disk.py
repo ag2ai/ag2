@@ -7,8 +7,10 @@ import contextlib
 import os
 import shutil
 import sys
-from collections.abc import Generator
+from collections.abc import Callable, Generator
+from functools import partial
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from watchdog.observers import Observer
@@ -135,18 +137,55 @@ class _DiskChangeSubscription:
             self._observer.join(timeout=2.0)
 
 
-def _is_within(path: Path, directory: Path) -> bool:
+def _is_within_protected_path(path: Path, directory: Path) -> bool:
     depth = len(directory.parts)
     if len(path.parts) < depth:
         return False
     candidate = Path(*path.parts[:depth])
     if str(candidate).casefold() == str(directory).casefold():
         return True
-    # Compare filesystem identity as well, e.g. for equivalent Unicode spellings on macOS.
+    # The protected directory also reserves filesystem aliases such as Unicode spellings.
     try:
         return candidate.samefile(directory)
     except (FileNotFoundError, NotADirectoryError):
         return False
+
+
+def _linux_mount_id(path: Path) -> int:
+    if sys.platform != "linux":
+        raise NotImplementedError("Mount IDs are only supported on Linux.")
+    try:
+        fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+        try:
+            with Path(f"/proc/self/fdinfo/{fd}").open(encoding="ascii") as info:
+                for line in info:
+                    if line.startswith("mnt_id:"):
+                        return int(line.partition(":")[2])
+        finally:
+            os.close(fd)
+        raise ValueError("Missing mnt_id in fdinfo")
+    except (OSError, ValueError) as exc:
+        raise PermissionError("Cannot verify the filesystem mount for a scoped knowledge mutation.") from exc
+
+
+def _linux_is_within(path: Path, directory: Path) -> bool:
+    if path.is_relative_to(directory):
+        return True
+    if len(path.parts) < len(directory.parts):
+        return False
+    # Check divergent components from the root down: unrelated mount-table
+    # entries need not be accessible below the point where they diverge.
+    candidate = actual = Path("/")
+    try:
+        for left, right in zip(path.parts[1:], directory.parts[1:]):
+            candidate /= left
+            actual /= right
+            if candidate != actual and not candidate.samefile(actual):
+                return False
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    # A bind mount and its source can share an inode without being the same location.
+    return _linux_mount_id(candidate) == _linux_mount_id(directory)
 
 
 def _linux_mount_points() -> Generator[Path]:
@@ -165,11 +204,13 @@ def _linux_mount_points() -> Generator[Path]:
 
 
 def _crosses_mount(root: Path, target: Path, *, recursive: bool) -> bool:
+    if sys.platform == "win32":
+        raise NotImplementedError("Scoped disk mutations are only supported on POSIX systems.")
     if sys.platform == "linux":
         return any(
             len(mount.parts) > len(root.parts)
-            and _is_within(mount, root)
-            and (_is_within(target, mount) or (recursive and _is_within(mount, target)))
+            and _linux_is_within(mount, root)
+            and (_linux_is_within(target, mount) or (recursive and _linux_is_within(mount, target)))
             for mount in _linux_mount_points()
         )
 
@@ -191,6 +232,46 @@ def _crosses_mount(root: Path, target: Path, *, recursive: bool) -> bool:
     return False
 
 
+class _ScopedMutation:
+    def __init__(self, mutate: Callable[[], None]) -> None:
+        self._mutate = mutate
+        self._claim = Lock()
+        self._started = False
+        self._cancelled = False
+
+    def run(self) -> None:
+        with self._claim:
+            if self._cancelled:
+                return
+            self._started = True
+        self._mutate()
+
+    def cancel_if_queued(self) -> bool:
+        with self._claim:
+            if self._started:
+                return False
+            self._cancelled = True
+            return True
+
+
+async def _run_scoped_mutation(mutate: Callable[[], None]) -> None:
+    operation = _ScopedMutation(mutate)
+    execution = asyncio.get_running_loop().run_in_executor(None, operation.run)
+    try:
+        await asyncio.shield(execution)
+    except asyncio.CancelledError:
+        if operation.cancel_if_queued():
+            execution.cancel()
+            raise
+        # A LockedKnowledgeStore must not release its lock before the worker finishes.
+        while not execution.done():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.shield(execution)
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            execution.result()
+        raise
+
+
 class DiskKnowledgeStore:
     """Persistent KnowledgeStore backed by the local filesystem.
 
@@ -208,6 +289,9 @@ class DiskKnowledgeStore:
 
     def __init__(self, root: str | os.PathLike[str]) -> None:
         self._root = Path(root)
+        # Scoped mutations run in a worker. Serialize this instance's other
+        # reads and mutations with that worker, including across path aliases.
+        self._io_lock = asyncio.Lock()
 
     def _resolve(self, path: str) -> Path:
         """Map virtual path to real filesystem path."""
@@ -218,9 +302,11 @@ class DiskKnowledgeStore:
         return resolved
 
     def _scoped_target(self, path: str, scope: KnowledgeMutationScope, *, recursive: bool = False) -> Path:
+        if any(segment in (".", "..") for segment in path.split("/")):
+            raise PermissionError("Use a path without '.' or '..' segments.")
         target = self._resolve(scope.check_path(path, recursive=recursive))
         protected = self._resolve(scope.protected_path)
-        if _is_within(target, protected) or (recursive and _is_within(protected, target)):
+        if _is_within_protected_path(target, protected) or (recursive and _is_within_protected_path(protected, target)):
             raise PermissionError(scope._denial_message())
         if _crosses_mount(self._root.resolve(), target, recursive=recursive):
             raise PermissionError("Scoped knowledge mutations cannot cross mounts inside the store.")
@@ -229,16 +315,22 @@ class DiskKnowledgeStore:
         return target
 
     async def read(self, path: str) -> str | None:
-        target = self._resolve(path)
-        if not target.is_file():
-            return None
-        return target.read_bytes().decode("utf-8")
+        async with self._io_lock:
+            target = self._resolve(path)
+            if not target.is_file():
+                return None
+            return target.read_bytes().decode("utf-8")
 
     async def write(self, path: str, content: str) -> None:
-        self._write_target(self._resolve(path), content)
+        async with self._io_lock:
+            self._write_target(self._resolve(path), content)
 
     async def write_scoped(self, path: str, content: str, *, scope: KnowledgeMutationScope) -> None:
         """Write a file after validating the resolved target against the mutation scope."""
+        async with self._io_lock:
+            await _run_scoped_mutation(partial(self._write_scoped, path, content, scope))
+
+    def _write_scoped(self, path: str, content: str, scope: KnowledgeMutationScope) -> None:
         self._write_target(self._scoped_target(path, scope), content)
 
     def _write_target(self, target: Path, content: str) -> None:
@@ -246,16 +338,11 @@ class DiskKnowledgeStore:
         target.write_bytes(content.encode("utf-8"))
 
     async def list(self, path: str = "/") -> list[str]:
-        target = self._resolve(path)
-        if not target.is_dir():
-            return []
-        children: list[str] = []
-        for entry in sorted(target.iterdir()):
-            if entry.is_dir():
-                children.append(entry.name + "/")
-            else:
-                children.append(entry.name)
-        return children
+        async with self._io_lock:
+            target = self._resolve(path)
+            if not target.is_dir():
+                return []
+            return [entry.name + "/" if entry.is_dir() else entry.name for entry in sorted(target.iterdir())]
 
     def _prune_empty_parents(self, start: Path, root: Path) -> None:
         """Remove empty directories from ``start`` up to, but never including, ``root``."""
@@ -268,10 +355,15 @@ class DiskKnowledgeStore:
             current = current.parent
 
     async def delete(self, path: str) -> None:
-        self._delete_target(self._resolve(path))
+        async with self._io_lock:
+            self._delete_target(self._resolve(path))
 
     async def delete_scoped(self, path: str, *, scope: KnowledgeMutationScope) -> None:
         """Delete a resolved subtree after checking the scope and mount boundaries."""
+        async with self._io_lock:
+            await _run_scoped_mutation(partial(self._delete_scoped, path, scope))
+
+    def _delete_scoped(self, path: str, scope: KnowledgeMutationScope) -> None:
         self._delete_target(self._scoped_target(path, scope, recursive=True))
 
     def _delete_target(self, target: Path) -> None:
@@ -284,29 +376,32 @@ class DiskKnowledgeStore:
         self._prune_empty_parents(target.parent, self._root.resolve())
 
     async def exists(self, path: str) -> bool:
-        return self._resolve(path).exists()
+        async with self._io_lock:
+            return self._resolve(path).exists()
 
     async def append(self, path: str, content: str) -> int:
-        target = self._resolve(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        payload = content.encode("utf-8")
-        with target.open("ab") as fh:
-            offset = fh.tell()
-            fh.write(payload)
-        return offset
+        async with self._io_lock:
+            target = self._resolve(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            payload = content.encode("utf-8")
+            with target.open("ab") as fh:
+                offset = fh.tell()
+                fh.write(payload)
+            return offset
 
     async def read_range(self, path: str, start: int, end: int | None = None) -> str:
-        target = self._resolve(path)
-        if not target.is_file():
-            return ""
-        with target.open("rb") as fh:
-            fh.seek(start)
-            if end is None:
-                data = fh.read()
-            else:
-                span = max(0, end - start)
-                data = fh.read(span)
-        return data.decode("utf-8", errors="strict")
+        async with self._io_lock:
+            target = self._resolve(path)
+            if not target.is_file():
+                return ""
+            with target.open("rb") as fh:
+                fh.seek(start)
+                if end is None:
+                    data = fh.read()
+                else:
+                    span = max(0, end - start)
+                    data = fh.read(span)
+            return data.decode("utf-8", errors="strict")
 
     async def on_change(self, path: str, callback: ChangeCallback) -> ChangeSubscription:
         """Subscribe to filesystem change notifications under ``path``.
@@ -319,13 +414,14 @@ class DiskKnowledgeStore:
         by watching the parent directory and filtering events to the file.
         """
 
-        virtual_path = _normalize(path)
-        physical_target = self._resolve(virtual_path)
-        if physical_target.is_dir():
-            watch_root = physical_target
-        else:
-            physical_target.parent.mkdir(parents=True, exist_ok=True)
-            watch_root = physical_target.parent
+        async with self._io_lock:
+            virtual_path = _normalize(path)
+            physical_target = self._resolve(virtual_path)
+            if physical_target.is_dir():
+                watch_root = physical_target
+            else:
+                physical_target.parent.mkdir(parents=True, exist_ok=True)
+                watch_root = physical_target.parent
 
         try:
             loop = asyncio.get_running_loop()

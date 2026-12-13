@@ -11,7 +11,7 @@ date: 2026-12-10
 
 ## Decision
 
-The tool requests writes and deletes through `ScopedKnowledgeStore` with a `KnowledgeMutationScope` that protects `/log/`. The backend enforces the scope against the same target it mutates. Literal-key backends use the checked key; the disk backend also checks the resolved filesystem target. Locking forwards the scope to the wrapped store rather than authorizing on its behalf. Both scoped methods must be declared on the concrete class; inheritance alone cannot opt a subclass in, because it may change ordinary mutation behavior or path resolution.
+The tool requests writes and deletes through `ScopedKnowledgeStore` with a `KnowledgeMutationScope` that protects `/log/`. The backend enforces the scope against the same target it mutates. Literal-key backends use the checked key; the disk backend also checks the resolved filesystem target. Locking forwards the scope to the wrapped store rather than authorizing on its behalf. Both scoped methods must be callable and declared on the concrete class; inheritance alone cannot opt a subclass in, because it may change ordinary mutation behavior or path resolution.
 
 ## Consequences
 
