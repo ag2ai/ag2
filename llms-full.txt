@@ -275,7 +275,7 @@ If you pass `AnthropicConfig` options positionally, rewrite them as named argume
 
 ## google-genai 3.x
 
-`ag2[gemini]` requires `google-genai>=3.2,<4`. Upgrade with `pip install -U "google-genai>=3.2,<4"`. Developer API requests now go to `v1` by default; set `api_version="v1beta"` for the `-latest` aliases and the `-preview` models that exist only there. See [Gemini API Version and HTTP Client](model_configuration.md#gemini-api-version-and-http-client).
+`ag2[gemini]` requires `google-genai>=3.2,<4`. Upgrade with `pip install -U "google-genai>=3.2,<4"`. Developer API requests now go to `v1` by default; set `api_version="v1beta"` for the `-latest` aliases and the `-preview` models that exist only there. See [Gemini API Version and HTTP Client](model_configuration.md#gemini-api-version-and-http-client). For realtime sessions, see [Gemini Live configuration](live/live_agent.md#providers).
 
 ## Context policies: `assembly=`
 
@@ -1342,7 +1342,7 @@ config = MistralConfig(
 ```python
 from ag2 import Agent
 from ag2.config import MistralConfig
-from ag2.tools.builtin.image_generation import ImageGenerationTool
+from ag2.tools import ImageGenerationTool
 
 agent = Agent(
     "illustrator",
@@ -1352,7 +1352,7 @@ agent = Agent(
 reply = await agent.ask("Draw a red circle over a black square.")
 ```
 
-The image URL is a short-lived signed link, so download it promptly if you need to keep it. Mistral's tool takes no options, so `size`, `quality`, and `output_format` are ignored. The model may reply with the image and no commentary, leaving `reply.body` empty - the image is on the tool result either way.
+AG2 downloads the image and exposes its bytes in `reply.files`; the tool result retains the short-lived URL. Mistral ignores options such as `size`, `quality`, and `output_format`. See [Image Generation](multimodal/image_generation.md#mistral) for details.
 
 !!! note "Other builtin tools"
 
@@ -7077,14 +7077,14 @@ AG2 exposes two different mechanisms, because the providers expose two different
 
 ## Reading generated images
 
-Every generated image is a [`BinaryResult`](inputs.md) on `reply.files`. It carries the raw bytes and a `metadata` dict; the image's media type is stored under the `media_type` key.
+Every generated image is a [`BinaryResult`](inputs.md) on `reply.files`. It carries the raw bytes and a `metadata` dict. OpenAI reports the format under `output_format`; providers that report a MIME type use `media_type`.
 
 ```python
 reply = await agent.ask("Generate an image of a red bicycle on a beach.")
 
 for index, image in enumerate(reply.files):
     media_type = image.metadata.get("media_type", "image/png")
-    extension = media_type.split("/")[-1]
+    extension = image.metadata.get("output_format") or media_type.split("/")[-1]
     with open(f"image_{index}.{extension}", "wb") as file:
         file.write(image.data)
 ```
@@ -7122,12 +7122,15 @@ image = reply.files[0]
 | `quality` | `"low"`, `"medium"`, `"high"`, or `"auto"` |
 | `size` | e.g. `"1024x1024"`, `"1536x1024"`, or `"auto"` |
 | `background` | `"transparent"`, `"opaque"`, or `"auto"` |
-| `output_format` | `"png"`, `"jpeg"`, or `"webp"` |
-| `output_compression` | 0-100, for jpeg/webp only |
-| `partial_images` | 1-3, number of partial images to stream |
+| `output_format` | `"png"`, `"jpeg"`, `"webp"`, `"gif"`, or `"svg"`. GIF and SVG require a [compatible OpenAI image model](https://developers.openai.com/api/docs/guides/image-generation). |
+| `output_compression` | 0-100, for JPEG and WebP only |
+| `partial_images` | 1-3, number of partial images to stream. Not supported for GIF. |
+
+!!! tip "Generating a GIF"
+    Start with `ImageGenerationTool(output_format="gif", size="512x512")` and leave `partial_images` unset. OpenAI limits how many frames fit at a given size.
 
 !!! warning
-    `ImageGenerationTool` requires the Responses API. Using it with the Chat Completions API (`OpenAICompletionsConfig`) raises an `UnsupportedToolError`.
+    With OpenAI, `ImageGenerationTool` requires the Responses API. Using it with `OpenAICompletionsConfig` raises an `UnsupportedToolError`.
 
 ## Mistral
 
@@ -7204,7 +7207,7 @@ config = GeminiConfig(
 
 ## Editing an existing image
 
-To edit an image instead of generating one from scratch, pass it in as an [`ImageInput`](inputs.md) alongside your instruction. The edited image is returned on `reply.files`, exactly like a freshly generated one - so the same image can be sent back in for further rounds of editing.
+To edit an image instead of generating one from scratch, pass it in as an [`ImageInput`](inputs.md) alongside your instruction. The edited image is returned on `reply.files`. To send it back for further edits, use a format the provider accepts as input. For example, OpenAI can generate SVG but does not accept SVG as image input.
 
 === "OpenAI"
     ```python linenums="1"
@@ -10464,7 +10467,7 @@ agent = Agent(
 
 ## Image Generation
 
-`ImageGenerationTool` instructs the model to generate images inline during a conversation. Generated images are returned via `reply.files`.
+`ImageGenerationTool` instructs OpenAI or Mistral to generate images inline during a conversation. Generated images are returned via `reply.files`.
 
 ```python
 from ag2 import Agent
@@ -10486,11 +10489,10 @@ agent = Agent(
 
 reply = await agent.ask("Generate a logo for a coffee shop.")
 for image in reply.files:
-    print(image.metadata.get("media_type"), len(image.data))
+    print(image.metadata.get("output_format"), len(image.data))
 ```
 
-!!! note
-    `ImageGenerationTool` is only supported by OpenAI (Responses API). Gemini generates images through a response modality rather than a tool. See [Image Generation](../multimodal/image_generation.md) for the full guide covering both providers.
+See [Image Generation](../multimodal/image_generation.md) for OpenAI output formats, Mistral setup, and Gemini's separate image response modality.
 
 ## X Search
 
@@ -11594,13 +11596,10 @@ def fetch_secure_data(
 
 ## Variables Over a Protocol Connection
 
-When an agent is served over - or delegates through - A2A, NLIP, A2UI or AG-UI, the
-conversation's variables are synced with the peer on every message. An inbound payload
-is merged into the turn's variables before the agent runs, and the turn's variables are
-sent back to the peer with the reply.
-
-That makes variables a channel, not just local state: the peer reads what you put there,
-and writes what the turn sees.
+A2A, NLIP, A2UI and AG-UI can carry conversation variables alongside messages. The
+transport determines when it carries variables. For example, A2A syncs variables on
+ordinary requests and completed replies, not on human-input prompts or answers.
+A peer can read exported variables and write the variables that it is allowed to update.
 
 !!! warning "Reserved namespaces are never authored by a peer"
 
@@ -11611,9 +11610,15 @@ and writes what the turn sees.
     gated tool by sending one, and a peer is not shown yours. Do not use those prefixes
     for your own variables; they will not survive the wire.
 
-Everything else round-trips. Treat a variable as readable by the peer and writable by it:
-keep secrets in [dependencies](inject.md) instead, which are never synced, and do not let
-a variable a peer can set decide something the peer should not control.
+In A2A and NLIP agent turns, `Scope.LOCAL` bindings stay in the branch that owns
+them. The peer cannot read or replace them through variable sync. A `Scope.SHARED`
+value can be sent to a peer, but an incoming update cannot replace a binding declared
+shared on the receiving side. A2UI server actions also reject incoming updates to
+locally declared `Scope.LOCAL` and `Scope.SHARED` bindings.
+
+Treat ordinary variables as readable and writable by the peer. Keep secrets and
+authorization settings in [dependencies](inject.md), which are
+never synced.
 
 ---
 
@@ -12217,6 +12222,10 @@ agent = Agent(
 Since `TelemetryMiddleware` emits standard OpenTelemetry spans, any OTLP-compatible backend works - Grafana Tempo, Jaeger, Datadog, Honeycomb, Langfuse, Arize AX, Arize Phoenix, and others. Swap the `ConsoleSpanExporter` from the Quick Start above for an `OTLPSpanExporter` pointed at your backend (or a local OpenTelemetry Collector); nothing else about the instrumentation changes.
 
 For Arize users, [Arize AX](https://arize.com/docs/ax/integrations/python-agent-frameworks/ag2/ag2-tracing) provides a managed production path for tracing, evaluating, and monitoring AG2 agents, while [Arize Phoenix](https://arize.com/docs/phoenix) is the open-source path for local development or self-hosted inspection. The same traces can support follow-on workflows such as [agent evaluation](https://arize.com/ai-agents/agent-evaluation/) and [LLM evaluation](https://arize.com/resources/llm-evaluation/).
+
+To export traces to Agnost AI over OTLP/HTTP, follow the [manual OpenTelemetry setup in the Agnost AI guide](https://docs.agnost.ai/ag2#manual-setup-opentelemetry). The guide shows how to group spans by user and conversation and add a separate root span if you need transcript text. AG2 includes message content, tool arguments, and tool results in spans by default. Review [Content Capture](agent.md#content-capture) and redact sensitive fields before exporting traces.
+
+To export traces to [cetra](https://cetra.sh), an open-source LLM observability and evaluation platform, point the `OTLPSpanExporter` at `<CETRA_URL>/v1/traces` with an `Authorization: Bearer sk-cetra-...` header, or pass `cetra.tracer_provider()` from the `cetra-sdk` package as the middleware's `tracer_provider`. The [AG2 guide in the cetra docs](https://cetra.sh/docs/integrations/ag2/) shows the full setup and the spans you get.
 
 ---
 
@@ -14635,6 +14644,8 @@ if __name__ == "__main__":
     )
     ```
 
+    Gemini Live is only available on `v1beta` in the Gemini Developer API. When AG2 creates a Developer API client, it uses `v1beta` for Live sessions unless you set `GOOGLE_GENAI_API_VERSION` or specify `api_version` in `config["http_options"]`. AG2 leaves the default version unchanged for Vertex AI and for clients you pass as `client=`.
+
     Available voices: `Aoede`, `Charon`, `Fenrir`, `Kore`, `Leda`, `Orus`, `Puck`, `Zephyr`.
 
     !!! warning
@@ -16323,7 +16334,13 @@ await writer.persist(stream.id, events)
 loaded = await writer.load(stream.id)  # -> list[UnknownEvent]
 ```
 
-Persisted events land at `/log/{stream_id}.jsonl`. Rewriting a raw record retains its original type label and fields. To use the records as a trajectory, [decode them before calling `resume()`](../resume.md#capture-persist-resume).
+Persisted events land at `/log/{stream_id}.jsonl`. The model's `knowledge` tool can read and list `/log/`, but cannot write to or delete it. The tool also cannot delete the store root. `EventLogWriter` and application code that calls the store directly are unaffected.
+
+Memory, SQLite, Disk, and Redis stores support scoped writes and deletes through the tool. A custom store, including a subclass of a built-in store, is read-only through the tool unless its concrete class declares both callable `ScopedKnowledgeStore` methods. Inheriting the methods is not enough. Its `write_scoped` and `delete_scoped` methods must enforce the supplied `KnowledgeMutationScope` on the same target they mutate, including any aliases introduced by the backend. For a store that uses virtual paths as literal keys, `scope.check_path(path)` returns the checked key. Pass `recursive=True` for a delete that includes descendants. The scope reserves case variants of `/log/` even in case-sensitive stores.
+
+On disk, keep the store's filesystem layout under application control. Do not configure event log entries to refer to tool-writable files outside the log directory. The tool rejects mutations on disk paths with `.` or `..` segments or that cross mounts inside the store. It also rejects writes to files with multiple hard links. On Linux, scoped mutations use `/proc/self/mountinfo` and, when comparing alternate spellings of a filesystem path, `/proc/self/fdinfo`.
+
+Rewriting a raw record retains its original type label and fields. To use the records as a trajectory, [decode them before calling `resume()`](../resume.md#capture-persist-resume).
 
 When an `Agent` is given a `KnowledgePlugin`, it runs this `persist(...)` step for you at the end of every `ask()` - so you only call `EventLogWriter` directly in a custom harness. Set `KnowledgePlugin(store, write_event_log=False)` to turn the automatic write off (e.g. when the store is purely user-facing memory rather than a transcript archive); if the writer raises, the turn still returns its reply and an `EventLogFailed` event is emitted on the stream.
 
@@ -16343,7 +16360,7 @@ store = LockedKnowledgeStore(inner, lock=your_distributed_lock)
 ```
 
 !!! note
-    Reads are not locked (safe for concurrent access on all backends). Only `write`, `delete`, and `append` acquire the lock. Lock keys are of the form `store:write:{path}`.
+    Reads do not acquire the wrapper's lock. `write`, `delete`, `append`, and scoped mutations acquire a lock named `store:write:{path}` with a 30-second TTL. The wrapper does not renew the lease; if a mutation outlasts it, cross-process exclusion depends on the lock provider. The wrapper only forwards scoped mutations to a wrapped store that explicitly supports them.
 
 ---
 
@@ -19089,12 +19106,9 @@ See [Extensions](client.md#extensions) for activating them on the client.
 
 ## Conversation Variables
 
-The caller's message can carry a variables payload, which is merged into the served turn's
-variables before the agent runs, and the turn's variables travel back on the reply. Treat
-them as caller-writable and caller-readable: anything the caller should not set or see
-belongs in `dependencies`, which are never synced. Keys under the reserved
-`ag:` / `a2a:` prefixes are stripped in both directions. See
-[Variables over a protocol connection](../context/variables.md#variables-over-a-protocol-connection).
+Ordinary conversation variables sync in both directions between the caller and the
+served agent. See [Variables over a protocol connection](../context/variables.md#variables-over-a-protocol-connection)
+for the scope rules and where to store private configuration.
 
 ## Adding Cross-cutting Middleware
 
@@ -19215,12 +19229,10 @@ The remote agent recovers the entire prior context on every turn - there is no s
 
 ## Conversation Variables
 
-Every request also carries the conversation's variables to the server, and the server's
-reply carries its own back - merged into the calling turn before the local tools run. So
-a variable is readable and writable by the remote end; keep anything the peer should not
-see or set in `dependencies`, which are never synced. Keys under the reserved
-`ag:` / `a2a:` prefixes are stripped in both directions. See
-[Variables over a protocol connection](../context/variables.md#variables-over-a-protocol-connection).
+Ordinary conversation variables sync with the server, and the client merges the reply's
+updates before local tools run. See
+[Variables over a protocol connection](../context/variables.md#variables-over-a-protocol-connection)
+for the scope rules and where to store private configuration.
 
 ## Local Tools (forwarded from the server)
 
