@@ -4,8 +4,13 @@
 
 import pytest
 
+from ag2 import Agent
 from ag2.a2a.mappers import build_tool_result_message, events_to_payload, parse_message, payload_to_events
 from ag2.events import (
+    ClientToolHandoff,
+    ModelRequest,
+    ModelResponse,
+    TextInput,
     ToolCallEvent,
     ToolCallsEvent,
     ToolErrorEvent,
@@ -13,7 +18,30 @@ from ag2.events import (
     ToolResultEvent,
     ToolResultsEvent,
 )
+from ag2.testing import TestConfig, TrackingConfig
 from ag2.types import SendableMessage
+
+
+@pytest.mark.asyncio
+async def test_mixed_tool_batch_resumes_after_history_round_trip() -> None:
+    local = ToolCallEvent(name="local")
+    remote = ToolCallEvent(name="remote")
+    response = ModelResponse(tool_calls=ToolCallsEvent([local, remote]))
+    local_result = ToolResultsEvent([ToolResultEvent.from_call(local, "amber")])
+    remote_result = ToolResultEvent.from_call(remote, "indigo")
+    handoff = ClientToolHandoff(tool_calls=ToolCallsEvent([remote]), response_force=True)
+    request = ModelRequest([TextInput("Call both tools")])
+    parsed = parse_message(
+        build_tool_result_message(
+            [remote_result], task_id="task-1", history_events=[request, response, local_result, handoff]
+        )
+    )
+    model = TrackingConfig(TestConfig("Done."))
+
+    await Agent("server", config=model).resume(*parsed.history_events, ToolResultsEvent(parsed.tool_results))
+
+    [call] = model.calls
+    assert call.messages == (request, response, local_result, ToolResultsEvent([remote_result]))
 
 
 def test_tool_calls_event_wrapper_round_trips() -> None:

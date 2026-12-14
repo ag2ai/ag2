@@ -17,6 +17,7 @@ from ag2.events import (
     BaseEvent,
     BinaryInput,
     BinaryType,
+    ClientToolCallEvent,
     DataInput,
     DrainedModelRequest,
     Input,
@@ -420,6 +421,11 @@ def _fold_history(events: Iterable[BaseEvent]) -> _History:
                 continue
             current = pending = history.add_response(event, set(guard.call_ids) if guard else set(), legacy)
             legacy = False
+        elif isinstance(event, ClientToolCallEvent):
+            # The handoff response is dispatch-only. The retained call event
+            # carries the approved name without changing the signed original.
+            if pending is not None and (original_call := pending.calls.get(event.id)) is not None:
+                history.handoffs.setdefault(_call_key(original_call), event.name)
         elif isinstance(event, (ToolResultsEvent, ToolResultEvent)):
             batched = isinstance(event, ToolResultsEvent)
             batch = event.results if isinstance(event, ToolResultsEvent) else [event]
@@ -482,9 +488,7 @@ def _ordinary_blocks(
                 call.name,
             )
             continue
-        content.append({
-            "toolUse": {"toolUseId": call.id, "name": call.name, "input": json.loads(call.arguments or "{}")}
-        })
+        content.append({"toolUse": {"toolUseId": call.id, "name": call.name, "input": call.replay_arguments_dict()}})
     return content
 
 

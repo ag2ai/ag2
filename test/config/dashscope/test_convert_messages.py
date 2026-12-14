@@ -24,6 +24,7 @@ from ag2.events import (
     TextInput,
     ToolCallEvent,
     ToolCallsEvent,
+    ToolErrorEvent,
     ToolNotFoundEvent,
     ToolResultEvent,
     ToolResultsEvent,
@@ -103,6 +104,26 @@ def test_replay_multipart_assistant_preserves_blocks_and_tool_call() -> None:
             "tool_calls": [{"id": "tc_1", "type": "function", "function": {"name": "echo", "arguments": arguments}}],
         },
         {"role": "tool", "tool_call_id": "tc_1", "content": "ok"},
+    ]
+
+
+def test_replay_preserves_malformed_arguments_and_their_tool_error() -> None:
+    arguments = '{"city": "Par'
+    call = ToolCallEvent(id="tc_1", name="get_weather", arguments=arguments)
+    response = ModelResponse(tool_calls=ToolCallsEvent([call]))
+    error = ToolErrorEvent.from_call(call, ValueError("Invalid arguments"))
+
+    messages = convert_messages([], [response, ToolResultsEvent([error])], SerializerCls)
+
+    assert messages == [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "tc_1", "type": "function", "function": {"name": "get_weather", "arguments": arguments}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "tc_1", "content": "ValueError: Invalid arguments\n"},
     ]
 
 

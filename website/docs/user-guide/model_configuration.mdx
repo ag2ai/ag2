@@ -738,10 +738,10 @@ config = MistralConfig(
 
 `ImageGenerationTool` is executed by Mistral, not locally. The call and its result are surfaced as `BuiltinToolCallEvent` and `BuiltinToolResultEvent`, and the generated image arrives as a `UrlInput`:
 
-```python linenums="1" hl_lines="6"
+```python linenums="1" hl_lines="8"
 from ag2 import Agent
 from ag2.config import MistralConfig
-from ag2.tools.builtin.image_generation import ImageGenerationTool
+from ag2.tools import ImageGenerationTool
 
 agent = Agent(
     "illustrator",
@@ -751,7 +751,7 @@ agent = Agent(
 reply = await agent.ask("Draw a red circle over a black square.")
 ```
 
-The image URL is a short-lived signed link, so download it promptly if you need to keep it. Mistral's tool takes no options, so `size`, `quality`, and `output_format` are ignored. The model may reply with the image and no commentary, leaving `reply.body` empty — the image is on the tool result either way.
+AG2 downloads the image and exposes its bytes in `#!python reply.files`; the tool result retains the short-lived URL. Mistral ignores options such as `size`, `quality`, and `output_format`. See [Image Generation](/docs/user-guide/multimodal/image_generation/#mistral) for details.
 
 !!! note "Other builtin tools"
 
