@@ -93,6 +93,7 @@ class AgentExecutor:
         "_stream_progress",
         "_context_provider",
         "_session_store",
+        "_stateless_http",
         "_elicitation_policy",
         "_client_model",
         "_paused",
@@ -107,6 +108,7 @@ class AgentExecutor:
         stream_progress: bool = True,
         context_provider: "ContextProvider | None" = None,
         session_store: SessionStore | None = None,
+        stateless_http: bool = False,
         elicitation_policy: ElicitationPolicy = "ask",
         client_model: bool = False,
         paused_runs: PausedRuns | None = None,
@@ -116,6 +118,7 @@ class AgentExecutor:
         self._stream_progress = stream_progress
         self._context_provider = context_provider
         self._session_store = session_store
+        self._stateless_http = stateless_http
         self._elicitation_policy = elicitation_policy
         # Off unless the operator turned it on: borrowing the caller's model
         # moves cost, capability and reproducibility to them.
@@ -404,8 +407,10 @@ class AgentExecutor:
         principal = _principal()
         if conversation is not None:
             return self._session_store.by_handle(conversation, principal=principal)
-        if not _is_modern(request_context) and (session_id := _session_id(request_context)) is not None:
-            return self._session_store.session(session_id, principal=principal)
+        if not _is_modern(request_context):
+            session_id = _session_id(request_context, stateless_http=self._stateless_http)
+            if session_id is not None:
+                return self._session_store.session(session_id, principal=principal)
         return self._session_store.fresh(principal=principal)
 
     def _elicitor(
@@ -558,16 +563,18 @@ def _is_modern(request_context: "ServerRequestContext[Any, Any]") -> bool:
     return request_context.protocol_version in MODERN_PROTOCOL_VERSIONS
 
 
-def _session_id(request_context: "ServerRequestContext[Any, Any]") -> str | None:
+def _session_id(request_context: "ServerRequestContext[Any, Any]", *, stateless_http: bool = False) -> str | None:
     """The MCP session key for this call — handshake era only.
 
-    Over streamable HTTP that is the ``mcp-session-id`` header (stateful
-    transports only); over stdio all turns share one per-process session. The
-    modern era issues no session id, so callers must establish the era first.
+    Over streamable HTTP that is the ``mcp-session-id`` header, validated by
+    the stateful transport; a stateless transport has no session to validate.
+    Over stdio all turns share one per-process session.
     """
     request = getattr(request_context, "request", None)
     if request is None:
         return STDIO_SESSION
+    if stateless_http:
+        return None
     headers = getattr(request, "headers", None)
     return headers.get("mcp-session-id") if headers is not None else None
 

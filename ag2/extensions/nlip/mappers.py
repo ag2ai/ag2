@@ -11,6 +11,7 @@ from pydantic_core import PydanticSerializationError, to_json
 
 from ag2.events import (
     BaseEvent,
+    ClientToolHandoff,
     DataInput,
     Input,
     ModelMessage,
@@ -301,6 +302,8 @@ def payload_to_events(payload: Mapping[str, Any]) -> list[BaseEvent]:
 
 
 def _event_to_dict(ev: BaseEvent) -> dict[str, Any] | None:
+    if isinstance(ev, ClientToolHandoff):
+        return None
     if isinstance(ev, ModelRequest):
         return {"kind": _KIND_USER_INPUT, "parts": [_input_to_dict(p) for p in ev.parts]}
     if isinstance(ev, ToolResultsEvent):

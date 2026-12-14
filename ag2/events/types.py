@@ -5,7 +5,7 @@
 from copy import copy
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
-from typing import Any, Self
+from typing import Any, Self, Union
 from uuid import uuid4
 
 from .base import BaseEvent, Field
@@ -142,7 +142,8 @@ class BinaryResult:
 class ModelResponse(ModelEvent):
     """Final model response produced for a given request."""
 
-    message: ModelMessage | MultipartModelMessage | None = Field(default=None, kw_only=False)
+    # Event classes overload `|` for the subscription DSL, not type unions.
+    message: Union[ModelMessage, MultipartModelMessage, None] = Field(default=None, kw_only=False)  # noqa: UP007
     tool_calls: ToolCallsEvent = Field(default_factory=ToolCallsEvent)
     usage: Usage = Field(default_factory=Usage)
     response_force: bool = False
@@ -189,6 +190,17 @@ class ModelResponse(ModelEvent):
         if self.tool_calls:
             msg["tool_calls"] = self.tool_calls.to_api()
         return msg
+
+
+class ClientToolHandoff(ModelResponse):
+    """Ends a turn by handing pending tool calls to the application.
+
+    The original model response already records the calls for replay. This
+    event is for dispatch only and is not retained in history by default.
+    """
+
+    __transient__ = True
+    __conversational__ = False
 
 
 class UsageEvent(InertEvent):

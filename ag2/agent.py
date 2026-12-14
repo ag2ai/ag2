@@ -59,7 +59,13 @@ from .events.lifecycle import (
     ObserverStarted,
 )
 from .exceptions import ConfigNotProvidedError, HumanInputError
-from .history import CANCELLED_TOOL_RESULT, HUMAN_INPUT_ABANDONED_TOOL_RESULT, History, close_unanswered_tool_calls
+from .history import (
+    CANCELLED_TOOL_RESULT,
+    HUMAN_INPUT_ABANDONED_TOOL_RESULT,
+    History,
+    _require_decoded_events,
+    close_unanswered_tool_calls,
+)
 from .hitl import HumanHook, default_hitl_hook, wrap_hitl
 from .knowledge.config import KnowledgeConfig as KnowledgeConfig
 from .knowledge.plugin import validate_knowledge_middleware
@@ -1356,6 +1362,8 @@ class Agent(PluginTarget, Generic[TResult]):
         """
         stream = stream or MemoryStream()
         *history, trigger = events
+        _require_decoded_events(events)
+        stream.history._require_replayable()
         await stream.history.replace(history)
 
         context = self.__build_context(
@@ -1497,6 +1505,7 @@ class Agent(PluginTarget, Generic[TResult]):
         response_schema: ResponseProto[Any] | type | None | Omit = omit,
     ) -> AsyncGenerator[tuple[Callable[[], Awaitable[AgentReply[Any, Any]]], RunLifecycle | None]]:
         """Resolve invocation plugins and bracket their context contributions."""
+        context.stream.history._require_replayable()
         plugins = _TurnPlugins(additional_plugins)
         additional_middleware = tuple(additional_middleware)
         validate_knowledge_middleware(chain(self._middleware, plugins.middleware, additional_middleware))
@@ -1692,7 +1701,7 @@ class Agent(PluginTarget, Generic[TResult]):
 
                 messages = [
                     message
-                    for message in await context.stream.history.get_events()
+                    for message in await context.stream.history._get_replay_events()
                     if is_conversational(message)
                     or isinstance(message, (ModelReasoning, ProviderReplay, StatusObservation))
                 ]
@@ -1862,7 +1871,7 @@ async def _execute_turn(event: BaseEvent, context: Context) -> ModelResponse:
     if isinstance(event, ModelRequest):
         leftover = _drain_pending(context)
         if leftover is not None:
-            event = ModelRequest([*leftover.parts, *event.parts], origin=event.origin)
+            event = ModelRequest([*leftover.parts, *event.parts], origin=event.origin, starts_turn=event.starts_turn)
 
     # Sending the event triggers _call_client via the stream subscriber,
     # which drains any pending enqueued input before the LLM call.
@@ -1909,7 +1918,7 @@ def _drain_pending(context: Context) -> ModelRequest | None:
     Returns ``None`` if the queue was empty (so callers can short-circuit).
     Multiple enqueues are merged because the wire form only cares about the
     flat list of parts — one merged request keeps history compact. The merged
-    request is user input if any queued message was.
+    request continues the current turn; it is user input if any queued message was.
     """
     queue = context.pending_messages
     if not queue:
@@ -1917,7 +1926,7 @@ def _drain_pending(context: Context) -> ModelRequest | None:
     parts: list[Input] = [part for request in queue for part in request.parts]
     origin: RequestOrigin = "user" if any(request.origin == "user" for request in queue) else "service"
     queue.clear()
-    return ModelRequest(parts, origin=origin)
+    return ModelRequest(parts, origin=origin, starts_turn=False)
 
 
 @asynccontextmanager

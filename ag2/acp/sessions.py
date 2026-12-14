@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID, uuid4
 
-from ag2.history import MemoryStorage, Storage
+from ag2.history import HistoryDecoder, MemoryStorage, Storage
 from ag2.stream import MemoryStream
 
 from .types import McpServer
@@ -132,6 +132,7 @@ class SessionConfig:
       is dropped on the next access (``None`` = no expiry).
     * ``storage`` — pluggable history backend shared across sessions, each keyed
       by its own stream id. Defaults to an in-memory :class:`MemoryStorage`.
+    * ``decode_history`` — application decoder for raw history, required with JSON Redis storage.
     * ``max_queued`` — how many prompts may wait behind the running turn on one
       session before further prompts are rejected.
 
@@ -166,6 +167,7 @@ class SessionConfig:
     max_concurrent_turns: int = 8
     max_active_prompts: int = 64
     retain_history: bool = False
+    decode_history: HistoryDecoder | None = None
 
     def __post_init__(self) -> None:
         if self.retain_history and self.storage is None:
@@ -373,6 +375,7 @@ class SessionStore:
 
     __slots__ = (
         "_storage",
+        "_decode_history",
         "_max",
         "_ttl",
         "_max_queued",
@@ -391,6 +394,7 @@ class SessionStore:
         max_sessions: int = 1024,
         ttl: float | None = None,
         storage: Storage | None = None,
+        decode_history: HistoryDecoder | None = None,
         max_queued: int = 8,
         max_concurrent_turns: int = 8,
         max_active_prompts: int = 64,
@@ -411,6 +415,7 @@ class SessionStore:
                 f"({max_concurrent_turns}); otherwise no turn could ever reach a slot."
             )
         self._storage = storage if storage is not None else MemoryStorage()
+        self._decode_history = decode_history
         self._max = max_sessions
         self._ttl = ttl
         self._max_queued = max_queued
@@ -431,6 +436,7 @@ class SessionStore:
             max_sessions=config.max_sessions,
             ttl=config.ttl,
             storage=config.storage,
+            decode_history=config.decode_history,
             max_queued=config.max_queued,
             max_concurrent_turns=config.max_concurrent_turns,
             max_active_prompts=config.max_active_prompts,
@@ -578,7 +584,9 @@ class SessionStore:
         they are added, by unsubscribing when the turn ends.
         """
         if session.stream is None:
-            session.stream = MemoryStream(storage=self._storage, id=session.stream_id)
+            session.stream = MemoryStream(
+                storage=self._storage, id=session.stream_id, decode_history=self._decode_history
+            )
         return session.stream
 
     async def close(self, session_id: str) -> None:
