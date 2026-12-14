@@ -34,6 +34,7 @@ from ag2.config import ModelProvider
 from ag2.events import HumanInputRequest, HumanMessage
 from ag2.testing import TestConfig
 from ag2.tools import Toolkit
+from ag2.tools.subagents import background_agent_tool
 
 _FIXTURES = Path(__file__).parent.parent / "fixtures"
 
@@ -148,11 +149,22 @@ async def test_an_agent_answering_its_own_questions_puts_none_to_the_client(make
 
 @_APPS
 @pytest.mark.parametrize("in_toolkit", [False, True])
+@pytest.mark.parametrize(
+    "delegate_to",
+    [
+        lambda agent: agent.as_tool(description="Gathers sources."),
+        lambda agent: background_agent_tool(agent, description="Gathers sources."),
+    ],
+    ids=["as_tool", "background_agent_tool"],
+)
 @pytest.mark.asyncio
 async def test_an_agent_delegated_as_a_tool_is_declared(
-    make_app: Callable[[Agent], Any], in_toolkit: bool, capabilities_schema: Draft202012Validator
+    make_app: Callable[[Agent], Any],
+    in_toolkit: bool,
+    delegate_to: Callable[[Agent], Any],
+    capabilities_schema: Draft202012Validator,
 ) -> None:
-    delegate = _agent().as_tool(description="Gathers sources.")
+    delegate = delegate_to(_agent())
     tools = [Toolkit(delegate)] if in_toolkit else [delegate]
     document = await _capabilities(make_app(_agent(tools=tools)))
 

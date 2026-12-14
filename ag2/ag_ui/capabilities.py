@@ -19,7 +19,7 @@ from ag_ui.core import (
 from ag2 import Agent
 from ag2.config.input_acceptance import input_modalities
 from ag2.tools.final import Toolkit
-from ag2.tools.subagents.subagent_tool import SubagentTool
+from ag2.tools.subagents.subagent_tool import AgentDelegationTool
 from ag2.tools.tool import Tool
 
 from .provider import GEMINI_FAMILY, provider_of
@@ -28,7 +28,7 @@ from .provider import GEMINI_FAMILY, provider_of
 def _subagents(tools: tuple[Tool, ...]) -> list[SubagentInfo]:
     result = []
     for tool in tools:
-        if isinstance(tool, SubagentTool):
+        if isinstance(tool, AgentDelegationTool):
             result.append(SubagentInfo(name=tool.agent.name, description=tool.schema.function.description))
         elif isinstance(tool, Toolkit):
             result.extend(_subagents(tool.tools))

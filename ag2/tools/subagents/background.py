@@ -9,10 +9,10 @@ from uuid import uuid4
 from ag2.annotations import Context
 from ag2.middleware.base import ToolMiddleware
 from ag2.stream import MemoryStream, Stream
-from ag2.tools.final import FunctionTool, tool
+from ag2.tools.final import tool
 
 from .run_task import run_task
-from .subagent_tool import StreamFactory, StreamOrFactory, _resolve_stream_argument
+from .subagent_tool import AgentDelegationTool, StreamFactory, StreamOrFactory, _resolve_stream_argument
 
 if TYPE_CHECKING:
     from ag2.agent import Agent
@@ -25,7 +25,7 @@ def background_agent_tool(
     name: str | None = None,
     stream: StreamOrFactory | None = None,
     middleware: Iterable[ToolMiddleware] = (),
-) -> FunctionTool:
+) -> "BackgroundAgentTool":
     """Expose ``agent`` as a fire-and-forget background subagent tool.
 
     The returned tool starts the subagent and immediately returns a task id.
@@ -69,7 +69,13 @@ def background_agent_tool(
 
         return f"Background task started: {task_id}"
 
-    return delegate
+    return BackgroundAgentTool(agent, delegate)
+
+
+class BackgroundAgentTool(AgentDelegationTool):
+    """A delegation tool whose result is a task id; the answer arrives later."""
+
+    __slots__ = ()
 
 
 async def _run_and_deliver(
