@@ -166,6 +166,53 @@ class TestBackgroundDelivery:
             "background boom" in rec.message or "Background task raised" in rec.message for rec in caplog.records
         )
 
+    async def test_human_input_failure_is_delivered_to_parent(self) -> None:
+        """A background subagent whose human-input request goes unanswered
+        reports the failure to the parent instead of vanishing into the log."""
+
+        @tool
+        async def ask_human(ctx: Context) -> str:
+            """Ask the human a question."""
+            await ctx.input("Which one?", timeout=1.0)
+            return "answered"
+
+        researcher = Agent(
+            "researcher",
+            config=TestConfig(
+                ToolCallEvent(name="ask_human", arguments="{}"),
+                ModelResponse(ModelMessage("Research findings.")),
+            ),
+            tools=[ask_human],
+        )
+
+        @tool
+        async def wait_for_bg(ctx: Context) -> str:
+            """Yield until the background subagent has delivered a message."""
+            for _ in range(300):
+                if ctx.pending_messages:
+                    return "ok"
+                await asyncio.sleep(0.01)
+            raise AssertionError("background never delivered")
+
+        orchestrator = Agent(
+            "orchestrator",
+            config=TestConfig(
+                ToolCallEvent(name="background_task_researcher", arguments='{"objective": "Find X"}'),
+                ToolCallEvent(name="wait_for_bg", arguments="{}"),
+                ModelResponse(ModelMessage("Final reply.")),
+            ),
+            tools=[background_agent_tool(researcher, description="Run researcher in the background."), wait_for_bg],
+        )
+
+        reply = await asyncio.wait_for(orchestrator.ask("What's X?"), timeout=10.0)
+
+        assert reply.body == "Final reply."
+        events = list(await reply.context.stream.history.get_events())
+        delivered = [
+            p.content for e in events if isinstance(e, DrainedModelRequest) for p in e.parts if hasattr(p, "content")
+        ]
+        assert any("(Find X) failed:" in text and "Human input was requested" in text for text in delivered)
+
 
 @pytest.mark.asyncio
 class TestLifecycle:

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from ag2.annotations import Context
+from ag2.exceptions import HumanInputError
 from ag2.middleware.base import ToolMiddleware
 from ag2.stream import MemoryStream, Stream
 from ag2.tools.final import FunctionTool, tool
@@ -81,14 +82,22 @@ async def _run_and_deliver(
     stream: Stream,
     task_id: str,
 ) -> None:
-    result = await run_task(
-        agent,
-        objective,
-        context=context,
-        parent_context=parent_context,
-        stream=stream,
-        task_id=task_id,
-    )
+    try:
+        result = await run_task(
+            agent,
+            objective,
+            context=context,
+            parent_context=parent_context,
+            stream=stream,
+            task_id=task_id,
+        )
+    except HumanInputError as exc:
+        # ``run_task`` re-raises human-input failures so a foreground delegation
+        # ends the parent's turn. A background task has no caller to raise into:
+        # the exception would only be logged by the task's done-callback and the
+        # parent would never hear back, so report it like any other failure.
+        parent_context.enqueue(f"Background task {task_id} ({objective}) failed:\n{exc}")
+        return
 
     if result.completed:
         message = f"Background task {task_id} ({result.objective}) completed:\n{result.result or ''}"
