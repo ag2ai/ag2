@@ -228,7 +228,13 @@ class ZAIClient(LLMClient):
                     full_content += delta.content
                     await context.send(ModelMessageChunk(delta.content))
                 for tc in delta.tool_calls or []:
-                    index = tool_call_index(tc.index, len(tool_accs))
+                    if tc.index is None:
+                        # Some OpenAI-compatible servers omit the index: a
+                        # fragment carrying an id starts a new call, anything
+                        # else continues the previous one (mirrors OpenAIClient).
+                        index = len(tool_accs) if tc.id or not tool_accs else len(tool_accs) - 1
+                    else:
+                        index = tool_call_index(tc.index, len(tool_accs))
                     acc = tool_accs.setdefault(index, {"id": "", "name": "", "arguments": ""})
                     if tc.id:
                         acc["id"] = tc.id
