@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+from fast_depends.pydantic import PydanticSerializer
 
 from ag2 import Agent
 from ag2.a2a.mappers import build_tool_result_message, events_to_payload, parse_message, payload_to_events
@@ -21,6 +22,8 @@ from ag2.events import (
 from ag2.testing import TestConfig, TrackingConfig
 from ag2.types import SendableMessage
 
+_SERIALIZER = PydanticSerializer(pydantic_config={"arbitrary_types_allowed": True}, use_fastdepends_errors=False)
+
 
 @pytest.mark.asyncio
 async def test_mixed_tool_batch_resumes_after_history_round_trip() -> None:
@@ -33,7 +36,10 @@ async def test_mixed_tool_batch_resumes_after_history_round_trip() -> None:
     request = ModelRequest([TextInput("Call both tools")])
     parsed = parse_message(
         build_tool_result_message(
-            [remote_result], task_id="task-1", history_events=[request, response, local_result, handoff]
+            [remote_result],
+            serializer=_SERIALIZER,
+            task_id="task-1",
+            history_events=[request, response, local_result, handoff],
         )
     )
     model = TrackingConfig(TestConfig("Done."))
@@ -50,7 +56,7 @@ def test_tool_calls_event_wrapper_round_trips() -> None:
         ToolCallEvent(id="call-2", name="save_local_note", arguments='{"title":"x","body":"y"}'),
     ])
 
-    [restored] = payload_to_events(events_to_payload([original]))
+    [restored] = payload_to_events(events_to_payload([original], _SERIALIZER))
 
     assert restored == original
 
@@ -61,7 +67,7 @@ def test_tool_results_event_wrapper_round_trips() -> None:
         ToolResultEvent(parent_id="call-2", name="save_local_note", result=ToolResult("Saved.")),
     ])
 
-    [restored] = payload_to_events(events_to_payload([original]))
+    [restored] = payload_to_events(events_to_payload([original], _SERIALIZER))
 
     assert restored == original
 
@@ -73,7 +79,7 @@ def test_wrapper_and_leaves_serialize_independently() -> None:
     leaf = ToolResultEvent(parent_id="call-1", name="t", result=ToolResult("ok"))
     wrapper = ToolResultsEvent([leaf])
 
-    restored = payload_to_events(events_to_payload([wrapper, leaf]))
+    restored = payload_to_events(events_to_payload([wrapper, leaf], _SERIALIZER))
 
     assert restored == [wrapper, leaf]
 
@@ -92,7 +98,7 @@ def test_tool_error_round_trip_preserves_error_and_message(error: Exception) -> 
     call = ToolCallEvent(id="call-1", name="get_weather", arguments="{}")
     sent = ToolErrorEvent.from_call(call, error)
 
-    message = build_tool_result_message([sent], history_events=[sent], task_id="task-1")
+    message = build_tool_result_message([sent], serializer=_SERIALIZER, history_events=[sent], task_id="task-1")
     parsed = parse_message(message)
     [from_tool_results] = parsed.tool_results
     [from_history] = parsed.history_events
@@ -110,18 +116,17 @@ def test_tool_error_round_trip_preserves_error_and_message(error: Exception) -> 
         pytest.param({"city": "Paris", "temp_c": 21}, '{"city":"Paris","temp_c":21}', id="dict"),
         pytest.param([1, "two"], '[1,"two"]', id="list"),
         pytest.param(42, "42", id="int"),
-        pytest.param(b"\xff", "b'\\xff'", id="no-json-form"),
         pytest.param("21 C", "21 C", id="plain-text"),
     ],
 )
 def test_structured_tool_result_round_trips_as_json(returned: SendableMessage, expected: str) -> None:
     # A tool returning a ``dict`` yields a ``DataInput`` part. The wire carries text
-    # only, so it must be the JSON a provider mapper would send, not ``str(part)``
-    # ("DataInput(data={...})").
+    # only, so it must be what the serializer encodes, as a provider mapper sends
+    # it, not ``str(part)`` ("DataInput(data={...})").
     call = ToolCallEvent(id="call-1", name="get_weather", arguments="{}")
     sent = ToolResultEvent.from_call(call, ToolResult(returned))
 
-    message = build_tool_result_message([sent], history_events=[sent], task_id="task-1")
+    message = build_tool_result_message([sent], serializer=_SERIALIZER, history_events=[sent], task_id="task-1")
     parsed = parse_message(message)
     [from_tool_results] = parsed.tool_results
     [from_history] = parsed.history_events

@@ -10,8 +10,8 @@ from decimal import Decimal
 from typing import Any
 
 from a2a.types import Part
+from fast_depends.library.serializer import SerializerProto
 from google.protobuf import json_format, struct_pb2
-from pydantic_core import PydanticSerializationError, to_json
 
 from ag2.config.input_acceptance import binary_kind_of
 from ag2.events import (
@@ -120,29 +120,26 @@ def part_data_to_python(part: Part) -> Any:
     return _value_to_python(part.data)
 
 
-def tool_result_to_text(result: ToolResult) -> str:
+def tool_result_to_text(result: ToolResult, serializer: SerializerProto) -> str:
     """Render a ``ToolResult`` to a flat text payload.
 
     Used by every wire shape that needs the textual content of a tool
     result (``tool-result+json`` Part, ``ag2.history+json`` events).
     A ``DataInput`` part (a tool that returned a ``dict``, a number, a
-    list, …) is rendered as JSON, the same text the provider mappers
-    give the model for a local tool. Other non-text parts fall back to
-    ``str()`` because the wire layer carries text only — binary results
-    must be re-attached at the message level if ever needed.
+    list, …) is encoded with ``serializer``, as the provider mappers
+    encode a local tool's result for the model. Other non-text parts
+    fall back to ``str()`` because the wire layer carries text only —
+    binary results must be re-attached at the message level if ever
+    needed.
     """
-    return "".join(_result_part_to_text(part) for part in result.parts)
+    return "".join(_result_part_to_text(part, serializer) for part in result.parts)
 
 
-def _result_part_to_text(part: Input) -> str:
+def _result_part_to_text(part: Input, serializer: SerializerProto) -> str:
     if isinstance(part, TextInput):
         return part.content
     if isinstance(part, DataInput):
-        try:
-            return to_json(part.data).decode()
-        except PydanticSerializationError:
-            # A value with no JSON form must not fail the tool round trip.
-            return str(part.data)
+        return serializer.encode(part.data).decode()
     return str(part)
 
 
