@@ -22,15 +22,18 @@ from mcp.types import (
     ErrorData,
     ImageContent,
     InputRequiredResult,
+    SamplingMessage,
     TextContent,
 )
 
 from ag2 import Agent
+from ag2.events import ModelMessage, ModelRequest, ModelResponse, MultipartModelMessage, TextInput
 from ag2.mcp import MCPServer
+from ag2.mcp.sampling import to_sampling_messages
 from ag2.mcp.testing import connect, connect_modern
 from ag2.testing import TestConfig
 
-from ._helpers import answer, ask, first_text, greeter, outstanding
+from ._helpers import answer, ask, first_text, greeter, handle_of, outstanding
 
 ASKED: list[CreateMessageRequestParams] = []
 
@@ -65,6 +68,12 @@ def completed(text: str) -> CreateMessageResult:
     )
 
 
+async def answering_one(context: ClientRequestContext, params: CreateMessageRequestParams) -> CreateMessageResult:
+    """A client that answers every completion the same way, recording each ask."""
+    ASKED.append(params)
+    return completed("caller-model-answer-one")
+
+
 @pytest.mark.asyncio
 async def test_true_is_the_whole_of_the_common_case() -> None:
     """Asking for the feature at all is one boolean; there is no class to name."""
@@ -86,6 +95,28 @@ async def test_the_handshake_era_runs_the_agents_turn_on_the_callers_model() -> 
     assert first_text(result) == "the caller's model says hello"
     [asked] = ASKED
     assert [block.text for block in _texts(asked)] == ["think about it"]
+
+
+@pytest.mark.asyncio
+async def test_a_second_turn_sees_the_first_turns_peer_answer() -> None:
+    """A borrowed model is not stateless across turns: the second sampling
+    request carries the first turn's peer answer as an assistant message."""
+    server = MCPServer(Agent("borrower"), client_model=True, sessions=True)
+
+    async with connect(server, sampling_callback=answering_one) as session:
+        first = await session.call_tool("ask", {"message": "first question"})
+        assert first.is_error is False
+        second = await session.call_tool("ask", {"message": "second question", "conversation": handle_of(first)})
+
+    assert second.is_error is False
+    assert first_text(second) == "caller-model-answer-one"
+    assert len(ASKED) == 2
+    assert _role_texts(ASKED[0]) == [("user", "first question")]
+    assert _role_texts(ASKED[1]) == [
+        ("user", "first question"),
+        ("assistant", "caller-model-answer-one"),
+        ("user", "second question"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -208,9 +239,41 @@ async def test_the_sdk_s_deprecation_warning_reaches_the_operator() -> None:
     assert result.is_error is False
 
 
+def test_to_sampling_messages_renders_model_responses_as_assistant_turns() -> None:
+    """The history the agent loop replays carries ``ModelResponse``, not the
+    transient ``ModelMessage`` inside it — so a response's text must render,
+    whether it holds one message or a multipart one."""
+    rendered = to_sampling_messages([
+        ModelRequest([TextInput("What is 2+2?")]),
+        ModelResponse(ModelMessage("4")),
+        ModelRequest([TextInput("And 3+3?")]),
+        ModelResponse(MultipartModelMessage(["6", "!"])),
+    ])
+
+    assert _role_texts_from(rendered) == [
+        ("user", "What is 2+2?"),
+        ("assistant", "4"),
+        ("user", "And 3+3?"),
+        ("assistant", "6!"),
+    ]
+
+
 def _texts(params: CreateMessageRequestParams) -> list[TextContent]:
     blocks: list[TextContent] = []
     for message in params.messages:
         content = message.content if isinstance(message.content, list) else [message.content]
         blocks.extend(block for block in content if isinstance(block, TextContent))
     return blocks
+
+
+def _role_texts(params: CreateMessageRequestParams) -> list[tuple[str, str]]:
+    """Each sampling message as a ``(role, joined text)`` pair, in order."""
+    return _role_texts_from(params.messages)
+
+
+def _role_texts_from(messages: list[SamplingMessage]) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    for message in messages:
+        blocks = message.content if isinstance(message.content, list) else [message.content]
+        pairs.append((message.role, "".join(block.text for block in blocks if isinstance(block, TextContent))))
+    return pairs

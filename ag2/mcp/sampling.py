@@ -200,7 +200,20 @@ def to_sampling_messages(messages: "Sequence[BaseEvent]") -> list[SamplingMessag
     """
     rendered: list[SamplingMessage] = []
     for message in messages:
-        if isinstance(message, ModelMessage):
+        if isinstance(message, ModelResponse):
+            # The history the agent loop replays carries the reply as a
+            # ``ModelResponse``: the ``ModelMessage`` inside it is transient and
+            # never enters replay, so rendering only bare ``ModelMessage``
+            # events dropped every assistant turn. ``ModelMessage.content`` and
+            # ``MultipartModelMessage.content`` (its parts, joined) both go
+            # through ``.content``, so one branch covers both. A response with
+            # no message — a tool-only turn — has no text to render, and its
+            # tool calls stay dropped: this channel carries no tools.
+            if message.message is not None:
+                rendered.append(
+                    SamplingMessage(role="assistant", content=TextContent(type="text", text=message.message.content))
+                )
+        elif isinstance(message, ModelMessage):
             rendered.append(SamplingMessage(role="assistant", content=TextContent(type="text", text=message.content)))
         elif isinstance(message, ModelRequest):
             rendered.extend(SamplingMessage(role="user", content=block) for block in _blocks(message))
