@@ -333,7 +333,17 @@ class MistralClient(LLMClient):
                     await context.send(ModelMessageChunk(text))
 
                 for position, tc in enumerate(delta.tool_calls or []):
-                    index = tc.index if isinstance(tc.index, int) else len(tool_accs) + position
+                    if isinstance(tc.index, int):
+                        index = tc.index
+                    elif tc.id or not tool_accs:
+                        # A fragment carrying an id starts a new call; the
+                        # first fragment of the stream has nothing to continue.
+                        index = len(tool_accs) + position
+                    else:
+                        # Some servers omit the index: a fragment without one
+                        # continues the previous call instead of opening a new,
+                        # empty accumulator that the id/name filter below drops.
+                        index = max(tool_accs)
                     acc = tool_accs.setdefault(index, {"id": "", "name": "", "arguments": ""})
                     if tc.id:
                         acc["id"] = tc.id
