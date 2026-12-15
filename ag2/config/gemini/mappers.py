@@ -337,7 +337,20 @@ def convert_messages(
                         ),
                     )
                 )
-            result.append(types.Content(role="user", parts=parts_list))
+            # A step's results can arrive as consecutive batches (e.g. a local
+            # tool result recorded before a ClientTool handoff, then the
+            # client's results on resume). Gemini requires every function
+            # response of a step in the single turn after its function calls,
+            # so merge into the previous turn when it holds only responses.
+            if (
+                result
+                and result[-1].role == "user"
+                and result[-1].parts
+                and all(part.function_response is not None for part in result[-1].parts)
+            ):
+                result[-1] = types.Content(role="user", parts=[*result[-1].parts, *parts_list])
+            else:
+                result.append(types.Content(role="user", parts=parts_list))
 
         elif isinstance(message, ModelRequest):
             request_parts: list[types.Part] = []
