@@ -123,3 +123,18 @@ async def test_request_carries_options_and_tools(ollama: FakeOllama) -> None:
             })
         ],
     })
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_string_stop_is_sent_as_a_list(ollama: FakeOllama, streaming: bool) -> None:
+    await ask(ollama.config(streaming=streaming, stop="END"))
+
+    assert ollama.body["options"]["stop"] == ["END"]
+
+
+@pytest.mark.asyncio
+async def test_list_stop_is_sent_unchanged(ollama: FakeOllama) -> None:
+    await ask(ollama.config(stop=["a", "b"]))
+
+    assert ollama.body["options"]["stop"] == ["a", "b"]
