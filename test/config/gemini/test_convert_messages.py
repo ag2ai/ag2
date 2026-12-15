@@ -320,6 +320,28 @@ class TestToolResult:
             "parts": [{"function_response": {"id": "tc_1", "name": "t", "response": {"result": "hello"}}}],
         }
 
+    def test_consecutive_result_batches_merge_into_one_turn(self) -> None:
+        """Split batches of one step (local result, then client result on
+        resume) must share a turn: Gemini rejects a second function-response
+        turn for the same function-call step."""
+        events = [
+            ToolResultsEvent(
+                results=[ToolResultEvent(parent_id="tc_1", name="local_tool", result=ToolResult("local result"))]
+            ),
+            ToolResultsEvent(
+                results=[ToolResultEvent(parent_id="tc_2", name="remote_tool", result=ToolResult("remote result"))]
+            ),
+        ]
+        [content] = convert_messages(events, SerializerCls)
+
+        assert content.model_dump(exclude_none=True) == {
+            "role": "user",
+            "parts": [
+                {"function_response": {"id": "tc_1", "name": "local_tool", "response": {"result": "local result"}}},
+                {"function_response": {"id": "tc_2", "name": "remote_tool", "response": {"result": "remote result"}}},
+            ],
+        }
+
     def test_multiple_text_chunks_become_list(self) -> None:
         event = ToolResultsEvent(results=[ToolResultEvent(parent_id="tc_1", name="t", result=ToolResult("a", "b"))])
         [content] = convert_messages([event], SerializerCls)
