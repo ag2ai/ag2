@@ -74,3 +74,20 @@ async def test_history_preserves_user_assistant_alternation() -> None:
 
     roles = [type(e).__name__ for e in events if isinstance(e, (ModelRequest, ModelResponse))]
     assert roles == ["ModelRequest", "ModelResponse"] * 3
+
+
+def test_memory_storage_get_history_returns_copy():
+    import asyncio
+    from types import SimpleNamespace
+
+    from ag2.history import MemoryStorage
+
+    async def scenario():
+        storage = MemoryStorage()
+        await storage.set_history("s1", [SimpleNamespace(x=1)])
+        got = await storage.get_history("s1")
+        got.append(SimpleNamespace(x=2))
+        assert len(list(await storage.get_history("s1"))) == 1
+        assert list(await storage.get_history("unknown-stream")) == []
+
+    asyncio.run(scenario())
