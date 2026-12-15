@@ -10,6 +10,7 @@ from ag2.events import (
     BaseEvent,
     BinaryInput,
     BinaryType,
+    ClientToolHandoff,
     DataInput,
     FileIdInput,
     Input,
@@ -73,6 +74,8 @@ def payload_to_events(payload: Mapping[str, Any]) -> list[BaseEvent]:
 
 
 def _event_to_dict(ev: BaseEvent) -> dict[str, Any] | None:
+    if isinstance(ev, ClientToolHandoff):
+        return None
     if isinstance(ev, ModelRequest):
         return {
             "kind": KIND_USER_INPUT,
