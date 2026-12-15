@@ -615,3 +615,13 @@ class TestCompactionLifecycleEvents:
         assert failures[0].error_type == "RuntimeError"
         assert "compact boom" in failures[0].error
         assert completions == []
+
+
+@pytest.mark.parametrize("target", [0, -1])
+@pytest.mark.parametrize("strategy", ["tail", "summary"])
+def test_compaction_rejects_nonpositive_target(target: int, strategy: str) -> None:
+    with pytest.raises(ValueError, match="target must be greater than 0"):
+        if strategy == "tail":
+            TailWindowCompact(target)
+        else:
+            SummarizeCompact(target, TestConfig())
