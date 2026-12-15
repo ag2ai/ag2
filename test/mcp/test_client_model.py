@@ -10,9 +10,12 @@ substituted, and never quietly absent. Both eras are covered — a standalone
 returned as the call's result and answered by the client's retry.
 """
 
+from functools import partial
+from typing import Literal
+
 import pytest
 from mcp import MCPDeprecationWarning
-from mcp.client.session import ClientRequestContext
+from mcp.client.session import ClientRequestContext, SamplingFnT
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
     MISSING_REQUIRED_CLIENT_CAPABILITY,
@@ -22,33 +25,42 @@ from mcp.types import (
     ErrorData,
     ImageContent,
     InputRequiredResult,
+    SamplingMessage,
     TextContent,
 )
 
 from ag2 import Agent
+from ag2.events import ModelResponse, MultipartModelMessage
 from ag2.mcp import MCPServer
 from ag2.mcp.testing import connect, connect_modern
 from ag2.testing import TestConfig
 
-from ._helpers import answer, ask, first_text, greeter, outstanding
-
-ASKED: list[CreateMessageRequestParams] = []
+from ._helpers import answer, ask, first_text, greeter, handle_of, outstanding
 
 
-@pytest.fixture(autouse=True)
-def _reset() -> None:
-    ASKED.clear()
+async def record_sampling(
+    context: ClientRequestContext,
+    params: CreateMessageRequestParams,
+    *,
+    requests: list[CreateMessageRequestParams],
+) -> CreateMessageResult:
+    requests.append(params)
+    return completed("the caller's model says hello")
 
 
-async def lends_its_model(context: ClientRequestContext, params: CreateMessageRequestParams) -> CreateMessageResult:
-    """A client that answers completions — and records what it was asked for."""
-    ASKED.append(params)
-    return CreateMessageResult(
-        role="assistant",
-        content=TextContent(type="text", text="the caller's model says hello"),
-        model="caller-model-v1",
-        stopReason="end_turn",
-    )
+@pytest.fixture
+def sampling_requests() -> list[CreateMessageRequestParams]:
+    return []
+
+
+@pytest.fixture
+def sampling_callback(sampling_requests: list[CreateMessageRequestParams]) -> SamplingFnT:
+    return partial(record_sampling, requests=sampling_requests)
+
+
+async def declares_sampling(context: ClientRequestContext, params: CreateMessageRequestParams) -> CreateMessageResult:
+    """Advertise sampling in the modern era, where the answer comes via retry."""
+    raise AssertionError("modern-era sampling should not invoke the callback")
 
 
 def borrowing(*, config: TestConfig | None = None) -> MCPServer:
@@ -66,48 +78,112 @@ def completed(text: str) -> CreateMessageResult:
 
 
 @pytest.mark.asyncio
-async def test_true_is_the_whole_of_the_common_case() -> None:
+async def test_true_is_the_whole_of_the_common_case(sampling_callback: SamplingFnT) -> None:
     """Asking for the feature at all is one boolean; there is no class to name."""
     server = MCPServer(Agent("borrower"), client_model=True)
 
-    async with connect(server, sampling_callback=lends_its_model) as session:
-        result = await session.call_tool("ask", {"message": "hi"})
+    async with connect(server, sampling_callback=sampling_callback) as session:
+        result = await ask(session, "hi")
 
     assert result.is_error is False
     assert first_text(result) == "the caller's model says hello"
 
 
 @pytest.mark.asyncio
-async def test_the_handshake_era_runs_the_agents_turn_on_the_callers_model() -> None:
-    async with connect(borrowing(), sampling_callback=lends_its_model) as session:
-        result = await session.call_tool("ask", {"message": "think about it"})
+class TestTheHandshakeEra:
+    async def test_the_callers_model_receives_the_question(
+        self, sampling_callback: SamplingFnT, sampling_requests: list[CreateMessageRequestParams]
+    ) -> None:
+        async with connect(borrowing(), sampling_callback=sampling_callback) as session:
+            result = await ask(session, "think about it")
 
-    assert result.is_error is False
-    assert first_text(result) == "the caller's model says hello"
-    [asked] = ASKED
-    assert [block.text for block in _texts(asked)] == ["think about it"]
+        assert result.is_error is False
+        assert first_text(result) == "the caller's model says hello"
+        [request] = sampling_requests
+        assert request.messages == [text_message("user", "think about it")]
+
+    async def test_the_callers_model_receives_its_previous_answer(
+        self, sampling_callback: SamplingFnT, sampling_requests: list[CreateMessageRequestParams]
+    ) -> None:
+        server = MCPServer(Agent("borrower"), client_model=True, sessions=True)
+
+        async with connect(server, sampling_callback=sampling_callback) as session:
+            first = await ask(session, "first question")
+            assert first.is_error is False
+            second = await ask(session, "second question", conversation=handle_of(first))
+
+        assert second.is_error is False
+        first_request, second_request = sampling_requests
+        assert first_request.messages == [text_message("user", "first question")]
+        assert second_request.messages == [
+            text_message("user", "first question"),
+            text_message("assistant", "the caller's model says hello"),
+            text_message("user", "second question"),
+        ]
+
+    async def test_the_callers_model_receives_a_multipart_answer_as_one_block(
+        self, sampling_callback: SamplingFnT, sampling_requests: list[CreateMessageRequestParams]
+    ) -> None:
+        agent = Agent("borrower", config=TestConfig(ModelResponse(MultipartModelMessage(["First. ", "Second."]))))
+        server = MCPServer(agent, client_model=True, sessions=True)
+
+        # The first client has no sampling capability, so the agent's own model answers.
+        async with connect(server) as session:
+            first = await ask(session, "first question")
+            assert first.is_error is False
+
+        async with connect(server, sampling_callback=sampling_callback) as session:
+            second = await ask(session, "second question", conversation=handle_of(first))
+
+        assert second.is_error is False
+        [request] = sampling_requests
+        assert request.messages == [
+            text_message("user", "first question"),
+            text_message("assistant", "First. Second."),
+            text_message("user", "second question"),
+        ]
 
 
 @pytest.mark.asyncio
 class TestTheModernEra:
     async def test_the_completion_request_comes_back_as_the_calls_result(self) -> None:
         """No back-channel on this revision, so the request rides the same pause."""
-        async with connect_modern(borrowing(), sampling_callback=lends_its_model) as session:
+        async with connect_modern(borrowing(), sampling_callback=declares_sampling) as session:
             first = await ask(session)
 
         assert isinstance(first, InputRequiredResult)
         _key, request = outstanding(first)
         assert isinstance(request, CreateMessageRequest)
 
-    async def test_the_answered_retry_completes_the_turn(self) -> None:
-        async with connect_modern(borrowing(), sampling_callback=lends_its_model) as session:
-            first = await ask(session)
-            assert isinstance(first, InputRequiredResult)
-            final = await answer(session, first, completed("the caller's model says hello"))
+    async def test_the_answered_retry_completes_each_turn_and_preserves_history(self) -> None:
+        server = MCPServer(Agent("borrower"), client_model=True, sessions=True)
 
-        assert not isinstance(final, InputRequiredResult)
-        assert final.is_error is False
-        assert first_text(final) == "the caller's model says hello"
+        async with connect_modern(server, sampling_callback=declares_sampling) as session:
+            first = await ask(session, "first question")
+            assert isinstance(first, InputRequiredResult)
+            first_result = await answer(session, first, completed("first answer"), message="first question")
+            assert not isinstance(first_result, InputRequiredResult)
+            assert first_result.is_error is False
+            assert first_text(first_result) == "first answer"
+
+            conversation = handle_of(first_result)
+            second = await ask(session, "second question", conversation=conversation)
+            assert isinstance(second, InputRequiredResult)
+            _, request = outstanding(second)
+            assert isinstance(request, CreateMessageRequest)
+            assert request.params is not None
+            assert request.params.messages == [
+                text_message("user", "first question"),
+                text_message("assistant", "first answer"),
+                text_message("user", "second question"),
+            ]
+            second_result = await answer(
+                session, second, completed("second answer"), message="second question", conversation=conversation
+            )
+
+        assert not isinstance(second_result, InputRequiredResult)
+        assert second_result.is_error is False
+        assert first_text(second_result) == "second answer"
 
 
 @pytest.mark.asyncio
@@ -121,7 +197,7 @@ class TestACompletionThisAgentCannotUse:
             model="caller-model-v1",
         )
 
-        async with connect_modern(borrowing(), raise_exceptions=False, sampling_callback=lends_its_model) as session:
+        async with connect_modern(borrowing(), raise_exceptions=False, sampling_callback=declares_sampling) as session:
             first = await ask(session)
             assert isinstance(first, InputRequiredResult)
             final = await answer(session, first, picture)
@@ -133,7 +209,7 @@ class TestACompletionThisAgentCannotUse:
 
     async def test_an_empty_text_block_is_an_answer_and_is_kept(self) -> None:
         """A model is allowed to say nothing; that is not the same as sending no text."""
-        async with connect_modern(borrowing(), raise_exceptions=False, sampling_callback=lends_its_model) as session:
+        async with connect_modern(borrowing(), raise_exceptions=False, sampling_callback=declares_sampling) as session:
             first = await ask(session)
             assert isinstance(first, InputRequiredResult)
             final = await answer(session, first, completed(""))
@@ -144,15 +220,17 @@ class TestACompletionThisAgentCannotUse:
 
 @pytest.mark.asyncio
 class TestItIsADecision:
-    async def test_a_server_that_did_not_enable_it_never_asks(self) -> None:
+    async def test_a_server_that_did_not_enable_it_never_asks(
+        self, sampling_callback: SamplingFnT, sampling_requests: list[CreateMessageRequestParams]
+    ) -> None:
         """The default: the agent's own model answers, and the client is not touched."""
         server = MCPServer(greeter("my own answer", name="own-model"))
 
-        async with connect(server, sampling_callback=lends_its_model) as session:
-            result = await session.call_tool("ask", {"message": "hi"})
+        async with connect(server, sampling_callback=sampling_callback) as session:
+            result = await ask(session, "hi")
 
         assert result.is_error is False
-        assert ASKED == [], "a server that never enabled sampling asked for a completion"
+        assert sampling_requests == [], "a server that never enabled sampling asked for a completion"
 
     async def test_a_client_that_cannot_sample_is_not_asked_and_the_turn_fails(self) -> None:
         """No capability declared, and no model of the agent's own: say so, do not improvise."""
@@ -169,7 +247,6 @@ class TestItIsADecision:
             ),
             data={"requiredCapabilities": {"sampling": {}}},
         )
-        assert ASKED == []
 
     async def test_an_agent_with_a_model_of_its_own_falls_back_to_it(self) -> None:
         """Having one *is* the fallback: a deployment holding a model would rather serve than fail."""
@@ -181,36 +258,34 @@ class TestItIsADecision:
         assert result.is_error is False
         assert first_text(result) == "my own answer"
 
-    async def test_a_turn_needing_tools_refuses_rather_than_losing_them(self) -> None:
+    async def test_a_turn_needing_tools_refuses_rather_than_losing_them(
+        self, sampling_callback: SamplingFnT, sampling_requests: list[CreateMessageRequestParams]
+    ) -> None:
         """An agent whose tools silently vanished would answer as though it had none."""
-
-        def look_up(query: str) -> str:
-            """Look something up."""
-            return "found"
-
         server = MCPServer(Agent("borrower", tools=[look_up]), client_model=True)
 
-        async with connect(server, raise_exceptions=False, sampling_callback=lends_its_model) as session:
-            result = await session.call_tool("ask", {"message": "hi"})
+        async with connect(server, raise_exceptions=False, sampling_callback=sampling_callback) as session:
+            result = await ask(session, "hi")
 
         assert result.is_error is True
         assert "cannot borrow the calling client's model" in first_text(result)
-        assert ASKED == []
+        assert sampling_requests == []
 
 
 @pytest.mark.asyncio
-async def test_the_sdk_s_deprecation_warning_reaches_the_operator() -> None:
+async def test_the_sdk_s_deprecation_warning_reaches_the_operator(sampling_callback: SamplingFnT) -> None:
     """MCP deprecated sampling in 2026-07-28 (SEP-2577), and AG2 does not suppress the SDK's warning."""
     with pytest.warns(MCPDeprecationWarning, match="sampling capability is deprecated"):
-        async with connect(borrowing(), sampling_callback=lends_its_model) as session:
-            result = await session.call_tool("ask", {"message": "think about it"})
+        async with connect(borrowing(), sampling_callback=sampling_callback) as session:
+            result = await ask(session, "think about it")
 
     assert result.is_error is False
 
 
-def _texts(params: CreateMessageRequestParams) -> list[TextContent]:
-    blocks: list[TextContent] = []
-    for message in params.messages:
-        content = message.content if isinstance(message.content, list) else [message.content]
-        blocks.extend(block for block in content if isinstance(block, TextContent))
-    return blocks
+def look_up(query: str) -> str:
+    """Look something up."""
+    return "found"
+
+
+def text_message(role: Literal["user", "assistant"], text: str) -> SamplingMessage:
+    return SamplingMessage(role=role, content=TextContent(type="text", text=text))
