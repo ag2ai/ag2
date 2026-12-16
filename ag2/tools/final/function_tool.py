@@ -185,6 +185,7 @@ def tool(
     description: str | None = None,
     schema: FunctionParameters | None = None,
     sync_to_thread: bool = True,
+    validate_output: bool = False,
     timeout: float | None = None,
     middleware: Iterable[ToolMiddleware] = (),
 ) -> FunctionTool: ...
@@ -198,6 +199,7 @@ def tool(
     description: str | None = None,
     schema: FunctionParameters | None = None,
     sync_to_thread: bool = True,
+    validate_output: bool = False,
     timeout: float | None = None,
     middleware: Iterable[ToolMiddleware] = (),
 ) -> Callable[[Callable[..., Any]], FunctionTool]: ...
@@ -210,10 +212,15 @@ def tool(
     description: str | None = None,
     schema: FunctionParameters | None = None,
     sync_to_thread: bool = True,
+    validate_output: bool = False,
     timeout: float | None = None,
     middleware: Iterable[ToolMiddleware] = (),
 ) -> FunctionTool | Callable[[Callable[..., Any]], FunctionTool]:
     """Expose a function as a tool, with an optional per-invocation timeout.
+
+    With ``validate_output=True``, FastDepends validates the result against
+    the return annotation. Its serializer may coerce values or reject them
+    as tool errors. By default the result passes through unchanged.
 
     ``timeout`` is a finite positive number of seconds, or ``None`` to wait
     indefinitely. It covers the function and its dependencies, outside middleware.
@@ -230,7 +237,7 @@ def tool(
         call_model = build_model(
             f,
             sync_to_thread=sync_to_thread,
-            serialize_result=False,
+            serialize_result=validate_output,
         )
 
         return FunctionTool(
