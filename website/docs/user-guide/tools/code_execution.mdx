@@ -7,13 +7,13 @@ sidebarTitle: Code Execution
 
 AG2 supports two ways to let an agent run code: have the LLM provider execute it inside their own sandbox, or run it client-side through a sandboxed backend you control. Both produce the same conversational pattern — the model writes code, code runs, results come back — but the trade-offs are different.
 
-| | Built-in Provider | Remote (`SandboxCodeTool`) |
+| | Built-in Provider | Client-side (`SandboxCodeTool`) |
 | :--- | :--- | :--- |
-| **Where it runs** | Provider's sandbox | A `CodeEnvironment` you supply (E2B, Tenki, Daytona, boxd, Docker, custom) |
+| **Where it runs** | Provider's sandbox | A backend you supply (Monty, E2B, Tenki, Daytona, boxd, Docker, custom) |
 | **Setup** | Add the tool, done | Choose / configure a backend |
 | **Cost** | Bundled in provider tokens | Your sandbox bill (E2B/Tenki/Daytona/boxd) or free (local Docker) |
-| **Custom packages, images** | No | Yes |
-| **State persistence** | Provider-defined | Per-environment instance |
+| **Custom packages, images** | No | Backend-dependent |
+| **State persistence** | Provider-defined | Backend-dependent |
 | **Provider support** | Only providers with native code-exec | Any provider |
 
 ## Built-in Provider Code Execution
@@ -37,19 +37,36 @@ See the [Built-in Tools page](/docs/user-guide/tools/builtin_tools#code-executio
 !!! note "When to use this"
     Cheapest to wire up, no infrastructure to run. The trade-off is no control over the runtime — you can't preinstall packages, persist files between calls, or use this on a provider without native code-execution support.
 
-## Remote Code Execution
+## Client-side Code Execution
 
 `SandboxCodeTool` exposes a `run_code(code, language)` function the agent can call. Because it's a regular function tool, it works on **any** model provider. Where the code actually runs is decided by the [`CodeEnvironment`](https://github.com/ag2ai/ag2/blob/main/ag2/tools/code/environment/base.py){.external-link target="_blank"} you hand it.
 
 !!! note "`environment` is required"
-    `SandboxCodeTool` has no default backend. Pass `E2BEnvironment`, `TenkiEnvironment().code_environment()`, `DaytonaEnvironment`, `BoxdEnvironment`, `DockerEnvironment`, or your own `CodeEnvironment` implementation. Tenki needs the `code_environment()` call because its guest image ships `python3` rather than `python`.
+    `SandboxCodeTool` has no default backend. Pass `MontyEnvironment`, `E2BEnvironment`, `TenkiEnvironment().code_environment()`, `DaytonaEnvironment`, `BoxdEnvironment`, `DockerEnvironment`, or your own `CodeEnvironment` implementation. Tenki needs the `code_environment()` call because its guest image ships `python3` rather than `python`.
 
 !!! note "When to use this"
     You need custom packages or images, persistent state across calls, your own infrastructure, or you're working with a provider that doesn't have a native code-execution capability.
 
-Five environments are available: **E2B**, **Tenki**, **Daytona** and **boxd** (hosted), plus **Docker** (local container). You can also implement your own — see the **Custom** tab below.
+Choose **Monty** for short Python calculations, **Docker** for a local container, or **E2B**, **Tenki**, **Daytona** or **boxd** for hosted execution. You can also implement your own backend.
 
 <Tabs>
+  <Tab title="Monty">
+Install the optional interpreter:
+
+```bash
+pip install "ag2[monty]"
+```
+
+```python
+from ag2.tools import MontyEnvironment, SandboxCodeTool
+
+code_tool = SandboxCodeTool(MontyEnvironment())
+```
+
+Pass `tools=[code_tool]` to your agent. Monty runs a subset of Python in a local worker process. Use built-ins, loops, functions and comprehensions for calculations. It doesn't provide Bash, access to host files, or packages from your Python environment. Use a container if your code needs those features.
+
+Each call starts with fresh variables. The tool returns printed output followed by the last expression's value, if not `None`. For example, `print('total'); sum(range(4))` returns `total` and `6` on separate lines. Python errors include a nonzero exit code. The default limits are 30 seconds of interpreter execution and 128 MiB of interpreter heap per call.
+  </Tab>
   <Tab title="Tenki">
 [Tenki](https://tenki.cloud/){.external-link target="_blank"} provides managed, isolated cloud sandboxes with a bounded server-side lifetime.
 

@@ -94,7 +94,9 @@ class CodeAdapter:
                 raise ValueError(f"No LanguageRunner registered for language {lang!r}.")
 
         self._factory: SandboxFactory = sandbox if isinstance(sandbox, SandboxFactory) else SingletonFactory(sandbox)
-        self._languages: tuple[CodeLanguage, ...] = tuple(languages)
+        # A code-only backend may support fewer languages than the tool defaults.
+        available = getattr(self._factory, "code_languages", languages)
+        self._languages: tuple[CodeLanguage, ...] = tuple(lang for lang in languages if lang in available)
         self._runners = merged
         self._timeout = timeout
 
