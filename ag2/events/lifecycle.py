@@ -77,6 +77,15 @@ class CompactionFailed(BaseEvent):
     error: str
 
 
+class AggregationCheckpoint(BaseEvent):
+    """Retained work-event baseline for a suspended client tool round."""
+
+    __conversational__ = False
+
+    pending_call_ids: list[str]
+    work_events_before: int
+
+
 class AggregationStarted(BaseEvent):
     """Emitted on the agent's stream when aggregation begins.
 

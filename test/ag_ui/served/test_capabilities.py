@@ -30,7 +30,7 @@ from ag2 import Agent
 from ag2.a2ui import A2UIServer
 from ag2.a2ui.transports import AgUiTransport
 from ag2.ag_ui import AGUIStream
-from ag2.config import ModelProvider
+from ag2.config import ModelProvider, OpenAIResponsesConfig
 from ag2.events import HumanInputRequest, HumanMessage
 from ag2.testing import TestConfig
 from ag2.tools import Toolkit
@@ -104,6 +104,16 @@ async def test_both_servers_declare_what_every_run_does(make_app: Callable[[Agen
     })
     # A config whose mapper cannot be read promises no modality.
     assert "multimodal" not in document
+
+
+@pytest.mark.asyncio
+async def test_openai_responses_declares_audio_input() -> None:
+    pytest.importorskip("openai")
+    agent = Agent("notes", config=OpenAIResponsesConfig(model="audio-model", api_key="test"))
+
+    document = await _capabilities(_ag_ui_app(agent))
+
+    assert document == IsPartialDict({"multimodal": {"input": IsPartialDict({"audio": True})}})
 
 
 @_APPS

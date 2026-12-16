@@ -13,7 +13,7 @@ from a2a.types import Message, Part, Task, TaskState
 from dirty_equals import IsPartialDict
 from google.protobuf.json_format import MessageToDict, ParseDict
 
-from ag2 import Agent, Depends
+from ag2 import Agent, Context, Depends, Scope, ScopedValue
 from ag2.a2a import A2AServer
 from ag2.a2a.extension import EXTRA_PARTS_DEPENDENCY_KEY
 from ag2.a2a.mappers import data_part
@@ -397,14 +397,23 @@ class TestCallAgentFunction:
         [sent] = config.mock.call_args.args
         assert "verify_provider" not in synthesized_text([sent])
 
-    async def test_envelope_only_turn_skips_the_agent(self) -> None:
+    async def test_function_only_turn_uses_server_scoped_variables_without_running_agent(self) -> None:
         config = TrackingConfig(TestConfig("ok"))
+        seen: list[dict[str, object]] = []
 
         @a2ui_action(description="Check a provider")
-        def verify_provider(provider_id: str) -> dict[str, object]:
+        def verify_provider(provider_id: str, ctx: Context) -> dict[str, object]:
+            seen.append(dict(ctx.variables))
             return {"valid": True, "id": provider_id}
 
-        agent = Agent(name="ui_agent", config=config)
+        agent = Agent(
+            name="ui_agent",
+            config=config,
+            variables={
+                "display_style": ScopedValue("compact", Scope.LOCAL),
+                "columns": ScopedValue(["name"], Scope.SHARED),
+            },
+        )
         client = client_for(
             agent,
             streaming=True,
@@ -419,8 +428,10 @@ class TestCallAgentFunction:
             "",
             stream=stream,
             dependencies={EXTRA_PARTS_DEPENDENCY_KEY: create_a2ui_parts([CALL_AGENT_FUNCTION_ENVELOPE])},
+            variables={"display_style": "comfortable", "columns": ["name", "status"], "locale": "en-US"},
         )
 
+        assert seen == [{"display_style": "compact", "columns": ["name"], "locale": "en-US"}]
         assert payloads == [
             [
                 {

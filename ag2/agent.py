@@ -1871,7 +1871,7 @@ async def _execute_turn(event: BaseEvent, context: Context) -> ModelResponse:
     if isinstance(event, ModelRequest):
         leftover = _drain_pending(context)
         if leftover is not None:
-            event = ModelRequest([*leftover.parts, *event.parts], origin=event.origin)
+            event = ModelRequest([*leftover.parts, *event.parts], origin=event.origin, starts_turn=event.starts_turn)
 
     # Sending the event triggers _call_client via the stream subscriber,
     # which drains any pending enqueued input before the LLM call.
@@ -1918,7 +1918,7 @@ def _drain_pending(context: Context) -> ModelRequest | None:
     Returns ``None`` if the queue was empty (so callers can short-circuit).
     Multiple enqueues are merged because the wire form only cares about the
     flat list of parts — one merged request keeps history compact. The merged
-    request is user input if any queued message was.
+    request continues the current turn; it is user input if any queued message was.
     """
     queue = context.pending_messages
     if not queue:
@@ -1926,7 +1926,7 @@ def _drain_pending(context: Context) -> ModelRequest | None:
     parts: list[Input] = [part for request in queue for part in request.parts]
     origin: RequestOrigin = "user" if any(request.origin == "user" for request in queue) else "service"
     queue.clear()
-    return ModelRequest(parts, origin=origin)
+    return ModelRequest(parts, origin=origin, starts_turn=False)
 
 
 @asynccontextmanager

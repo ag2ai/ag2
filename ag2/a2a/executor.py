@@ -4,7 +4,7 @@
 
 import asyncio
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -17,8 +17,9 @@ from a2a.server.events import Event, EventQueue
 from a2a.server.tasks import TaskUpdater
 from a2a.types import Message, Part, Task, TaskState, TaskStatus
 
+from ag2._peer_variables import export_peer_variables, init_peer_variables
 from ag2.agent import Agent
-from ag2.context import ConversationContext, strip_reserved_variables
+from ag2.context import ConversationContext
 from ag2.events import (
     BaseEvent,
     ClientToolCallEvent,
@@ -555,9 +556,9 @@ class AgentExecutor(A2AAgentExecutorBase):
         await writer.complete(message=self._build_final_message(writer, final_variables))
 
     @staticmethod
-    def _build_final_message(writer: _TaskWriter, final_variables: dict[str, Any]) -> Message | None:
+    def _build_final_message(writer: _TaskWriter, final_variables: Mapping[str, Any]) -> Message | None:
         """The completion's message: it carries only the turn's context update, the answer is an artifact."""
-        outgoing = strip_reserved_variables(final_variables, source="an outgoing A2A response", warn=False)
+        outgoing = export_peer_variables(final_variables)
         if not outgoing:
             return None
         return writer.new_agent_message(parts=[], metadata={CONTEXT_UPDATE_METADATA_KEY: outgoing})
@@ -593,21 +594,17 @@ class AgentExecutor(A2AAgentExecutorBase):
         incoming_variables: dict[str, Any],
         extra_prompt: Sequence[str] = (),
         additional_middleware: Iterable[MiddlewareFactory] = (),
-    ) -> tuple[ModelResponse, dict[str, Any]]:
+    ) -> tuple[ModelResponse, Mapping[str, Any]]:
         agent = self._agent
         if agent.config is None:
             raise RuntimeError("Agent.config is not set; cannot serve via A2A")
         client = agent.config.create()
 
-        merged_variables = {
-            **dict(agent._agent_variables),
-            **strip_reserved_variables(incoming_variables, source="an inbound A2A request"),
-        }
         ctx = ConversationContext(
             stream,
             prompt=[*agent._system_prompt, *extra_prompt],
             dependencies=dict(agent._agent_dependencies),
-            variables=merged_variables,
+            variables=init_peer_variables(agent.variables, incoming_variables, source="an inbound A2A request"),
             dependency_provider=agent.dependency_provider,
         )
 
@@ -623,4 +620,4 @@ class AgentExecutor(A2AAgentExecutorBase):
             additional_tools=client_tools,
             additional_middleware=additional_middleware,
         )
-        return reply.response, dict(ctx.variables)
+        return reply.response, ctx.variables
