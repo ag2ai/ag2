@@ -6,8 +6,15 @@ from collections.abc import Callable, Iterable
 from copy import copy, deepcopy
 from typing import TYPE_CHECKING, Any, TypeAlias
 
+from ag2._telemetry_consts import (
+    ATTR_SUBAGENT_NAME,
+    ATTR_SUBAGENT_STATUS,
+    SUBAGENT_STATUS_CANCELLED,
+    SUBAGENT_STATUS_COMPLETED,
+    SUBAGENT_STATUS_FAILED,
+)
 from ag2.annotations import Context
-from ag2.events import ToolCallEvent, ToolErrorEvent, ToolResult, ToolResultEvent
+from ag2.events import ToolResult
 from ag2.middleware.base import ToolMiddleware
 from ag2.stream import Stream
 from ag2.tools.final import FunctionTool, tool
@@ -19,27 +26,6 @@ if TYPE_CHECKING:
 
 StreamFactory: TypeAlias = Callable[["Agent[Any]", Context], Stream]
 StreamOrFactory: TypeAlias = Stream | StreamFactory
-
-
-class _SubtaskFailedError(Exception):
-    """Internal signal carrying a failed or cancelled sub-task's message and cause."""
-
-    def __init__(self, message: str, cause: Exception | None) -> None:
-        super().__init__(message)
-        self.message = message
-        self.cause = cause
-
-
-def _subtask_error(event: ToolCallEvent, message: str, cause: Exception | None) -> ToolErrorEvent:
-    error = RuntimeError(message)
-    if cause is not None:
-        error.__cause__ = cause
-    return ToolErrorEvent(
-        parent_id=event.id,
-        name=event.name,
-        error=error,
-        result=ToolResult(message),
-    )
 
 
 class SubagentTool(FunctionTool):
@@ -66,12 +52,6 @@ class SubagentTool(FunctionTool):
         cloned.schema = deepcopy(self.schema, memo)
         cloned._middleware = deepcopy(self._middleware, memo)
         return cloned
-
-    async def _execute(self, event: ToolCallEvent, context: Context) -> ToolResultEvent:
-        result = await super()._execute(event, context)
-        if isinstance(result, ToolErrorEvent) and isinstance(result.error, _SubtaskFailedError):
-            return _subtask_error(event, result.error.message, result.error.cause)
-        return result
 
 
 def subagent_tool(
@@ -111,7 +91,7 @@ def subagent_tool(
         ctx: Context,
         objective: str,
         context: str = "",
-    ) -> str:
+    ) -> ToolResult:
         task_stream = stream_factory(agent, ctx) if stream_factory else None
 
         result = await run_task(
@@ -123,10 +103,28 @@ def subagent_tool(
         )
 
         if result.cancelled:
-            raise _SubtaskFailedError(f"Sub-task '{agent.name}' cancelled: {result.error}", result.error)
+            return ToolResult(
+                f"Sub-task '{agent.name}' cancelled: {result.error}",
+                metadata={
+                    ATTR_SUBAGENT_NAME: agent.name,
+                    ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_CANCELLED,
+                },
+            )
         if not result.completed:
-            raise _SubtaskFailedError(f"Sub-task '{agent.name}' failed: {result.error}", result.error)
-        return result.result or ""
+            return ToolResult(
+                f"Sub-task '{agent.name}' failed: {result.error}",
+                metadata={
+                    ATTR_SUBAGENT_NAME: agent.name,
+                    ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_FAILED,
+                },
+            )
+        return ToolResult(
+            result.result or "",
+            metadata={
+                ATTR_SUBAGENT_NAME: agent.name,
+                ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_COMPLETED,
+            },
+        )
 
     return SubagentTool(agent, delegate)
 

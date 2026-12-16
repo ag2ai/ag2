@@ -82,35 +82,30 @@ async def test_custom_inert_event_does_not_trigger_ancestor_compaction() -> None
     assert compaction.calls == 0
 
 
-def spending(
-    name: str, tokens: int, *calls: ToolCallEvent, tools: list | None = None, raise_tool_errors: bool = True
-) -> Agent:
+def spending(name: str, tokens: int, *calls: ToolCallEvent, tools: list | None = None) -> Agent:
     return Agent(
         name,
         config=TestConfig(
             *calls,
             ModelResponse(ModelMessage(f"{name} done"), usage=Usage(total_tokens=tokens), model=f"{name}-model"),
-            raise_tool_errors=raise_tool_errors,
         ),
         tools=tools or [],
     )
 
 
-def three_levels(*, raise_tool_errors: bool = True) -> Agent:
-    leaf = spending("leaf", 30, raise_tool_errors=raise_tool_errors)
+def three_levels() -> Agent:
+    leaf = spending("leaf", 30)
     worker = spending(
         "worker",
         20,
         ToolCallEvent(name="task_leaf", arguments='{"objective": "dig"}'),
         tools=[leaf.as_tool(description="Dig")],
-        raise_tool_errors=raise_tool_errors,
     )
     return spending(
         "root",
         10,
         ToolCallEvent(name="task_worker", arguments='{"objective": "organize"}'),
         tools=[worker.as_tool(description="Organize")],
-        raise_tool_errors=raise_tool_errors,
     )
 
 
@@ -218,7 +213,7 @@ async def test_root_halts_grandchild_through_its_forwarded_lifecycle_event() -> 
     journal = Journal()
     stopper = LeafStopper()
 
-    reply = await three_levels(raise_tool_errors=False).ask(
+    reply = await three_levels().ask(
         "start",
         observers=[observer(TaskStarted, callback=stopper.stop), observer(TaskCancelled, callback=journal.record)],
     )

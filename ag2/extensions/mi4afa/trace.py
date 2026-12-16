@@ -64,10 +64,7 @@ def conversation_from_trace(
     * a model response with text, and each tool call, is a turn by ``agent_name``;
     * a tool result is a turn by ``tool:<tool name>``, or by the sub-agent
       ``subagents`` maps that tool to;
-    * a tool error is a turn by ``tool:<tool name>``, except when a delegation
-      tool's error reports a failed or cancelled sub-task
-      (``Sub-task '<name>' failed: ...`` / ``Sub-task '<name>' cancelled: ...``),
-      which is attributed to that sub-agent;
+    * a tool error is a turn by ``tool:<tool name>``, even for a delegation tool;
     * a completed or failed sub-task is a turn by the sub-agent that ran it
       (``TaskCompleted.agent_name`` / ``TaskFailed.agent_name``).
 
@@ -75,14 +72,12 @@ def conversation_from_trace(
 
     A trace rebuilt from spans, as :func:`ag2.eval.run_agent` and the OTEL
     trace sources produce, has no sub-task events: a sub-agent's work appears
-    only as its delegation tool's result or error, so pass ``subagents`` to
-    name it. A delegation tool returns a result only after running its
-    sub-agent, and a sub-agent that fails or is cancelled comes back as a
-    ``ToolErrorEvent`` carrying ``Sub-task '<name>' failed: ...`` or
-    ``Sub-task '<name>' cancelled: ...``. Any other error on a delegation tool
-    was raised before or around the sub-agent, for example when the caller's
-    arguments fail validation and the sub-agent never starts, so it stays with
-    the tool.
+    only as its delegation tool's result, so pass ``subagents`` to name it.
+    A delegation tool returns a result only after running its sub-agent, and
+    a sub-agent that fails comes back as a ``Sub-task '<name>' failed: ...``
+    result. A delegation tool's error is raised before or around the
+    sub-agent, for example when the caller's arguments fail validation and the
+    sub-agent never starts, so it stays with the tool.
 
     Args:
         trace: The captured run.
@@ -141,7 +136,7 @@ def _subagent_names(tools: Iterable[Tool]) -> Iterable[tuple[str, str]]:
 
 def _turn(event: BaseEvent, agent_name: str, subagents: Mapping[str, str]) -> Turn | None:
     if isinstance(event, ToolErrorEvent):
-        return _subtask_error_turn(event, subagents) or Turn(name=f"tool:{event.name}", content=f"error: {event.error}")
+        return Turn(name=f"tool:{event.name}", content=f"error: {event.error}")
     if isinstance(event, ToolResultEvent):
         return Turn(name=_result_speaker(event.name, subagents), content=_result_text(event))
     if isinstance(event, ToolCallEvent):
@@ -152,16 +147,6 @@ def _turn(event: BaseEvent, agent_name: str, subagents: Mapping[str, str]) -> Tu
         return Turn(name=event.agent_name, content="" if event.result is None else str(event.result))
     if isinstance(event, TaskFailed):
         return Turn(name=event.agent_name, content=f"failed: {event.error}")
-    return None
-
-
-def _subtask_error_turn(event: ToolErrorEvent, subagents: Mapping[str, str]) -> Turn | None:
-    if event.name is None or event.name not in subagents:
-        return None
-    subagent = subagents[event.name]
-    text = str(event.error)
-    if text.startswith((f"Sub-task '{subagent}' failed: ", f"Sub-task '{subagent}' cancelled: ")):
-        return Turn(name=subagent, content=text)
     return None
 
 

@@ -13,7 +13,7 @@ rather than silently scoring a replayed trace incorrectly.
 """
 
 import pytest
-from dirty_equals import HasAttributes, IsInstance, IsJson, IsStr
+from dirty_equals import HasAttributes, IsInstance, IsJson, IsPartialDict, IsStr
 
 pytest.importorskip("opentelemetry.sdk")
 
@@ -23,10 +23,11 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import StatusCode
 
 from ag2 import Agent
+from ag2._telemetry_consts import ATTR_SUBAGENT_NAME, ATTR_SUBAGENT_STATUS, SUBAGENT_STATUS_FAILED
 from ag2.eval import readable_spans_to_trace
 from ag2.eval.dataset.task import Task
 from ag2.eval.runtime._capture import EventCapture
-from ag2.eval.scorers import failure_attribution, no_tool_errors, tool_called
+from ag2.eval.scorers import failure_attribution, no_subagent_failures, no_tool_errors, tool_called
 from ag2.eval.trace import TokenUsage, Trace
 from ag2.events import (
     ModelMessage,
@@ -350,17 +351,16 @@ async def test_public_bridge_reconstructs_a_tool_run_end_to_end(otel_provider) -
 
 
 @pytest.mark.asyncio()
-async def test_failed_subagent_delegation_marks_span_error_and_matches_live_trace(otel_provider) -> None:
+async def test_failed_subagent_delegation_preserves_outcome_across_span_round_trip(otel_provider) -> None:
     exporter, provider = otel_provider
-    worker = Agent("worker", config=TestConfig(RuntimeError("model down")))
+    worker = Agent("researcher", config=TestConfig(RuntimeError("model down")))
     coordinator = Agent(
         "coordinator",
         config=TestConfig(
-            [ToolCallEvent(name="task_worker", arguments='{"objective": "research X"}')],
+            [ToolCallEvent(name="custom_research", arguments='{"objective": "research X"}')],
             ModelResponse(message=None),
-            raise_tool_errors=False,
         ),
-        tools=[worker.as_tool(description="Delegate research")],
+        tools=[worker.as_tool(description="Delegate research", name="custom_research")],
         middleware=[TelemetryMiddleware(tracer_provider=provider, agent_name="coordinator", model_name="mock")],
     )
     capture = EventCapture()
@@ -368,20 +368,20 @@ async def test_failed_subagent_delegation_marks_span_error_and_matches_live_trac
     await coordinator.ask("Tell me about X", observers=[capture])
 
     finished = exporter.get_finished_spans()
-    tool_spans = [s for s in finished if s.attributes and s.attributes.get("gen_ai.tool.name") == "task_worker"]
+    tool_spans = [s for s in finished if s.attributes and s.attributes.get("gen_ai.tool.name") == "custom_research"]
     assert len(tool_spans) == 1
-    assert tool_spans[0].status.status_code == StatusCode.ERROR
-    assert any(
-        e.name == "exception"
-        and "Sub-task 'worker' failed: model down" in str((e.attributes or {}).get("exception.message"))
-        for e in tool_spans[0].events
-    )
+    assert tool_spans[0].status.status_code != StatusCode.ERROR
+    assert tool_spans[0].attributes[ATTR_SUBAGENT_NAME] == "researcher"
+    assert tool_spans[0].attributes[ATTR_SUBAGENT_STATUS] == SUBAGENT_STATUS_FAILED
 
     live = _live_trace(capture)
     spans = readable_spans_to_trace(finished)
-    assert len(spans.events_of(ToolErrorEvent, name="task_worker")) == 1
-    assert spans.events_of(ToolErrorEvent, name="task_worker") == live.events_of(ToolErrorEvent, name="task_worker")
-    assert no_tool_errors()._fn(trace=spans) == no_tool_errors()._fn(trace=live) is False
+    assert len(spans.events_of(ToolErrorEvent)) == len(live.events_of(ToolErrorEvent)) == 0
+    assert spans.events_of(ToolResultEvent, name="custom_research") == live.events_of(
+        ToolResultEvent, name="custom_research"
+    )
+    assert no_tool_errors()._fn(trace=spans) == no_tool_errors()._fn(trace=live) is True
+    assert no_subagent_failures()._fn(trace=spans) == no_subagent_failures()._fn(trace=live) is False
 
     task = Task(task_id="t1", inputs={"input": "Tell me about X"})
     [live_fb] = await failure_attribution()(
@@ -390,4 +390,49 @@ async def test_failed_subagent_delegation_marks_span_error_and_matches_live_trac
     [span_fb] = await failure_attribution()(
         inputs={"input": "Tell me about X"}, outputs={}, reference_outputs=None, trace=spans, task=task
     )
-    assert live_fb.value == span_fb.value == "tool_failure"
+    assert live_fb.value == span_fb.value == "subagent_failure"
+    assert live_fb.detail is not None and span_fb.detail is not None
+    assert live_fb.detail["responsible_agent"] == span_fb.detail["responsible_agent"] == "researcher"
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize(
+    ("capture_content", "max_chars"),
+    [(False, 8192), (True, 20)],
+    ids=["capture_content_false", "truncated_result"],
+)
+async def test_failed_subagent_outcome_survives_disabled_capture_and_truncation(
+    otel_provider, capture_content: bool, max_chars: int
+) -> None:
+    exporter, provider = otel_provider
+    worker = Agent("researcher", config=TestConfig(RuntimeError("rate limit " + ("z" * 100))))
+    coordinator = Agent(
+        "coordinator",
+        config=TestConfig(
+            [ToolCallEvent(name="custom_research", arguments='{"objective": "research X"}')],
+            ModelResponse(message=None),
+        ),
+        tools=[worker.as_tool(description="Delegate research", name="custom_research")],
+        middleware=[
+            TelemetryMiddleware(
+                tracer_provider=provider,
+                agent_name="coordinator",
+                model_name="mock",
+                capture_content=capture_content,
+                max_tool_result_chars=max_chars,
+            )
+        ],
+    )
+
+    await coordinator.ask("Tell me about X")
+
+    spans = readable_spans_to_trace(exporter.get_finished_spans())
+    assert no_tool_errors()._fn(trace=spans) is True
+    assert no_subagent_failures()._fn(trace=spans) is False
+
+    task = Task(task_id="t1", inputs={"input": "Tell me about X"})
+    [span_fb] = await failure_attribution()(
+        inputs={"input": "Tell me about X"}, outputs={}, reference_outputs=None, trace=spans, task=task
+    )
+    assert span_fb.value == "subagent_failure"
+    assert span_fb.detail == IsPartialDict({"responsible_agent": "researcher", "failed": True})

@@ -130,6 +130,18 @@ ATTR_HUMAN_INPUT_RESPONSE = "ag2.human_input.response"
 # the eval trace reconstructor copies it onto the result part's metadata.
 ATTR_TOOL_RESULT_TRUNCATED = "ag2.tool.call.result.truncated"
 
+# ── Sub-agent delegation outcome (``ag2.subagent.*``) ───────────────────────
+# Structured outcome metadata attached to ``ToolResult.metadata`` by
+# ``subagent_tool``, carried onto the delegation's tool span by
+# ``TelemetryMiddleware`` (regardless of ``capture_content`` or truncation),
+# and restored by the eval reconstructor so scorers distinguish a failed or
+# cancelled worker from a broken tool without parsing message text.
+ATTR_SUBAGENT_NAME = "ag2.subagent.name"
+ATTR_SUBAGENT_STATUS = "ag2.subagent.status"
+SUBAGENT_STATUS_COMPLETED = "completed"
+SUBAGENT_STATUS_FAILED = "failed"
+SUBAGENT_STATUS_CANCELLED = "cancelled"
+
 # ── Checkpoint capture (span-events on the active span) ──────────────────────
 # Emitted by ``HubBackedCheckpointStore`` write/read so task checkpoint
 # save/restore surface as markers on the active task/turn span — checkpoints

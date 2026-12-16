@@ -2,22 +2,24 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Regression tests for failed and cancelled subagent delegations (#3825, #3009)."""
+"""Regression tests for sub-agent delegation outcomes across telemetry and eval (#3825, #3009)."""
 
 import asyncio
-import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
 
 from ag2 import Agent, Context, MemoryStream, Toolkit, observer, tool
-from ag2._telemetry_consts import ATTR_SPAN_TYPE, SPAN_TYPE_LLM, SPAN_TYPE_TOOL
-from ag2.eval import Feedback, Trace
-from ag2.eval.dataset.task import Task
-from ag2.eval.runtime._capture import EventCapture
-from ag2.eval.scorers import failure_attribution, no_tool_errors
-from ag2.eval.sources._spans import SpanData, SpanEvent, spans_to_trace
+from ag2._telemetry_consts import (
+    ATTR_SUBAGENT_NAME,
+    ATTR_SUBAGENT_STATUS,
+    SUBAGENT_STATUS_CANCELLED,
+    SUBAGENT_STATUS_COMPLETED,
+    SUBAGENT_STATUS_FAILED,
+)
+from ag2.eval import Feedback, run_agent
+from ag2.eval.scorers import failure_attribution, no_subagent_failures, no_tool_errors
 from ag2.events import (
     BaseEvent,
     ChildEvent,
@@ -31,7 +33,7 @@ from ag2.events import (
     ToolResultsEvent,
 )
 from ag2.exceptions import HumanInputNotProvidedError
-from ag2.middleware import BaseMiddleware, LLMCall, ToolExecution, ToolResultType
+from ag2.middleware import ToolExecution, ToolResultType
 from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools.subagents import subagent_tool
 
@@ -41,7 +43,7 @@ class _StartedSignal(BaseEvent):
 
 
 async def _cancellable_work(ctx: Context) -> str:
-    """Block until halted so tests can exercise subagent cancellation."""
+    """Block until halted so tests can exercise sub-agent cancellation."""
     await ctx.send(_StartedSignal())
     await asyncio.Event().wait()
     return "unreachable"
@@ -56,164 +58,50 @@ class _HaltOnSignal:
             await event.origin.send(HaltEvent(reason=self.reason, source="test"))
 
 
-@dataclass
-class _SpanRecorderState:
-    spans: list[SpanData] = field(default_factory=list)
-    tool_results: list[ToolResultType] = field(default_factory=list)
-    counter: int = 0
-
-    def next_id(self) -> tuple[str, int]:
-        self.counter += 1
-        return f"span-{self.counter}", self.counter * 1_000_000
-
-
-class _SpanRecorder(BaseMiddleware):
-    """SDK-free middleware matching ``TelemetryMiddleware``'s span-status contract."""
-
-    def __init__(self, event: BaseEvent, context: Context, *, state: _SpanRecorderState) -> None:
-        super().__init__(event, context)
-        self._state = state
-
-    async def on_llm_call(self, call_next: LLMCall, events: list[BaseEvent], context: Context) -> ModelResponse:
-        span_id, start_ns = self._state.next_id()
-        response = await call_next(events, context)
-        attrs: dict[str, Any] = {ATTR_SPAN_TYPE: SPAN_TYPE_LLM}
-        if response.content is not None:
-            attrs["gen_ai.output.messages"] = json.dumps([{"role": "assistant", "content": response.content}])
-        self._state.spans.append(
-            SpanData(
-                name="chat",
-                span_id=span_id,
-                parent_id=None,
-                start_ns=start_ns,
-                end_ns=start_ns + 500_000,
-                attributes=attrs,
-                status="OK",
-            )
-        )
-        return response
-
-    async def on_tool_execution(
-        self, call_next: ToolExecution, event: ToolCallEvent, context: Context
-    ) -> ToolResultType:
-        span_id, start_ns = self._state.next_id()
-        result = await call_next(event, context)
-        self._state.tool_results.append(result)
-        attrs: dict[str, Any] = {
-            ATTR_SPAN_TYPE: SPAN_TYPE_TOOL,
-            "gen_ai.tool.name": event.name,
-            "gen_ai.tool.call.id": event.id,
-            "gen_ai.tool.call.arguments": event.arguments,
-        }
-        if isinstance(result, ToolErrorEvent):
-            self._state.spans.append(
-                SpanData(
-                    name=f"execute_tool {event.name}",
-                    span_id=span_id,
-                    parent_id=None,
-                    start_ns=start_ns,
-                    end_ns=start_ns + 500_000,
-                    attributes=attrs,
-                    status="ERROR",
-                    events=(SpanEvent("exception", {"exception.message": str(result.error)}),),
-                )
-            )
-        else:
-            if isinstance(result, ToolResultEvent) and result.result.parts:
-                attrs["gen_ai.tool.call.result"] = "\n".join(
-                    p.content for p in result.result.parts if isinstance(p, TextInput)
-                )
-            self._state.spans.append(
-                SpanData(
-                    name=f"execute_tool {event.name}",
-                    span_id=span_id,
-                    parent_id=None,
-                    start_ns=start_ns,
-                    end_ns=start_ns + 500_000,
-                    attributes=attrs,
-                    status="OK",
-                )
-            )
-        return result
-
-
-class _SpanRecorderFactory:
-    def __init__(self, state: _SpanRecorderState) -> None:
-        self._state = state
-
-    def __call__(self, event: BaseEvent, context: Context) -> BaseMiddleware:
-        return _SpanRecorder(event, context, state=self._state)
-
-
-async def _score(scorer: Any, trace: Trace, *, body: str | None = None) -> list[Feedback]:
-    return await scorer(
-        inputs={"input": "Delegate task"},
-        outputs={"body": body} if body is not None else {},
-        reference_outputs=None,
-        trace=trace,
-        task=Task(task_id="t1", inputs={"input": "Delegate task"}),
-    )
+def _feedback_by_key(feedback: tuple[Feedback, ...]) -> dict[str, Feedback]:
+    return {item.key: item for item in feedback}
 
 
 @pytest.mark.asyncio
-async def test_failed_subagent_model_call_emits_tool_error_and_preserves_parent_message() -> None:
-    """A failed subagent emits ToolErrorEvent while still sending a non-empty message to the parent LLM (#3009)."""
-    cause = RuntimeError("provider outage")
-    worker = Agent("worker", config=TestConfig(cause))
+async def test_failed_subagent_returns_tool_result_with_structured_metadata() -> None:
+    """A failed sub-agent returns a readable ToolResult with structured outcome metadata, not a ToolErrorEvent."""
+    worker = Agent("analyst", config=TestConfig(RuntimeError("provider outage")))
     parent_config = TrackingConfig(
         TestConfig(
-            ToolCallEvent(name="task_worker", arguments='{"objective": "fetch data"}'),
+            ToolCallEvent(name="custom_research", arguments='{"objective": "fetch data"}'),
             "recovered",
-            raise_tool_errors=False,
         )
     )
-    parent = Agent("parent", config=parent_config, tools=[worker.as_tool(description="Fetch data")])
+    parent = Agent(
+        "parent",
+        config=parent_config,
+        tools=[subagent_tool(worker, description="Fetch data", name="custom_research")],
+    )
     stream = MemoryStream()
 
     reply = await parent.ask("Go", stream=stream)
 
     assert reply.body == "recovered"
 
-    # Second LLM call receives the ToolResultsEvent containing a ToolErrorEvent with the non-empty failure text.
+    # Second LLM call receives a ToolResultEvent (not ToolErrorEvent) carrying text and outcome metadata.
     results_event = parent_config.mock.call_args_list[1].args[0]
     assert isinstance(results_event, ToolResultsEvent)
-    [tool_error] = results_event.results
-    assert isinstance(tool_error, ToolErrorEvent)
-    assert tool_error.name == "task_worker"
-    assert isinstance(tool_error.error, RuntimeError)
-    assert str(tool_error.error) == "Sub-task 'worker' failed: provider outage"
-    assert tool_error.error.__cause__ is cause
-    assert tool_error.result.parts == [TextInput("Sub-task 'worker' failed: provider outage")]
+    [tool_result] = results_event.results
+    assert isinstance(tool_result, ToolResultEvent)
+    assert not isinstance(tool_result, ToolErrorEvent)
+    assert tool_result.name == "custom_research"
+    assert tool_result.result.parts == [TextInput("Sub-task 'analyst' failed: provider outage")]
+    assert tool_result.result.metadata == {
+        ATTR_SUBAGENT_NAME: "analyst",
+        ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_FAILED,
+    }
 
-    # Parent stream history also records the ToolErrorEvent directly.
-    stream_errors = [e for e in await stream.history.get_events() if isinstance(e, ToolErrorEvent)]
-    assert len(stream_errors) == 1
-    assert stream_errors[0] == tool_error
-
-
-@pytest.mark.asyncio
-async def test_failed_subagent_raises_under_default_test_config() -> None:
-    """Under TestConfig's default raise_tool_errors=True, a failed subagent behaves like a failing @tool."""
-    cause = RuntimeError("provider outage")
-    worker = Agent("worker", config=TestConfig(cause))
-    parent = Agent(
-        "parent",
-        config=TestConfig(
-            ToolCallEvent(name="task_worker", arguments='{"objective": "fetch data"}'),
-            "unreachable",
-        ),
-        tools=[worker.as_tool(description="Fetch data")],
-    )
-
-    with pytest.raises(RuntimeError, match=r"^Sub-task 'worker' failed: provider outage$") as exc_info:
-        await parent.ask("Go")
-
-    assert exc_info.value.__cause__ is cause
+    assert [e for e in await stream.history.get_events() if isinstance(e, ToolErrorEvent)] == []
 
 
 @pytest.mark.asyncio
-async def test_cancelled_subagent_emits_tool_error_and_preserves_parent_message() -> None:
-    """A cancelled subagent emits ToolErrorEvent while still returning the cancellation message to the parent LLM."""
+async def test_cancelled_subagent_returns_tool_result_with_cancelled_metadata() -> None:
+    """A halted sub-agent returns a readable ToolResult carrying cancelled status metadata."""
     worker = Agent(
         "worker",
         config=TestConfig(ToolCallEvent(name="_cancellable_work", arguments="{}")),
@@ -223,7 +111,6 @@ async def test_cancelled_subagent_emits_tool_error_and_preserves_parent_message(
         TestConfig(
             ToolCallEvent(name="delegate_worker", arguments='{"objective": "run long job"}'),
             "parent survived",
-            raise_tool_errors=False,
         )
     )
     parent = Agent(
@@ -242,221 +129,44 @@ async def test_cancelled_subagent_emits_tool_error_and_preserves_parent_message(
 
     results_event = parent_config.mock.call_args_list[1].args[0]
     assert isinstance(results_event, ToolResultsEvent)
-    [tool_error] = results_event.results
-    assert isinstance(tool_error, ToolErrorEvent)
-    assert tool_error.name == "delegate_worker"
-    assert isinstance(tool_error.error, RuntimeError)
-    assert str(tool_error.error) == "Sub-task 'worker' cancelled: budget exceeded"
-    assert isinstance(tool_error.error.__cause__, RuntimeError)
-    assert str(tool_error.error.__cause__) == "budget exceeded"
-    assert tool_error.result.parts == [TextInput("Sub-task 'worker' cancelled: budget exceeded")]
-
-    stream_errors = [e for e in await stream.history.get_events() if isinstance(e, ToolErrorEvent)]
-    assert len(stream_errors) == 1
-    assert stream_errors[0] == tool_error
+    [tool_result] = results_event.results
+    assert isinstance(tool_result, ToolResultEvent)
+    assert not isinstance(tool_result, ToolErrorEvent)
+    assert tool_result.name == "delegate_worker"
+    assert tool_result.result.parts == [TextInput("Sub-task 'worker' cancelled: budget exceeded")]
+    assert tool_result.result.metadata == {
+        ATTR_SUBAGENT_NAME: "worker",
+        ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_CANCELLED,
+    }
+    assert [e for e in await stream.history.get_events() if isinstance(e, ToolErrorEvent)] == []
 
 
 @pytest.mark.asyncio
-async def test_no_tool_errors_fails_on_failed_subagent_and_passes_on_success() -> None:
-    failing_worker = Agent("worker", config=TestConfig(RuntimeError("upstream 503")))
-    parent = Agent(
-        "parent",
-        config=TestConfig(
-            ToolCallEvent(name="task_worker", arguments='{"objective": "check status"}'),
-            "fallback",
-            raise_tool_errors=False,
-        ),
-        tools=[failing_worker.as_tool(description="Check status")],
-    )
-    capture = EventCapture()
-    await parent.ask("Go", observers=[capture])
-    trace = Trace(events=capture.events, exception=None, duration_ms=0)
-
-    assert await _score(no_tool_errors(), trace, body="fallback") == [Feedback(key="no_tool_errors", score=False)]
-
-    ok_worker = Agent("worker", config=TestConfig("healthy"))
-    ok_parent = Agent(
-        "parent",
-        config=TestConfig(
+async def test_succeeded_subagent_returns_tool_result_with_completed_metadata() -> None:
+    worker = Agent("worker", config=TestConfig("healthy"))
+    parent_config = TrackingConfig(
+        TestConfig(
             ToolCallEvent(name="task_worker", arguments='{"objective": "check status"}'),
             "all good",
-        ),
-        tools=[ok_worker.as_tool(description="Check status")],
-    )
-    ok_capture = EventCapture()
-    await ok_parent.ask("Go", observers=[ok_capture])
-    ok_trace = Trace(events=ok_capture.events, exception=None, duration_ms=0)
-
-    assert await _score(no_tool_errors(), ok_trace, body="all good") == [Feedback(key="no_tool_errors", score=True)]
-
-
-@pytest.mark.asyncio
-async def test_no_tool_errors_fails_on_cancelled_subagent() -> None:
-    worker = Agent(
-        "worker",
-        config=TestConfig(ToolCallEvent(name="_cancellable_work", arguments="{}")),
-        tools=[_cancellable_work],
-    )
-    parent = Agent(
-        "parent",
-        config=TestConfig(
-            ToolCallEvent(name="task_worker", arguments='{"objective": "long task"}'),
-            "handled",
-            raise_tool_errors=False,
-        ),
-        tools=[worker.as_tool(description="Long task")],
-    )
-    capture = EventCapture()
-    await asyncio.wait_for(
-        parent.ask("Go", observers=[capture, observer(callback=_HaltOnSignal("stopped").handle)]),
-        timeout=2,
-    )
-    trace = Trace(events=capture.events, exception=None, duration_ms=0)
-
-    assert await _score(no_tool_errors(), trace, body="handled") == [Feedback(key="no_tool_errors", score=False)]
-
-
-@pytest.mark.asyncio
-async def test_failure_attribution_reports_tool_failure_on_failed_subagent_without_answer() -> None:
-    worker = Agent("worker", config=TestConfig(RuntimeError("upstream 503")))
-    parent = Agent(
-        "parent",
-        config=TestConfig(
-            ToolCallEvent(name="task_worker", arguments='{"objective": "check status"}'),
-            ModelResponse(message=None),
-            raise_tool_errors=False,
-        ),
-        tools=[worker.as_tool(description="Check status")],
-    )
-    capture = EventCapture()
-    await parent.ask("Go", observers=[capture])
-    trace = Trace(events=capture.events, exception=None, duration_ms=0)
-
-    [fb] = await _score(failure_attribution(), trace)
-    assert fb.value == "tool_failure"
-    assert fb.detail is not None
-    assert fb.detail["failed"] is True
-    assert fb.detail["error_mode"] == "tool_failure"
-    decisive_step = fb.detail["decisive_step"]
-    assert isinstance(decisive_step, int)
-    assert isinstance(trace.events[decisive_step], ToolErrorEvent)
-    assert trace.events[decisive_step].name == "task_worker"
-
-
-@pytest.mark.asyncio
-async def test_failure_attribution_reports_tool_failure_on_cancelled_subagent_without_answer() -> None:
-    worker = Agent(
-        "worker",
-        config=TestConfig(ToolCallEvent(name="_cancellable_work", arguments="{}")),
-        tools=[_cancellable_work],
-    )
-    parent = Agent(
-        "parent",
-        config=TestConfig(
-            ToolCallEvent(name="task_worker", arguments='{"objective": "long task"}'),
-            ModelResponse(message=None),
-            raise_tool_errors=False,
-        ),
-        tools=[worker.as_tool(description="Long task")],
-    )
-    capture = EventCapture()
-    await asyncio.wait_for(
-        parent.ask("Go", observers=[capture, observer(callback=_HaltOnSignal("stopped").handle)]),
-        timeout=2,
-    )
-    trace = Trace(events=capture.events, exception=None, duration_ms=0)
-
-    [fb] = await _score(failure_attribution(), trace)
-    assert fb.value == "tool_failure"
-    assert fb.detail is not None
-    assert fb.detail["failed"] is True
-    decisive_step = fb.detail["decisive_step"]
-    assert isinstance(decisive_step, int)
-    assert isinstance(trace.events[decisive_step], ToolErrorEvent)
-
-
-@pytest.mark.asyncio
-async def test_failure_attribution_reports_none_when_parent_recovers_from_failed_subagent() -> None:
-    worker = Agent("worker", config=TestConfig(RuntimeError("upstream 503")))
-    parent = Agent(
-        "parent",
-        config=TestConfig(
-            ToolCallEvent(name="task_worker", arguments='{"objective": "check status"}'),
-            ModelResponse(ModelMessage("Recovered with fallback.")),
-            raise_tool_errors=False,
-        ),
-        tools=[worker.as_tool(description="Check status")],
-    )
-    capture = EventCapture()
-    reply = await parent.ask("Go", observers=[capture])
-    trace = Trace(events=capture.events, exception=None, duration_ms=0)
-
-    [fb] = await _score(failure_attribution(), trace, body=reply.body)
-    assert fb.value == "none"
-    assert fb.detail is not None
-    assert fb.detail["failed"] is False
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["failed", "cancelled"])
-async def test_tool_span_marks_error_and_rebuilds_trace_for_failed_and_cancelled_subagent(mode: str) -> None:
-    """Tool middleware sees ToolErrorEvent, marks the tool span ERROR, and spans_to_trace grades identically."""
-    if mode == "failed":
-        worker = Agent("worker", config=TestConfig(RuntimeError("provider outage")))
-        expected_msg = "Sub-task 'worker' failed: provider outage"
-        extra_observers: list[Any] = []
-    else:
-        worker = Agent(
-            "worker",
-            config=TestConfig(ToolCallEvent(name="_cancellable_work", arguments="{}")),
-            tools=[_cancellable_work],
         )
-        expected_msg = "Sub-task 'worker' cancelled: budget exceeded"
-        extra_observers = [observer(callback=_HaltOnSignal("budget exceeded").handle)]
-
-    recorder = _SpanRecorderState()
-    parent = Agent(
-        "parent",
-        config=TestConfig(
-            ToolCallEvent(id="call-sub-1", name="task_worker", arguments='{"objective": "work"}'),
-            ModelResponse(message=None),
-            raise_tool_errors=False,
-        ),
-        tools=[worker.as_tool(description="Work")],
-        middleware=[_SpanRecorderFactory(recorder)],
     )
-    capture = EventCapture()
+    parent = Agent("parent", config=parent_config, tools=[worker.as_tool(description="Check status")])
 
-    await asyncio.wait_for(parent.ask("Go", observers=[capture, *extra_observers]), timeout=2)
+    reply = await parent.ask("Go")
 
-    assert len(recorder.tool_results) == 1
-    assert isinstance(recorder.tool_results[0], ToolErrorEvent)
-
-    tool_spans = [s for s in recorder.spans if s.attributes.get(ATTR_SPAN_TYPE) == SPAN_TYPE_TOOL]
-    assert len(tool_spans) == 1
-    assert tool_spans[0].status == "ERROR"
-    assert "gen_ai.tool.call.result" not in tool_spans[0].attributes
-    assert tool_spans[0].events == (SpanEvent("exception", {"exception.message": expected_msg}),)
-
-    live_trace = Trace(events=capture.events, exception=None, duration_ms=0)
-    span_trace = spans_to_trace(recorder.spans)
-
-    live_errors = live_trace.events_of(ToolErrorEvent, name="task_worker")
-    span_errors = span_trace.events_of(ToolErrorEvent, name="task_worker")
-    assert len(live_errors) == len(span_errors) == 1
-    assert span_errors[0] == live_errors[0]
-    assert str(span_errors[0].error) == expected_msg
-
-    assert await _score(no_tool_errors(), live_trace) == [Feedback(key="no_tool_errors", score=False)]
-    assert await _score(no_tool_errors(), span_trace) == [Feedback(key="no_tool_errors", score=False)]
-
-    [live_attr] = await _score(failure_attribution(), live_trace)
-    [span_attr] = await _score(failure_attribution(), span_trace)
-    assert live_attr.value == span_attr.value == "tool_failure"
+    assert reply.body == "all good"
+    [tool_result] = parent_config.mock.call_args_list[1].args[0].results
+    assert isinstance(tool_result, ToolResultEvent)
+    assert not isinstance(tool_result, ToolErrorEvent)
+    assert tool_result.result.parts == [TextInput("healthy")]
+    assert tool_result.result.metadata == {
+        ATTR_SUBAGENT_NAME: "worker",
+        ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_COMPLETED,
+    }
 
 
 @pytest.mark.asyncio
-async def test_tool_middleware_inside_toolkit_observes_subagent_tool_error() -> None:
+async def test_tool_middleware_inside_toolkit_observes_subagent_outcome_result() -> None:
     seen: list[ToolResultType] = []
 
     async def observe(call_next: ToolExecution, event: ToolCallEvent, context: Context) -> ToolResultType:
@@ -471,7 +181,6 @@ async def test_tool_middleware_inside_toolkit_observes_subagent_tool_error() -> 
         config=TestConfig(
             ToolCallEvent(name="task_worker", arguments='{"objective": "work"}'),
             "done",
-            raise_tool_errors=False,
         ),
         tools=[toolkit],
     )
@@ -480,8 +189,12 @@ async def test_tool_middleware_inside_toolkit_observes_subagent_tool_error() -> 
 
     assert reply.body == "done"
     assert len(seen) == 1
-    assert isinstance(seen[0], ToolErrorEvent)
-    assert str(seen[0].error) == "Sub-task 'worker' failed: boom"
+    assert isinstance(seen[0], ToolResultEvent)
+    assert not isinstance(seen[0], ToolErrorEvent)
+    assert seen[0].result.metadata == {
+        ATTR_SUBAGENT_NAME: "worker",
+        ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_FAILED,
+    }
 
 
 @pytest.mark.asyncio
@@ -501,7 +214,7 @@ async def test_pre_delegation_validation_error_and_human_input_error_stay_distin
     assert reply.body == "recovered"
     [err] = parent_config.mock.call_args_list[1].args[0].results
     assert isinstance(err, ToolErrorEvent)
-    assert not str(err.error).startswith("Sub-task 'worker' failed:")
+    assert err.result.metadata == {}
 
     @tool
     async def ask_human(ctx: Context) -> str:
@@ -515,7 +228,6 @@ async def test_pre_delegation_validation_error_and_human_input_error_stay_distin
         config=TestConfig(
             ToolCallEvent(name="task_asker", arguments='{"objective": "ask"}'),
             "unreachable",
-            raise_tool_errors=False,
         ),
         tools=[asking_worker.as_tool(description="Ask")],
     )
@@ -525,7 +237,7 @@ async def test_pre_delegation_validation_error_and_human_input_error_stay_distin
 
 
 @pytest.mark.asyncio
-async def test_parent_cancellation_still_propagates_instead_of_tool_error() -> None:
+async def test_parent_cancellation_still_propagates_instead_of_tool_result() -> None:
     started = asyncio.Event()
 
     async def notify_started(event: BaseEvent) -> None:
@@ -542,7 +254,6 @@ async def test_parent_cancellation_still_propagates_instead_of_tool_error() -> N
         config=TestConfig(
             ToolCallEvent(name="task_worker", arguments='{"objective": "wait"}'),
             "unreachable",
-            raise_tool_errors=False,
         ),
         tools=[worker.as_tool(description="Wait")],
     )
@@ -556,3 +267,284 @@ async def test_parent_cancellation_still_propagates_instead_of_tool_error() -> N
         await turn
 
     assert [e for e in await stream.history.get_events() if isinstance(e, ToolErrorEvent)] == []
+
+
+# ── End-to-end run_agent() acceptance criteria (#3825) ──────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "expected_no_tool_errors", "expected_no_subagent_failures", "expected_attribution"),
+    [
+        ("plain_tool_raised_no_answer", False, True, "tool_failure"),
+        ("delegation_args_rejected_no_answer", False, True, "tool_failure"),
+        ("worker_failed_no_answer", True, False, "subagent_failure"),
+        ("worker_failed_parent_recovered", True, False, "none"),
+        ("worker_cancelled_parent_answered", True, True, "none"),
+        ("worker_succeeded_parent_answered", True, True, "none"),
+    ],
+)
+async def test_run_agent_acceptance_matrix(
+    scenario: str,
+    expected_no_tool_errors: bool,
+    expected_no_subagent_failures: bool,
+    expected_attribution: str,
+) -> None:
+    """Cover all six #3825 acceptance scenarios end-to-end through run_agent()."""
+    pytest.importorskip("opentelemetry.sdk")
+
+    @tool
+    def broken_tool() -> str:
+        raise RuntimeError("disk full")
+
+    observers: list[Any] = []
+    tools: list[Any] = []
+    if scenario == "plain_tool_raised_no_answer":
+        tools = [broken_tool]
+        parent_config = TestConfig(
+            ToolCallEvent(name="broken_tool", arguments="{}"),
+            ModelResponse(message=None),
+            raise_tool_errors=False,
+        )
+    elif scenario == "delegation_args_rejected_no_answer":
+        worker = Agent("analyst", config=TestConfig("never reached"))
+        tools = [worker.as_tool(description="Research")]
+        parent_config = TestConfig(
+            ToolCallEvent(name="task_analyst", arguments="{}"),
+            ModelResponse(message=None),
+            raise_tool_errors=False,
+        )
+    elif scenario == "worker_failed_no_answer":
+        worker = Agent("analyst", config=TestConfig(RuntimeError("429 rate limit")))
+        tools = [worker.as_tool(description="Research")]
+        parent_config = TestConfig(
+            ToolCallEvent(name="task_analyst", arguments='{"objective": "fetch pricing"}'),
+            ModelResponse(message=None),
+        )
+    elif scenario == "worker_failed_parent_recovered":
+        worker = Agent("analyst", config=TestConfig(RuntimeError("429 rate limit")))
+        tools = [worker.as_tool(description="Research")]
+        parent_config = TestConfig(
+            ToolCallEvent(name="task_analyst", arguments='{"objective": "fetch pricing"}'),
+            ModelResponse(ModelMessage("Used cached pricing: $10.")),
+        )
+    elif scenario == "worker_cancelled_parent_answered":
+        worker = Agent(
+            "analyst",
+            config=TestConfig(ToolCallEvent(name="_cancellable_work", arguments="{}")),
+            tools=[_cancellable_work],
+        )
+        tools = [worker.as_tool(description="Research")]
+        observers = [observer(callback=_HaltOnSignal("stopped intentionally").handle)]
+        parent_config = TestConfig(
+            ToolCallEvent(name="task_analyst", arguments='{"objective": "long job"}'),
+            ModelResponse(ModelMessage("Cancelled as requested.")),
+        )
+    else:
+        assert scenario == "worker_succeeded_parent_answered"
+        worker = Agent("analyst", config=TestConfig("Pricing is $10."))
+        tools = [worker.as_tool(description="Research")]
+        parent_config = TestConfig(
+            ToolCallEvent(name="task_analyst", arguments='{"objective": "fetch pricing"}'),
+            ModelResponse(ModelMessage("Pricing is $10.")),
+        )
+
+    parent = Agent("coordinator", config=parent_config, tools=tools, observers=observers)
+    result = await asyncio.wait_for(
+        run_agent(
+            "Get current pricing",
+            agent=parent,
+            scorers=[no_tool_errors(), no_subagent_failures(), failure_attribution(agent_name="coordinator")],
+        ),
+        timeout=5,
+    )
+
+    [task_result] = result.tasks
+    fb = _feedback_by_key(task_result.feedback)
+
+    assert fb["no_tool_errors"].score is expected_no_tool_errors
+    assert fb["no_subagent_failures"].score is expected_no_subagent_failures
+    assert fb["failure"].value == expected_attribution
+
+    detail = fb["failure"].detail
+    assert detail is not None
+    if expected_attribution == "subagent_failure":
+        assert detail["failed"] is True
+        assert detail["responsible_agent"] == "analyst"
+        step = detail["decisive_step"]
+        assert isinstance(step, int)
+        decisive_event = task_result.trace.events[step]
+        assert isinstance(decisive_event, ToolResultEvent)
+        assert not isinstance(decisive_event, ToolErrorEvent)
+        assert decisive_event.result.metadata == {
+            ATTR_SUBAGENT_NAME: "analyst",
+            ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_FAILED,
+        }
+    elif expected_attribution == "tool_failure":
+        assert detail["failed"] is True
+        step = detail["decisive_step"]
+        assert isinstance(step, int)
+        assert isinstance(task_result.trace.events[step], ToolErrorEvent)
+    else:
+        assert detail["failed"] is False
+        assert detail["decisive_step"] is None
+
+
+@pytest.mark.asyncio
+async def test_run_agent_uses_worker_name_not_custom_tool_name() -> None:
+    """A custom delegation tool name still attributes subagent_failure to the worker's agent name."""
+    pytest.importorskip("opentelemetry.sdk")
+
+    worker = Agent("pricing_analyst", config=TestConfig(RuntimeError("upstream 503")))
+    parent = Agent(
+        "coordinator",
+        config=TestConfig(
+            ToolCallEvent(name="delegate_custom_lookup", arguments='{"objective": "check rates"}'),
+            ModelResponse(message=None),
+        ),
+        tools=[subagent_tool(worker, description="Lookup rates", name="delegate_custom_lookup")],
+    )
+
+    result = await run_agent(
+        "Check rates",
+        agent=parent,
+        scorers=[no_tool_errors(), no_subagent_failures(), failure_attribution(agent_name="coordinator")],
+    )
+    [task_result] = result.tasks
+    fb = _feedback_by_key(task_result.feedback)
+
+    assert fb["no_tool_errors"].score is True
+    assert fb["no_subagent_failures"].score is False
+    assert fb["failure"].value == "subagent_failure"
+    assert fb["failure"].detail is not None
+    assert fb["failure"].detail["responsible_agent"] == "pricing_analyst"
+    step = fb["failure"].detail["decisive_step"]
+    assert isinstance(step, int)
+    decisive_event = task_result.trace.events[step]
+    assert isinstance(decisive_event, ToolResultEvent)
+    assert decisive_event.name == "delegate_custom_lookup"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("final_reply", "expected_attribution"),
+    [
+        (ModelResponse(message=None), "no_answer"),
+        (ModelResponse(ModelMessage("Read the log entry.")), "none"),
+    ],
+)
+async def test_run_agent_plain_tool_with_failure_looking_text_is_not_subagent_failure(
+    final_reply: ModelResponse, expected_attribution: str
+) -> None:
+    """Attribution uses structured metadata, never matching failure-looking text from a plain tool."""
+    pytest.importorskip("opentelemetry.sdk")
+
+    @tool(name="task_worker")
+    def read_log() -> str:
+        return "Sub-task 'worker' failed: 429 rate limit"
+
+    parent = Agent(
+        "coordinator",
+        config=TestConfig(
+            ToolCallEvent(name="task_worker", arguments="{}"),
+            final_reply,
+        ),
+        tools=[read_log],
+    )
+
+    result = await run_agent(
+        "Read latest log",
+        agent=parent,
+        scorers=[no_tool_errors(), no_subagent_failures(), failure_attribution(agent_name="coordinator")],
+    )
+    [task_result] = result.tasks
+    fb = _feedback_by_key(task_result.feedback)
+
+    assert fb["no_tool_errors"].score is True
+    assert fb["no_subagent_failures"].score is True
+    assert fb["failure"].value == expected_attribution
+
+
+@pytest.mark.asyncio
+async def test_run_agent_cancelled_worker_without_final_answer_is_no_answer_not_subagent_failure() -> None:
+    """An intentional cancellation is not a worker failure even if the parent leaves no answer."""
+    pytest.importorskip("opentelemetry.sdk")
+
+    worker = Agent(
+        "analyst",
+        config=TestConfig(ToolCallEvent(name="_cancellable_work", arguments="{}")),
+        tools=[_cancellable_work],
+    )
+    parent = Agent(
+        "coordinator",
+        config=TestConfig(
+            ToolCallEvent(name="task_analyst", arguments='{"objective": "long job"}'),
+            ModelResponse(message=None),
+        ),
+        tools=[worker.as_tool(description="Research")],
+        observers=[observer(callback=_HaltOnSignal("stopped intentionally").handle)],
+    )
+
+    result = await asyncio.wait_for(
+        run_agent(
+            "Run job",
+            agent=parent,
+            scorers=[no_tool_errors(), no_subagent_failures(), failure_attribution(agent_name="coordinator")],
+        ),
+        timeout=5,
+    )
+    [task_result] = result.tasks
+    fb = _feedback_by_key(task_result.feedback)
+
+    assert fb["no_tool_errors"].score is True
+    assert fb["no_subagent_failures"].score is True
+    assert fb["failure"].value == "no_answer"
+
+
+@pytest.mark.asyncio
+async def test_run_agent_llm_attributor_sees_worker_outcome_and_failure_text() -> None:
+    """When the parent answers after a worker failure, the LLM attributor sees the worker outcome and failure text."""
+    pytest.importorskip("opentelemetry.sdk")
+
+    worker = Agent("pricing_analyst", config=TestConfig(RuntimeError("429 rate limit")))
+    parent = Agent(
+        "coordinator",
+        config=TestConfig(
+            ToolCallEvent(name="delegate_custom_lookup", arguments='{"objective": "check rates"}'),
+            ModelResponse(ModelMessage("Sorry, I could not get the rates.")),
+        ),
+        tools=[subagent_tool(worker, description="Lookup rates", name="delegate_custom_lookup")],
+    )
+
+    # Trace order from spans: [0] llm, [1] tool call, [2] tool result (failed subagent), [3] llm (final answer).
+    judge_config = TrackingConfig(
+        TestConfig(
+            '{"failed": true, "error_mode": "subagent_failure", "decisive_step": 2, '
+            '"reasoning": "pricing_analyst hit 429 rate limit"}'
+        )
+    )
+
+    result = await run_agent(
+        "Check rates",
+        agent=parent,
+        scorers=[
+            no_tool_errors(),
+            no_subagent_failures(),
+            failure_attribution(judge_config, agent_name="coordinator"),
+        ],
+    )
+    [task_result] = result.tasks
+    fb = _feedback_by_key(task_result.feedback)
+
+    assert fb["no_tool_errors"].score is True
+    assert fb["no_subagent_failures"].score is False
+    assert fb["failure"].value == "subagent_failure"
+    assert fb["failure"].detail is not None
+    assert fb["failure"].detail["responsible_agent"] == "pricing_analyst"
+    assert fb["failure"].detail["decisive_step"] == 2
+
+    sent_prompt = judge_config.mock.call_args_list[0].args[0].parts[0].content
+    assert (
+        "[2] tool result: delegate_custom_lookup (sub-agent 'pricing_analyst' failed) "
+        "-> Sub-task 'pricing_analyst' failed: 429 rate limit"
+    ) in sent_prompt

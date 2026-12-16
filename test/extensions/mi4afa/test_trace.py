@@ -101,38 +101,6 @@ def test_subagents_name_delegated_results_but_not_errors() -> None:
     )
 
 
-def test_subagents_attribute_failed_and_cancelled_subtask_tool_errors() -> None:
-    failed = ToolCallEvent("task_researcher", arguments='{"objective": "find prices"}')
-    cancelled = ToolCallEvent("task_researcher", arguments='{"objective": "try again"}')
-    rejected = ToolCallEvent("task_researcher", arguments="{}")
-    events = [
-        failed,
-        ToolErrorEvent.from_call(failed, RuntimeError("Sub-task 'researcher' failed: upstream 503")),
-        cancelled,
-        ToolErrorEvent.from_call(cancelled, RuntimeError("Sub-task 'researcher' cancelled: budget")),
-        rejected,
-        ToolErrorEvent.from_call(rejected, RuntimeError("missing objective")),
-    ]
-
-    converted = conversation_from_trace(
-        _trace(events),
-        question="Q",
-        ground_truth="A",
-        agent_name="planner",
-        subagents={"task_researcher": "researcher"},
-    )
-
-    assert converted is not None
-    assert converted.conversation.history == (
-        Turn("planner", 'calls task_researcher({"objective": "find prices"})'),
-        Turn("researcher", "Sub-task 'researcher' failed: upstream 503"),
-        Turn("planner", 'calls task_researcher({"objective": "try again"})'),
-        Turn("researcher", "Sub-task 'researcher' cancelled: budget"),
-        Turn("planner", "calls task_researcher({})"),
-        Turn("tool:task_researcher", "error: missing objective"),
-    )
-
-
 @pytest.mark.asyncio()
 async def test_run_agent_delegation_is_named_by_subagent_names() -> None:
     pytest.importorskip("opentelemetry.sdk")

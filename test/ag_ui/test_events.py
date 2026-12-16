@@ -148,12 +148,12 @@ class TestReasoning:
         assert kinds.index(ReasoningEncryptedValueEvent) > kinds.index(ToolCallStartEvent)
 
 
-def _delegating(worker: Agent, *objectives: str, raise_tool_errors: bool = True) -> Agent:
+def _delegating(worker: Agent, *objectives: str) -> Agent:
     """A parent whose model delegates each of `objectives` to `worker`, all in one response."""
     calls = [ToolCallEvent(name="task_worker", arguments=f'{{"objective": "{o}"}}') for o in objectives]
     return Agent(
         "parent",
-        config=TestConfig(calls, "summarised", raise_tool_errors=raise_tool_errors),
+        config=TestConfig(calls, "summarised"),
         tools=[worker.as_tool(description="Delegate to the worker.")],
     )
 
@@ -209,7 +209,7 @@ class TestSubagents:
     async def test_a_failed_delegation_is_a_subagent_error_and_the_run_carries_on(self) -> None:
         worker = Agent("worker", config=TestConfig(RuntimeError("the worker fell over")))
 
-        events = await _run(_delegating(worker, "look into it", raise_tool_errors=False))
+        events = await _run(_delegating(worker, "look into it"))
 
         started = sole(events, SubagentStartedEvent)
         assert wire(sole(events, SubagentErrorEvent)) == {

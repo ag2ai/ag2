@@ -319,16 +319,14 @@ async def test_subagent_tool_surfaces_failure_to_caller() -> None:
         testing.TestConfig(
             events.ToolCallEvent(name="delegate", arguments=json.dumps({"objective": "solve it"})),
             "done",
-            raise_tool_errors=False,
         )
     )
     parent = Agent("parent", config=parent_config, tools=[delegate])
 
     await parent.ask("Delegate the task")
 
-    # The framework's second LLM turn carries the delegate tool's error back to the parent LLM.
+    # The framework's second LLM turn carries the delegate tool's result back to the parent LLM.
     tool_result: events.ToolResultEvent = parent_config.mock.call_args_list[1][0][0].results[0]
-    assert isinstance(tool_result, events.ToolErrorEvent)
     out = tool_result.result.parts[0].content
     assert out != "", "sub-task failure must not return empty string to parent LLM"
     assert "boom" in out

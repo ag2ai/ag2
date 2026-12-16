@@ -4,7 +4,7 @@
 
 import contextlib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from typing import Any
 from uuid import UUID
@@ -14,6 +14,8 @@ from ag2._telemetry_consts import (
     ATTR_HUMAN_INPUT_PROMPT,
     ATTR_HUMAN_INPUT_RESPONSE,
     ATTR_SPAN_TYPE,
+    ATTR_SUBAGENT_NAME,
+    ATTR_SUBAGENT_STATUS,
     ATTR_TOOL_RESULT_TRUNCATED,
     ATTR_USAGE_KIND,
     ATTR_USAGE_LABEL,
@@ -79,6 +81,15 @@ def _get_tracer(tracer_provider: TracerProvider | None = None) -> trace.Tracer:
 # Default cap on the serialized tool result recorded on a tool span.
 MAX_TOOL_RESULT_CHARS = 8192
 _TOOL_RESULT_TRUNCATION_MARKER = "...[truncated]"
+_SUBAGENT_METADATA_KEYS = (ATTR_SUBAGENT_NAME, ATTR_SUBAGENT_STATUS)
+
+
+def _record_subagent_metadata(span: trace.Span, metadata: Mapping[str, Any]) -> None:
+    """Copy only delegation outcome fields onto the tool span, never arbitrary metadata."""
+    for key in _SUBAGENT_METADATA_KEYS:
+        value = metadata.get(key)
+        if isinstance(value, str):
+            span.set_attribute(key, value)
 
 
 def _json_default(obj: Any) -> Any:
@@ -551,11 +562,14 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
             if isinstance(result, ToolErrorEvent):
                 span.record_exception(result.error)
                 span.set_status(StatusCode.ERROR, str(result.error))
-            elif self._capture_content and isinstance(result, ToolResultEvent) and result.result.parts:
-                rendered, truncated = _serialize_tool_result(result.result, self._max_tool_result_chars)
-                span.set_attribute("gen_ai.tool.call.result", rendered)
-                if truncated:
-                    span.set_attribute(ATTR_TOOL_RESULT_TRUNCATED, True)
+            elif isinstance(result, ToolResultEvent):
+                if result.result.metadata:
+                    _record_subagent_metadata(span, result.result.metadata)
+                if self._capture_content and result.result.parts:
+                    rendered, truncated = _serialize_tool_result(result.result, self._max_tool_result_chars)
+                    span.set_attribute("gen_ai.tool.call.result", rendered)
+                    if truncated:
+                        span.set_attribute(ATTR_TOOL_RESULT_TRUNCATED, True)
 
             return result
 
