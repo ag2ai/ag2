@@ -9,7 +9,7 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
 from ag2.tools.code.environment.base import CodeLanguage, CodeRunResult
-from ag2.tools.sandbox.base import CodeSandbox, CommandSandbox, FileSandbox, Sandbox
+from ag2.tools.sandbox.base import CodeSandbox, CommandSandbox, FileSandbox, Sandbox, SandboxBase
 from ag2.tools.sandbox.factory import SandboxFactory, SingletonFactory
 
 if TYPE_CHECKING:
@@ -57,8 +57,11 @@ DEFAULT_RUNNERS: dict[CodeLanguage, LanguageRunner] = {
 
 
 class CodeAdapter:
-    """One :class:`~ag2.tools.code.CodeEnvironment` implementation
-    that prefers direct execution on a :class:`CodeSandbox`.
+    """Run code directly or through a command runner.
+
+    Legacy :class:`Sandbox` backends always use command runners: a method
+    named ``run_code`` may have an unrelated signature. Other backends
+    prefer :class:`CodeSandbox` over :class:`CommandSandbox`.
 
     The language matrix (python/bash → inline; js/ts → file) lives here
     once for command backends. These need to implement
@@ -116,7 +119,7 @@ class CodeAdapter:
             )
 
         async with self._factory.open(context) as sandbox:
-            if isinstance(sandbox, CodeSandbox):
+            if isinstance(sandbox, CodeSandbox) and not isinstance(sandbox, Sandbox):
                 return await sandbox.run_code(code, language, timeout=self._timeout)
             if not isinstance(sandbox, CommandSandbox):
                 raise NotImplementedError(f"{type(sandbox).__name__} does not support code execution")
@@ -130,7 +133,10 @@ class CodeAdapter:
                 return CodeRunResult(output=result.output, exit_code=result.exit_code)
 
             assert runner.file_extension is not None and runner.file_runner_argv is not None
-            if not isinstance(sandbox, FileSandbox):
+            if (
+                not isinstance(sandbox, FileSandbox)
+                or getattr(sandbox.put_file, "__func__", None) is SandboxBase.put_file
+            ):
                 raise NotImplementedError(f"{type(sandbox).__name__} does not support files required for {language}")
             filename = f"ag2_{uuid.uuid4().hex}.{runner.file_extension}"
             path = PurePosixPath(filename)

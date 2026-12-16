@@ -93,7 +93,14 @@ class CommandSandbox(Protocol):
 
 @runtime_checkable
 class FileSandbox(Protocol):
-    """Manage files relative to the sandbox-side working directory."""
+    """Manage files relative to the sandbox-side working directory.
+
+    Runtime protocol checks detect members, not signatures or behavior.
+    In particular, legacy :class:`SandboxBase` subclasses match even when
+    they inherit its unsupported ``put_file`` stub. :class:`CodeAdapter`
+    rejects that stub, but other implementations can still raise
+    :class:`NotImplementedError` when asked to write.
+    """
 
     @property
     def workdir(self) -> PurePosixPath: ...

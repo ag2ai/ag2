@@ -30,6 +30,7 @@ from ag2.tools.sandbox import (
 )
 from ag2.tools.sandbox.adapter import ShellAdapter
 from ag2.tools.types import FunctionDefinition
+from test.tools.sandbox._helpers import RecordingFactory, RecordingSandbox
 
 
 class Session:
@@ -138,6 +139,52 @@ class Environment:
     async def open(self, context: ConversationContext | None = None) -> AsyncGenerator[Session]:
         async with self.session as session:
             yield session
+
+
+class LegacySandbox(RecordingSandbox):
+    async def run_code(self, job_id: int) -> None:
+        pytest.fail("Legacy run_code is not a CodeSandbox implementation")
+
+
+@pytest.mark.asyncio
+async def test_legacy_sandbox_keeps_command_runner_despite_run_code_method() -> None:
+    sandbox = LegacySandbox()
+    result = await CodeAdapter(RecordingFactory(sandbox)).run("print(42)", "python")
+    assert result == CodeRunResult("ok", 0)
+    assert sandbox.execs == [["python", "-c", "print(42)"]]
+
+
+@pytest.mark.asyncio
+async def test_legacy_sandbox_with_inherited_put_file_rejects_file_runner() -> None:
+    sandbox = RecordingSandbox()
+    assert isinstance(sandbox, Sandbox)
+    assert isinstance(sandbox, FileSandbox)
+    with pytest.raises(NotImplementedError, match="files required for javascript"):
+        await CodeAdapter(sandbox, languages=("javascript",)).run("console.log(42)", "javascript")
+    assert not sandbox.execs
+
+
+class CommandInterpreter(CommandOnly):
+    async def run_code(self, code: str, language: CodeLanguage, *, timeout: float | None = None) -> CodeRunResult:
+        if code == "fail":
+            raise RuntimeError("interpreter failed")
+        return CodeRunResult(f"{language}: {code} (timeout={timeout})", 0)
+
+
+@pytest.mark.asyncio
+async def test_nonlegacy_code_and_command_backend_prefers_direct_code_with_timeout() -> None:
+    session = CommandInterpreter()
+    result = await CodeAdapter(Environment(session), timeout=2.5).run("print(42)", "python")
+    assert result == CodeRunResult("python: print(42) (timeout=2.5)", 0)
+    assert session.closed
+
+
+@pytest.mark.asyncio
+async def test_run_code_failure_propagates_and_closes_without_command_fallback() -> None:
+    session = CommandInterpreter()
+    with pytest.raises(RuntimeError, match="interpreter failed"):
+        await CodeAdapter(Environment(session)).run("fail", "python")
+    assert session.closed
 
 
 @pytest.mark.asyncio
