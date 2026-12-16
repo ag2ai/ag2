@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from .adapter import CodeAdapter, LanguageRunner
+from .adapter import CodeAdapter, InterpreterAdapter, InterpreterFactory, LanguageRunner
 from .base import (
     CallbackSandbox,
     CodeSandbox,
@@ -25,6 +25,8 @@ __all__ = (
     "ExecResult",
     "FileSandbox",
     "HostCallback",
+    "InterpreterAdapter",
+    "InterpreterFactory",
     "LanguageRunner",
     "LocalEnvironment",
     "Sandbox",

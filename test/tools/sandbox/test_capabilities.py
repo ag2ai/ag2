@@ -4,8 +4,9 @@
 
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
+from inspect import isabstract
 from pathlib import Path, PurePosixPath
-from typing import Self
+from typing import Any, Self, assert_type
 
 import pytest
 from pydantic import JsonValue
@@ -21,9 +22,10 @@ from ag2.tools.sandbox import (
     CodeAdapter,
     CodeSandbox,
     CommandSandbox,
-    ExecResult,
     FileSandbox,
     HostCallback,
+    InterpreterAdapter,
+    InterpreterFactory,
     LocalEnvironment,
     Sandbox,
     SandboxFactory,
@@ -33,59 +35,148 @@ from ag2.tools.types import FunctionDefinition
 from test.tools.sandbox._helpers import RecordingFactory, RecordingSandbox
 
 
-class Session:
+class Interpreter:
+    def __init__(self, tenant: str) -> None:
+        self.tenant = tenant
+
+    async def run_code(self, code: str, language: CodeLanguage, *, timeout: float | None = None) -> CodeRunResult:
+        return CodeRunResult(f"{self.tenant}: {language}: {code} (timeout={timeout})", 0)
+
+
+class InterpreterEnvironment:
     def __init__(self) -> None:
+        self.opened: list[str] = []
+        self.closed: list[str] = []
+
+    @asynccontextmanager
+    async def open_interpreter(self, context: ConversationContext | None = None) -> AsyncGenerator[Interpreter]:
+        tenant = str(context.variables["tenant"]) if context else "default"
+        self.opened.append(tenant)
+        try:
+            yield Interpreter(tenant)
+        finally:
+            self.closed.append(tenant)
+
+
+@pytest.mark.asyncio
+class TestInterpreterAdapter:
+    @pytest.mark.parametrize("timeout", [None, 5])
+    async def test_opens_a_code_only_session_with_the_active_context(self, timeout: float | None) -> None:
+        factory = InterpreterEnvironment()
+        if timeout is None:
+            tool = SandboxCodeTool(factory)
+        else:
+            tool = SandboxCodeTool(InterpreterAdapter(factory, timeout=timeout))
+        call = ToolCallEvent(name="run_code", arguments='{"code":"print(42)","language":"python"}')
+        config = TestConfig(ModelResponse(tool_calls=ToolCallsEvent([call])), "done")
+        agent = Agent("a", config=config, tools=[tool])
+        results: list[ToolResultEvent] = []
+        stream = MemoryStream()
+        stream.where(ToolResultEvent).subscribe(lambda event: results.append(event))
+        assert not factory.opened
+
+        await agent.ask("compute", stream=stream, variables={"tenant": "alpha"})
+
+        assert results == [ToolResultEvent.from_call(call, f"alpha: python: print(42) (timeout={timeout})")]
+        assert factory.opened == factory.closed == ["alpha"]
+
+    async def test_disabled_language_does_not_open_a_session(self) -> None:
+        factory = InterpreterEnvironment()
+        tool = SandboxCodeTool(factory)
+        assert tool.environment.supported_languages == ("python",)
+        result = await tool.environment.run("echo hello", "bash")
+        assert result.exit_code == 2
+        assert not factory.opened
+
+    async def test_enabled_language_does_not_need_a_file_runner(self) -> None:
+        factory: InterpreterFactory = InterpreterEnvironment()
+        tool = SandboxCodeTool(factory, languages=("javascript",))
+        assert await tool.environment.run("42", "javascript") == CodeRunResult(
+            "default: javascript: 42 (timeout=None)", 0
+        )
+
+
+def test_interpreter_rejects_command_runners() -> None:
+    with pytest.raises(ValueError, match="runners"):
+        SandboxCodeTool(InterpreterEnvironment(), runners={})
+
+
+class DualSandbox(RecordingSandbox):
+    async def run_code(self, code: str, language: CodeLanguage, *, timeout: float | None = None) -> CodeRunResult:
+        if code == "fail":
+            raise TypeError("interpreter failed")
+        return CodeRunResult(f"{language}: {code} (timeout={timeout})", 0)
+
+
+class DualFactory:
+    def __init__(self) -> None:
+        self.session = DualSandbox()
         self.closed = False
+
+    @asynccontextmanager
+    async def open(self, context: ConversationContext | None = None) -> AsyncGenerator[DualSandbox]:
+        try:
+            yield self.session
+        finally:
+            self.closed = True
+
+    open_interpreter = open
+
+
+class JobRunner(RecordingSandbox):
+    async def run_code(self, job_id: int) -> None:
+        pytest.fail("Job submission is not direct code execution")
+
+
+class CommandProxy:
+    def __init__(self) -> None:
+        self.backend = RecordingSandbox()
 
     async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, *exc: object) -> None:
-        await self.aclose()
+        await self.backend.aclose()
 
-    async def aclose(self) -> None:
-        self.closed = True
-
-
-class Interpreter(Session):
-    def __init__(self, tenant: str) -> None:
-        super().__init__()
-        self.tenant = tenant
-
-    async def run_code(self, code: str, language: CodeLanguage, *, timeout: float | None = None) -> CodeRunResult:
-        return CodeRunResult(f"{self.tenant}: {language}: {code}", 0)
-
-
-class InterpreterEnvironment:
-    def __init__(self) -> None:
-        self.sessions: list[Interpreter] = []
-
-    @asynccontextmanager
-    async def open(self, context: ConversationContext | None = None) -> AsyncGenerator[Interpreter]:
-        tenant = str(context.variables["tenant"]) if context else "default"
-        async with Interpreter(tenant) as session:
-            self.sessions.append(session)
-            yield session
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.backend, name)
 
 
 @pytest.mark.asyncio
-async def test_code_only_environment_resolves_invocation_and_closes_after_success() -> None:
-    environment = InterpreterEnvironment()
-    call = ToolCallEvent(name="run_code", arguments='{"code":"print(42)","language":"python"}')
-    config = TestConfig(ModelResponse(tool_calls=ToolCallsEvent([call])), "done")
-    agent = Agent("a", config=config, tools=[SandboxCodeTool(environment, languages=("python",))])
-    results: list[str] = []
-    stream = MemoryStream()
-    stream.where(ToolResultEvent).subscribe(lambda event: results.append(str(event.result)))
-    assert not environment.sessions
+class TestExplicitExecutionPath:
+    async def test_same_factory_supports_both_adapters(self) -> None:
+        factory = DualFactory()
+        commands = SandboxCodeTool(factory).environment
+        interpreter = SandboxCodeTool(InterpreterAdapter(factory, timeout=2.5)).environment
 
-    await agent.ask("compute", stream=stream, variables={"tenant": "alpha"})
+        assert await commands.run("42", "python") == CodeRunResult("ok", 0)
+        assert await interpreter.run("42", "python") == CodeRunResult("python: 42 (timeout=2.5)", 0)
+        assert factory.session.execs == [["python", "-c", "42"]]
 
-    assert "alpha: python: print(42)" in results[0]
-    assert environment.sessions[0].closed
+    async def test_interpreter_failure_closes_session_without_command_retry(self) -> None:
+        factory = DualFactory()
+        with pytest.raises(TypeError, match="interpreter failed"):
+            await InterpreterAdapter(factory).run("fail", "python")
+        assert factory.closed
+        assert not factory.session.execs
+
+    async def test_command_runner_ignores_unrelated_run_code(self) -> None:
+        sandbox = JobRunner()
+        tool = SandboxCodeTool(RecordingFactory(sandbox))
+        assert tool.environment.supported_languages == ("python", "bash")
+        result = await tool.environment.run("print(42)", "python")
+        assert result == CodeRunResult("ok", 0)
+        assert sandbox.execs == [["python", "-c", "print(42)"]]
+
+    async def test_both_command_adapters_support_delegated_exec(self) -> None:
+        proxy = CommandProxy()
+        factory = RecordingFactory(proxy)
+        assert await CodeAdapter(factory).run("42", "python") == CodeRunResult("ok", 0)
+        assert await ShellAdapter(factory, allowed=["echo"]).run("echo hello") == "ok"
+        assert proxy.backend.execs == [["python", "-c", "42"], ["echo", "hello"]]
 
 
-class CallbackInterpreter(Session):
+class CallbackInterpreter:
     async def run_code_with_callbacks(
         self, code: str, *, functions: Sequence[FunctionDefinition], callback: HostCallback
     ) -> CodeRunResult:
@@ -103,118 +194,66 @@ async def lookup(name: str, arguments: dict[str, JsonValue]) -> JsonValue:
 
 
 @pytest.mark.asyncio
-async def test_opened_sandbox_can_execute_with_permitted_host_functions() -> None:
-    environment: SandboxFactory = Environment(CallbackInterpreter())
-    async with environment.open() as sandbox:
-        assert isinstance(sandbox, CallbackSandbox)
-        assert not isinstance(sandbox, (CodeSandbox, CommandSandbox, FileSandbox))
-        result = await sandbox.run_code_with_callbacks(
-            "await tools.balance(customer=7)",
-            functions=[FunctionDefinition(name="balance", description="Get customer balance in cents")],
-            callback=lookup,
-        )
-        assert result == CodeRunResult("2000", 0)
+async def test_callback_execution_does_not_require_other_capabilities() -> None:
+    sandbox: CallbackSandbox = CallbackInterpreter()
+    assert not isinstance(sandbox, (CodeSandbox, CommandSandbox, FileSandbox))
+    result = await sandbox.run_code_with_callbacks(
+        "await tools.balance(customer=7)",
+        functions=[FunctionDefinition(name="balance", description="Get customer balance in cents")],
+        callback=lookup,
+    )
+    assert result == CodeRunResult("2000", 0)
+
+
+class LazyWorkspace(RecordingSandbox):
+    uploaded: PurePosixPath | None = None
+
+    @property
+    def workdir(self) -> PurePosixPath:
+        if self.uploaded is None:
+            raise RuntimeError("No workspace before the first upload")
+        return super().workdir
+
+    async def put_file(self, path: PurePosixPath, content: bytes) -> None:
+        self.uploaded = path
+
+
+class IncompleteFiles(FileSandbox):
+    workdir = PurePosixPath("/workspace")
+
+    async def remove_file(self, path: PurePosixPath) -> None: ...
+
+
+def test_explicit_file_backend_must_implement_put_file() -> None:
+    assert isabstract(IncompleteFiles)
 
 
 @pytest.mark.asyncio
-async def test_code_only_environment_refuses_commands_and_closes_after_failure() -> None:
-    environment = InterpreterEnvironment()
-    with pytest.raises(NotImplementedError, match="command execution"):
-        await ShellAdapter(environment).run("echo local")
-    assert environment.sessions[0].closed
+class TestFileRunners:
+    async def test_reads_workdir_only_after_upload(self) -> None:
+        sandbox = LazyWorkspace()
+        adapter = CodeAdapter(RecordingFactory(sandbox), languages=("javascript",))
+        assert await adapter.run("console.log(42)", "javascript") == CodeRunResult("ok", 0)
+        assert sandbox.uploaded is not None
+        target = str(sandbox.workdir / sandbox.uploaded)
+        assert sandbox.execs == [["node", target], ["rm", "-f", target]]
 
+    async def test_legacy_backend_without_file_writes_never_executes(self) -> None:
+        sandbox = RecordingSandbox()
+        with pytest.raises(NotImplementedError, match="put_file"):
+            await CodeAdapter(sandbox, languages=("javascript",)).run("console.log(42)", "javascript")
+        assert not sandbox.execs
 
-class CommandOnly(Session):
-    async def exec(
-        self, argv: list[str], *, env: dict[str, str] | None = None, timeout: float | None = None
-    ) -> ExecResult:
-        return ExecResult("command output", 0)
-
-
-class Environment:
-    def __init__(self, session: Session) -> None:
-        self.session = session
-
-    @asynccontextmanager
-    async def open(self, context: ConversationContext | None = None) -> AsyncGenerator[Session]:
-        async with self.session as session:
-            yield session
-
-
-class LegacySandbox(RecordingSandbox):
-    async def run_code(self, job_id: int) -> None:
-        pytest.fail("Legacy run_code is not a CodeSandbox implementation")
-
-
-@pytest.mark.asyncio
-async def test_legacy_sandbox_keeps_command_runner_despite_run_code_method() -> None:
-    sandbox = LegacySandbox()
-    result = await CodeAdapter(RecordingFactory(sandbox)).run("print(42)", "python")
-    assert result == CodeRunResult("ok", 0)
-    assert sandbox.execs == [["python", "-c", "print(42)"]]
-
-
-@pytest.mark.asyncio
-async def test_legacy_sandbox_with_inherited_put_file_rejects_file_runner() -> None:
-    sandbox = RecordingSandbox()
-    assert isinstance(sandbox, Sandbox)
-    assert isinstance(sandbox, FileSandbox)
-    with pytest.raises(NotImplementedError, match="files required for javascript"):
-        await CodeAdapter(sandbox, languages=("javascript",)).run("console.log(42)", "javascript")
-    assert not sandbox.execs
-
-
-class CommandInterpreter(CommandOnly):
-    async def run_code(self, code: str, language: CodeLanguage, *, timeout: float | None = None) -> CodeRunResult:
-        if code == "fail":
-            raise RuntimeError("interpreter failed")
-        return CodeRunResult(f"{language}: {code} (timeout={timeout})", 0)
-
-
-@pytest.mark.asyncio
-async def test_nonlegacy_code_and_command_backend_prefers_direct_code_with_timeout() -> None:
-    session = CommandInterpreter()
-    result = await CodeAdapter(Environment(session), timeout=2.5).run("print(42)", "python")
-    assert result == CodeRunResult("python: print(42) (timeout=2.5)", 0)
-    assert session.closed
-
-
-@pytest.mark.asyncio
-async def test_run_code_failure_propagates_and_closes_without_command_fallback() -> None:
-    session = CommandInterpreter()
-    with pytest.raises(RuntimeError, match="interpreter failed"):
-        await CodeAdapter(Environment(session)).run("fail", "python")
-    assert session.closed
-
-
-@pytest.mark.asyncio
-async def test_lifecycle_alone_does_not_authorize_local_code_execution() -> None:
-    session = Session()
-    with pytest.raises(NotImplementedError, match="code execution"):
-        await CodeAdapter(Environment(session)).run("print(42)", "python")
-    assert session.closed
-
-
-@pytest.mark.asyncio
-async def test_commands_support_inline_code_but_not_file_runners() -> None:
-    adapter = CodeAdapter(Environment(CommandOnly()), languages=("python", "javascript"))
-    assert await adapter.run("print(42)", "python") == CodeRunResult("command output", 0)
-    with pytest.raises(NotImplementedError, match="files required for javascript"):
-        await adapter.run("console.log(42)", "javascript")
-
-
-@pytest.mark.asyncio
-async def test_legacy_backend_shares_files_between_code_and_shell(tmp_path: Path) -> None:
-    environment: SandboxFactory = LocalEnvironment(tmp_path)
-    async with environment.open() as sandbox:
-        assert isinstance(sandbox, Sandbox)
-        assert not isinstance(sandbox, (CodeSandbox, CallbackSandbox))
-        path = PurePosixPath("message.txt")
-        await sandbox.put_file(path, b"hello")
-        result = await CodeAdapter(environment).run("print(open('message.txt').read())", "python")
-        assert result == CodeRunResult("hello", 0)
-        shell = ShellAdapter(environment, allowed=["python"])
-        check_file = "python -c \"import os; print(os.path.isfile('message.txt'))\""
-        assert await shell.run(check_file) == "True"
-        await sandbox.remove_file(path)
-        assert await shell.run(check_file) == "False"
+    async def test_legacy_backend_shares_files_between_code_and_shell(self, tmp_path: Path) -> None:
+        environment: SandboxFactory = LocalEnvironment(tmp_path)
+        async with environment.open() as sandbox:
+            assert_type(sandbox, Sandbox)
+            path = PurePosixPath("message.txt")
+            await sandbox.put_file(path, b"hello")
+            result = await CodeAdapter(environment).run("print(open('message.txt').read())", "python")
+            assert result == CodeRunResult("hello", 0)
+            shell = ShellAdapter(environment, allowed=["python"])
+            check_file = "python -c \"import os; print(os.path.isfile('message.txt'))\""
+            assert await shell.run(check_file) == "True"
+            await sandbox.remove_file(path)
+            assert await shell.run(check_file) == "False"

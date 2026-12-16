@@ -95,16 +95,14 @@ class CommandSandbox(Protocol):
 class FileSandbox(Protocol):
     """Manage files relative to the sandbox-side working directory.
 
-    Runtime protocol checks detect members, not signatures or behavior.
-    In particular, legacy :class:`SandboxBase` subclasses match even when
-    they inherit its unsupported ``put_file`` stub. :class:`CodeAdapter`
-    rejects that stub, but other implementations can still raise
-    :class:`NotImplementedError` when asked to write.
+    A matching backend may still reject writes with :class:`NotImplementedError`.
+    The working directory need not be available until the first upload.
     """
 
     @property
     def workdir(self) -> PurePosixPath: ...
 
+    @abstractmethod
     async def put_file(self, path: PurePosixPath, content: bytes) -> None:
         """Write ``content`` to ``path`` inside the sandbox.
 
@@ -114,7 +112,7 @@ class FileSandbox(Protocol):
         Optional capability. Backends without filesystem write support
         raise :class:`NotImplementedError`.
         """
-        ...
+        raise NotImplementedError
 
     async def remove_file(self, path: PurePosixPath) -> None:
         """Delete ``path`` inside the sandbox. Best-effort; never raises if

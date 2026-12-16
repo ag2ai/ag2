@@ -9,7 +9,7 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
 from ag2.tools.code.environment.base import CodeLanguage, CodeRunResult
-from ag2.tools.sandbox.base import CodeSandbox, CommandSandbox, FileSandbox, Sandbox, SandboxBase
+from ag2.tools.sandbox.base import Sandbox
 from ag2.tools.sandbox.factory import SandboxFactory, SingletonFactory
 
 if TYPE_CHECKING:
@@ -57,14 +57,11 @@ DEFAULT_RUNNERS: dict[CodeLanguage, LanguageRunner] = {
 
 
 class CodeAdapter:
-    """Run code directly or through a command runner.
+    """Run code through a sandbox command runner.
 
-    Legacy :class:`Sandbox` backends always use command runners: a method
-    named ``run_code`` may have an unrelated signature. Other backends
-    prefer :class:`CodeSandbox` over :class:`CommandSandbox`.
-
+    For direct execution without commands, use :class:`InterpreterAdapter`.
     The language matrix (python/bash → inline; js/ts → file) lives here
-    once for command backends. These need to implement
+    once. Backends only need to implement
     :meth:`Sandbox.exec` (always) plus :meth:`Sandbox.put_file` (only for
     file-mode languages).
 
@@ -118,13 +115,8 @@ class CodeAdapter:
                 exit_code=2,
             )
 
+        runner = self._runners[language]
         async with self._factory.open(context) as sandbox:
-            if isinstance(sandbox, CodeSandbox) and not isinstance(sandbox, Sandbox):
-                return await sandbox.run_code(code, language, timeout=self._timeout)
-            if not isinstance(sandbox, CommandSandbox):
-                raise NotImplementedError(f"{type(sandbox).__name__} does not support code execution")
-
-            runner = self._runners[language]
             if runner.inline_argv is not None:
                 result = await sandbox.exec(
                     [*runner.inline_argv, code],
@@ -133,16 +125,10 @@ class CodeAdapter:
                 return CodeRunResult(output=result.output, exit_code=result.exit_code)
 
             assert runner.file_extension is not None and runner.file_runner_argv is not None
-            if (
-                not isinstance(sandbox, FileSandbox)
-                or getattr(sandbox.put_file, "__func__", None) is SandboxBase.put_file
-            ):
-                raise NotImplementedError(f"{type(sandbox).__name__} does not support files required for {language}")
-            filename = f"ag2_{uuid.uuid4().hex}.{runner.file_extension}"
-            path = PurePosixPath(filename)
+            path = PurePosixPath(f"ag2_{uuid.uuid4().hex}.{runner.file_extension}")
             await sandbox.put_file(path, code.encode("utf-8"))
-            target = sandbox.workdir / path
             try:
+                target = sandbox.workdir / path
                 result = await sandbox.exec(
                     [*runner.file_runner_argv, str(target)],
                     timeout=self._timeout,
