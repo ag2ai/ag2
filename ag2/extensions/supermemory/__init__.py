@@ -5,9 +5,9 @@
 """supermemory extension for AG2.
 
 Gives an agent long-term memory with :class:`SupermemoryPlugin`: each turn it
-reads the user's profile and the memories that match the new message, and
-after the reply it saves the exchange, all in one supermemory namespace per
-end user.
+reads the user's profile and the memories and source passages that match the
+user's message, and after the reply it saves the exchange, all in one
+supermemory namespace per end user.
 
 Maintained by @muskanships and supermemory.
 """
