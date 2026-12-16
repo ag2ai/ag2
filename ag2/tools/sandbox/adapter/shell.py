@@ -6,7 +6,7 @@ import asyncio
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
-from ag2.tools.sandbox.base import ExecResult, Sandbox
+from ag2.tools.sandbox.base import CommandSandbox, ExecResult, Sandbox
 from ag2.tools.sandbox.factory import SandboxFactory, SingletonFactory, WorkdirAware
 from ag2.tools.sandbox.filter import (
     READONLY_COMMANDS,
@@ -140,6 +140,8 @@ class ShellAdapter:
             return denied
 
         async with self._factory.open(context) as sandbox:
+            if not isinstance(sandbox, CommandSandbox):
+                raise NotImplementedError(f"{type(sandbox).__name__} does not support command execution")
             result = await sandbox.exec(argv, env=self._env, timeout=self._timeout)
         return _format(result)
 

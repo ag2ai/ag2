@@ -3,17 +3,33 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from .adapter import CodeAdapter, LanguageRunner
-from .base import ExecResult, Sandbox, SandboxBase
+from .base import (
+    CallbackSandbox,
+    CodeSandbox,
+    CommandSandbox,
+    ExecResult,
+    FileSandbox,
+    HostCallback,
+    Sandbox,
+    SandboxBase,
+    SandboxLifecycle,
+)
 from .environment import LocalEnvironment
 from .factory import SandboxFactory, WorkdirAware
 
 __all__ = (
+    "CallbackSandbox",
     "CodeAdapter",
+    "CodeSandbox",
+    "CommandSandbox",
     "ExecResult",
+    "FileSandbox",
+    "HostCallback",
     "LanguageRunner",
     "LocalEnvironment",
     "Sandbox",
     "SandboxBase",
     "SandboxFactory",
+    "SandboxLifecycle",
     "WorkdirAware",
 )

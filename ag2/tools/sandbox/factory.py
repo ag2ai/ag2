@@ -7,7 +7,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from .base import Sandbox
+from .base import Sandbox, SandboxLifecycle
 
 if TYPE_CHECKING:
     from ag2.context import ConversationContext
@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 @runtime_checkable
 class SandboxFactory(Protocol):
-    """Per-call producer of a :class:`Sandbox`.
+    """Per-call producer of a sandbox with backend-specific capabilities.
 
     A factory is the only place :class:`~ag2.annotations.Variable`
     parameters get resolved — backends themselves receive concrete values
@@ -30,7 +30,7 @@ class SandboxFactory(Protocol):
     def open(
         self,
         context: "ConversationContext | None" = None,
-    ) -> AbstractAsyncContextManager[Sandbox]:
+    ) -> AbstractAsyncContextManager[SandboxLifecycle]:
         """Open a sandbox bound to ``context``.
 
         Variables registered on the factory (image, env_vars, credentials,
