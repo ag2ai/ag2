@@ -18,6 +18,7 @@ from supermemory import AsyncSupermemory
 from supermemory.memories.client import AsyncMemoriesClient
 
 import ag2.extensions.supermemory as supermemory_extension
+import ag2.extensions.supermemory.plugin as plugin_module
 from ag2 import Agent, Context
 from ag2.events import (
     ClientToolHandoff,
@@ -423,6 +424,30 @@ async def test_missing_api_key_is_a_clear_error(monkeypatch: pytest.MonkeyPatch)
 
     with pytest.raises(ValueError, match="SUPERMEMORY_API_KEY"):
         await agent.ask("Hi", dependencies={"supermemory_namespace": "user_a"})
+
+
+def test_each_event_loop_gets_its_own_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    built: list[Any] = []
+
+    def build(**kwargs: Any) -> Any:
+        built.append(_fake_client())
+        return built[-1]
+
+    monkeypatch.setattr(plugin_module, "AsyncSupermemory", build)
+    memory = SupermemoryPlugin(api_key="sm_test")
+    agent = Agent("assistant", config=TestConfig("Sure."), plugins=[memory])
+
+    async def two_turns() -> None:
+        for _ in range(2):
+            await agent.ask("Hi", dependencies={"supermemory_namespace": "user_a"})
+        await memory.flush()
+
+    asyncio.run(two_turns())
+    asyncio.run(two_turns())
+
+    # A client built in one loop can't be used once that loop closes.
+    assert len(built) == 2
+    assert [client.add.await_count for client in built] == [2, 2]
 
 
 @pytest.mark.parametrize(("setting", "value"), [("search_limit", 0), ("search_limit", 101), ("recall_timeout", 0)])

@@ -51,7 +51,8 @@ class SupermemoryPlugin(Plugin):
         api_key: supermemory API key. Defaults to the ``SUPERMEMORY_API_KEY``
             environment variable, read on first use.
         client: A configured ``AsyncSupermemory`` client to use instead of
-            building one from ``api_key``.
+            building one from ``api_key``. It is used as is, so create it in
+            the event loop that runs the agent.
         namespace: Returns the turn's namespace from its context, for example
             from the authenticated user in your own dependencies. Defaults to
             reading ``dependencies["supermemory_namespace"]``.
@@ -83,7 +84,10 @@ class SupermemoryPlugin(Plugin):
             raise ValueError(f"recall_timeout must be positive, got {recall_timeout}.")
 
         self._api_key = api_key
-        self._client = client
+        self._given_client = client
+        # A client the plugin builds itself belongs to the event loop it was built
+        # in, so each ``asyncio.run`` gets its own.
+        self._built_client: tuple[asyncio.AbstractEventLoop, AsyncSupermemory] | None = None
         self._resolve_namespace_from = namespace
         self._search_limit = search_limit
         self._recall_timeout = recall_timeout
@@ -128,12 +132,15 @@ class SupermemoryPlugin(Plugin):
         return namespace
 
     def _supermemory(self) -> AsyncSupermemory:
-        if self._client is None:
+        if self._given_client is not None:
+            return self._given_client
+        loop = asyncio.get_running_loop()
+        if self._built_client is None or self._built_client[0] is not loop:
             api_key = self._api_key or os.environ.get("SUPERMEMORY_API_KEY")
             if not api_key:
                 raise ValueError("SupermemoryPlugin needs an API key: pass api_key= or set SUPERMEMORY_API_KEY.")
-            self._client = AsyncSupermemory(api_key=api_key)
-        return self._client
+            self._built_client = (loop, AsyncSupermemory(api_key=api_key))
+        return self._built_client[1]
 
     def _save_in_background(self, context: ConversationContext, namespace: str, content: str) -> None:
         save = _save(self._supermemory(), namespace, content, conversation_id=str(context.stream.id))
