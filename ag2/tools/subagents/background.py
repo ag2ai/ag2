@@ -73,6 +73,9 @@ def background_agent_tool(
     return delegate
 
 
+HUMAN_INPUT_UNAVAILABLE = "Required human input was unavailable."
+
+
 async def _run_and_deliver(
     agent: "Agent",
     objective: str,
@@ -91,12 +94,15 @@ async def _run_and_deliver(
             stream=stream,
             task_id=task_id,
         )
-    except HumanInputError as exc:
+    except HumanInputError:
         # ``run_task`` re-raises human-input failures so a foreground delegation
         # ends the parent's turn. A background task has no caller to raise into:
         # the exception would only be logged by the task's done-callback and the
         # parent would never hear back, so report it like any other failure.
-        parent_context.enqueue(f"Background task {task_id} ({objective}) failed:\n{exc}")
+        # The exception text can carry the hook's own error message, so the
+        # parent model gets a generic reason; observers still see the original
+        # exception on ``TaskFailed``.
+        parent_context.enqueue(f"Background task {task_id} ({objective}) failed:\n{HUMAN_INPUT_UNAVAILABLE}")
         return
 
     if result.completed:

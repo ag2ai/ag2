@@ -9,12 +9,14 @@ import pytest
 from ag2 import Agent, Context, MemoryStream, tool
 from ag2.events import (
     DrainedModelRequest,
+    HumanInputRequest,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     ToolCallEvent,
+    ToolResultsEvent,
 )
-from ag2.testing import TestConfig
+from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools.subagents import background_agent_tool
 
 
@@ -166,14 +168,25 @@ class TestBackgroundDelivery:
             "background boom" in rec.message or "Background task raised" in rec.message for rec in caplog.records
         )
 
-    async def test_human_input_failure_is_delivered_to_parent(self) -> None:
+    @pytest.mark.parametrize("hook", ["missing", "failing", "timeout"])
+    async def test_human_input_failure_is_delivered_to_parent(self, hook: str) -> None:
         """A background subagent whose human-input request goes unanswered
-        reports the failure to the parent instead of vanishing into the log."""
+        reports the failure to the parent once, under its task ID, without the
+        hook's own error text."""
+
+        async def failing_hook(event: HumanInputRequest) -> str:
+            raise RuntimeError("private hook diagnostic")
+
+        async def slow_hook(event: HumanInputRequest) -> str:
+            await asyncio.sleep(30)
+            return "too late"
+
+        hooks = {"missing": None, "failing": failing_hook, "timeout": slow_hook}
 
         @tool
         async def ask_human(ctx: Context) -> str:
             """Ask the human a question."""
-            await ctx.input("Which one?", timeout=1.0)
+            await ctx.input("Which one?", timeout=0.2)
             return "answered"
 
         researcher = Agent(
@@ -183,6 +196,7 @@ class TestBackgroundDelivery:
                 ModelResponse(ModelMessage("Research findings.")),
             ),
             tools=[ask_human],
+            hitl_hook=hooks[hook],
         )
 
         @tool
@@ -194,24 +208,37 @@ class TestBackgroundDelivery:
                 await asyncio.sleep(0.01)
             raise AssertionError("background never delivered")
 
-        orchestrator = Agent(
-            "orchestrator",
-            config=TestConfig(
-                ToolCallEvent(name="background_task_researcher", arguments='{"objective": "Find X"}'),
+        start = ToolCallEvent(name="background_task_researcher", arguments='{"objective": "Find X"}')
+        config = TrackingConfig(
+            TestConfig(
+                start,
                 ToolCallEvent(name="wait_for_bg", arguments="{}"),
                 ModelResponse(ModelMessage("Final reply.")),
-            ),
+            )
+        )
+        orchestrator = Agent(
+            "orchestrator",
+            config=config,
             tools=[background_agent_tool(researcher, description="Run researcher in the background."), wait_for_bg],
         )
 
         reply = await asyncio.wait_for(orchestrator.ask("What's X?"), timeout=10.0)
 
         assert reply.body == "Final reply."
-        events = list(await reply.context.stream.history.get_events())
-        delivered = [
-            p.content for e in events if isinstance(e, DrainedModelRequest) for p in e.parts if hasattr(p, "content")
+        final_input = config.calls[-1].messages
+        [started] = [
+            r for e in final_input if isinstance(e, ToolResultsEvent) for r in e.results if r.parent_id == start.id
         ]
-        assert any("(Find X) failed:" in text and "Human input was requested" in text for text in delivered)
+        [started_text] = started.result.parts
+        task_id = started_text.content.removeprefix("Background task started: ")
+        delivered = [
+            p.content
+            for e in final_input
+            if isinstance(e, DrainedModelRequest)
+            for p in e.parts
+            if "Background task" in getattr(p, "content", "")
+        ]
+        assert delivered == [f"Background task {task_id} (Find X) failed:\nRequired human input was unavailable."]
 
 
 @pytest.mark.asyncio
