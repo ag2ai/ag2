@@ -60,12 +60,15 @@ pip install "ag2[monty]"
 ```python
 from ag2.tools import MontyEnvironment, SandboxCodeTool
 
-code_tool = SandboxCodeTool(MontyEnvironment())
+env = MontyEnvironment()
+code_tool = SandboxCodeTool(env)
 ```
 
 Pass `tools=[code_tool]` to your agent. Monty runs a subset of Python in a local worker process. Use built-ins, loops, functions and comprehensions for calculations. It doesn't provide Bash or packages from your Python environment. Host files are inaccessible by default.
 
-Each call starts with fresh variables. The tool returns printed output followed by the last expression's value, if not `None`. For example, `print('total'); sum(range(4))` returns `total` and `6` on separate lines. Python errors include a nonzero exit code. The default limits are 30 seconds of interpreter execution and 128 MiB of interpreter heap per call. Pass `limits` to override individual Monty `ResourceLimits` fields. An explicit `CodeAdapter` timeout caps the interpreter duration, not host filesystem I/O.
+Each `MontyEnvironment` starts a worker pool on first use and shares it across calls on the same event loop. Each call checks out a fresh session with its own Python variables and mounts. After all calls finish, use `await env.aclose()` to stop the workers. You can also use `async with MontyEnvironment() as env:` for automatic cleanup.
+
+The tool returns printed output followed by the last expression's value, if not `None`. For example, `print('total'); sum(range(4))` returns `total` and `6` on separate lines. Python errors include a nonzero exit code. The default limits are 30 seconds of interpreter execution and 128 MiB of interpreter heap per call. Pass `limits` to override individual Monty `ResourceLimits` fields. An explicit `CodeAdapter` timeout caps the interpreter duration, not host filesystem I/O.
 
 To let code read a directory, pass a `MontyMount` or a list of them. `MontyMount` only describes the directory. AG2 opens it for each interpreter session and closes it when the session ends, including on error or cancellation.
 
@@ -80,10 +83,13 @@ env = MontyEnvironment(
     limits={"max_memory": 256 * 1024**2},
 )
 agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
-await agent.ask(
-    "Count lines in the file named by `filename` using Python.",
-    variables={"params": {"filename": "orders.csv"}},
-)
+try:
+    await agent.ask(
+        "Count lines in the file named by `filename` using Python.",
+        variables={"params": {"filename": "orders.csv"}},
+    )
+finally:
+    await env.aclose()
 ```
 
 Use your model configuration for `config`. `read-only` rejects writes. Monty's default `overlay` mode discards writes after each call. `read-write` changes real files, even if a call is later cancelled. Only mount directories the agent may access. Use `write_bytes_limit` and `memory_usage_limit` on each `MontyMount` to bound writes and mount memory.
@@ -255,7 +261,7 @@ The `context` argument is the active `ConversationContext`, forwarded so backend
 
 ### Lifecycle
 
-Monty opens and closes its worker for each `run_code` call. For environments that reuse a container, the container is created lazily on the first call and reused for the lifetime of the environment instance. Cleanup is registered via `atexit` so resources are released even if you forget to close the environment. For tighter scoping, use the environment as an async context manager:
+Monty reuses workers, not interpreter sessions. For environments that reuse a container, the container is created lazily on the first call and reused for the lifetime of the environment instance. Cleanup is registered via `atexit` so resources are released even if you forget to close the environment. For tighter scoping, use the environment as an async context manager:
 
 ```python linenums="1"
 from ag2 import Agent
@@ -291,7 +297,7 @@ env = DaytonaEnvironment(
 
 ### State persistence
 
-A single `CodeEnvironment` instance reuses the **same** sandbox / container across every `run_code` call routed through it. Files written in one call are visible in the next, and packages installed once stay installed. Each snippet still runs as a fresh process, so Python globals defined in one call are not visible to the next — persist state on disk.
+For persistent container backends, a single `CodeEnvironment` instance reuses the **same** container across `run_code` calls. Files written in one call are visible in the next, and packages installed once stay installed. Each snippet still runs as a fresh process, so Python globals defined in one call are not visible to the next — persist state on disk.
 
 | Scenario | Same sandbox? |
 | :--- | :---: |

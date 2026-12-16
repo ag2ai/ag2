@@ -6,6 +6,7 @@ import asyncio
 import json
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -32,13 +33,34 @@ async def test_monty_tool(code: str, language: str, expected: str) -> None:
     arguments = json.dumps({"code": code, "language": language})
     call = ToolCallEvent("run_code", arguments=arguments)
     config = TrackingConfig(TestConfig([call], "done"))
-    tool = SandboxCodeTool(MontyEnvironment())
-    await Agent("a", config=config, tools=[tool]).ask("compute")
+    async with MontyEnvironment() as env:
+        tool = SandboxCodeTool(env)
+        await Agent("a", config=config, tools=[tool]).ask("compute")
 
     batch = config.calls[1].messages[-1]
     assert isinstance(batch, ToolResultsEvent)
     assert batch.results[0].result.parts == [TextInput(expected)]
     assert tool.environment.supported_languages == ("python",)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_first_calls_share_one_pool_but_not_globals() -> None:
+    with patch("ag2.tools.sandbox.monty.AsyncMonty", wraps=monty.AsyncMonty) as pools:
+        env = MontyEnvironment()
+        adapter = CodeAdapter(env)
+        pools.assert_not_called()
+        first, second = await asyncio.gather(
+            adapter.run("private = 1\nprivate", "python"),
+            adapter.run("private = 2\nprivate", "python"),
+        )
+        assert (first.output, second.output) == ("1", "2")
+        assert "NameError" in (await adapter.run("private", "python")).output
+        pools.assert_called_once()
+        await env.aclose()
+        await env.aclose()
+        async with env:
+            assert (await adapter.run("42", "python")).output == "42"
+        assert pools.call_count == 2
 
 
 @pytest.mark.asyncio
@@ -50,11 +72,12 @@ async def test_read_only_mount_opens_for_each_session(tmp_path: Path) -> None:
     data.mkdir(parents=True)
     report = data / "report.txt"
     report.write_text("42")
-    denied = await CodeAdapter(MontyEnvironment()).run(f"open({str(report)!r}).read()", "python")
+    async with MontyEnvironment() as restricted:
+        denied = await CodeAdapter(restricted).run(f"open({str(report)!r}).read()", "python")
     assert denied.exit_code == 1
     assert "PermissionError" in denied.output
 
-    async with env.open() as sandbox:
+    async with env, env.open() as sandbox:
         result = await sandbox.run_code("open('report.txt', 'w').write('edited')", "python")
         assert result.exit_code == 1
         assert "PermissionError" in result.output
@@ -71,10 +94,11 @@ async def test_overlay_is_discarded_after_each_run(tmp_path: Path) -> None:
     report = tmp_path / "report.txt"
     report.write_text("original")
     mount = MontyMount(host_path=str(tmp_path), virtual_path="/work")
-    adapter = CodeAdapter(MontyEnvironment(mount=[mount]))
-    code = "from pathlib import Path\np = Path('/work/report.txt')\np.write_text('edited')\np.read_text()"
-    assert (await adapter.run(code, "python")).output == "edited"
-    assert (await adapter.run("open('/work/report.txt').read()", "python")).output == "original"
+    async with MontyEnvironment(mount=[mount]) as env:
+        adapter = CodeAdapter(env)
+        code = "from pathlib import Path\np = Path('/work/report.txt')\np.write_text('edited')\np.read_text()"
+        assert (await adapter.run(code, "python")).output == "edited"
+        assert (await adapter.run("open('/work/report.txt').read()", "python")).output == "original"
     assert report.read_text() == "original"
 
 
@@ -97,6 +121,7 @@ async def test_mounts_have_independent_write_limits(tmp_path: Path) -> None:
     assert (target / "result").read_text() == "hello"
     (source / "value").write_text("too long")
     assert (await adapter.run(code, "python")).exit_code == 1
+    await env.aclose()
 
 
 @pytest.mark.asyncio
@@ -113,7 +138,8 @@ async def test_virtual_files_and_clock_through_agent() -> None:
     call = ToolCallEvent("run_code", arguments=json.dumps({"code": code, "language": "python"}))
     config = TrackingConfig(TestConfig([call], "done"))
     agent = Agent("a", config=config, tools=[SandboxCodeTool(env)])
-    await agent.ask("compute", variables={"directory": "/data", "values": {"count": 2}})
+    async with env:
+        await agent.ask("compute", variables={"directory": "/data", "values": {"count": 2}})
     batch = config.calls[1].messages[-1]
     assert isinstance(batch, ToolResultsEvent)
     assert batch.results[0].result.parts == [TextInput("/data/invoice.py 2025-01-02\n42")]
@@ -121,16 +147,18 @@ async def test_virtual_files_and_clock_through_agent() -> None:
 
 @pytest.mark.asyncio
 async def test_type_checking_and_input_stubs() -> None:
-    adapter = CodeAdapter(MontyEnvironment(type_check=True, type_check_stubs="amount: int", inputs={"amount": 41}))
-    assert (await adapter.run("amount + 1", "python")).output == "42"
-    error = await adapter.run("total: str = amount", "python")
+    async with MontyEnvironment(type_check=True, type_check_stubs="amount: int", inputs={"amount": 41}) as env:
+        adapter = CodeAdapter(env)
+        assert (await adapter.run("amount + 1", "python")).output == "42"
+        error = await adapter.run("total: str = amount", "python")
     assert error.exit_code == 1
     assert "str" in error.output
 
 
 @pytest.mark.asyncio
 async def test_limits_resolve_per_call_and_cannot_extend_adapter_timeout() -> None:
-    adapter = CodeAdapter(MontyEnvironment(limits=Variable("budget")), timeout=0.1)
+    environment = MontyEnvironment(limits=Variable("budget"))
+    adapter = CodeAdapter(environment, timeout=0.1)
     with pytest.raises(ValueError, match="requires a context"):
         await adapter.run("42", "python")
     context = ConversationContext(stream=MemoryStream())
@@ -144,12 +172,13 @@ async def test_limits_resolve_per_call_and_cannot_extend_adapter_timeout() -> No
     assert budget == {"max_feed_duration_secs": 5}
     context.variables["budget"] = {"max_recursion_depth": 5}
     result = await adapter.run("def f(n): return f(n-1) if n else 0\nf(20)", "python", context=context)
+    await environment.aclose()
     assert "RecursionError" in result.output
 
 
 @pytest.mark.asyncio
 async def test_sessions_are_isolated_even_within_one_open_sandbox() -> None:
-    async with MontyEnvironment().open() as sandbox:
+    async with MontyEnvironment() as env, env.open() as sandbox:
         assert not isinstance(sandbox, (CommandSandbox, FileSandbox))
         assert (await sandbox.run_code("private = 42", "python")).exit_code == 0
         result = await sandbox.run_code("private", "python")
@@ -170,7 +199,7 @@ async def test_timeout_and_cancellation_release_sessions(tmp_path: Path) -> None
     assert result.exit_code == 1
     assert "TimeoutError" in result.output
 
-    async with environment.open() as sandbox:
+    async with environment, environment.open() as sandbox:
         with pytest.raises(TimeoutError):
             async with asyncio.timeout(0.1):
                 await sandbox.run_code("while True: pass", "python", timeout=3)

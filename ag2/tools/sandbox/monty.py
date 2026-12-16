@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from os import PathLike
@@ -42,6 +43,7 @@ class MontyMount:
 
 @dataclass(slots=True, kw_only=True)
 class _MontySandbox:
+    environment: "MontyEnvironment"
     mounts: list[MontyMount]
     cwd: str | None
     os: OsHandler | None
@@ -54,16 +56,15 @@ class _MontySandbox:
     _pool: AsyncMonty | None = field(default=None, init=False)
 
     async def __aenter__(self) -> Self:
-        self._pool = await AsyncMonty(max_processes=1).__aenter__()
+        self._pool = await self.environment._get_pool()
         return self
 
     async def __aexit__(self, *exc: object) -> None:
         await self.aclose()
 
     async def aclose(self) -> None:
-        if self._pool is not None:
-            pool, self._pool = self._pool, None
-            await pool.__aexit__(None, None, None)
+        # Only the environment owns the workers; this handle borrows them.
+        self._pool = None
 
     async def run_code(self, code: str, language: CodeLanguage, *, timeout: float | None = None) -> CodeRunResult:
         if self._pool is None:
@@ -106,6 +107,8 @@ class MontyEnvironment:
 
     Pass one ``MontyMount`` or a list of them as ``mount``.
     Each session opens its own directories and closes them on exit.
+    Calls on the same event loop share a lazily started worker pool. After
+    the last call, await ``aclose()`` or exit the environment's async context.
     """
 
     code_languages: ClassVar[tuple[CodeLanguage, ...]] = ("python",)
@@ -118,6 +121,31 @@ class MontyEnvironment:
     script_name: str | Variable = "main.py"
     type_check: bool | Variable = False
     type_check_stubs: str | Variable | None = None
+    _pool: AsyncMonty | None = field(default=None, init=False, repr=False, compare=False)
+    _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False, compare=False)
+
+    async def _get_pool(self) -> AsyncMonty:
+        async with self._lock:
+            if self._pool is None:
+                self._pool = await AsyncMonty().__aenter__()
+            return self._pool
+
+    async def aclose(self) -> None:
+        """Stop the workers after all calls finish. A later call starts a new pool."""
+        async with self._lock:
+            if self._pool is not None:
+                pool, self._pool = self._pool, None
+                await pool.__aexit__(None, None, None)
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.aclose()
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Self:
+        # Tool registration must not duplicate a live pool or its lock.
+        return self
 
     def _resolve(self, name: str, context: ConversationContext | None) -> Any:
         value = getattr(self, name)
@@ -129,6 +157,7 @@ class MontyEnvironment:
 
     def open(self, context: ConversationContext | None = None) -> _MontySandbox:
         return _MontySandbox(
+            environment=self,
             mounts=[self.mount] if isinstance(self.mount, MontyMount) else self.mount or [],
             os=self.os,
             cwd=self._resolve("cwd", context),
