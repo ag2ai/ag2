@@ -371,6 +371,8 @@ async def _send_tool_result(
     event: ToolResultEvent,
     serializer: SerializerProto,
 ) -> None:
+    if event.outer_call_id is not None:
+        return
     chunks: list[str] = []
     for part in event.result.parts:
         if isinstance(part, TextInput):

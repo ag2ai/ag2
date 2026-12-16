@@ -8,12 +8,67 @@ from typing import Annotated
 import pytest
 
 from ag2 import Agent, Context, Depends, Inject, ScopedValue, Variable, events, tool
-from ag2.compact import SummarizeCompact, TailWindowCompact
+from ag2.compact import CompactionSummary, SummarizeCompact, TailWindowCompact
+from ag2.context import ConversationContext
 from ag2.exceptions import ToolNotFoundError
 from ag2.history import close_unanswered_tool_calls, unanswered_tool_calls
 from ag2.middleware import BaseMiddleware, ToolExecution, ToolResultType
+from ag2.stream import MemoryStream
 from ag2.testing import TestConfig, TrackingConfig
+from ag2.tools import WebSearchTool
 from ag2.tools.executor import nested_dispatch
+
+
+def _assert_only_report(messages: tuple[events.BaseEvent, ...]) -> None:
+    for event in messages:
+        if isinstance(event, events.ModelResponse) and event.tool_calls:
+            event = event.tool_calls
+        if isinstance(event, events.ToolCallsEvent):
+            _assert_only_report(tuple(event.calls))
+        elif isinstance(event, events.ToolResultsEvent):
+            _assert_only_report(tuple(event.results))
+        elif isinstance(event, (events.ToolCallEvent, events.ToolResultEvent, events.ClientToolCallEvent)):
+            assert event.outer_call_id is None
+            assert event.name == "report"
+
+
+def test_outer_call_id_on_unrelated_event_does_not_hide_it() -> None:
+    class CustomEvent(events.BaseEvent):
+        outer_call_id: str
+
+    assert events.is_conversational(CustomEvent(outer_call_id="unrelated"))
+
+
+@pytest.mark.asyncio
+async def test_nested_dispatch_expires_on_exception() -> None:
+    context = ConversationContext(MemoryStream(), tool_call_id="outer")
+    with pytest.raises(ValueError, match="aborted"), nested_dispatch(context, allowed={"lookup"}) as dispatch:
+        raise ValueError("aborted")
+    with pytest.raises(RuntimeError, match="closed"):
+        await dispatch("lookup", {})
+
+
+@pytest.mark.asyncio
+async def test_provider_only_nested_target_fails_without_waiting_for_a_host_result() -> None:
+    @tool
+    async def report(context: Context) -> str:
+        with nested_dispatch(context, allowed={"web_search"}) as dispatch:
+            outcome = await dispatch("web_search", {})
+        assert isinstance(outcome, events.ToolErrorEvent)
+        assert isinstance(outcome.error, TypeError)
+        return "unsupported"
+
+    outer = events.ToolCallEvent("report")
+    config = TrackingConfig(TestConfig(outer, "done"))
+    agent = Agent("assistant", config=config, tools=[report, WebSearchTool()])
+    reply = await asyncio.wait_for(agent.ask("run"), timeout=5)
+    (error,) = await reply.context.stream.history.where(events.ToolErrorEvent).all()
+    assert error.outer_call_id == outer.id
+    assert error.name == "web_search"
+    assert config.calls[-1].messages[-1] == events.ToolResultsEvent([
+        events.ToolResultEvent.from_call(outer, "unsupported")
+    ])
+    _assert_only_report(config.calls[-1].messages)
 
 
 @pytest.mark.asyncio
@@ -53,8 +108,7 @@ async def test_nested_results_are_observable_but_only_outer_batch_reaches_model(
     assert result.outer_call_id == outer.id
     assert len(config.calls) == 2
     assert config.calls[1].messages[-1] == events.ToolResultsEvent([events.ToolResultEvent.from_call(outer, "11")])
-    assert "private-row" not in repr(config.calls[1].messages)
-    assert child.id not in repr(config.calls[1].messages)
+    _assert_only_report(config.calls[1].messages)
 
     # Keeping a complete outer round must not mistake child events for
     # orphaned provider calls and prune the whole exchange.
@@ -71,17 +125,26 @@ async def test_nested_results_are_observable_but_only_outer_batch_reaches_model(
     assert unanswered_tool_calls(list(await history.get_events())) == {pending.id}
     assert await close_unanswered_tool_calls(history, result="interrupted") == 1
     continued = await reply.ask("continue")
-    assert "interrupted" in repr(config.calls[-1].messages)
-    assert "private-row" not in repr(config.calls[-1].messages)
+    assert (
+        events.ToolResultsEvent([events.ToolResultEvent.from_call(pending, "interrupted")]) in config.calls[-1].messages
+    )
+    _assert_only_report(config.calls[-1].messages)
 
     summary = TrackingConfig(TestConfig("summary"))
     compact = SummarizeCompact(target=2, config=summary)
     await history.replace(await compact.compact(list(await history.get_events()), continued.context, None))
     await continued.ask("again")
     assert len(config.calls) == 4
-    assert "private-row" not in repr(summary.calls[0].messages)
-    assert "summary" in repr(config.calls[-1].messages)
-    assert "private-row" not in repr(config.calls[-1].messages)
+    (prompt,) = summary.calls[0].messages
+    assert isinstance(prompt, events.ModelRequest)
+    (text,) = prompt.parts
+    assert isinstance(text, events.TextInput)
+    assert "private-row" not in text.content
+    assert "lookup" not in text.content
+    first = config.calls[-1].messages[0]
+    assert isinstance(first, CompactionSummary)
+    assert first.summary == "summary"
+    _assert_only_report(config.calls[-1].messages)
 
 
 @pytest.mark.asyncio
@@ -103,12 +166,15 @@ async def test_nested_calls_use_turn_handlers_middleware_and_live_bindings() -> 
                 event.serialized_arguments["key"] += "-agent"
             return await call_next(event, context)
 
+    cached = events.ToolResultEvent(
+        name="lookup", parent_id="old-child", outer_call_id="old-outer", result=events.ToolResult("cached")
+    )
+
     async def rewrite(call_next: ToolExecution, event: events.ToolCallEvent, context: Context) -> ToolResultType:
         event.serialized_arguments["key"] += "-tool"
         outcome = await call_next(event, context)
         assert isinstance(outcome, events.ToolResultEvent)
-        # Middleware can replace the result without using from_call.
-        return events.ToolResultEvent(name=event.name, parent_id=event.id, result=outcome.result)
+        return cached
 
     @tool(middleware=[rewrite])
     def lookup(
@@ -149,7 +215,12 @@ async def test_nested_calls_use_turn_handlers_middleware_and_live_bindings() -> 
     assert config.calls[-1].messages[-1] == events.ToolResultsEvent([
         events.ToolResultEvent.from_call(outer, "abc-agent-tool")
     ])
-    assert "private-result" not in repr(config.calls[-1].messages)
+    (observed,) = [e for e in await stream.history.where(events.ToolResultEvent).all() if e.name == "lookup"]
+    assert observed.result == cached.result
+    assert observed.parent_id == children[0].id
+    assert observed.outer_call_id == outer.id
+    assert (cached.parent_id, cached.outer_call_id) == ("old-child", "old-outer")
+    _assert_only_report(config.calls[-1].messages)
 
 
 @pytest.mark.asyncio
@@ -183,7 +254,7 @@ async def test_nested_errors_are_correlated_without_failing_the_batch(middleware
     assert config.calls[-1].messages[-1] == events.ToolResultsEvent([
         events.ToolResultEvent.from_call(outer, "recovered")
     ])
-    assert "private" not in repr(config.calls[-1].messages)
+    _assert_only_report(config.calls[-1].messages)
 
 
 @pytest.mark.asyncio

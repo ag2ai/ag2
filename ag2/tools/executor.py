@@ -225,6 +225,10 @@ async def _execute_call(
     ) as result:
         try:
             await context.send(call)
+            # send awaits registered handlers. A provider-only schema can be
+            # known to the turn without any host handler to settle this call.
+            if call.outer_call_id is not None and not result.done():
+                raise TypeError(f"No host handler for nested tool {call.name!r}")
             # The condition above names the three types this can settle as;
             # `Stream.get` is typed for any event, since its filter is a runtime
             # object the checker cannot read.
