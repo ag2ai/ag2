@@ -30,9 +30,9 @@ def background_agent_tool(
     """Expose ``agent`` as a fire-and-forget background subagent tool.
 
     The returned tool starts the subagent and immediately returns a task id.
-    The parent ``Agent.ask`` loop keeps running and will not return until the
-    background task finishes — once it does, its result is delivered to the
-    parent LLM as a follow-up turn via ``context.enqueue``.
+    The worker queues its outcome for the parent model's next call via
+    ``context.enqueue``. If the parent turn has ended, the next ``ask``
+    on the same stream picks up the queued message.
 
     ``stream=`` accepts the same shapes as ``subagent_tool``: ``None``, a
     ``Stream`` instance, or a ``StreamFactory``. A ``Stream`` instance is
@@ -73,9 +73,6 @@ def background_agent_tool(
     return delegate
 
 
-HUMAN_INPUT_UNAVAILABLE = "Required human input was unavailable."
-
-
 async def _run_and_deliver(
     agent: "Agent",
     objective: str,
@@ -95,19 +92,10 @@ async def _run_and_deliver(
             task_id=task_id,
         )
     except HumanInputError:
-        # ``run_task`` re-raises human-input failures so a foreground delegation
-        # ends the parent's turn. A background task has no caller to raise into:
-        # the exception would only be logged by the task's done-callback and the
-        # parent would never hear back, so report it like any other failure.
-        # The exception text can carry the hook's own error message, so the
-        # parent model gets a generic reason; observers still see the original
-        # exception on ``TaskFailed``.
-        parent_context.enqueue(f"Background task {task_id} ({objective}) failed:\n{HUMAN_INPUT_UNAVAILABLE}")
-        return
-
-    if result.completed:
-        message = f"Background task {task_id} ({result.objective}) completed:\n{result.result or ''}"
+        # Unlike a foreground delegation, there's no caller to catch the error.
+        # Keep private hook diagnostics on TaskFailed, out of the parent model's input.
+        outcome = "failed:\nRequired human input was unavailable."
     else:
-        message = f"Background task {task_id} ({result.objective}) failed:\n{result.error}"
+        outcome = f"completed:\n{result.result or ''}" if result.completed else f"failed:\n{result.error}"
 
-    parent_context.enqueue(message)
+    parent_context.enqueue(f"Background task {task_id} ({objective}) {outcome}")
