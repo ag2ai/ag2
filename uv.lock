@@ -190,6 +190,7 @@ dev = [
     { name = "respx" },
     { name = "ruff" },
     { name = "safetensors" },
+    { name = "supermemory" },
     { name = "tenki" },
     { name = "textual" },
     { name = "tinyfish" },
@@ -228,6 +229,7 @@ docs = [
     { name = "nlip-server" },
     { name = "pyyaml" },
     { name = "safetensors" },
+    { name = "supermemory" },
     { name = "tenki" },
     { name = "tinyfish" },
     { name = "torch", version = "2.14.1", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
@@ -254,6 +256,7 @@ optionals = [
     { name = "firecrawl-py" },
     { name = "mistralai", extra = ["realtime"] },
     { name = "safetensors" },
+    { name = "supermemory" },
     { name = "tenki" },
     { name = "tinyfish" },
     { name = "torch", version = "2.14.1", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
@@ -304,6 +307,7 @@ types = [
     { name = "pytest-timeout" },
     { name = "python-dotenv" },
     { name = "respx" },
+    { name = "supermemory" },
     { name = "tenki" },
     { name = "textual" },
     { name = "types-aiobotocore", extra = ["bedrock-runtime"] },
@@ -409,6 +413,7 @@ dev = [
     { name = "respx", specifier = ">=0.23.0,<0.24.0" },
     { name = "ruff", specifier = "==0.16.10" },
     { name = "safetensors", specifier = ">=0.4.3,<1" },
+    { name = "supermemory", specifier = ">=5.0.1,<6" },
     { name = "tenki", specifier = ">=1.4.0,<2" },
     { name = "textual" },
     { name = "tinyfish", specifier = ">=0.5,<0.6" },
@@ -459,6 +464,7 @@ docs = [
     { name = "nlip-server", specifier = ">=0.1.3,<1" },
     { name = "pyyaml", specifier = "==6.0.3" },
     { name = "safetensors", specifier = ">=0.4.3,<1" },
+    { name = "supermemory", specifier = ">=5.0.1,<6" },
     { name = "tenki", specifier = ">=1.4.0,<2" },
     { name = "tinyfish", specifier = ">=0.5,<0.6" },
     { name = "torch", marker = "sys_platform != 'linux'", specifier = ">=2.5,<3" },
@@ -505,6 +511,7 @@ optionals = [
     { name = "firecrawl-py", specifier = ">=4.53,<5" },
     { name = "mistralai", extras = ["realtime"], specifier = ">=3.9.0,<4" },
     { name = "safetensors", specifier = ">=0.4.3,<1" },
+    { name = "supermemory", specifier = ">=5.0.1,<6" },
     { name = "tenki", specifier = ">=1.4.0,<2" },
     { name = "tinyfish", specifier = ">=0.5,<0.6" },
     { name = "torch", marker = "sys_platform != 'linux'", specifier = ">=2.5,<3" },
@@ -560,6 +567,7 @@ types = [
     { name = "pytest-timeout", specifier = ">=2.4.0,<3" },
     { name = "python-dotenv" },
     { name = "respx", specifier = ">=0.23.0,<0.24.0" },
+    { name = "supermemory", specifier = ">=5.0.1,<6" },
     { name = "tenki", specifier = ">=1.4.0,<2" },
     { name = "textual" },
     { name = "types-aiobotocore", extras = ["bedrock-runtime"] },
@@ -5907,6 +5915,21 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/e0/de/a0c3d1244912c260638f0f925e190e493ccea37ecaea9bbad7c14413b803/super_collections-0.6.2.tar.gz", hash = "sha256:0c8d8abacd9fad2c7c1c715f036c29f5db213f8cac65f24d45ecba12b4da187a", size = 31315, upload-time = "2025-09-30T00:37:08.067Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/17/43/47c7cf84b3bd74a8631b02d47db356656bb8dff6f2e61a4c749963814d0d/super_collections-0.6.2-py3-none-any.whl", hash = "sha256:291b74d26299e9051d69ad9d89e61b07b6646f86a57a2f5ab3063d206eee9c56", size = 16173, upload-time = "2025-09-30T00:37:07.104Z" },
+]
+
+[[package]]
+name = "supermemory"
+version = "5.0.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "httpx" },
+    { name = "pydantic" },
+    { name = "pydantic-core" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/c4/26/b1cf2715a7c47404ce3218192b9f25ede496ae740867cb63ac2f13cda2a9/supermemory-5.0.1.tar.gz", hash = "sha256:1d7088fa4e01d756334d8d16924b959af4680d2be9b23e16f11b6df4d642aea8", size = 302762, upload-time = "2026-10-26T02:25:47.011Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/81/ae/0d5b2c9f495ca24a4b42c66823de53d13a15432d04f67ecd84f3b2bdb011/supermemory-5.0.1-py3-none-any.whl", hash = "sha256:462b87e91f156840576066fbea3ea64aad455d232710e087d44885c6b19e3e09", size = 267537, upload-time = "2026-10-26T02:25:45.587Z" },
 ]
 
 [[package]]
