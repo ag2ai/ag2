@@ -47,6 +47,9 @@ def is_conversational(event: Any) -> bool:
     observations. Model visibility is independent: retained status observations
     can be replayed without counting as conversation.
     """
+    # Single nested operations are retained for observers, not model replay.
+    if getattr(event, "outer_call_id", None) is not None:
+        return False
     cls = type(event)
     return not getattr(cls, "__transient__", False) and getattr(cls, "__conversational__", True)
 

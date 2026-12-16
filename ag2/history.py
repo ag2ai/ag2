@@ -263,7 +263,7 @@ def unanswered_tool_calls(events: "Sequence[BaseEvent]") -> set[str]:
     loose result counts as an answer here precisely because it is the thing
     that distinguishes "finished without a wrapper" from "died mid-call".
     """
-    answered = {e.parent_id for e in events if isinstance(e, ToolResultEvent)}
+    answered = {e.parent_id for e in events if isinstance(e, ToolResultEvent) and e.outer_call_id is None}
     answered.update(r.parent_id for e in events if isinstance(e, ToolResultsEvent) for r in e.results)
     return {call.id for batch in _tool_call_batches(events) for call in batch.calls if call.id not in answered}
 
@@ -294,7 +294,11 @@ async def close_unanswered_tool_calls(history: "History", *, result: str) -> int
     # completed batch would otherwise be rebuilt with the finished call missing,
     # and the transcript would carry more tool calls than tool results.
     settled = {r.parent_id for e in events if isinstance(e, ToolResultsEvent) for r in e.results}
-    completed = {e.parent_id: e for e in events if isinstance(e, ToolResultEvent) and e.parent_id not in settled}
+    completed = {
+        e.parent_id: e
+        for e in events
+        if isinstance(e, ToolResultEvent) and e.outer_call_id is None and e.parent_id not in settled
+    }
 
     repaired: list[ToolResultsEvent] = []
     closed = 0

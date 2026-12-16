@@ -62,6 +62,9 @@ class ToolResultsEvent(BaseEvent):
 class ToolEvent(BaseEvent):
     """Base class for all tool-related events."""
 
+    outer_call_id: str | None = None
+    """Host invocation that dispatched this child. Results still use parent_id for their own call."""
+
 
 class ToolCallEvent(ToolEvent):
     """Represents a single tool invocation requested by the model."""
@@ -150,6 +153,7 @@ class ClientToolCallEvent(ToolEvent):
     def from_call(cls, call: ToolCallEvent) -> "ClientToolCallEvent":
         return cls(
             id=call.id,
+            outer_call_id=call.outer_call_id,
             name=call.name,
             arguments=call.arguments,
         )
@@ -174,6 +178,7 @@ class ToolResultEvent(ToolEvent):
     def from_call(cls, call: ToolCallEvent, result: Any) -> "ToolResultEvent":
         return cls(
             parent_id=call.id,
+            outer_call_id=call.outer_call_id,
             name=call.name,
             result=ToolResult.ensure_result(result),
         )
@@ -197,6 +202,7 @@ class ToolErrorEvent(ToolResultEvent):
     def from_call(cls, call: ToolCallEvent, error: Exception) -> "ToolErrorEvent":
         return cls(
             parent_id=call.id,
+            outer_call_id=call.outer_call_id,
             name=call.name,
             error=error,
             result=ToolResult(
