@@ -53,6 +53,26 @@ class MontyMount:
         )
 
 
+def _check_size(value: Any, remaining: int, depth: int = 0) -> int:
+    # Count repeated references each time: a small shared list can expand into
+    # a huge string. Stop before asking Python to render the entire container.
+    if depth > 64 or remaining < 0:
+        raise ValueError("Monty result is too large or deeply nested")
+    if isinstance(value, (list, tuple, set, frozenset, dict)):
+        remaining -= 2
+        for item in value:
+            remaining = _check_size(item, remaining, depth + 1) - 2
+            if isinstance(value, dict):
+                remaining = _check_size(value[item], remaining, depth + 1) - 2
+    else:
+        if isinstance(value, (str, bytes, bytearray)) and len(value) > remaining:
+            raise ValueError("Monty result is too large")
+        remaining -= len(repr(value) if depth else str(value))
+    if remaining < 0:
+        raise ValueError("Monty result is too large")
+    return remaining
+
+
 @dataclass(slots=True, kw_only=True)
 class _MontySandbox:
     environment: "MontyEnvironment"
@@ -87,6 +107,7 @@ class _MontySandbox:
         limits: ResourceLimits = {
             "max_feed_duration_secs": 30 if timeout is None else timeout,
             "max_memory": 128 * 1024**2,
+            "max_total_sleep_secs": 30,
         }
         if self.limits is not None:
             limits.update(self.limits)
@@ -105,18 +126,21 @@ class _MontySandbox:
         output = CollectString()
         callback = self.environment.print_callback
         try:
-            async with self._pool.checkout(
-                limits=self._execution_limits(timeout),
-                os_policy=self.os_policy,
-                script_name=self.script_name,
-                type_check=self.type_check,
-                type_check_stubs=self.type_check_stubs,
-                type_check_format=self.type_check_format,
-                type_check_color=self.type_check_color,
-                assert_message_annotations=self.assert_message_annotations,
-                print_flush_interval=self.print_flush_interval,
-                external_modules=self.environment.external_modules,
-            ) as session:
+            async with (
+                asyncio.timeout(timeout),
+                self._pool.checkout(
+                    limits=self._execution_limits(timeout),
+                    os_policy=self.os_policy,
+                    script_name=self.script_name,
+                    type_check=self.type_check,
+                    type_check_stubs=self.type_check_stubs,
+                    type_check_format=self.type_check_format,
+                    type_check_color=self.type_check_color,
+                    assert_message_annotations=self.assert_message_annotations,
+                    print_flush_interval=self.print_flush_interval,
+                    external_modules=self.environment.external_modules,
+                ) as session,
+            ):
                 with ExitStack() as stack:
                     mounts = [stack.enter_context(spec._open()) for spec in self.mounts]
                     value = await session.feed_run(
@@ -129,9 +153,18 @@ class _MontySandbox:
                         inputs=self.inputs,
                         external_lookup=self.environment.external_lookup,
                     )
+        except TimeoutError as exc:
+            detail = str(exc) or f"execution exceeded {timeout}s"
+            return CodeRunResult(output.output + f"TimeoutError: {detail}", 1)
         except MontyError as exc:
             return CodeRunResult(output.output + str(exc), 1)
-        return CodeRunResult(output.output + (str(value) if value is not None else ""), 0)
+        if value is None:
+            return CodeRunResult(output.output, 0)
+        try:
+            _check_size(value, 100_000)
+            return CodeRunResult(output.output + str(value), 0)
+        except (ValueError, RecursionError, OverflowError) as exc:
+            return CodeRunResult(output.output + str(exc), 1)
 
 
 @dataclass(slots=True, kw_only=True)
@@ -148,7 +181,7 @@ class MontyEnvironment:
     A custom ``print_callback`` receives printed text instead of the model.
     """
 
-    code_languages: ClassVar[tuple[CodeLanguage, ...]] = ("python",)
+    __ag2_code_languages__: ClassVar[tuple[CodeLanguage, ...]] = ("python",)
 
     # AsyncMonty: fixed for the lifetime of the pool.
     binary_path: str | PathLike[str] | None = None

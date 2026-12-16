@@ -68,33 +68,49 @@ Pass `tools=[code_tool]` to your agent. Monty runs a subset of Python in a local
 
 Each `MontyEnvironment` starts a worker pool on first use and shares it across calls on the same event loop. Each call checks out a fresh session with its own Python variables and mounts. After all calls finish, use `await env.aclose()` to stop the workers. You can also use `async with MontyEnvironment() as env:` for automatic cleanup.
 
-The tool returns printed output followed by the last expression's value, if not `None`. For example, `print('total'); sum(range(4))` returns `total` and `6` on separate lines. Python errors include a nonzero exit code. The default limits are 30 seconds of interpreter execution and 128 MiB of interpreter heap per call. Pass `limits` to override individual Monty `ResourceLimits` fields. An explicit `CodeAdapter` timeout caps the interpreter duration, not host filesystem I/O.
+The tool returns printed output followed by the last expression's value, if not `None`. For example, `print('total'); sum(range(4))` returns `total` and `6` on separate lines. Python errors include a nonzero exit code. The default limits are 30 seconds of interpreter execution, 30 seconds of cumulative system sleep and 128 MiB of interpreter heap per call. Pass `limits` to override individual Monty `ResourceLimits` fields. An explicit `CodeAdapter` timeout also bounds elapsed time waiting for a worker and running the program, including sleep. Cancellation cannot undo host operations already in progress. Keep the final expression small: AG2 applies a 100,000-character rendering budget and rejects deeply nested results.
 
 To let code read a directory, pass a `MontyMount` or a list of them. `MontyMount` only describes the directory. AG2 opens it for each interpreter session and closes it when the session ends, including on error or cancellation.
 
+This example uses `TestConfig` to run a fixed snippet without an API key:
+
 ```python
+import asyncio
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 from ag2 import Agent, Variable
+from ag2.events import ToolCallEvent
+from ag2.testing import TestConfig
 from ag2.tools import MontyEnvironment, MontyMount, SandboxCodeTool
 
-env = MontyEnvironment(
-    mount=MontyMount(host_path="./datasets", virtual_path="/data", mode="read-only"),
-    cwd="/data",
-    inputs=Variable("params"),
-    limits={"max_memory": 256 * 1024**2},
-)
-agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
-try:
-    await agent.ask(
-        "Count lines in the file named by `filename` using Python.",
-        variables={"params": {"filename": "orders.csv"}},
-    )
-finally:
-    await env.aclose()
+async def main():
+    with TemporaryDirectory() as directory:
+        Path(directory, "orders.csv").write_text("id,total\n1,42\n")
+        env = MontyEnvironment(
+            mount=MontyMount(host_path=directory, virtual_path="/data", mode="read-only"),
+            cwd="/data",
+            inputs=Variable("params"),
+        )
+        args = {"code": "len(open(filename).read().splitlines())", "language": "python"}
+        call = ToolCallEvent("run_code", arguments=json.dumps(args))
+        config = TestConfig([call], "done")
+        agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
+        try:
+            await agent.ask("Count lines", variables={"params": {"filename": "orders.csv"}})
+        finally:
+            await env.aclose()
+
+asyncio.run(main())
 ```
 
-Use your model configuration for `config`. `read-only` rejects writes. Monty's default `overlay` mode discards writes after each call. `read-write` changes real files, even if a call is later cancelled. Only mount directories the agent may access. Use `write_bytes_limit` and `memory_usage_limit` on each `MontyMount` to bound writes and mount memory.
+`read-only` rejects writes. Monty's default `overlay` mode discards writes after each call. `read-write` changes real files, even if a call is later cancelled. Only mount directories the agent may access. Use `write_bytes_limit` and `memory_usage_limit` on each `MontyMount` to bound writes and mount memory.
 
-For virtual files, pass `os=OSAccess([MemoryFile("/data/orders.csv", content="id,total\n1,42")])` using `OSAccess` and `MemoryFile` from `pydantic_monty`. A reused handler can retain state across calls. Custom OS handlers run with your application's privileges. See [Monty's filesystem guide](https://pydantic.dev/docs/monty/concepts/filesystem/).
+!!! warning "Use a dedicated data directory for writable mounts"
+    Never mount application code, configuration directories or anything on `sys.path` as `read-write`. Your application could later import or execute a file written by the sandbox.
+
+For virtual files, pass `os=OSAccess([MemoryFile("/data/orders.csv", content="id,total\n1,42")])` using `OSAccess` and `MemoryFile` from `pydantic_monty`. A reused handler can retain state across calls. Custom OS handlers run with your application's privileges. See [Monty's filesystem guide](https://pydantic.dev/docs/monty/concepts/filesystem/){.external-link target="_blank"}.
 
 To make selected host functions importable, pass native `ExternalModule` objects or async module factories. Use `external_lookup` for names that should be available without an import:
 
@@ -122,10 +138,8 @@ from pydantic_monty import ExternalModule
 
 from ag2.tools import MontyEnvironment
 
-
 def totals(rows):
     return pd.DataFrame(rows).groupby("currency")["amount"].sum().to_dict()
-
 
 env = MontyEnvironment(
     external_modules={

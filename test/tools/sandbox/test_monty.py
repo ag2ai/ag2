@@ -7,7 +7,6 @@ import json
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import patch
 
 import pytest
 
@@ -94,28 +93,53 @@ async def test_checkout_and_feed_options() -> None:
         assert (await adapter.run("assert 1 == 2", "python", context=context)).output == "AssertionError"
 
 
+async def _agent_output(env: MontyEnvironment, code: str) -> str:
+    call = ToolCallEvent("run_code", arguments=json.dumps({"code": code, "language": "python"}))
+    config = TrackingConfig(TestConfig([call], "done"))
+    await Agent("a", config=config, tools=[SandboxCodeTool(env)]).ask("compute")
+    batch = config.calls[1].messages[-1]
+    assert isinstance(batch, ToolResultsEvent)
+    part = batch.results[0].result.parts[0]
+    assert isinstance(part, TextInput)
+    return part.content
+
+
 @pytest.mark.asyncio
-async def test_concurrent_first_calls_share_one_pool_but_not_globals() -> None:
-    with patch("ag2.tools.sandbox.monty.AsyncMonty", wraps=monty.AsyncMonty) as pools:
-        env = MontyEnvironment(min_processes=0, max_processes=2, request_timeout=5, stream_async_calls=True)
-        adapter = CodeAdapter(env)
-        pools.assert_not_called()
-        first, second = await asyncio.gather(
-            adapter.run("private = 1\nprivate", "python"),
-            adapter.run("private = 2\nprivate", "python"),
-        )
-        assert (first.output, second.output) == ("1", "2")
-        assert "NameError" in (await adapter.run("private", "python")).output
-        pools.assert_called_once()
-        assert pools.call_args.kwargs["min_processes"] == 0
-        assert pools.call_args.kwargs["max_processes"] == 2
-        assert pools.call_args.kwargs["request_timeout"] == 5
-        assert pools.call_args.kwargs["stream_async_calls"] is True
+async def test_agents_share_capacity_but_not_globals() -> None:
+    started = asyncio.Event()
+    env = MontyEnvironment(max_processes=1, checkout_timeout=0.1, external_lookup={"started": started.set})
+    first = asyncio.create_task(_agent_output(env, "import time\nprivate = 1\nstarted()\ntime.sleep(1)\nprivate"))
+    try:
+        async with asyncio.timeout(5):
+            await started.wait()
+            busy = await _agent_output(env, "42")
+            assert "TimeoutError" in busy and "[exit code: 1]" in busy
+            assert await first == "1"
+            assert "NameError" in await _agent_output(env, "private")
+    finally:
+        await asyncio.gather(first, return_exceptions=True)
         await env.aclose()
-        await env.aclose()
-        async with env:
-            assert (await adapter.run("42", "python")).output == "42"
-        assert pools.call_count == 2
+    await env.aclose()
+    async with env:
+        assert await _agent_output(env, "42") == "42"
+
+
+@pytest.mark.asyncio
+async def test_adapter_deadline_includes_sleep_and_releases_worker() -> None:
+    async with MontyEnvironment(max_processes=1) as env:
+        async with asyncio.timeout(2):
+            result = await CodeAdapter(env, timeout=0.1).run("import time\ntime.sleep(5)", "python")
+            assert result.exit_code == 1 and "TimeoutError" in result.output
+            assert (await CodeAdapter(env).run("42", "python")).output == "42"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["'x' * 100001", "['x' * 1000] * 200"])
+async def test_large_final_expression_is_bounded(code: str) -> None:
+    async with MontyEnvironment() as env:
+        result = await CodeAdapter(env).run(code, "python")
+        assert result.exit_code == 1
+        assert "too large" in result.output and len(result.output) < 200
 
 
 @pytest.mark.asyncio
@@ -249,15 +273,23 @@ async def test_sessions_are_isolated_even_within_one_open_sandbox() -> None:
 async def test_timeout_and_cancellation_release_sessions(tmp_path: Path) -> None:
     directory = tmp_path / "mounted"
     directory.mkdir()
-    environment = MontyEnvironment(mount=MontyMount(host_path=directory, virtual_path="/data"))
+    started = asyncio.Event()
+    environment = MontyEnvironment(
+        mount=MontyMount(host_path=directory, virtual_path="/data"),
+        max_processes=1,
+        external_lookup={"started": started.set},
+    )
     result = await CodeAdapter(environment, timeout=0.05).run("while True: pass", "python")
     assert result.exit_code == 1
     assert "TimeoutError" in result.output
 
     async with environment, environment.open() as sandbox:
-        with pytest.raises(TimeoutError):
-            async with asyncio.timeout(0.1):
-                await sandbox.run_code("while True: pass", "python", timeout=3)
+        async with asyncio.timeout(5):
+            task = asyncio.create_task(sandbox.run_code("import time\nstarted()\ntime.sleep(10)", "python"))
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
         directory.rename(tmp_path / "old")
         directory.mkdir()
         (directory / "value").write_text("42")

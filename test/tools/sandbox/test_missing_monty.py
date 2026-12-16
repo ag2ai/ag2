@@ -13,18 +13,31 @@ def test_tools_without_monty() -> None:
             sys.executable,
             "-c",
             """
+import asyncio
 import sys
 sys.modules["pydantic_monty"] = None
 
-from ag2.tools import LocalEnvironment, MontyEnvironment, SandboxCodeTool
+from ag2.tools import LocalEnvironment, MontyEnvironment, MontyMount, SandboxCodeTool
+from ag2.tools.sandbox import LanguageRunner
 
-SandboxCodeTool(LocalEnvironment("."))
-try:
-    MontyEnvironment()
-except ImportError as exc:
-    assert 'pip install "ag2[monty]"' in str(exc)
-else:
-    raise AssertionError("Expected an installation hint")
+async def main():
+    env = LocalEnvironment(".")
+    try:
+        runner = LanguageRunner(inline_argv=(sys.executable, "-c"))
+        tool = SandboxCodeTool(env, runners={"python": runner})
+        result = await tool.environment.run("print(21 * 2)", "python")
+        assert result.exit_code == 0 and result.output.strip() == "42"
+    finally:
+        await env.aclose()
+
+asyncio.run(main())
+for export in (MontyEnvironment, MontyMount):
+    try:
+        export()
+    except ImportError as exc:
+        assert 'pip install "ag2[monty]"' in str(exc)
+    else:
+        raise AssertionError("Expected an installation hint")
 """,
         ],
         check=True,

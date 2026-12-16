@@ -10,8 +10,16 @@ from pathlib import Path
 import pytest
 
 from ag2.tools.code.environment.base import CodeRunResult
-from ag2.tools.sandbox import CodeAdapter, LanguageRunner
+from ag2.tools.sandbox import CodeAdapter, LanguageRunner, LocalEnvironment
 from ag2.tools.sandbox.local import LocalSandbox
+
+
+class LegacyFactory(LocalEnvironment):
+    code_languages = None
+
+
+def test_unrelated_factory_attributes_do_not_restrict_languages(tmp_path: Path) -> None:
+    assert CodeAdapter(LegacyFactory(tmp_path)).supported_languages == ("python", "bash")
 
 
 @pytest.mark.asyncio
