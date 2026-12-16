@@ -63,9 +63,35 @@ from ag2.tools import MontyEnvironment, SandboxCodeTool
 code_tool = SandboxCodeTool(MontyEnvironment())
 ```
 
-Pass `tools=[code_tool]` to your agent. Monty runs a subset of Python in a local worker process. Use built-ins, loops, functions and comprehensions for calculations. It doesn't provide Bash, access to host files, or packages from your Python environment. Use a container if your code needs those features.
+Pass `tools=[code_tool]` to your agent. Monty runs a subset of Python in a local worker process. Use built-ins, loops, functions and comprehensions for calculations. It doesn't provide Bash or packages from your Python environment. Host files are inaccessible by default.
 
-Each call starts with fresh variables. The tool returns printed output followed by the last expression's value, if not `None`. For example, `print('total'); sum(range(4))` returns `total` and `6` on separate lines. Python errors include a nonzero exit code. The default limits are 30 seconds of interpreter execution and 128 MiB of interpreter heap per call.
+Each call starts with fresh variables. The tool returns printed output followed by the last expression's value, if not `None`. For example, `print('total'); sum(range(4))` returns `total` and `6` on separate lines. Python errors include a nonzero exit code. The default limits are 30 seconds of interpreter execution and 128 MiB of interpreter heap per call. Pass `limits` to override individual Monty `ResourceLimits` fields. An explicit `CodeAdapter` timeout caps the interpreter duration, not host filesystem I/O.
+
+To let code read an existing directory, pass a `MountDir` or a list of mounts. Keep them open until all calls finish:
+
+```python
+from pydantic_monty import MountDir
+
+from ag2 import Agent, Variable
+from ag2.tools import MontyEnvironment, SandboxCodeTool
+
+with MountDir(host_path="./datasets", virtual_path="/data", mode="read-only") as mount:
+    env = MontyEnvironment(
+        mount=mount,
+        cwd="/data",
+        inputs=Variable("params"),
+        limits={"max_memory": 256 * 1024**2},
+    )
+    agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
+    await agent.ask("Count lines in the file named by `filename` using Python.",
+                    variables={"params": {"filename": "orders.csv"}})
+```
+
+Use your model configuration for `config`. `read-only` rejects writes. Monty's default `overlay` mode discards writes after each call. `read-write` changes real files, even if a call is later cancelled. Only mount directories the agent may access.
+
+For virtual files, pass `os=OSAccess([MemoryFile("/data/orders.csv", content="id,total\n1,42")])` using `OSAccess` and `MemoryFile` from `pydantic_monty`. A reused handler can retain state across calls. Custom OS handlers run with your application's privileges. See [Monty's filesystem guide](https://pydantic.dev/docs/monty/concepts/filesystem/).
+
+Use `os_policy` for clock, sleep and randomness settings, `script_name` for diagnostics, and `type_check=True` with `type_check_stubs` to check code before execution. All options except `mount` and `os` accept an AG2 `Variable` resolved per invocation.
   </Tab>
   <Tab title="Tenki">
 [Tenki](https://tenki.cloud/){.external-link target="_blank"} provides managed, isolated cloud sandboxes with a bounded server-side lifetime.
@@ -230,7 +256,7 @@ The `context` argument is the active `ConversationContext`, forwarded so backend
 
 ### Lifecycle
 
-The sandbox / container is created lazily on the first `run_code` call and reused for the lifetime of the environment instance. Cleanup is registered via `atexit` so resources are released even if you forget to close the environment. For tighter scoping, use the environment as an async context manager:
+Monty opens and closes its worker for each `run_code` call. For environments that reuse a container, the container is created lazily on the first call and reused for the lifetime of the environment instance. Cleanup is registered via `atexit` so resources are released even if you forget to close the environment. For tighter scoping, use the environment as an async context manager:
 
 ```python linenums="1"
 from ag2 import Agent

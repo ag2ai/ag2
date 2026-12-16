@@ -4,16 +4,19 @@
 
 import asyncio
 import json
+from datetime import datetime
+from pathlib import Path
 
 import pytest
 
-from ag2 import Agent, TextInput
+from ag2 import Agent, MemoryStream, TextInput, Variable
+from ag2.context import ConversationContext
 from ag2.events import ToolCallEvent, ToolResultsEvent
 from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import MontyEnvironment, SandboxCodeTool
 from ag2.tools.sandbox import CodeAdapter, CommandSandbox, FileSandbox
 
-pytest.importorskip("pydantic_monty")
+monty = pytest.importorskip("pydantic_monty")
 
 
 @pytest.mark.asyncio
@@ -36,6 +39,87 @@ async def test_monty_tool(code: str, language: str, expected: str) -> None:
     assert isinstance(batch, ToolResultsEvent)
     assert batch.results[0].result.parts == [TextInput(expected)]
     assert tool.environment.supported_languages == ("python",)
+
+
+@pytest.mark.asyncio
+async def test_mount_is_opt_in_read_only_and_owned_by_the_caller(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    report = data / "report.txt"
+    report.write_text("42")
+    denied = await CodeAdapter(MontyEnvironment()).run(f"open({str(report)!r}).read()", "python")
+    assert denied.exit_code == 1
+    assert "PermissionError" in denied.output
+
+    with monty.MountDir(host_path=tmp_path, virtual_path="/work", mode="read-only") as mount:
+        adapter = CodeAdapter(MontyEnvironment(mount=mount, cwd="/work/data"))
+        result = await adapter.run("open('report.txt', 'w').write('edited')", "python")
+        assert result.exit_code == 1
+        assert "PermissionError" in result.output
+        assert (await adapter.run("open('report.txt').read()", "python")).output == "42"
+        report.write_text("updated")
+        assert (await adapter.run("open('report.txt').read()", "python")).output == "updated"
+    assert report.read_text() == "updated"
+
+
+@pytest.mark.asyncio
+async def test_overlay_is_discarded_after_each_run(tmp_path: Path) -> None:
+    report = tmp_path / "report.txt"
+    report.write_text("original")
+    with monty.MountDir(host_path=tmp_path, virtual_path="/work", mode="overlay") as mount:
+        adapter = CodeAdapter(MontyEnvironment(mount=[mount]))
+        code = "from pathlib import Path\np = Path('/work/report.txt')\np.write_text('edited')\np.read_text()"
+        assert (await adapter.run(code, "python")).output == "edited"
+        assert (await adapter.run("open('/work/report.txt').read()", "python")).output == "original"
+    assert report.read_text() == "original"
+
+
+@pytest.mark.asyncio
+async def test_virtual_files_and_clock_through_agent() -> None:
+    fs = monty.OSAccess([monty.MemoryFile("/data/price", content="21")])
+    env = MontyEnvironment(
+        os=fs,
+        os_policy={"datetime": datetime(2025, 1, 2)},
+        cwd=Variable("directory"),
+        inputs=Variable("values"),
+        script_name="invoice.py",
+    )
+    code = "from datetime import date\nprint(__file__, date.today())\nint(open('price').read()) * count"
+    call = ToolCallEvent("run_code", arguments=json.dumps({"code": code, "language": "python"}))
+    config = TrackingConfig(TestConfig([call], "done"))
+    agent = Agent("a", config=config, tools=[SandboxCodeTool(env)])
+    await agent.ask("compute", variables={"directory": "/data", "values": {"count": 2}})
+    batch = config.calls[1].messages[-1]
+    assert isinstance(batch, ToolResultsEvent)
+    assert batch.results[0].result.parts == [TextInput("/data/invoice.py 2025-01-02\n42")]
+
+
+@pytest.mark.asyncio
+async def test_type_checking_and_input_stubs() -> None:
+    adapter = CodeAdapter(MontyEnvironment(type_check=True, type_check_stubs="amount: int", inputs={"amount": 41}))
+    assert (await adapter.run("amount + 1", "python")).output == "42"
+    error = await adapter.run("total: str = amount", "python")
+    assert error.exit_code == 1
+    assert "str" in error.output
+
+
+@pytest.mark.asyncio
+async def test_limits_resolve_per_call_and_cannot_extend_adapter_timeout() -> None:
+    adapter = CodeAdapter(MontyEnvironment(limits=Variable("budget")), timeout=0.1)
+    with pytest.raises(ValueError, match="requires a context"):
+        await adapter.run("42", "python")
+    context = ConversationContext(stream=MemoryStream())
+    with pytest.raises(KeyError, match="budget"):
+        await adapter.run("42", "python", context=context)
+    budget = {"max_feed_duration_secs": 5}
+    context.variables["budget"] = budget
+    async with asyncio.timeout(2):
+        result = await adapter.run("while True: pass", "python", context=context)
+    assert "TimeoutError" in result.output
+    assert budget == {"max_feed_duration_secs": 5}
+    context.variables["budget"] = {"max_recursion_depth": 5}
+    result = await adapter.run("def f(n): return f(n-1) if n else 0\nf(20)", "python", context=context)
+    assert "RecursionError" in result.output
 
 
 @pytest.mark.asyncio
