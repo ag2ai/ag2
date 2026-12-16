@@ -17,7 +17,7 @@ from watchdog.observers import Observer
 from watchdog.observers.polling import PollingObserver
 
 from ._mutation import KnowledgeMutationScope
-from .base import ChangeCallback, ChangeSubscription, NoopChangeSubscription, _normalize
+from .base import ChangeCallback, ChangeSubscription, NoopChangeSubscription, _normalize, _validate_read_range
 
 
 async def _deliver(callback: ChangeCallback, path: str) -> None:
@@ -390,6 +390,7 @@ class DiskKnowledgeStore:
             return offset
 
     async def read_range(self, path: str, start: int, end: int | None = None) -> str:
+        _validate_read_range(start, end)
         async with self._io_lock:
             target = self._resolve(path)
             if not target.is_file():

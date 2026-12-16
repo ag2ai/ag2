@@ -1149,3 +1149,27 @@ class TestLockedKnowledgeStore:
         with pytest.raises(ValueError, match="boom"):
             await locked.write(alias, "hello")
         assert lock.released == ["store:write:/log/events.jsonl"]
+
+
+@pytest.mark.asyncio
+class TestReadRangeNegativeOffsets:
+    async def test_memory_store_rejects_negative_start(self) -> None:
+        store = MemoryKnowledgeStore()
+        await store.write("/data.txt", "hello world")
+        with pytest.raises(ValueError, match="start"):
+            await store.read_range("/data.txt", -2)
+
+    async def test_disk_store_rejects_negative_start(self, tmp_path: Path) -> None:
+        store = DiskKnowledgeStore(str(tmp_path))
+        await store.write("/data.txt", "hello world")
+        with pytest.raises(ValueError, match="start"):
+            await store.read_range("/data.txt", -2)
+
+    async def test_sqlite_store_rejects_negative_end(self, tmp_path: Path) -> None:
+        store = SqliteKnowledgeStore(str(tmp_path / "store.db"))
+        try:
+            await store.write("/data.txt", "hello world")
+            with pytest.raises(ValueError, match="end"):
+                await store.read_range("/data.txt", 0, -1)
+        finally:
+            store.close()
