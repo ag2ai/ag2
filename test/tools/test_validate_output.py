@@ -8,7 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from ag2 import Agent, Inject, tool
-from ag2.events import ToolCallEvent, ToolErrorEvent, ToolResultEvent
+from ag2.events import ToolCallEvent, ToolErrorEvent, ToolResultEvent, ToolResultsEvent
 from ag2.testing import TestConfig, TrackingConfig
 
 
@@ -28,7 +28,9 @@ async def test_sync_output_validation_is_opt_in(validate_output: bool | None) ->
     reply = await agent.ask("Count both")
 
     assert reply.body == "done"
-    first, second = config.mock.call_args_list[1].args[0].results
+    batch = config.calls[1].messages[-1]
+    assert isinstance(batch, ToolResultsEvent)
+    first, second = batch.results
     assert first == ToolResultEvent.from_call(numeric, 42 if validate_output else "42")
     if validate_output:
         assert isinstance(second, ToolErrorEvent)
@@ -41,20 +43,22 @@ async def test_sync_output_validation_is_opt_in(validate_output: bool | None) ->
 async def test_agent_tool_validates_async_results_after_argument_conversion_and_injection() -> None:
     valid = ToolCallEvent(name="lookup", arguments='{"index": "0"}')
     invalid = ToolCallEvent(name="lookup", arguments='{"index": "1"}')
-    config = TestConfig(valid, invalid, "done", raise_tool_errors=False)
-    agent = Agent("test", config=config, dependencies={"counts": [42, "unknown"]})
+    config = TrackingConfig(TestConfig([valid, invalid], "done", raise_tool_errors=False))
+    agent = Agent("test", config=config, dependencies={"counts": [42, 17]})
+    received: dict[int, list[int]] = {}
 
     @agent.tool(validate_output=True)
     async def lookup(index: int, counts: Annotated[list[int], Inject()]) -> int:
-        return counts[index]
+        received[index] = counts
+        return counts[index] if index == 0 else cast(int, "unknown")
 
-    seen: list[ToolResultEvent] = []
-    async with agent.run("Look up both counts") as run:
-        run.stream.where(ToolResultEvent).subscribe(lambda event: seen.append(event))
-        reply = await run.result()
+    reply = await agent.ask("Look up both counts")
 
     assert reply.body == "done"
-    first, second = seen
+    assert received == {0: [42, 17], 1: [42, 17]}
+    batch = config.calls[1].messages[-1]
+    assert isinstance(batch, ToolResultsEvent)
+    first, second = batch.results
     assert first == ToolResultEvent.from_call(valid, 42)
     assert isinstance(second, ToolErrorEvent)
     assert isinstance(second.error, ValidationError)
