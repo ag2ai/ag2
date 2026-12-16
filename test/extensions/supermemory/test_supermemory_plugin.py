@@ -9,6 +9,7 @@ import importlib
 import json
 import logging
 import sys
+import threading
 from collections.abc import Iterable
 from types import SimpleNamespace
 from typing import Any
@@ -23,6 +24,7 @@ import ag2.extensions.supermemory.plugin as plugin_module
 from ag2 import Agent, Context
 from ag2.events import (
     ClientToolHandoff,
+    DrainedModelRequest,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -154,14 +156,29 @@ async def test_saves_message_and_final_reply_to_one_document_per_conversation() 
     follow_up = await reply.ask("Where do I live?", dependencies=deps)
     await memory.flush()
 
-    conversation = str(reply.context.stream.id)
+    document = f"user_a.{reply.context.stream.id}"
     assert follow_up.context.stream.id == reply.context.stream.id
     assert [call.args for call in client.add.await_args_list] == [("user_a",), ("user_a",)]
     # Only the user's message and the final reply: no system prompt, memory block or tool traffic.
     assert [call.kwargs for call in client.add.await_args_list] == [
-        {"content": "User: I live in Paris.\nAssistant: Noted.", "id": conversation},
-        {"content": "User: Where do I live?\nAssistant: Paris.", "id": conversation},
+        {"content": "User: I live in Paris.\nAssistant: Noted.", "id": document},
+        {"content": "User: Where do I live?\nAssistant: Paris.", "id": document},
     ]
+
+
+@pytest.mark.asyncio
+async def test_users_who_share_a_stream_write_to_different_documents() -> None:
+    # supermemory document ids are unique across the whole organization, not per namespace.
+    client = _fake_client()
+    memory = SupermemoryPlugin(client=client)
+    agent = Agent("assistant", config=TestConfig("Sure."), plugins=[memory])
+    stream = MemoryStream()
+
+    await agent.ask("Hi", stream=stream, dependencies={"supermemory_namespace": "user_a"})
+    await agent.ask("Hey", stream=stream, dependencies={"supermemory_namespace": "user_b"})
+    await memory.flush()
+
+    assert [call.kwargs["id"] for call in client.add.await_args_list] == [f"user_a.{stream.id}", f"user_b.{stream.id}"]
 
 
 @pytest.mark.asyncio
@@ -266,6 +283,8 @@ async def test_delegated_worker_never_gets_its_parents_memory_block(objective: s
     assert "Lives in Paris" not in _prompt(worker_config)
     # The parent keeps its own block for the rest of its turn.
     assert all("Lives in Paris" in _prompt(parent_config, call) for call in range(2))
+    # A worker with an objective recalls for it.
+    assert client.profile.await_count == (2 if objective else 1)
 
 
 @pytest.mark.asyncio
@@ -309,7 +328,41 @@ async def test_client_tool_turn_is_saved_once_when_it_resumes() -> None:
     assert "Lives in Paris" in _prompt(resumed_config)
     assert client.search.await_args.kwargs["query"] == "When is my train?"
     client.add.assert_awaited_once_with(
-        "user_a", content="User: When is my train?\nAssistant: At 9.", id=str(reply.context.stream.id)
+        "user_a", content="User: When is my train?\nAssistant: At 9.", id=f"user_a.{reply.context.stream.id}"
+    )
+
+
+def note(ctx: Context) -> str:
+    """Leave a note for later."""
+    ctx.enqueue("The booking system is back up.")
+    return "Noted."
+
+
+@pytest.mark.asyncio
+async def test_resumed_turn_uses_the_message_that_opened_it_not_a_drained_one() -> None:
+    client = _fake_client(profiles={"user_a": ["Lives in Paris"]})
+    memory = SupermemoryPlugin(client=client)
+    train_times = ClientTool(schema={"function": {"name": "train_times", "description": "desc", "parameters": {}}})
+    call = ToolCallEvent(name="train_times")
+    paused = ModelResponse(message=ModelMessage("Let me check."), tool_calls=ToolCallsEvent([call]))
+    config = TestConfig(ToolCallEvent(name="note", arguments="{}"), paused)
+    agent = Agent("assistant", config=config, tools=[note, train_times], plugins=[memory])
+    stream = MemoryStream()
+    deps = {"supermemory_namespace": "user_a"}
+
+    await agent.ask("When is my train?", stream=stream, dependencies=deps)
+    await memory.flush()
+    history = await stream.history.get_events()
+    # The tool's note was drained into the paused turn as a request of its own.
+    assert any(isinstance(event, DrainedModelRequest) for event in history)
+
+    results = ToolResultsEvent([ToolResultEvent.from_call(call, "09:00")])
+    reply = await agent.resume(*history, results, stream=stream, config=TestConfig("At 9."), dependencies=deps)
+    await memory.flush()
+
+    assert [search.kwargs["query"] for search in client.search.await_args_list] == ["When is my train?"] * 2
+    client.add.assert_awaited_once_with(
+        "user_a", content="User: When is my train?\nAssistant: At 9.", id=f"user_a.{reply.context.stream.id}"
     )
 
 
@@ -422,7 +475,7 @@ async def test_search_and_forget_tools_use_the_turn_namespace() -> None:
         for part in event.result.parts
         if isinstance(part, TextInput)
     ]
-    assert tool_results == ["- Prefers trains", "Forgot 1 memories:\n- Lives in Paris"]
+    assert tool_results == ["- Prefers trains", "Forgot 1 memory:\n- Lives in Paris"]
 
 
 @pytest.mark.asyncio
@@ -456,6 +509,59 @@ def test_each_event_loop_gets_its_own_client(monkeypatch: pytest.MonkeyPatch) ->
     # A client built in one loop can't be used once that loop closes.
     assert len(built) == 2
     assert [client.add.await_count for client in built] == [2, 2]
+
+
+def test_threads_that_run_their_own_event_loops_share_one_plugin(monkeypatch: pytest.MonkeyPatch) -> None:
+    slow_save_started = threading.Event()
+    release_slow_save = threading.Event()
+    built: list[Any] = []
+
+    async def slow_add(*args: Any, **kwargs: Any) -> Any:
+        slow_save_started.set()
+        await asyncio.to_thread(release_slow_save.wait, 10)
+        return SimpleNamespace(id="doc", status="queued")
+
+    def build(**kwargs: Any) -> Any:
+        client = _fake_client()
+        if threading.current_thread().name == "slow":
+            client.add.side_effect = slow_add
+        built.append(client)
+        return client
+
+    monkeypatch.setattr(plugin_module, "AsyncSupermemory", build)
+    memory = SupermemoryPlugin(api_key="sm_test")
+    flushed_before_the_slow_save_ended: list[bool] = []
+
+    async def turn() -> None:
+        agent = Agent("assistant", config=TestConfig("Sure."), plugins=[memory])
+        await agent.ask("Hi", dependencies={"supermemory_namespace": "user_a"})
+        await memory.flush()
+
+    def slow() -> None:
+        asyncio.run(turn())
+
+    def fast() -> None:
+        assert slow_save_started.wait(5)
+        asyncio.run(turn())
+        flushed_before_the_slow_save_ended.append(not release_slow_save.is_set())
+        release_slow_save.set()
+
+    threads = [
+        threading.Thread(target=slow, name="slow", daemon=True),
+        threading.Thread(target=fast, name="fast", daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    release_slow_save.set()
+
+    assert not any(thread.is_alive() for thread in threads)
+    # flush() waits for the saves of its own loop, not another thread's.
+    assert flushed_before_the_slow_save_ended == [True]
+    # One client per loop, each used only by its own thread.
+    assert len(built) == 2
+    assert [client.add.await_count for client in built] == [1, 1]
 
 
 @pytest.mark.parametrize(("setting", "value"), [("search_limit", 0), ("search_limit", 101), ("recall_timeout", 0)])

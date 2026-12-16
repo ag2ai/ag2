@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import re
+import threading
 from collections.abc import Awaitable, Callable
 from typing import TypeAlias, TypeVar
 
@@ -39,8 +40,8 @@ class SupermemoryPlugin(Plugin):
     passages that match the user's message, once, and adds them to the system
     prompt of every LLM call in the turn. After the reply it saves the user's
     message and the final reply in the background, appending them to one
-    supermemory document per conversation, and supermemory extracts the facts
-    from it.
+    supermemory document per user and conversation, and supermemory extracts
+    the facts from it.
 
     The namespace comes from ``dependencies["supermemory_namespace"]``, or from
     ``namespace`` when given. A turn without a namespace makes no supermemory
@@ -86,8 +87,10 @@ class SupermemoryPlugin(Plugin):
         self._api_key = api_key
         self._given_client = client
         # A client the plugin builds itself belongs to the event loop it was built
-        # in, so each ``asyncio.run`` gets its own.
-        self._built_client: tuple[asyncio.AbstractEventLoop, AsyncSupermemory] | None = None
+        # in, so each loop gets its own: each ``asyncio.run``, and each thread that
+        # runs its own loop.
+        self._built_clients: dict[asyncio.AbstractEventLoop, AsyncSupermemory] = {}
+        self._built_clients_lock = threading.Lock()
         self._resolve_namespace_from = namespace
         self._search_limit = search_limit
         self._recall_timeout = recall_timeout
@@ -113,10 +116,12 @@ class SupermemoryPlugin(Plugin):
 
         Saves run in the background so a reply never waits on them. A short
         script should call this before it exits, or the event loop may cancel
-        the last save.
+        the last save. It waits for the saves started in the calling event loop.
         """
-        if self._pending_saves:
-            await asyncio.wait(set(self._pending_saves))
+        loop = asyncio.get_running_loop()
+        pending = [task for task in list(self._pending_saves) if task.get_loop() is loop]
+        if pending:
+            await asyncio.wait(pending)
 
     def _namespace(self, context: ConversationContext) -> str | None:
         if self._resolve_namespace_from is not None:
@@ -135,15 +140,25 @@ class SupermemoryPlugin(Plugin):
         if self._given_client is not None:
             return self._given_client
         loop = asyncio.get_running_loop()
-        if self._built_client is None or self._built_client[0] is not loop:
-            api_key = self._api_key or os.environ.get("SUPERMEMORY_API_KEY")
-            if not api_key:
-                raise ValueError("SupermemoryPlugin needs an API key: pass api_key= or set SUPERMEMORY_API_KEY.")
-            self._built_client = (loop, AsyncSupermemory(api_key=api_key))
-        return self._built_client[1]
+        with self._built_clients_lock:
+            client = self._built_clients.get(loop)
+            if client is None:
+                api_key = self._api_key or os.environ.get("SUPERMEMORY_API_KEY")
+                if not api_key:
+                    raise ValueError("SupermemoryPlugin needs an API key: pass api_key= or set SUPERMEMORY_API_KEY.")
+                # The clients of closed loops can't be used again.
+                self._built_clients = {
+                    other: other_client for other, other_client in self._built_clients.items() if not other.is_closed()
+                }
+                client = AsyncSupermemory(api_key=api_key)
+                self._built_clients[loop] = client
+            return client
 
     def _save_in_background(self, context: ConversationContext, namespace: str, content: str) -> None:
-        save = _save(self._supermemory(), namespace, content, conversation_id=str(context.stream.id))
+        # supermemory document ids are unique across the whole organization, not per
+        # namespace, so the id starts with the user's namespace and a "." (which no
+        # namespace contains): two users who share a stream never write to one document.
+        save = _save(self._supermemory(), namespace, content, document_id=f"{namespace}.{context.stream.id}")
         task = context.spawn_background(save)
         self._pending_saves.add(task)
         task.add_done_callback(self._pending_saves.discard)
@@ -226,15 +241,18 @@ async def _forget_memory(query: str, ctx: Context) -> str:
     result = await memory._supermemory().memories.forget_matching(namespace, query=query, dry_run=False)
     if not result.count:
         return "Nothing matched, so nothing was forgotten."
-    return f"Forgot {result.count} memories:\n" + "\n".join(f"- {match.memory}" for match in result.matches)
+    forgotten = "memory" if result.count == 1 else "memories"
+    return f"Forgot {result.count} {forgotten}:\n" + "\n".join(f"- {match.memory}" for match in result.matches)
 
 
 async def _user_message(event: BaseEvent, context: ConversationContext) -> str:
     """The text of the user message the turn answers, or ``""`` if there is none."""
     request: BaseEvent | None = event
     if isinstance(event, ToolResultsEvent):
-        # A turn resumed with tool results continues the user's last message.
-        request = await context.stream.history.where(ModelRequest).last()
+        # A turn resumed with tool results continues the request that opened it. Messages
+        # drained from the inbox during the turn are requests too, but don't open a turn.
+        requests = await context.stream.history.where(ModelRequest).all()
+        request = next((past for past in reversed(requests) if past.starts_turn), None)
     if not isinstance(request, ModelRequest) or request.origin != "user":
         return ""
     return "\n".join(part.content for part in request.parts if isinstance(part, TextInput)).strip()
@@ -257,10 +275,10 @@ async def _logged(call: Awaitable[_T], timeout: float, action: str, namespace: s
         return None
 
 
-async def _save(client: AsyncSupermemory, namespace: str, content: str, *, conversation_id: str) -> None:
-    # Reusing the conversation's id appends this turn to the same document.
+async def _save(client: AsyncSupermemory, namespace: str, content: str, *, document_id: str) -> None:
+    # Reusing the document's id appends this turn to the same document.
     try:
-        await client.add(namespace, content=content, id=conversation_id)
+        await client.add(namespace, content=content, id=document_id)
     except Exception:
         logger.warning("supermemory: could not save the turn to namespace %r", namespace, exc_info=True)
 

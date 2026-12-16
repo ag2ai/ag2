@@ -58,9 +58,9 @@ supermemory processes a saved turn in the background, pulling out facts and upda
 
 1. **Before the reply.** The plugin reads the user's profile and searches for the memories and source passages that match the user's message. Both calls run once per turn, at the same time, and each gets `recall_timeout` seconds.
 2. **During the reply.** An assembly policy adds what it found to the system prompt of every LLM call in the turn, the way `EpisodicMemoryPolicy` adds past conversations. Calls in a tool loop reuse the same block and don't search again.
-3. **After the reply.** The plugin saves the user's message and the agent's final reply as one `User: ... / Assistant: ...` text. Every turn of a conversation is appended to the same supermemory document, whose ID is the conversation's stream ID. A turn that pauses for a client-side tool is saved once it resumes and replies, and a resumed turn recalls for the message it continues.
+3. **After the reply.** The plugin saves the user's message and the agent's final reply as one text: a `User: ...` line, then an `Assistant: ...` line. Every turn of a conversation is appended to the same supermemory document, whose ID is the user's namespace, a `.` and the conversation's stream ID (`user_123.<stream ID>`). supermemory document IDs are unique across your whole organization, so two users who share a stream never write to the same document. A turn that pauses for a client-side tool is saved once it resumes and replies, and a resumed turn recalls for the message it continues.
 
-The system prompt, the recalled memory block, and tool calls and their results are not saved. A turn whose message has no text, or whose reply is empty, is neither recalled nor saved. A failed or slow supermemory read, and a failed save, are logged and never fail the turn; after a failed read, the agent answers without that memory. A missing API key or an invalid namespace raises `ValueError`.
+The system prompt, the recalled memory block, and tool calls and their results are not saved. A turn whose message has no text is neither recalled nor saved, and a turn whose reply is empty isn't saved. A failed or slow supermemory read, and a failed save, are logged and never fail the turn; after a failed read, the agent answers without that memory. A missing API key or an invalid namespace raises `ValueError`.
 
 ## Per-user scoping
 
@@ -103,7 +103,7 @@ With `expose_tools=True`, the model also gets two tools that act on the current 
 - `search_memory` searches the user's memories and saved conversations for anything the automatic recall didn't bring up.
 - `forget_memory` forgets the memories that match a plain-language description, for when a user asks the agent to forget something. It acts at once, with no preview.
 
-Forgetting is a soft delete. Forgotten memories are left out of search, but the saved conversation text stays in supermemory, so a passage from it can still come up in recall. To remove a conversation for good, delete its document with the supermemory SDK, for example `await client.documents.delete("user_123", ids=[conversation_id])`, where `conversation_id` is the conversation's stream ID. `await client.namespaces.delete("user_123")` removes everything stored for that user.
+Forgetting is a soft delete. Forgotten memories are left out of search, but the saved conversation text stays in supermemory, so a passage from it can still come up in recall. To remove a conversation for good, delete its document with the supermemory SDK, for example `await client.documents.delete("user_123", ids=[f"user_123.{stream_id}"])`, where `stream_id` is the conversation's stream ID. Check the result's `errors`: a document that is still processing isn't deleted and comes back there as `Document is still processing`, so try again once it's done. `await client.namespaces.delete("user_123")` deletes the user's namespace, its memories and the documents that belong only to it. It needs the API key of an org admin or owner with write access.
 
 ## Testing
 
