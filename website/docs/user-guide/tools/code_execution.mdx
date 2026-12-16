@@ -39,7 +39,7 @@ See the [Built-in Tools page](/docs/user-guide/tools/builtin_tools#code-executio
 
 ## Client-side Code Execution
 
-`SandboxCodeTool` exposes a `run_code(code, language)` function the agent can call. Because it's a regular function tool, it works on **any** model provider. Where the code actually runs is decided by the [`CodeEnvironment`](https://github.com/ag2ai/ag2/blob/main/ag2/tools/code/environment/base.py){.external-link target="_blank"} you hand it.
+`SandboxCodeTool` exposes a `run_code(code, language)` function the agent can call. Because it's a regular function tool, it works on **any** model provider. Pass either a `SandboxFactory` such as `MontyEnvironment`, which the tool wraps in a `CodeAdapter`, or a ready-to-use [`CodeEnvironment`](https://github.com/ag2ai/ag2/blob/main/ag2/tools/code/environment/base.py){.external-link target="_blank"}.
 
 !!! note "`environment` is required"
     `SandboxCodeTool` has no default backend. Pass `MontyEnvironment`, `E2BEnvironment`, `TenkiEnvironment().code_environment()`, `DaytonaEnvironment`, `BoxdEnvironment`, `DockerEnvironment`, or your own `CodeEnvironment` implementation. Tenki needs the `code_environment()` call because its guest image ships `python3` rather than `python`.
@@ -81,8 +81,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ag2 import Agent, Variable
-from ag2.events import ToolCallEvent
-from ag2.testing import TestConfig
+from ag2.events import ToolCallEvent, ToolResultsEvent
+from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import MontyEnvironment, MontyMount, SandboxCodeTool
 
 async def main():
@@ -95,10 +95,13 @@ async def main():
         )
         args = {"code": "len(open(filename).read().splitlines())", "language": "python"}
         call = ToolCallEvent("run_code", arguments=json.dumps(args))
-        config = TestConfig([call], "done")
+        config = TrackingConfig(TestConfig([call], "done"))
         agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
         try:
             await agent.ask("Count lines", variables={"params": {"filename": "orders.csv"}})
+            batch = config.calls[1].messages[-1]
+            assert isinstance(batch, ToolResultsEvent)
+            print(batch.results[0].result.parts[0].content)  # 2
         finally:
             await env.aclose()
 
@@ -310,7 +313,7 @@ Safety defaults are deliberately strict:
   </Tab>
 
   <Tab title="Custom">
-`SandboxCodeTool` only depends on the `CodeEnvironment` protocol, so any backend that satisfies it works — an SSH host, an internal CI runner, or another sandbox service.
+`SandboxCodeTool` accepts a `SandboxFactory` or a `CodeEnvironment`. Here is a `CodeEnvironment` for a custom backend such as an SSH host or an internal CI runner.
 
 ```python linenums="1"
 from ag2.tools import SandboxCodeTool

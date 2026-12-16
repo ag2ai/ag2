@@ -40,9 +40,7 @@ async def test_monty_tool(code: str, language: str, expected: str) -> None:
         tool = SandboxCodeTool(env)
         await Agent("a", config=config, tools=[tool]).ask("compute")
 
-    batch = config.calls[1].messages[-1]
-    assert isinstance(batch, ToolResultsEvent)
-    assert batch.results[0].result.parts == [TextInput(expected)]
+    assert _tool_output(config) == expected
     assert tool.environment.supported_languages == ("python",)
 
 
@@ -56,9 +54,7 @@ async def test_agent_imports_host_module_and_uses_external_lookup() -> None:
         external_lookup={"base": 20},
     ) as env:
         await Agent("a", config=config, tools=[SandboxCodeTool(env)]).ask("compute")
-    batch = config.calls[1].messages[-1]
-    assert isinstance(batch, ToolResultsEvent)
-    assert batch.results[0].result.parts == [TextInput("42")]
+    assert _tool_output(config) == "42"
 
 
 async def _stats_module() -> monty.ExternalModule:
@@ -87,7 +83,9 @@ async def test_checkout_and_feed_options() -> None:
         adapter = CodeAdapter(env)
         context = ConversationContext(stream=MemoryStream(), variables={"skip": False})
         code = "total: str = 42\ntotal"
-        assert (await adapter.run(code, "python", context=context)).exit_code == 1
+        error = await adapter.run(code, "python", context=context)
+        assert error.exit_code == 1
+        assert error.output.startswith("main.py:1:14: error[")
         context.variables["skip"] = True
         assert (await adapter.run(code, "python", context=context)).output == "42"
         assert (await adapter.run("assert 1 == 2", "python", context=context)).output == "AssertionError"
@@ -97,26 +95,42 @@ async def _agent_output(env: MontyEnvironment, code: str) -> str:
     call = ToolCallEvent("run_code", arguments=json.dumps({"code": code, "language": "python"}))
     config = TrackingConfig(TestConfig([call], "done"))
     await Agent("a", config=config, tools=[SandboxCodeTool(env)]).ask("compute")
+    return _tool_output(config)
+
+
+def _tool_output(config: TrackingConfig) -> str:
     batch = config.calls[1].messages[-1]
     assert isinstance(batch, ToolResultsEvent)
-    part = batch.results[0].result.parts[0]
+    [result] = batch.results
+    [part] = result.result.parts
     assert isinstance(part, TextInput)
     return part.content
 
 
 @pytest.mark.asyncio
+async def test_worker_startup_is_deferred_until_execution(tmp_path: Path) -> None:
+    async with MontyEnvironment(binary_path=tmp_path / "missing") as env, env.open() as sandbox:
+        with pytest.raises(RuntimeError, match="failed to spawn"):
+            await sandbox.run_code("42", "python")
+
+
+@pytest.mark.asyncio
 async def test_agents_share_capacity_but_not_globals() -> None:
-    started = asyncio.Event()
-    env = MontyEnvironment(max_processes=1, checkout_timeout=0.1, external_lookup={"started": started.set})
-    first = asyncio.create_task(_agent_output(env, "import time\nprivate = 1\nstarted()\ntime.sleep(1)\nprivate"))
+    started, release = asyncio.Event(), asyncio.Event()
+    env = MontyEnvironment(
+        max_processes=1, checkout_timeout=0.1, external_lookup={"started": started.set, "release": release.wait}
+    )
+    first = asyncio.create_task(_agent_output(env, "private = 1\nstarted()\nawait release()\nprivate"))
     try:
         async with asyncio.timeout(5):
             await started.wait()
             busy = await _agent_output(env, "42")
             assert "TimeoutError" in busy and "[exit code: 1]" in busy
+            release.set()
             assert await first == "1"
             assert "NameError" in await _agent_output(env, "private")
     finally:
+        release.set()
         await asyncio.gather(first, return_exceptions=True)
         await env.aclose()
     await env.aclose()
@@ -134,7 +148,7 @@ async def test_adapter_deadline_includes_sleep_and_releases_worker() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("code", ["'x' * 100001", "['x' * 1000] * 200"])
+@pytest.mark.parametrize("code", ["'x' * 100001", "['x' * 1000] * 200", "[set()] * 15000"])
 async def test_large_final_expression_is_bounded(code: str) -> None:
     async with MontyEnvironment() as env:
         result = await CodeAdapter(env).run(code, "python")
@@ -182,6 +196,15 @@ async def test_overlay_is_discarded_after_each_run(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_mount_memory_limit(tmp_path: Path) -> None:
+    (tmp_path / "data").write_text("x" * 5000)
+    mount = MontyMount(host_path=tmp_path, virtual_path="/work", memory_usage_limit=1024)
+    async with MontyEnvironment(mount=mount) as env:
+        result = await CodeAdapter(env).run("open('/work/data').read()", "python")
+        assert result.exit_code == 1 and "MemoryError" in result.output
+
+
+@pytest.mark.asyncio
 async def test_mounts_have_independent_write_limits(tmp_path: Path) -> None:
     source = tmp_path / "source"
     target = tmp_path / "target"
@@ -219,9 +242,7 @@ async def test_virtual_files_and_clock_through_agent() -> None:
     agent = Agent("a", config=config, tools=[SandboxCodeTool(env)])
     async with env:
         await agent.ask("compute", variables={"directory": "/data", "values": {"count": 2}})
-    batch = config.calls[1].messages[-1]
-    assert isinstance(batch, ToolResultsEvent)
-    assert batch.results[0].result.parts == [TextInput("/data/invoice.py 2025-01-02\n42")]
+    assert _tool_output(config) == "/data/invoice.py 2025-01-02\n42"
 
 
 @pytest.mark.asyncio

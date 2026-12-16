@@ -90,18 +90,17 @@ class _MontySandbox:
     assert_message_annotations: bool | int
     print_flush_interval: float | None
     skip_type_check: bool
-    _pool: AsyncMonty | None = field(default=None, init=False)
+    _open: bool = field(default=False, init=False)
 
     async def __aenter__(self) -> Self:
-        self._pool = await self.environment._get_pool()
+        self._open = True
         return self
 
     async def __aexit__(self, *exc: object) -> None:
         await self.aclose()
 
     async def aclose(self) -> None:
-        # Only the environment owns the workers; this handle borrows them.
-        self._pool = None
+        self._open = False
 
     def _execution_limits(self, timeout: float | None) -> ResourceLimits:
         limits: ResourceLimits = {
@@ -118,7 +117,7 @@ class _MontySandbox:
         return limits
 
     async def run_code(self, code: str, language: CodeLanguage, *, timeout: float | None = None) -> CodeRunResult:
-        if self._pool is None:
+        if not self._open:
             raise RuntimeError("Monty sandbox is not open")
         if language != "python":
             return CodeRunResult("Monty only supports Python", 2)
@@ -126,9 +125,9 @@ class _MontySandbox:
         output = CollectString()
         callback = self.environment.print_callback
         try:
-            async with (
-                asyncio.timeout(timeout),
-                self._pool.checkout(
+            async with asyncio.timeout(timeout):
+                pool = await self.environment._get_pool()
+                async with pool.checkout(
                     limits=self._execution_limits(timeout),
                     os_policy=self.os_policy,
                     script_name=self.script_name,
@@ -139,20 +138,19 @@ class _MontySandbox:
                     assert_message_annotations=self.assert_message_annotations,
                     print_flush_interval=self.print_flush_interval,
                     external_modules=self.environment.external_modules,
-                ) as session,
-            ):
-                with ExitStack() as stack:
-                    mounts = [stack.enter_context(spec._open()) for spec in self.mounts]
-                    value = await session.feed_run(
-                        code,
-                        print_callback=output if callback is None else callback,
-                        skip_type_check=self.skip_type_check,
-                        mount=mounts or None,
-                        cwd=self.cwd,
-                        os=self.os,
-                        inputs=self.inputs,
-                        external_lookup=self.environment.external_lookup,
-                    )
+                ) as session:
+                    with ExitStack() as stack:
+                        mounts = [stack.enter_context(spec._open()) for spec in self.mounts]
+                        value = await session.feed_run(
+                            code,
+                            print_callback=output if callback is None else callback,
+                            skip_type_check=self.skip_type_check,
+                            mount=mounts or None,
+                            cwd=self.cwd,
+                            os=self.os,
+                            inputs=self.inputs,
+                            external_lookup=self.environment.external_lookup,
+                        )
         except TimeoutError as exc:
             detail = str(exc) or f"execution exceeded {timeout}s"
             return CodeRunResult(output.output + f"TimeoutError: {detail}", 1)
@@ -161,8 +159,12 @@ class _MontySandbox:
         if value is None:
             return CodeRunResult(output.output, 0)
         try:
-            _check_size(value, 100_000)
-            return CodeRunResult(output.output + str(value), 0)
+            budget = 100_000
+            _check_size(value, budget)
+            rendered = str(value)
+            if len(rendered) > budget:
+                raise ValueError("Monty result is too large")
+            return CodeRunResult(output.output + rendered, 0)
         except (ValueError, RecursionError, OverflowError) as exc:
             return CodeRunResult(output.output + str(exc), 1)
 
