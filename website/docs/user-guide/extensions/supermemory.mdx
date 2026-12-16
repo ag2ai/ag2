@@ -52,15 +52,15 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-supermemory processes a saved turn in the background, pulling out facts and updating the user's profile. In a later conversation, `agent.ask("Where should I eat tonight?", dependencies={"supermemory_namespace": "user_123"})` gets those facts in its prompt.
+supermemory processes a saved turn in the background, pulling out facts and updating the user's profile. This is not instant: a new namespace can show no memories for several minutes. Once processing has finished, `agent.ask("Where should I eat tonight?", dependencies={"supermemory_namespace": "user_123"})` gets those facts in its prompt.
 
 ## What happens in a turn
 
-1. **Before the reply.** The plugin reads the user's profile and searches for the memories that match the new message. Both calls run once per turn, at the same time.
+1. **Before the reply.** The plugin reads the user's profile and searches for the memories and source passages that match the user's message. Both calls run once per turn, at the same time, and each gets `recall_timeout` seconds.
 2. **During the reply.** An assembly policy adds what it found to the system prompt of every LLM call in the turn, the way `EpisodicMemoryPolicy` adds past conversations. Calls in a tool loop reuse the same block and don't search again.
-3. **After the reply.** The plugin saves the user's message and the agent's final reply as one `User: ... / Assistant: ...` text. Every turn of a conversation is appended to the same supermemory document, whose ID is the conversation's stream ID.
+3. **After the reply.** The plugin saves the user's message and the agent's final reply as one `User: ... / Assistant: ...` text. Every turn of a conversation is appended to the same supermemory document, whose ID is the conversation's stream ID. A turn that pauses for a client-side tool is saved once it resumes and replies, and a resumed turn recalls for the message it continues.
 
-The system prompt, the recalled memory block, and tool calls and their results are not saved. A failed read or save is logged and never fails the turn. After a failed read, the agent answers without that memory.
+The system prompt, the recalled memory block, and tool calls and their results are not saved. A turn whose message has no text, or whose reply is empty, is neither recalled nor saved. A failed or slow supermemory read, and a failed save, are logged and never fail the turn; after a failed read, the agent answers without that memory. A missing API key or an invalid namespace raises `ValueError`.
 
 ## Per-user scoping
 
@@ -68,7 +68,9 @@ Every supermemory call names its namespace, and supermemory keeps namespaces apa
 
 The namespace is read from [dependencies](/docs/user-guide/context/inject), not variables. Dependencies are never synced to remote peers (see [Variables](/docs/user-guide/context/variables)), so a remote caller can't point a turn at someone else's memories.
 
-A turn with no namespace makes no supermemory calls: no reads, no writes, and no shared fallback.
+A turn with no namespace (none set, or `None`) makes no supermemory calls: no reads, no writes, and no shared fallback.
+
+Add the plugin to the agent your users talk to, one `SupermemoryPlugin` per agent. A worker it delegates to inherits the namespace with the other dependencies. If the worker has the plugin as well, its own turns are recalled and saved too, with the delegated task saved in place of the user's message.
 
 When your app already knows the user, for example from its own authentication, pass `namespace` a function that returns the namespace from the turn's context:
 
@@ -88,17 +90,20 @@ memory = SupermemoryPlugin(namespace=user_namespace)
 | Parameter | Default | Purpose |
 | :--- | :--- | :--- |
 | `api_key` | `SUPERMEMORY_API_KEY` | API authentication, read on first use |
-| `client` | built from `api_key` | A configured `AsyncSupermemory` client to use instead, for example with a custom timeout |
+| `client` | built from `api_key` | A configured `AsyncSupermemory` client to use instead, for example with your own HTTP settings |
 | `namespace` | `dependencies["supermemory_namespace"]` | Function that returns the turn's namespace from its context |
-| `search_limit` | `5` | How many memories to retrieve for each new message, 1 to 100 |
+| `search_limit` | `5` | How many search results to retrieve for each message, 1 to 100. Also caps `search_memory` |
+| `recall_timeout` | `5.0` | Seconds to wait for each memory read before the turn goes on without it |
 | `expose_tools` | `False` | Also give the model the `search_memory` and `forget_memory` tools |
 
 ## Memory tools
 
 With `expose_tools=True`, the model also gets two tools that act on the current user's namespace:
 
-- `search_memory` searches the user's memories for anything the automatic recall didn't bring up.
-- `forget_memory` forgets the memories that match a plain-language description, for when a user asks the agent to forget something. Forgotten memories stop showing up in recall.
+- `search_memory` searches the user's memories and saved conversations for anything the automatic recall didn't bring up.
+- `forget_memory` forgets the memories that match a plain-language description, for when a user asks the agent to forget something. It acts at once, with no preview.
+
+Forgetting is a soft delete. Forgotten memories are left out of search, but the saved conversation text stays in supermemory, so a passage from it can still come up in recall. To remove a conversation for good, delete its document with the supermemory SDK, for example `await client.documents.delete("user_123", ids=[conversation_id])`, where `conversation_id` is the conversation's stream ID. `await client.namespaces.delete("user_123")` removes everything stored for that user.
 
 ## Testing
 
