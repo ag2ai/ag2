@@ -305,6 +305,31 @@ class TestWorkingMemoryAggregate:
         assert "Preserve important existing context" not in rendered
 
     @pytest.mark.asyncio
+    async def test_custom_prompt_with_literal_braces_is_used(self) -> None:
+        """Literal braces (e.g. a JSON example) are not format placeholders."""
+        mock_response = MagicMock()
+        mock_response.content = "lessons"
+        mock_response.usage = {}
+        mock_client = AsyncMock(return_value=mock_response)
+        mock_config = MagicMock()
+        mock_config.create.return_value = mock_client
+
+        strategy = WorkingMemoryAggregate(
+            config=mock_config,
+            prompt=('Reply as {"k": 1}. Existing:\n{existing}\n---\nRound:\n{events}'),
+        )
+        store = MemoryKnowledgeStore()
+        await store.write("/memory/working.md", "prior tactics")
+        ctx = Context(stream=MemoryStream())
+
+        await strategy.aggregate([ModelRequest([TextInput("hi")])], ctx, store)
+
+        prompt_event = mock_client.call_args[0][0][0]
+        rendered = next(inp.content for inp in prompt_event.parts if isinstance(inp, TextInput))
+        assert '{"k": 1}' in rendered
+        assert "prior tactics" in rendered
+
+    @pytest.mark.asyncio
     async def test_falls_back_to_existing_on_empty_response(self) -> None:
         mock_response = MagicMock()
         mock_response.content = ""  # LLM returns empty
