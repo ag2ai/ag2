@@ -37,6 +37,7 @@ _MEDIA: dict[type[object], set[tuple[str, str, BinaryType | None]]] = {
         ("user", "file", None),
     },
     OpenAIResponsesConfig: {
+        ("user", "data", BinaryType.AUDIO),
         *(
             (position, source, kind)
             for position in ("user", "tool")
@@ -164,6 +165,11 @@ def accepts_input(config: ModelConfig | None, position: str, part: Input) -> boo
             return kind is not None and part.media_type in supported_media.get(kind, set())
         if described is OpenAICompletionsConfig and kind is BinaryType.AUDIO:
             return part.media_type in ("audio/wav", "audio/mpeg", "audio/mp3")
+        if described is OpenAIResponsesConfig:
+            if kind is BinaryType.AUDIO:
+                return part.media_type in ("audio/wav", "audio/mpeg")
+            if kind is BinaryType.DOCUMENT and part.media_type.lower().startswith("audio/"):
+                return False
         if described is AnthropicConfig and kind is BinaryType.IMAGE:
             return part.media_type in ("image/jpeg", "image/png", "image/gif", "image/webp")
         if described is AnthropicConfig and kind is BinaryType.DOCUMENT:
