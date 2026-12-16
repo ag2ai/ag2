@@ -13,7 +13,7 @@ from ag2 import Agent, MemoryStream, TextInput, Variable
 from ag2.context import ConversationContext
 from ag2.events import ToolCallEvent, ToolResultsEvent
 from ag2.testing import TestConfig, TrackingConfig
-from ag2.tools import MontyEnvironment, SandboxCodeTool
+from ag2.tools import MontyEnvironment, MontyMount, SandboxCodeTool
 from ag2.tools.sandbox import CodeAdapter, CommandSandbox, FileSandbox
 
 monty = pytest.importorskip("pydantic_monty")
@@ -42,36 +42,61 @@ async def test_monty_tool(code: str, language: str, expected: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_mount_is_opt_in_read_only_and_owned_by_the_caller(tmp_path: Path) -> None:
-    data = tmp_path / "data"
-    data.mkdir()
+async def test_read_only_mount_opens_for_each_session(tmp_path: Path) -> None:
+    root = tmp_path / "current"
+    mount = MontyMount(host_path=root, virtual_path="/work", mode="read-only")
+    env = MontyEnvironment(mount=mount, cwd="/work/data")
+    data = root / "data"
+    data.mkdir(parents=True)
     report = data / "report.txt"
     report.write_text("42")
     denied = await CodeAdapter(MontyEnvironment()).run(f"open({str(report)!r}).read()", "python")
     assert denied.exit_code == 1
     assert "PermissionError" in denied.output
 
-    with monty.MountDir(host_path=tmp_path, virtual_path="/work", mode="read-only") as mount:
-        adapter = CodeAdapter(MontyEnvironment(mount=mount, cwd="/work/data"))
-        result = await adapter.run("open('report.txt', 'w').write('edited')", "python")
+    async with env.open() as sandbox:
+        result = await sandbox.run_code("open('report.txt', 'w').write('edited')", "python")
         assert result.exit_code == 1
         assert "PermissionError" in result.output
-        assert (await adapter.run("open('report.txt').read()", "python")).output == "42"
+        assert (await sandbox.run_code("open('report.txt').read()", "python")).output == "42"
+        # A reused descriptor would still point at the old directory.
+        root.rename(tmp_path / "previous")
+        data.mkdir(parents=True)
         report.write_text("updated")
-        assert (await adapter.run("open('report.txt').read()", "python")).output == "updated"
-    assert report.read_text() == "updated"
+        assert (await sandbox.run_code("open('report.txt').read()", "python")).output == "updated"
 
 
 @pytest.mark.asyncio
 async def test_overlay_is_discarded_after_each_run(tmp_path: Path) -> None:
     report = tmp_path / "report.txt"
     report.write_text("original")
-    with monty.MountDir(host_path=tmp_path, virtual_path="/work", mode="overlay") as mount:
-        adapter = CodeAdapter(MontyEnvironment(mount=[mount]))
-        code = "from pathlib import Path\np = Path('/work/report.txt')\np.write_text('edited')\np.read_text()"
-        assert (await adapter.run(code, "python")).output == "edited"
-        assert (await adapter.run("open('/work/report.txt').read()", "python")).output == "original"
+    mount = MontyMount(host_path=str(tmp_path), virtual_path="/work")
+    adapter = CodeAdapter(MontyEnvironment(mount=[mount]))
+    code = "from pathlib import Path\np = Path('/work/report.txt')\np.write_text('edited')\np.read_text()"
+    assert (await adapter.run(code, "python")).output == "edited"
+    assert (await adapter.run("open('/work/report.txt').read()", "python")).output == "original"
     assert report.read_text() == "original"
+
+
+@pytest.mark.asyncio
+async def test_mounts_have_independent_write_limits(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    target = tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    (source / "value").write_text("hello")
+    env = MontyEnvironment(
+        mount=[
+            MontyMount(host_path=source, virtual_path="/in", mode="read-only"),
+            MontyMount(host_path=target, virtual_path="/out", mode="read-write", write_bytes_limit=5),
+        ]
+    )
+    adapter = CodeAdapter(env)
+    code = "from pathlib import Path\nPath('/out/result').write_text(Path('/in/value').read_text())"
+    assert (await adapter.run(code, "python")).exit_code == 0
+    assert (target / "result").read_text() == "hello"
+    (source / "value").write_text("too long")
+    assert (await adapter.run(code, "python")).exit_code == 1
 
 
 @pytest.mark.asyncio
@@ -137,8 +162,10 @@ async def test_sessions_are_isolated_even_within_one_open_sandbox() -> None:
 
 
 @pytest.mark.asyncio
-async def test_timeout_and_cancellation_release_sessions() -> None:
-    environment = MontyEnvironment()
+async def test_timeout_and_cancellation_release_sessions(tmp_path: Path) -> None:
+    directory = tmp_path / "mounted"
+    directory.mkdir()
+    environment = MontyEnvironment(mount=MontyMount(host_path=directory, virtual_path="/data"))
     result = await CodeAdapter(environment, timeout=0.05).run("while True: pass", "python")
     assert result.exit_code == 1
     assert "TimeoutError" in result.output
@@ -147,5 +174,8 @@ async def test_timeout_and_cancellation_release_sessions() -> None:
         with pytest.raises(TimeoutError):
             async with asyncio.timeout(0.1):
                 await sandbox.run_code("while True: pass", "python", timeout=3)
+        directory.rename(tmp_path / "old")
+        directory.mkdir()
+        (directory / "value").write_text("42")
         async with asyncio.timeout(2):
-            assert (await sandbox.run_code("40 + 2", "python")).output == "42"
+            assert (await sandbox.run_code("open('/data/value').read()", "python")).output == "42"

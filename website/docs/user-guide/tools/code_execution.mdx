@@ -67,27 +67,26 @@ Pass `tools=[code_tool]` to your agent. Monty runs a subset of Python in a local
 
 Each call starts with fresh variables. The tool returns printed output followed by the last expression's value, if not `None`. For example, `print('total'); sum(range(4))` returns `total` and `6` on separate lines. Python errors include a nonzero exit code. The default limits are 30 seconds of interpreter execution and 128 MiB of interpreter heap per call. Pass `limits` to override individual Monty `ResourceLimits` fields. An explicit `CodeAdapter` timeout caps the interpreter duration, not host filesystem I/O.
 
-To let code read an existing directory, pass a `MountDir` or a list of mounts. Keep them open until all calls finish:
+To let code read a directory, pass a `MontyMount` or a list of them. `MontyMount` only describes the directory. AG2 opens it for each interpreter session and closes it when the session ends, including on error or cancellation.
 
 ```python
-from pydantic_monty import MountDir
-
 from ag2 import Agent, Variable
-from ag2.tools import MontyEnvironment, SandboxCodeTool
+from ag2.tools import MontyEnvironment, MontyMount, SandboxCodeTool
 
-with MountDir(host_path="./datasets", virtual_path="/data", mode="read-only") as mount:
-    env = MontyEnvironment(
-        mount=mount,
-        cwd="/data",
-        inputs=Variable("params"),
-        limits={"max_memory": 256 * 1024**2},
-    )
-    agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
-    await agent.ask("Count lines in the file named by `filename` using Python.",
-                    variables={"params": {"filename": "orders.csv"}})
+env = MontyEnvironment(
+    mount=MontyMount(host_path="./datasets", virtual_path="/data", mode="read-only"),
+    cwd="/data",
+    inputs=Variable("params"),
+    limits={"max_memory": 256 * 1024**2},
+)
+agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
+await agent.ask(
+    "Count lines in the file named by `filename` using Python.",
+    variables={"params": {"filename": "orders.csv"}},
+)
 ```
 
-Use your model configuration for `config`. `read-only` rejects writes. Monty's default `overlay` mode discards writes after each call. `read-write` changes real files, even if a call is later cancelled. Only mount directories the agent may access.
+Use your model configuration for `config`. `read-only` rejects writes. Monty's default `overlay` mode discards writes after each call. `read-write` changes real files, even if a call is later cancelled. Only mount directories the agent may access. Use `write_bytes_limit` and `memory_usage_limit` on each `MontyMount` to bound writes and mount memory.
 
 For virtual files, pass `os=OSAccess([MemoryFile("/data/orders.csv", content="id,total\n1,42")])` using `OSAccess` and `MemoryFile` from `pydantic_monty`. A reused handler can retain state across calls. Custom OS handlers run with your application's privileges. See [Monty's filesystem guide](https://pydantic.dev/docs/monty/concepts/filesystem/).
 

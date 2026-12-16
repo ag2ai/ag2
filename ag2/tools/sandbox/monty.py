@@ -2,8 +2,11 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from contextlib import ExitStack
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Self
+from os import PathLike
+from pathlib import Path
+from typing import Any, ClassVar, Literal, Self
 
 from pydantic_monty import AsyncMonty, CollectString, MontyError, MountDir, OSPolicy, OsHandler, ResourceLimits
 
@@ -13,9 +16,33 @@ from ag2.tools.builtin._resolve import resolve_variable
 from ag2.tools.code.environment.base import CodeLanguage, CodeRunResult
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MontyMount:
+    """Declare a directory to open for each Monty session, without opening it now.
+
+    ``overlay`` discards writes after each run. ``read-write`` modifies host files.
+    Omit ``memory_usage_limit`` to use Monty's default per-mount budget.
+    """
+
+    host_path: str | PathLike[str]
+    virtual_path: str
+    mode: Literal["read-only", "read-write", "overlay"] = "overlay"
+    write_bytes_limit: int | None = None
+    memory_usage_limit: int | None = None
+
+    def _open(self) -> MountDir:
+        return MountDir(
+            host_path=Path(self.host_path),
+            virtual_path=self.virtual_path,
+            mode=self.mode,
+            write_bytes_limit=self.write_bytes_limit,
+            **({"memory_usage_limit": self.memory_usage_limit} if self.memory_usage_limit is not None else {}),
+        )
+
+
 @dataclass(slots=True, kw_only=True)
 class _MontySandbox:
-    mount: MountDir | list[MountDir] | None
+    mounts: list[MontyMount]
     cwd: str | None
     os: OsHandler | None
     os_policy: OSPolicy | None
@@ -63,9 +90,11 @@ class _MontySandbox:
                 type_check=self.type_check,
                 type_check_stubs=self.type_check_stubs,
             ) as session:
-                value = await session.feed_run(
-                    code, print_callback=output, mount=self.mount, cwd=self.cwd, os=self.os, inputs=self.inputs
-                )
+                with ExitStack() as stack:
+                    mounts = [stack.enter_context(spec._open()) for spec in self.mounts]
+                    value = await session.feed_run(
+                        code, print_callback=output, mount=mounts or None, cwd=self.cwd, os=self.os, inputs=self.inputs
+                    )
         except MontyError as exc:
             return CodeRunResult(output.output + str(exc), 1)
         return CodeRunResult(output.output + (str(value) if value is not None else ""), 0)
@@ -75,11 +104,12 @@ class _MontySandbox:
 class MontyEnvironment:
     """Run Monty's Python subset in a fresh session with no filesystem access by default.
 
-    The caller owns any supplied MountDir and must keep it open during execution.
+    Pass one ``MontyMount`` or a list of them as ``mount``.
+    Each session opens its own directories and closes them on exit.
     """
 
     code_languages: ClassVar[tuple[CodeLanguage, ...]] = ("python",)
-    mount: MountDir | list[MountDir] | None = None
+    mount: MontyMount | list[MontyMount] | None = None
     cwd: str | Variable | None = None
     os: OsHandler | None = None
     os_policy: OSPolicy | Variable | None = None
@@ -99,7 +129,7 @@ class MontyEnvironment:
 
     def open(self, context: ConversationContext | None = None) -> _MontySandbox:
         return _MontySandbox(
-            mount=self.mount,
+            mounts=[self.mount] if isinstance(self.mount, MontyMount) else self.mount or [],
             os=self.os,
             cwd=self._resolve("cwd", context),
             os_policy=self._resolve("os_policy", context),

@@ -33,9 +33,10 @@ from .skills import MemorySkill, SkillPlugin, SkillSearchToolkit, SkillsToolkit
 from .toolkits import FilesystemToolkit, MCPAnswerPolicy, MCPServerConfig, MCPStdioServerConfig, MCPToolkit
 
 try:
-    from .sandbox.monty import MontyEnvironment
+    from .sandbox.monty import MontyEnvironment, MontyMount
 except ImportError as e:
     MontyEnvironment = missing_optional_dependency("MontyEnvironment", "monty", e)  # type: ignore[misc]
+    MontyMount = missing_optional_dependency("MontyMount", "monty", e)  # type: ignore[misc]
 
 __all__ = (
     "AnthropicBashTool",
@@ -56,6 +57,7 @@ __all__ = (
     "MemorySkill",
     "MemoryTool",
     "MontyEnvironment",
+    "MontyMount",
     "NetworkPolicy",
     "PerplexitySearchToolkit",
     "SandboxCodeTool",
