@@ -224,7 +224,7 @@ The calling LLM sees a tool named `#!python background_task_{agent.name}` with t
 
 An ordinary top-level `#!python ask()` can return while the worker is still running. A parent that opts into the [task lifecycle](/docs/user-guide/tasks#model-runs) waits for its workers before returning, but its model may already have produced its final answer.
 
-The worker runs on its own stream. Its result or an ordinary task failure goes into the **parent's inbox** with the task ID. The parent model sees queued messages on its next call. If the turn has ended, use `#!python await reply.ask("What did the researcher find?")` to continue on the same stream. This picks up any queued result without waiting for unfinished work.
+The worker runs on its own stream. Its result or failure goes into the **parent's inbox** with the task ID. The parent model sees queued messages on its next call. If the turn has ended, use `#!python await reply.ask("What did the researcher find?")` to continue on the same stream. This picks up any queued result without waiting for unfinished work.
 
 `background_agent_tool()` accepts these parameters:
 
@@ -247,7 +247,7 @@ Choose where to ask based on what the person needs to decide:
 A worker uses its own hook first. Otherwise, it forwards questions to the parent's stream. The parent's hook is active only during a turn. A question sent between turns can wait indefinitely without a timeout. Starting another turn does not replay the question.
 
 !!! warning "An unanswered approval is not permission"
-    If a required approval times out, the gated tool does not run. An uncaught [human-input error](/docs/user-guide/context/human_in_the_loop#when-nobody-can-answer) ends the background worker's turn, not the parent's. To detect this failure, subscribe to [TaskFailed](/docs/user-guide/subagents#delegation-lifecycle) on the parent's stream before launching the worker. Do not rely on a follow-up message to the parent model.
+    If a required approval times out, the gated tool does not run. An uncaught [human-input error](/docs/user-guide/context/human_in_the_loop#when-nobody-can-answer) ends the background worker's turn, not the parent's. The worker queues a failure message with the task ID, the objective, and the reason “Required human input was unavailable.” The message omits the hook's error details. To receive the original exception, subscribe to [TaskFailed](/docs/user-guide/subagents#delegation-lifecycle) on the parent's stream before launching the worker.
 
 ## Self-Delegation
 
