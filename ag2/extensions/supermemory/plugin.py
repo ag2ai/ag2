@@ -82,12 +82,13 @@ class SupermemoryPlugin(Plugin):
         self._block_key = object()
         self._pending_saves: set[asyncio.Task[None]] = set()
 
-        memory_tools = _MemoryTools(self)
         super().__init__(
+            # Registering a tool deep-copies it, so the tools find this plugin here.
+            dependencies={SupermemoryPlugin: self},
             middleware=[Middleware(_SupermemoryMiddleware, memory=self)],
             tools=[
-                tool(memory_tools.search_memory, name="search_memory"),
-                tool(memory_tools.forget_memory, name="forget_memory"),
+                tool(_search_memory, name="search_memory"),
+                tool(_forget_memory, name="forget_memory"),
             ]
             if expose_tools
             else [],
@@ -179,28 +180,27 @@ class _SupermemoryPolicy(AssemblyPolicy):
         return prompts, events
 
 
-class _MemoryTools:
-    def __init__(self, memory: SupermemoryPlugin) -> None:
-        self._memory = memory
+async def _search_memory(query: str, ctx: Context) -> str:
+    """Search what you remember about the user. `query` says what to look for, in plain words."""
+    memory: SupermemoryPlugin = ctx.dependencies[SupermemoryPlugin]
+    namespace = memory._namespace(ctx)
+    if namespace is None:
+        return "Long-term memory is off for this conversation."
+    response = await memory._supermemory().search(namespace, query=query, limit=memory._search_limit)
+    found = [f"- {text}" for result in response.results if (text := result.memory or result.chunk)]
+    return "\n".join(found) or "No matching memories."
 
-    async def search_memory(self, query: str, ctx: Context) -> str:
-        """Search what you remember about the user. `query` says what to look for, in plain words."""
-        namespace = self._memory._namespace(ctx)
-        if namespace is None:
-            return "Long-term memory is off for this conversation."
-        response = await self._memory._supermemory().search(namespace, query=query, limit=self._memory._search_limit)
-        found = [f"- {text}" for result in response.results if (text := result.memory or result.chunk)]
-        return "\n".join(found) or "No matching memories."
 
-    async def forget_memory(self, query: str, ctx: Context) -> str:
-        """Forget memories the user asked you to forget. `query` describes them in plain words."""
-        namespace = self._memory._namespace(ctx)
-        if namespace is None:
-            return "Long-term memory is off for this conversation."
-        result = await self._memory._supermemory().memories.forget_matching(namespace, query=query, dry_run=False)
-        if not result.count:
-            return "Nothing matched, so nothing was forgotten."
-        return f"Forgot {result.count} memories:\n" + "\n".join(f"- {match.memory}" for match in result.matches)
+async def _forget_memory(query: str, ctx: Context) -> str:
+    """Forget memories the user asked you to forget. `query` describes them in plain words."""
+    memory: SupermemoryPlugin = ctx.dependencies[SupermemoryPlugin]
+    namespace = memory._namespace(ctx)
+    if namespace is None:
+        return "Long-term memory is off for this conversation."
+    result = await memory._supermemory().memories.forget_matching(namespace, query=query, dry_run=False)
+    if not result.count:
+        return "Nothing matched, so nothing was forgotten."
+    return f"Forgot {result.count} memories:\n" + "\n".join(f"- {match.memory}" for match in result.matches)
 
 
 def _message_text(event: BaseEvent) -> str:
