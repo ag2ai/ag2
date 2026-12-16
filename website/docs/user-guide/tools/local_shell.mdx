@@ -5,7 +5,7 @@ sidebarTitle: Sandbox Shell
 
 # Sandbox Shell Tool
 
-`SandboxShellTool` lets an agent run shell commands inside an **environment** you choose — a local subprocess, a Docker container, an E2B, Daytona, or Tenki sandbox, or any custom backend. Unlike the provider-hosted [`ShellTool`](/docs/user-guide/tools/builtin_tools#shell) (which runs server-side, and only on OpenAI), it executes client-side, so it works with **any model provider**.
+`SandboxShellTool` lets an agent run shell commands inside an **environment** you choose — a local subprocess, a Docker container, an E2B, bead, Daytona, or Tenki sandbox, or any custom backend. Unlike the provider-hosted [`ShellTool`](/docs/user-guide/tools/builtin_tools#shell) (which runs server-side, and only on OpenAI), it executes client-side, so it works with **any model provider**.
 
 The design has two orthogonal pieces:
 
@@ -36,7 +36,7 @@ With no arguments, `SandboxShellTool` uses a `LocalEnvironment` with a temporary
 
 ## Choosing an Environment
 
-The first argument is the environment. Pass a `LocalEnvironment`, `DockerEnvironment`, `DaytonaEnvironment`, `TenkiEnvironment`, or `E2BEnvironment`:
+The first argument is the environment. Pass a `LocalEnvironment`, `DockerEnvironment`, `DaytonaEnvironment`, `TenkiEnvironment`, `E2BEnvironment`, or `BeadEnvironment`:
 
 ```python linenums="1"
 from ag2.tools import SandboxShellTool, LocalEnvironment
@@ -44,6 +44,7 @@ from ag2.extensions.docker import DockerEnvironment
 from ag2.extensions.daytona import DaytonaEnvironment
 from ag2.extensions.tenki import TenkiEnvironment
 from ag2.extensions.e2b import E2BEnvironment
+from ag2.extensions.bead import BeadEnvironment
 
 # Local subprocess in a specific directory
 sh = SandboxShellTool(LocalEnvironment("/tmp/my_project"))
@@ -59,6 +60,9 @@ sh = SandboxShellTool(TenkiEnvironment())
 
 # E2B hosted sandbox
 sh = SandboxShellTool(E2BEnvironment())
+
+# bead hosted sandbox
+sh = SandboxShellTool(BeadEnvironment())
 ```
 
 A `LocalEnvironment` directory is created automatically if it does not exist, and is **not** deleted on exit when an explicit path is given.
@@ -85,7 +89,7 @@ sh = SandboxShellTool(
 
 | Parameter | Default | Description |
 | :--- | :--- | :--- |
-| `environment` | `None` | Backend: `LocalEnvironment` / `DockerEnvironment` / `DaytonaEnvironment` / `TenkiEnvironment` / `E2BEnvironment`. `None` → `LocalEnvironment()` |
+| `environment` | `None` | Backend: `LocalEnvironment` / `DockerEnvironment` / `DaytonaEnvironment` / `TenkiEnvironment` / `E2BEnvironment` / `BeadEnvironment`. `None` → `LocalEnvironment()` |
 | `allowed` | `None` | Whitelist of command prefixes, matched word by word. Setting it switches on [restricted mode](#restricted-mode). `None` → all commands allowed |
 | `blocked` | `None` | Blacklist of command prefixes, matched word by word against the argv. Setting it switches on [restricted mode](#restricted-mode). `None` → nothing blocked |
 | `ignore` | `None` | Gitignore-style path patterns. Commands referencing matching paths return `"Access denied: <path>"`. Setting it switches on [restricted mode](#restricted-mode) |
@@ -134,7 +138,7 @@ This restricts commands to `cat`, `head`, `tail`, `ls`, `grep`, `wc`, `diff`, `s
 sh = SandboxShellTool(LocalEnvironment("/my/codebase"), allowed=["cat", "ls", "grep", "git log", "git diff"])
 ```
 
-For real isolation, use a `DockerEnvironment`, `DaytonaEnvironment`, or `TenkiEnvironment`.
+For real isolation, use a `DockerEnvironment`, `DaytonaEnvironment`, `TenkiEnvironment`, or `BeadEnvironment`.
 
 ## Restricted Mode
 
