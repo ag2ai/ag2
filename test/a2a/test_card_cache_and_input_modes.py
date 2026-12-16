@@ -15,6 +15,7 @@ from ag2 import Agent, AudioInput, DocumentInput, ImageInput
 from ag2.a2a import A2AConfig, A2AServer, build_card
 from ag2.a2a.extension import MIME_HISTORY, MIME_TOOL_CALL, MIME_TOOL_RESULT, MIME_TOOL_SCHEMAS
 from ag2.a2a.testing import ToolRoundsConfig, make_test_client_factory, make_test_rest_client_factory, pick_free_port
+from ag2.config import OpenAIResponsesConfig
 from ag2.events import BinaryInput, BinaryType, ModelRequest, ToolCallEvent
 from ag2.testing import TestConfig, TrackingConfig
 
@@ -62,6 +63,14 @@ class TestCardInputModes:
         card = build_card(Agent("srv", config=TestConfig("ok")), url="http://test")
 
         assert {"image/png", "application/pdf", "audio/wav", "video/mp4"} <= set(card.default_input_modes)
+
+    def test_openai_responses_card_declares_only_wav_and_mp3_as_audio(self) -> None:
+        pytest.importorskip("openai")
+        agent = Agent("notes", config=OpenAIResponsesConfig(model="audio-model", api_key="test"))
+
+        card = build_card(agent, url="http://test")
+
+        assert {mode for mode in card.default_input_modes if mode.startswith("audio/")} == {"audio/wav", "audio/mpeg"}
 
     def test_explicit_input_modes_replace_the_derived_list(self) -> None:
         card = build_card(Agent("srv", config=TestConfig("ok")), url="http://test", input_modes=["image/png"])
