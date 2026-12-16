@@ -22,6 +22,8 @@ from ag2.events import (
 from ag2.testing import TestConfig, TrackingConfig
 from ag2.types import SendableMessage
 
+from .test_e2e_client_tools import IndentedSerializer
+
 _SERIALIZER = PydanticSerializer(pydantic_config={"arbitrary_types_allowed": True}, use_fastdepends_errors=False)
 
 
@@ -134,3 +136,19 @@ def test_structured_tool_result_round_trips_as_json(returned: SendableMessage, e
     received = ToolResultEvent(parent_id="call-1", name="get_weather", result=ToolResult(expected))
     assert from_tool_results == received
     assert from_history == received
+
+
+def test_tool_results_are_encoded_with_the_supplied_serializer() -> None:
+    call = ToolCallEvent(id="call-1", name="get_weather", arguments="{}")
+    sent = ToolResultEvent.from_call(call, ToolResult({"city": "Paris", "temp_c": 21}))
+
+    message = build_tool_result_message(
+        [sent], serializer=IndentedSerializer(), history_events=[sent], task_id="task-1"
+    )
+    parsed = parse_message(message)
+
+    received = ToolResultEvent(
+        parent_id="call-1", name="get_weather", result=ToolResult('{\n  "city": "Paris",\n  "temp_c": 21\n}')
+    )
+    assert parsed.tool_results == [received]  # the ``tool-result+json`` Part
+    assert parsed.history_events == [received]  # the ``ag2.history+json`` history
