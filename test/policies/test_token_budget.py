@@ -221,3 +221,9 @@ class TestContentSizing:
     def test_rejects_non_positive_chars_per_token(self, chars_per_token: int) -> None:
         with pytest.raises(ValueError, match="chars_per_token"):
             TokenBudgetPolicy(max_tokens=100, chars_per_token=chars_per_token)
+
+
+@pytest.mark.parametrize("max_tokens", [-1])
+def test_rejects_negative_max_tokens(max_tokens: int) -> None:
+    with pytest.raises(ValueError, match="max_tokens"):
+        TokenBudgetPolicy(max_tokens=max_tokens)
