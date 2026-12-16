@@ -6,6 +6,7 @@ import asyncio
 import json
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
@@ -17,7 +18,10 @@ from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import MontyEnvironment, MontyMount, SandboxCodeTool
 from ag2.tools.sandbox import CodeAdapter, CommandSandbox, FileSandbox
 
-monty = pytest.importorskip("pydantic_monty")
+if TYPE_CHECKING:
+    import pydantic_monty as monty
+else:
+    monty = pytest.importorskip("pydantic_monty")
 
 
 @pytest.mark.asyncio
@@ -44,9 +48,56 @@ async def test_monty_tool(code: str, language: str, expected: str) -> None:
 
 
 @pytest.mark.asyncio
+async def test_agent_imports_host_module_and_uses_external_lookup() -> None:
+    code = "import stats\nstats.total([base, 22])"
+    call = ToolCallEvent("run_code", arguments=json.dumps({"code": code, "language": "python"}))
+    config = TrackingConfig(TestConfig([call], "done"))
+    async with MontyEnvironment(
+        external_modules={"stats": monty.ExternalModule({"total": sum})},
+        external_lookup={"base": 20},
+    ) as env:
+        await Agent("a", config=config, tools=[SandboxCodeTool(env)]).ask("compute")
+    batch = config.calls[1].messages[-1]
+    assert isinstance(batch, ToolResultsEvent)
+    assert batch.results[0].result.parts == [TextInput("42")]
+
+
+async def _stats_module() -> monty.ExternalModule:
+    return monty.ExternalModule({"total": sum})
+
+
+@pytest.mark.asyncio
+async def test_async_module_factory_and_custom_print_destination() -> None:
+    output = monty.CollectString()
+    async with MontyEnvironment(
+        external_modules={"stats": _stats_module}, print_callback=output, print_flush_interval=0
+    ) as env:
+        result = await CodeAdapter(env).run("import stats\nprint('progress')\nstats.total([20, 22])", "python")
+    assert output.output == "progress\n"
+    assert result.output == "42"
+
+
+@pytest.mark.asyncio
+async def test_checkout_and_feed_options() -> None:
+    async with MontyEnvironment(
+        type_check=True,
+        type_check_format="concise",
+        skip_type_check=Variable("skip"),
+        assert_message_annotations=False,
+    ) as env:
+        adapter = CodeAdapter(env)
+        context = ConversationContext(stream=MemoryStream(), variables={"skip": False})
+        code = "total: str = 42\ntotal"
+        assert (await adapter.run(code, "python", context=context)).exit_code == 1
+        context.variables["skip"] = True
+        assert (await adapter.run(code, "python", context=context)).output == "42"
+        assert (await adapter.run("assert 1 == 2", "python", context=context)).output == "AssertionError"
+
+
+@pytest.mark.asyncio
 async def test_concurrent_first_calls_share_one_pool_but_not_globals() -> None:
     with patch("ag2.tools.sandbox.monty.AsyncMonty", wraps=monty.AsyncMonty) as pools:
-        env = MontyEnvironment()
+        env = MontyEnvironment(min_processes=0, max_processes=2, request_timeout=5, stream_async_calls=True)
         adapter = CodeAdapter(env)
         pools.assert_not_called()
         first, second = await asyncio.gather(
@@ -56,6 +107,10 @@ async def test_concurrent_first_calls_share_one_pool_but_not_globals() -> None:
         assert (first.output, second.output) == ("1", "2")
         assert "NameError" in (await adapter.run("private", "python")).output
         pools.assert_called_once()
+        assert pools.call_args.kwargs["min_processes"] == 0
+        assert pools.call_args.kwargs["max_processes"] == 2
+        assert pools.call_args.kwargs["request_timeout"] == 5
+        assert pools.call_args.kwargs["stream_async_calls"] is True
         await env.aclose()
         await env.aclose()
         async with env:

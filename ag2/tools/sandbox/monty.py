@@ -3,13 +3,25 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from os import PathLike
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Self
 
-from pydantic_monty import AsyncMonty, CollectString, MontyError, MountDir, OSPolicy, OsHandler, ResourceLimits
+from pydantic_monty import (
+    AsyncMonty,
+    CollectString,
+    ExternalModule,
+    MontyError,
+    MountDir,
+    OSPolicy,
+    OsHandler,
+    PrintCallback,
+    ResourceLimits,
+    TypeCheckFormat,
+)
 
 from ag2.annotations import Variable
 from ag2.context import ConversationContext
@@ -53,6 +65,11 @@ class _MontySandbox:
     script_name: str
     type_check: bool
     type_check_stubs: str | None
+    type_check_format: TypeCheckFormat | None
+    type_check_color: bool
+    assert_message_annotations: bool | int
+    print_flush_interval: float | None
+    skip_type_check: bool
     _pool: AsyncMonty | None = field(default=None, init=False)
 
     async def __aenter__(self) -> Self:
@@ -66,12 +83,7 @@ class _MontySandbox:
         # Only the environment owns the workers; this handle borrows them.
         self._pool = None
 
-    async def run_code(self, code: str, language: CodeLanguage, *, timeout: float | None = None) -> CodeRunResult:
-        if self._pool is None:
-            raise RuntimeError("Monty sandbox is not open")
-        if language != "python":
-            return CodeRunResult("Monty only supports Python", 2)
-
+    def _execution_limits(self, timeout: float | None) -> ResourceLimits:
         limits: ResourceLimits = {
             "max_feed_duration_secs": 30 if timeout is None else timeout,
             "max_memory": 128 * 1024**2,
@@ -82,19 +94,40 @@ class _MontySandbox:
         if timeout is not None and (duration is None or timeout < duration):
             limits["max_feed_duration_secs"] = timeout
 
+        return limits
+
+    async def run_code(self, code: str, language: CodeLanguage, *, timeout: float | None = None) -> CodeRunResult:
+        if self._pool is None:
+            raise RuntimeError("Monty sandbox is not open")
+        if language != "python":
+            return CodeRunResult("Monty only supports Python", 2)
+
         output = CollectString()
+        callback = self.environment.print_callback
         try:
             async with self._pool.checkout(
-                limits=limits,
+                limits=self._execution_limits(timeout),
                 os_policy=self.os_policy,
                 script_name=self.script_name,
                 type_check=self.type_check,
                 type_check_stubs=self.type_check_stubs,
+                type_check_format=self.type_check_format,
+                type_check_color=self.type_check_color,
+                assert_message_annotations=self.assert_message_annotations,
+                print_flush_interval=self.print_flush_interval,
+                external_modules=self.environment.external_modules,
             ) as session:
                 with ExitStack() as stack:
                     mounts = [stack.enter_context(spec._open()) for spec in self.mounts]
                     value = await session.feed_run(
-                        code, print_callback=output, mount=mounts or None, cwd=self.cwd, os=self.os, inputs=self.inputs
+                        code,
+                        print_callback=output if callback is None else callback,
+                        skip_type_check=self.skip_type_check,
+                        mount=mounts or None,
+                        cwd=self.cwd,
+                        os=self.os,
+                        inputs=self.inputs,
+                        external_lookup=self.environment.external_lookup,
                     )
         except MontyError as exc:
             return CodeRunResult(output.output + str(exc), 1)
@@ -109,25 +142,68 @@ class MontyEnvironment:
     Each session opens its own directories and closes them on exit.
     Calls on the same event loop share a lazily started worker pool. After
     the last call, await ``aclose()`` or exit the environment's async context.
+
+    Pool, checkout and feed options follow pydantic-monty. Host functions in
+    ``external_modules`` and ``external_lookup`` run outside AG2 tool middleware.
+    A custom ``print_callback`` receives printed text instead of the model.
     """
 
     code_languages: ClassVar[tuple[CodeLanguage, ...]] = ("python",)
+
+    # AsyncMonty: fixed for the lifetime of the pool.
+    binary_path: str | PathLike[str] | None = None
+    min_processes: int = 1
+    max_processes: int | None = None
+    checkout_timeout: float | None = None
+    request_timeout: float | None = None
+    execution_clock: Literal["wall", "cpu"] = "wall"
+    max_checkouts_per_worker: int | None = 1000
+    feed_duration_limit_grace: float | None = 1.0
+    turn_duration_limit_grace: float | None = 1.0
+    stream_async_calls: bool = False
+    pre_warm: int = 0
+
+    # AsyncMonty.checkout
+    script_name: str | Variable = "main.py"
+    limits: ResourceLimits | Variable | None = None
+    type_check: bool | Variable = False
+    type_check_stubs: str | Variable | None = None
+    type_check_format: TypeCheckFormat | Variable | None = None
+    type_check_color: bool | Variable = False
+    assert_message_annotations: bool | int | Variable = True
+    print_flush_interval: float | Variable | None = None
+    os_policy: OSPolicy | Variable | None = None
+    external_modules: Mapping[str, ExternalModule | Callable[[], Awaitable[ExternalModule]]] | None = None
+
+    # AsyncMontySession.feed_run
+    inputs: dict[str, Any] | Variable | None = None
+    external_lookup: dict[str, Any] | None = None
+    print_callback: PrintCallback | None = None
     mount: MontyMount | list[MontyMount] | None = None
     cwd: str | Variable | None = None
     os: OsHandler | None = None
-    os_policy: OSPolicy | Variable | None = None
-    inputs: dict[str, Any] | Variable | None = None
-    limits: ResourceLimits | Variable | None = None
-    script_name: str | Variable = "main.py"
-    type_check: bool | Variable = False
-    type_check_stubs: str | Variable | None = None
+    skip_type_check: bool | Variable = False
+
     _pool: AsyncMonty | None = field(default=None, init=False, repr=False, compare=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False, compare=False)
 
     async def _get_pool(self) -> AsyncMonty:
         async with self._lock:
             if self._pool is None:
-                self._pool = await AsyncMonty().__aenter__()
+                pool = AsyncMonty(
+                    binary_path=Path(self.binary_path) if self.binary_path is not None else None,
+                    min_processes=self.min_processes,
+                    max_processes=self.max_processes,
+                    checkout_timeout=self.checkout_timeout,
+                    request_timeout=self.request_timeout,
+                    execution_clock=self.execution_clock,
+                    max_checkouts_per_worker=self.max_checkouts_per_worker,
+                    feed_duration_limit_grace=self.feed_duration_limit_grace,
+                    turn_duration_limit_grace=self.turn_duration_limit_grace,
+                    stream_async_calls=self.stream_async_calls,
+                    pre_warm=self.pre_warm,
+                )
+                self._pool = await pool.__aenter__()
             return self._pool
 
     async def aclose(self) -> None:
@@ -167,4 +243,9 @@ class MontyEnvironment:
             script_name=self._resolve("script_name", context),
             type_check=self._resolve("type_check", context),
             type_check_stubs=self._resolve("type_check_stubs", context),
+            type_check_format=self._resolve("type_check_format", context),
+            type_check_color=self._resolve("type_check_color", context),
+            assert_message_annotations=self._resolve("assert_message_annotations", context),
+            print_flush_interval=self._resolve("print_flush_interval", context),
+            skip_type_check=self._resolve("skip_type_check", context),
         )
