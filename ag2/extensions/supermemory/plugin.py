@@ -157,6 +157,18 @@ class _SupermemoryMiddleware(BaseMiddleware):
         self._memory = memory
 
     async def on_turn(self, call_next: AgentTurn, event: BaseEvent, context: Context) -> ModelResponse:
+        # Only this turn's own recall reaches the prompt, never a block inherited
+        # with the dependencies of a parent turn, which gets its own back afterwards.
+        key = self._memory._block_key
+        previous = context.dependencies.pop(key, None)
+        try:
+            return await self._turn(call_next, event, context)
+        finally:
+            context.dependencies.pop(key, None)
+            if previous is not None:
+                context.dependencies[key] = previous
+
+    async def _turn(self, call_next: AgentTurn, event: BaseEvent, context: Context) -> ModelResponse:
         memory = self._memory
         namespace = memory._namespace(context)
         message = await _user_message(event, context) if namespace is not None else ""
@@ -164,18 +176,9 @@ class _SupermemoryMiddleware(BaseMiddleware):
             return await call_next(event, context)
 
         block = await _recall(memory._supermemory(), namespace, message, memory._search_limit, memory._recall_timeout)
-        # Only this turn's block is in the prompt, never one inherited with the
-        # dependencies of a parent turn, which gets its own back afterwards.
-        key = memory._block_key
-        previous = context.dependencies.pop(key, None)
         if block:
-            context.dependencies[key] = block
-        try:
-            response = await call_next(event, context)
-        finally:
-            context.dependencies.pop(key, None)
-            if previous is not None:
-                context.dependencies[key] = previous
+            context.dependencies[memory._block_key] = block
+        response = await call_next(event, context)
 
         # A client tool handoff pauses the turn; the resumed turn saves the exchange.
         if not isinstance(response, ClientToolHandoff) and (reply := response.content):

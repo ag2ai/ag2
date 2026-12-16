@@ -6,6 +6,7 @@
 
 import asyncio
 import importlib
+import json
 import logging
 import sys
 from collections.abc import Iterable
@@ -235,15 +236,22 @@ async def test_concurrent_users_keep_their_own_memories() -> None:
 
 
 @pytest.mark.asyncio
-async def test_delegated_worker_never_gets_its_parents_memory_block() -> None:
+@pytest.mark.parametrize(
+    "objective",
+    [
+        pytest.param("Book a train to Lyon.", id="worker-recall-finds-nothing"),
+        pytest.param("", id="worker-does-not-recall"),
+    ],
+)
+async def test_delegated_worker_never_gets_its_parents_memory_block(objective: str) -> None:
     client = _fake_client()
-    # The parent's recall finds a fact; the worker's own recall finds nothing.
+    # The parent's recall finds a fact; a worker's own recall finds nothing.
     client.profile.side_effect = [_profile(["Lives in Paris"]), _profile()]
     memory = SupermemoryPlugin(client=client)
     worker_config = TrackingConfig(TestConfig("Booked."))
     worker = Agent("booker", config=worker_config, plugins=[memory])
     parent_config = TrackingConfig(
-        TestConfig(ToolCallEvent(name="task_booker", arguments='{"objective": "Book a train to Lyon."}'), "Done.")
+        TestConfig(ToolCallEvent(name="task_booker", arguments=json.dumps({"objective": objective})), "Done.")
     )
     parent = Agent(
         "assistant",
