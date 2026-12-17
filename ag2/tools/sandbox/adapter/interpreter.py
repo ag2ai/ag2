@@ -1,0 +1,61 @@
+# Copyright (c) 2026, AG2ai, Inc., AG2ai open-source projects maintainers and core contributors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+from contextlib import AbstractAsyncContextManager
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
+
+from ag2.tools.code.environment.base import CodeLanguage, CodeRunResult
+from ag2.tools.sandbox.base import CodeSandbox
+
+if TYPE_CHECKING:
+    from ag2.context import ConversationContext
+
+
+@runtime_checkable
+class InterpreterFactory(Protocol):
+    """Open a direct execution session without requiring a command sandbox."""
+
+    def open_interpreter(
+        self, context: "ConversationContext | None" = None
+    ) -> AbstractAsyncContextManager[CodeSandbox]: ...
+
+
+class InterpreterAdapter:
+    """Run source directly in an interpreter without a shell or filesystem.
+
+    ``SandboxCodeTool(factory)`` wraps interpreter factories automatically.
+    Use ``SandboxCodeTool(InterpreterAdapter(factory, timeout=5))`` to set
+    a per-call timeout. The factory owns session creation and cleanup.
+    """
+
+    def __init__(
+        self,
+        factory: InterpreterFactory,
+        *,
+        languages: tuple[CodeLanguage, ...] = ("python",),
+        timeout: float | None = None,
+    ) -> None:
+        self._factory = factory
+        self._languages = languages
+        self._timeout = timeout
+
+    @property
+    def supported_languages(self) -> tuple[CodeLanguage, ...]:
+        return self._languages
+
+    async def run(
+        self,
+        code: str,
+        language: CodeLanguage,
+        *,
+        context: "ConversationContext | None" = None,
+    ) -> CodeRunResult:
+        if language not in self._languages:
+            return CodeRunResult(
+                output=f"Language {language!r} is not enabled. Available: {list(self._languages)}",
+                exit_code=2,
+            )
+
+        async with self._factory.open_interpreter(context) as interpreter:
+            return await interpreter.run_code(code, language, timeout=self._timeout)
