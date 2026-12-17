@@ -1,0 +1,71 @@
+---
+title: Bead Sandbox Integration
+sidebarTitle: Bead Sandbox
+---
+
+The `ag2.extensions.bead` module runs AG2 shell and code tools in isolated [bead](https://bead.run){.external-link target="_blank"} cloud sandboxes. It reuses AG2 E2B-compatible sandbox behavior and binds it to the bead API.
+
+## Installation
+
+Install AG2, your model provider, and the E2B Python SDK:
+
+```bash
+pip install "ag2[anthropic]" "e2b>=2.0.0,<3"
+```
+
+Create a [bead API key](https://docs.bead.run/api-key) and export it:
+
+```bash
+export BEAD_API_KEY="your_bead_api_key"
+```
+
+## Use Bead with an agent
+
+Use `BeadEnvironment` as an async context manager. Every shell call inside the scope uses the same sandbox, and the sandbox is killed when the scope exits.
+
+```python linenums="1"
+import asyncio
+
+from ag2 import Agent
+from ag2.config import AnthropicConfig
+from ag2.extensions.bead import BeadEnvironment
+from ag2.tools import SandboxCodeTool, SandboxShellTool
+from ag2.tools.sandbox import CodeAdapter, LanguageRunner
+
+async def main() -> None:
+    env = BeadEnvironment(template="base")
+    code = CodeAdapter(
+        env,
+        languages=("python",),
+        runners={"python": LanguageRunner(inline_argv=("python3", "-c"))},
+    )
+    async with env:
+        agent = Agent(
+            "developer",
+            config=AnthropicConfig(model="claude-sonnet-5"),
+            tools=[SandboxShellTool(env), SandboxCodeTool(code)],
+        )
+        reply = await agent.ask("Write hello.txt, then read it with Python.")
+        print(await reply.content())
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+BeadEnvironment reads `BEAD_API_KEY`, uses the `https://api.bead.run` endpoint, and accepts a bead template ID through `template`. Files remain available across tool calls in the same environment and are removed when the environment closes.
+
+The factory accepts the same `timeout`, `sandbox_timeout`, `workdir`, `env_vars`, and `create_options` settings as `E2BEnvironment`. Extra creation options cannot change its API endpoint.
+
+## Configuration
+
+| Parameter | Default | Purpose |
+| :--- | :--- | :--- |
+| `api_key` | `BEAD_API_KEY` | API authentication |
+| `template` | `base` | Bead template ID |
+| `env_vars` | `{}` | Environment variables set for every command |
+| `timeout` | `60` seconds | Per-command timeout |
+| `sandbox_timeout` | SDK default | Server-side lifetime backstop |
+| `workdir` | `/home/user` | Working directory for commands and files |
+| `create_options` | `{}` | Extra E2B SDK options; bead endpoint stays fixed |
+
+`api_key`, `template`, and `env_vars` accept [`Variable`](/docs/user-guide/context/variables) values for per-request resolution. Always close the environment with `async with` or `await env.aclose()`.
