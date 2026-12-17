@@ -3,7 +3,7 @@ status: proposed
 date: 2026-12-13
 ---
 
-# 0044. Peer sync preserves variable ownership
+# 0045. Peer sync preserves variable ownership
 
 ## Context
 
