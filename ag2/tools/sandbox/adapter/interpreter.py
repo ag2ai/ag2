@@ -25,14 +25,6 @@ class InterpreterFactory(Protocol):
     ) -> AbstractAsyncContextManager[CodeSandbox]: ...
 
 
-@runtime_checkable
-class _LanguageSupport(Protocol):
-    """Optional capability for interpreters with a fixed set of languages."""
-
-    @property
-    def interpreter_languages(self) -> tuple[CodeLanguage, ...]: ...
-
-
 class InterpreterAdapter:
     """Run source directly in an interpreter without a shell or filesystem.
 
@@ -49,8 +41,9 @@ class InterpreterAdapter:
         timeout: float | None = None,
     ) -> None:
         self._factory = factory
-        if isinstance(factory, _LanguageSupport):
-            available = factory.interpreter_languages
+        # A runtime protocol checks the name only, so it also matches unrelated methods.
+        available = getattr(factory, "interpreter_languages", None)
+        if isinstance(available, tuple):
             languages = tuple(lang for lang in languages if lang in available)
             if not languages:
                 raise ValueError(f"No enabled language is supported by this interpreter: {available}")
