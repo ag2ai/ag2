@@ -16,6 +16,7 @@ from boxd import ExecResult as BoxdExecResult
 
 from ag2.annotations import Variable
 from ag2.extensions.boxd.sandbox import BoxdSandbox
+from ag2.testing import Gate
 from ag2.tools.sandbox import ExecResult
 
 
@@ -314,25 +315,26 @@ class TestLifecycle:
 
     async def test_close_waits_for_a_machine_being_created(self) -> None:
         client = _fake_client()
-        gate = asyncio.Event()
+        gate = Gate()
         client.machines.create = AsyncMock(side_effect=_released_by(gate))
         sandbox = BoxdSandbox(client=client, create_options={})
 
         running = asyncio.create_task(sandbox.exec(["true"]))
-        await asyncio.sleep(0.01)
+        await gate.wait_until_running()
         closing = asyncio.create_task(sandbox.aclose())
-        await asyncio.sleep(0.01)
-        gate.set()
+        await asyncio.sleep(0)
+        assert sandbox.closed and not closing.done()
+        gate.release()
         await asyncio.gather(running, closing)
 
         client.machines.delete.assert_awaited_once_with("m-1")
         assert sandbox.machine_id is None
 
 
-def _released_by(gate: asyncio.Event) -> Any:
+def _released_by(gate: Gate) -> Any:
     # A machine creation that takes until the test releases it, like a slow network round-trip.
     async def create(**kwargs: Any) -> Any:
-        await gate.wait()
+        await gate.pause()
         return SimpleNamespace(id="m-1", name="ag2-test")
 
     return create

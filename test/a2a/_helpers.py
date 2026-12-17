@@ -2,7 +2,6 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-import asyncio
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -32,7 +31,7 @@ from ag2.events import (
     BaseEvent,
     ModelMessageChunk,
 )
-from ag2.testing import TestConfig, TrackingConfig, Turn
+from ag2.testing import Gate, TestConfig, TrackingConfig, Turn
 
 
 def a2a_config(agent: Agent) -> A2AConfig:
@@ -128,8 +127,7 @@ class GatedExecutor(A2AAgentExecutorBase):
     """Starts a task, then holds it `working` until the test opens the gate."""
 
     def __init__(self) -> None:
-        self.gate = asyncio.Event()
-        self.working = asyncio.Event()
+        self.gate = Gate()
         self.task_id = ""
 
     async def execute(self, request_context: RequestContext, event_queue: EventQueue) -> None:
@@ -140,8 +138,7 @@ class GatedExecutor(A2AAgentExecutorBase):
             Task(id=task_id, context_id=context_id, status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED))
         )
         await updater.start_work()
-        self.working.set()
-        await self.gate.wait()
+        await self.gate.pause()
         await updater.complete(message=updater.new_agent_message(parts=[Part(text="finished")]))
 
     async def cancel(self, request_context: RequestContext, event_queue: EventQueue) -> None:
@@ -281,15 +278,15 @@ async def start_grpc_pair(
     )
 
 
-_Script = Callable[[TaskUpdater, asyncio.Event], Awaitable[None]]
+_Script = Callable[[TaskUpdater, Gate], Awaitable[None]]
 
 
 class ScriptedExecutor(A2AAgentExecutorBase):
-    """Runs a fresh task through ``script``; ``release`` is opened by the test, never by a timer."""
+    """Runs a fresh task through ``script``; the gate is opened by the test, never by a timer."""
 
     def __init__(self, script: _Script) -> None:
         self._script = script
-        self.release = asyncio.Event()
+        self.gate = Gate()
 
     async def execute(self, request_context: RequestContext, event_queue: EventQueue) -> None:
         msg = request_context.message
@@ -301,7 +298,7 @@ class ScriptedExecutor(A2AAgentExecutorBase):
         )
         updater = TaskUpdater(event_queue, task_id, context_id)
         await updater.start_work()
-        await self._script(updater, self.release)
+        await self._script(updater, self.gate)
 
     async def cancel(self, request_context: RequestContext, event_queue: EventQueue) -> None:
         return None

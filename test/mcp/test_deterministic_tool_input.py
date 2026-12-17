@@ -36,6 +36,7 @@ from pydantic import BaseModel
 from ag2 import Depends
 from ag2.mcp import MCPApp, MCPFunctionTool, MCPServer, mcp_tool
 from ag2.mcp.testing import connect, connect_modern
+from ag2.testing import Gate
 
 from ._helpers import greeter, outstanding
 
@@ -218,12 +219,10 @@ async def test_an_app_bound_tool_retains_its_resolver(modern: bool) -> None:
 
 @pytest.mark.asyncio
 async def test_resolver_wait_keeps_caller_bindings_and_di_separate() -> None:
-    started = asyncio.Event()
-    resume = asyncio.Event()
+    gate = Gate()
 
     async def choose_colour(room: str) -> str:
-        started.set()
-        await resume.wait()
+        await gate.pause()
         return f"blue for {room}"
 
     def finish() -> str:
@@ -238,9 +237,9 @@ async def test_resolver_wait_keeps_caller_bindings_and_di_separate() -> None:
     arguments = {"room": "kitchen"}
     async with asyncio.TaskGroup() as tasks:
         pending = tasks.create_task(decorate.call(arguments))
-        await asyncio.wait_for(started.wait(), timeout=2)
+        await gate.wait_until_running(timeout=2)
         arguments["room"] = "hall"
-        resume.set()
+        gate.release()
 
     result = pending.result()
     assert not isinstance(result, InputRequiredResult)

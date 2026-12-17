@@ -29,7 +29,7 @@ from ag2.middleware import (
     statusbar_middleware,
 )
 from ag2.plugin import Plugin
-from ag2.testing import TestConfig, TrackingConfig
+from ag2.testing import Gate, TestConfig, TrackingConfig
 
 
 @statusbar_middleware
@@ -253,10 +253,15 @@ async def test_status_inside_retry_follows_normal_wrapper_order() -> None:
 
 @pytest.mark.asyncio
 async def test_concurrent_conversations_on_one_agent_have_independent_status_state() -> None:
-    config = TrackingConfig(TestConfig("done", "done"))
+    gate = Gate()
+    config = TrackingConfig(TestConfig(gate, "done"))
     agent = Agent("status", config=config, middleware=[counting_status])
 
-    await asyncio.gather(agent.ask("one"), agent.ask("two"))
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(agent.ask("one"))
+        tasks.create_task(agent.ask("two"))
+        await gate.wait_until_running(2)
+        gate.release()
 
     assert sorted(request_texts(call.messages) for call in config.calls) == [
         ["one", "count:1"],
@@ -268,8 +273,7 @@ async def test_concurrent_conversations_on_one_agent_have_independent_status_sta
 class Resource:
     events: list[str] = field(default_factory=list)
     opened: bool = False
-    started: asyncio.Event = field(default_factory=asyncio.Event)
-    release: asyncio.Event = field(default_factory=asyncio.Event)
+    gate: Gate = field(default_factory=Gate)
 
 
 async def open_resource(resource: Annotated[Resource, Inject()]) -> AsyncGenerator[Resource]:
@@ -294,8 +298,7 @@ class ResourceModelMiddleware(BaseMiddleware):
         assert resource.opened
         resource.events.append("model")
         if context.variables.get("wait"):
-            resource.started.set()
-            await resource.release.wait()
+            await resource.gate.pause()
         return await call_next(events, context)
 
 
@@ -363,7 +366,7 @@ async def test_cancellation_closes_status_dependency_and_propagates() -> None:
     agent = Agent("status", config=config, middleware=[resource_status, ResourceModelMiddleware])
     resource = Resource()
     task = asyncio.create_task(agent.ask("start", dependencies={"resource": resource}, variables={"wait": True}))
-    await resource.started.wait()
+    await resource.gate.wait_until_running()
 
     task.cancel()
     with pytest.raises(asyncio.CancelledError):

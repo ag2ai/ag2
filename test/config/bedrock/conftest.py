@@ -16,4 +16,5 @@ async def bedrock() -> AsyncGenerator[FakeBedrock]:
     async with TestServer(fake.app()) as server:
         fake.url = str(server.make_url("")).rstrip("/")
         yield fake
-        fake.release()
+        if fake.gate is not None:
+            fake.gate.release()

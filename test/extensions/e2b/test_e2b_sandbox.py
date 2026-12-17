@@ -15,6 +15,7 @@ from e2b import CommandExitException, InvalidArgumentException, NotFoundExceptio
 
 from ag2.annotations import Variable
 from ag2.extensions.e2b.sandbox import E2BSandbox
+from ag2.testing import Gate
 from ag2.tools.sandbox import CodeAdapter, ExecResult, Sandbox
 
 
@@ -303,7 +304,7 @@ class TestLifecycle:
         sync_kill.assert_called_once_with("sbx-1", api_key="test", domain="e2b.example")  # pragma: allowlist secret
 
 
-def _first_call_waits(gate: asyncio.Event) -> Any:
+def _first_call_waits(gate: Gate, finished: asyncio.Event) -> Any:
     # The first call blocks until the test releases it; later calls succeed at once.
     calls = 0
 
@@ -311,18 +312,19 @@ def _first_call_waits(gate: asyncio.Event) -> Any:
         nonlocal calls
         calls += 1
         if calls == 1:
-            await gate.wait()
+            await gate.pause()
+            finished.set()
         return True
 
     return call
 
 
-def _gated(result: Any = None) -> tuple[asyncio.Event, Any]:
+def _gated(result: Any = None) -> tuple[Gate, Any]:
     # An SDK call that blocks until the test releases it, like a slow network round-trip.
-    gate = asyncio.Event()
+    gate = Gate()
 
     async def call(*args: Any, **kwargs: Any) -> Any:
-        await gate.wait()
+        await gate.pause()
         return result
 
     return gate, call
@@ -340,9 +342,10 @@ class TestConcurrency:
             sandbox = E2BSandbox(sandbox_timeout=300)
             await sandbox.__aenter__()
             long_run = asyncio.create_task(sandbox.exec(["make"], timeout=600))
+            await gate.wait_until_running()
             shorter_run = asyncio.create_task(sandbox.exec(["make"], timeout=400))
-            await asyncio.sleep(0.01)
-            gate.set()
+            await asyncio.sleep(0)  # Let the shorter command contend for the refresh.
+            gate.release()
             await asyncio.gather(long_run, shorter_run)
         remote.set_timeout.assert_awaited_once_with(630)
 
@@ -350,21 +353,16 @@ class TestConcurrency:
         remote = _fake_remote()
         gate, slow_make_dir = _gated(True)
         remote.files.make_dir = AsyncMock(side_effect=slow_make_dir)
-        workdir_ready = []
-
-        async def write(*args: Any, **kwargs: Any) -> None:
-            workdir_ready.append(gate.is_set())
-
-        remote.files.write = write
         with _patch_create(remote):
             sandbox = E2BSandbox(workdir="/workspace")
             first = asyncio.create_task(sandbox.put_file(PurePosixPath("a.txt"), b"a"))
-            await asyncio.sleep(0.01)
+            await gate.wait_until_running()
             second = asyncio.create_task(sandbox.put_file(PurePosixPath("b.txt"), b"b"))
-            await asyncio.sleep(0.01)
-            gate.set()
+            await asyncio.sleep(0)
+            remote.files.write.assert_not_awaited()
+            gate.release()
             await asyncio.gather(first, second)
-        assert workdir_ready == [True, True]
+        assert remote.files.write.await_count == 2
 
     async def test_close_during_creation_kills_the_new_sandbox(self) -> None:
         remote = _fake_remote()
@@ -372,10 +370,11 @@ class TestConcurrency:
         with patch("ag2.extensions.e2b.sandbox.AsyncSandbox.create", AsyncMock(side_effect=slow_create)):
             sandbox = E2BSandbox()
             opening = asyncio.create_task(sandbox.__aenter__())
-            await asyncio.sleep(0.01)
+            await gate.wait_until_running()
             closing = asyncio.create_task(sandbox.aclose())
-            await asyncio.sleep(0.01)
-            gate.set()
+            await asyncio.sleep(0)
+            assert sandbox.closed and not closing.done()
+            gate.release()
             await closing
             # The kill is done by the time `aclose` returns, not left to the creator.
             remote.kill.assert_awaited_once()
@@ -390,18 +389,19 @@ class TestConcurrency:
         failed, fresh = _fake_remote(), _fake_remote()
         fresh.sandbox_id = "sbx-2"
         failed.files.make_dir = AsyncMock(side_effect=RuntimeError("read-only"))
-        gate = asyncio.Event()
-        failed.kill = AsyncMock(side_effect=_first_call_waits(gate))
+        gate = Gate()
+        finished = asyncio.Event()
+        failed.kill = AsyncMock(side_effect=_first_call_waits(gate, finished))
         create = AsyncMock(side_effect=[failed, fresh])
         with patch("ag2.extensions.e2b.sandbox.AsyncSandbox.create", create):
             sandbox = E2BSandbox(workdir="/workspace")
             first = asyncio.create_task(sandbox.exec(["a"]))
-            await asyncio.sleep(0.01)
+            await gate.wait_until_running()
             first.cancel()
             await asyncio.gather(first, return_exceptions=True)
             await sandbox.exec(["b"])
-            gate.set()
-            await asyncio.sleep(0.01)
+            gate.release()
+            await asyncio.wait_for(finished.wait(), timeout=5)
             assert sandbox.sandbox_id == "sbx-2"
             await sandbox.aclose()
         fresh.kill.assert_awaited_once()

@@ -20,7 +20,7 @@ from ag2.exceptions import ToolNotFoundError
 from ag2.middleware import BaseMiddleware, HaltCheckMiddleware, Middleware
 from ag2.middleware.base import LLMCall
 from ag2.plugin import Plugin
-from ag2.testing import ModelCall, TestConfig, TrackingConfig, Turn
+from ag2.testing import Gate, ModelCall, TestConfig, TrackingConfig, Turn
 from ag2.tools.final import FunctionToolSchema
 from ag2.tools.skills import LocalRuntime, SkillPlugin
 
@@ -52,30 +52,13 @@ def add_skill(root: Path, name: str, description: str, body: str) -> None:
     (skill / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {description}\n---\n{body}\n")
 
 
-@dataclass
-class Gate:
-    """Hold LLM calls until released; ``release_after`` releases once that many calls have arrived."""
-
-    release_after: int | None = None
-    arrivals: int = 0
-    started: asyncio.Event = field(default_factory=asyncio.Event)
-    released: asyncio.Event = field(default_factory=asyncio.Event)
-
-    async def wait(self) -> None:
-        self.arrivals += 1
-        self.started.set()
-        if self.release_after is not None and self.arrivals >= self.release_after:
-            self.released.set()
-        await self.released.wait()
-
-
 class GateMiddleware(BaseMiddleware):
     def __init__(self, event: BaseEvent, context: Context, *, gate: Gate) -> None:
         super().__init__(event, context)
         self.gate = gate
 
     async def on_llm_call(self, call_next: LLMCall, events: Sequence[BaseEvent], context: Context) -> ModelResponse:
-        await self.gate.wait()
+        await self.gate.pause()
         return await call_next(events, context)
 
 
@@ -267,7 +250,7 @@ class TestCleanup:
             "go", config=tracked("second"), plugins=[plugin], middleware=[Middleware(GateMiddleware, gate=gate)]
         ) as run:
             task = asyncio.create_task(run.result())
-            await gate.started.wait()
+            await gate.wait_until_running()
             reply.context.prompt.append("persistent")
             reply.context.variables["label"] = "updated"
             task.cancel()
@@ -327,8 +310,8 @@ class TestScope:
     async def test_concurrent_calls_do_not_share_plugin_state(self) -> None:
         config = tracked("done")
         agent = Agent("a", prompt="base", config=config)
-        gate = Gate(release_after=2)
-        replies = await asyncio.gather(
+        gate = Gate()
+        calls = asyncio.gather(
             *(
                 agent.ask(
                     label,
@@ -338,6 +321,11 @@ class TestScope:
                 for label in ["one", "two"]
             )
         )
+        try:
+            await gate.wait_until_running(2)
+        finally:
+            gate.release()
+            replies = await calls
         assert set(prompts(config)) == {("base", "dynamic:one:one"), ("base", "dynamic:two:two")}
         assert all(r.context.prompt == ["base"] for r in replies)
         assert dict(agent.dependencies) == {}
@@ -523,7 +511,7 @@ class TestContinuations:
                 plugins=[Plugin(prompt="plugin-one", variables={"label": "one"}, dependencies={"source": "one"})],
             )
         )
-        await gate.started.wait()
+        await gate.wait_until_running()
         options: dict[str, Any] = {
             "config": second,
             "prompt": ["override-two"],
@@ -545,7 +533,7 @@ class TestContinuations:
         assert reply.context.prompt == ["base", "plugin-one"]
         assert reply.context.variables == {"label": "one"}
         assert reply.context.dependencies == IsPartialDict({"source": "one"})
-        gate.released.set()
+        gate.release()
         await asyncio.gather(one, two)
         assert second.calls == [
             HasAttributes(
@@ -572,7 +560,7 @@ class TestContinuations:
                 plugins=[Plugin(prompt=dynamic_prompt, variables={"label": "one"}, dependencies={"source": "one"})],
             )
         )
-        await gate.started.wait()
+        await gate.wait_until_running()
         two = asyncio.create_task(
             reply.ask(
                 "two",
@@ -580,7 +568,8 @@ class TestContinuations:
                 plugins=[Plugin(prompt=dynamic_prompt, variables={"label": "two"}, dependencies={"source": "two"})],
             )
         )
-        gate.released.set()
+        await asyncio.sleep(0)  # let the second continuation contend for the context
+        gate.release()
         await asyncio.gather(one, two)
         assert prompts(first) == [("base", "dynamic:one:one")]
         assert prompts(second) == [("base", "dynamic:two:two")]

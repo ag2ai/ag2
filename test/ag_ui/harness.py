@@ -29,7 +29,7 @@ from ag2 import Agent, Context
 from ag2.ag_ui import AGUIStream
 from ag2.events import BaseEvent, ModelMessage, ModelResponse, ToolCallEvent, ToolCallsEvent, Usage
 from ag2.middleware import BaseMiddleware, LLMCall, Middleware
-from ag2.testing import TestConfig
+from ag2.testing import Gate, TestConfig
 from ag2.tools import tool
 
 __all__ = (
@@ -43,6 +43,7 @@ __all__ = (
     "events_of_failing_run",
     "every",
     "exploding_agent",
+    "gated_delegation",
     "kinds_of",
     "only",
     "outcome_of",
@@ -207,6 +208,16 @@ def weather_tool() -> Tool:
             },
             "required": ["location"],
         },
+    )
+
+
+def gated_delegation(gate: Gate) -> Agent:
+    """Delegate to a worker that pauses inside its tool until shutdown."""
+    worker = Agent("worker", config=TestConfig(ToolCallEvent(name="pause"), "done"), tools=[gate.pause])
+    return Agent(
+        "parent",
+        config=TestConfig(ToolCallEvent(name="task_worker", arguments='{"objective": "stall"}'), "done"),
+        tools=[worker.as_tool(description="Delegate to the worker.")],
     )
 
 
