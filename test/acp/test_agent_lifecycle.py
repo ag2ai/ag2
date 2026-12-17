@@ -178,6 +178,18 @@ class TestDurableHistoryIsDropped:
         assert await store.stream(session).history.get_events() != []
 
 
+class _FileClient(RecordingClient):
+    async def read_text_file(self, **kwargs: Any) -> schema.ReadTextFileResponse:
+        return schema.ReadTextFileResponse(content=kwargs["path"])
+
+
+@pytest.mark.asyncio
+async def test_recording_client_forwards_sdk_calls_to_keyword_only_overrides() -> None:
+    client = _FileClient().as_client()
+    response = await client.read_text_file("session", "/notes.txt")
+    assert response == schema.ReadTextFileResponse(content="/notes.txt")
+
+
 @pytest.mark.asyncio
 class TestServeOverStreams:
     """``run_stdio``'s own path: the Client goes away, nothing cancels the server."""
@@ -186,7 +198,7 @@ class TestServeOverStreams:
         server = ACPAgent(Agent("workie", config=TestConfig("ok")))
         (agent_r, agent_w), (client_r, client_w) = await duplex()
         served = asyncio.create_task(serve(server.bind, agent_r, agent_w))
-        conn = ClientSideConnection(RecordingClient(), client_w, client_r)
+        conn = ClientSideConnection(RecordingClient().as_client(), client_w, client_r)
 
         try:
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
@@ -206,7 +218,7 @@ class TestServeOverStreams:
         agent = _StaticAgent()
         (agent_r, agent_w), (client_r, client_w) = await duplex()
         served = asyncio.create_task(serve(agent, agent_r, agent_w))
-        conn = ClientSideConnection(RecordingClient(), client_w, client_r)
+        conn = ClientSideConnection(RecordingClient().as_client(), client_w, client_r)
 
         try:
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)

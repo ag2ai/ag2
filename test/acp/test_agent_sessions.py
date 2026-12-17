@@ -246,7 +246,7 @@ class TestCancellation:
             await running
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(waiter, timeout=1)
-        assert queued.peak == 0
+        assert not queued.entered
 
     async def test_cancel_leaves_other_sessions_untouched(self) -> None:
         store = SessionStore()

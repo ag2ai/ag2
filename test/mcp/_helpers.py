@@ -39,6 +39,7 @@ from ag2.hitl import HumanHook
 from ag2.mcp.elicitation import ANSWER_FIELD, input_request
 from ag2.mcp.pause import SuspendedTurn
 from ag2.mcp.sessions import CONVERSATION_META_KEY
+from ag2.mcp.testing import tool_result_text
 from ag2.testing import Gate, TestConfig
 
 ElicitationCallback = Callable[[ClientRequestContext, ElicitRequestParams], Awaitable[ElicitResult]]
@@ -51,11 +52,7 @@ class Weather(BaseModel):
     temp_c: float
 
 
-def text_of(result: CallToolResult) -> str:
-    """The text carried by a result's first content block."""
-    block = result.content[0]
-    assert isinstance(block, TextContent)
-    return block.text
+text_of = first_text = tool_result_text
 
 
 def tool_named(result: ListToolsResult, name: str) -> MCPTool:
@@ -204,13 +201,6 @@ async def answer(
         input_responses={key: response},
         request_state=paused.request_state,
     )
-
-
-def first_text(result: Any) -> str:
-    """The text of a result's first content block."""
-    block = result.content[0]
-    assert isinstance(block, TextContent), f"expected a text block, got {block.type!r}"
-    return block.text
 
 
 def handle_of(result: Any) -> str:

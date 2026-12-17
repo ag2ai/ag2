@@ -166,7 +166,7 @@ class _PausingArtifactQueue(_RecordingQueue):
         self.gate = Gate()
 
     async def enqueue_event(self, event: Event) -> None:
-        if isinstance(event, TaskArtifactUpdateEvent) and self.gate.peak == 0:
+        if isinstance(event, TaskArtifactUpdateEvent) and not self.gate.entered:
             await self.gate.pause()
         await super().enqueue_event(event)
 

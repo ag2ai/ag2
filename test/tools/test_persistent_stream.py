@@ -15,6 +15,7 @@ from ag2.testing import Gate, TestConfig, TrackingConfig
 from ag2.tools.subagents.persistent_stream import persistent_stream
 from ag2.tools.subagents.run_task import run_task
 from ag2.usage import UsageReport
+from test._helpers import assert_serialized_turns
 
 
 @pytest.fixture()
@@ -195,13 +196,9 @@ class TestConcurrentDelegationsToOnePersistentWorker:
             first = tasks.create_task(run_task(worker, "first", parent_context=ctx, stream=factory(worker, ctx)))
             await gate.wait_until_running()
             second = tasks.create_task(run_task(worker, "second", parent_context=ctx, stream=factory(worker, ctx)))
-            await asyncio.sleep(0)  # let the second delegation contend for the worker's stream
-            assert not second.done()
-            gate.release()
+            await assert_serialized_turns(gate, config, first, second)
 
         assert first.result().completed and second.result().completed
-        assert [call.input_texts for call in config.calls] == [("first",)] * 2 + [("first", "second")] * 2
-        assert gate.peak == 1
 
     async def test_concurrent_delegations_do_not_inflate_the_parent_total(self, ctx: Context) -> None:
         billed = Usage(prompt_tokens=100, completion_tokens=10, total_tokens=110)

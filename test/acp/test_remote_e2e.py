@@ -33,6 +33,7 @@ from ag2.events import BaseEvent, ModelReasoning
 from ag2.events.tool_events import BuiltinToolCallEvent
 from ag2.mcp.testing import tool_result_text
 from ag2.tools.final.function_tool import FunctionTool
+from test.acp._helpers import gateway_client
 
 
 def _text(text: str) -> schema.TextContentBlock:
@@ -324,13 +325,7 @@ class TestToolExposure:
 
         def snapshot(key: str) -> Any:
             async def probe() -> None:
-                session = next(iter(cfg.sessions.values()))
-                assert session.gateway is not None and session.gateway.url is not None
-                async with (
-                    streamable_http_client(session.gateway.url) as (read, write),
-                    ClientSession(read, write) as mcp,
-                ):
-                    await mcp.initialize()
+                async with gateway_client(cfg) as mcp:
                     observed[key] = sorted(t.name for t in (await mcp.list_tools()).tools)
 
             return probe

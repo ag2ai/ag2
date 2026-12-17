@@ -103,7 +103,7 @@ class StallingStorage(MemoryStorage):
         await super().save_event(event, context)
 
     async def get_history(self, stream_id: StreamId) -> list[BaseEvent]:
-        if self.replied and self.stalled.peak == 0:
+        if self.replied and not self.stalled.entered:
             await self.stalled.pause()
         return list(await super().get_history(stream_id))
 
@@ -139,7 +139,7 @@ class StallingRetentionStorage(MemoryStorage):
         await super().save_event(event, context)
 
     async def get_history(self, stream_id: StreamId) -> list[BaseEvent]:
-        if stream_id == self.source_id and self.armed and self.stalled.peak == 0:
+        if stream_id == self.source_id and self.armed and not self.stalled.entered:
             await self.stalled.pause()
         return list(await super().get_history(stream_id))
 

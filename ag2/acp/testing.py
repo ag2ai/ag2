@@ -493,7 +493,7 @@ def tool_call_text(update: schema.ToolCallProgress) -> str:
 
 
 class RecordingClient:
-    """An :class:`acp.Client` that records every ``session/update`` it receives.
+    """Record every ``session/update`` received by the test client.
 
     The server side of the harness: pair it with :func:`connect` to assert on the
     notifications an :class:`~ag2.acp.agent.ACPAgent` actually emitted, in the
@@ -519,36 +519,89 @@ class RecordingClient:
             if isinstance(update, schema.AgentMessageChunk) and isinstance(update.content, schema.TextContentBlock)
         ]
 
+    def as_client(self) -> acp.Client:
+        """Expose the recorder's keyword-only hooks through the SDK's positional API."""
+        return _RecordingClientAdapter(self)
+
     def on_connect(self, conn: acp.Agent) -> None:
         pass
 
-    async def session_update(self, session_id: str, update: SessionUpdate, **kwargs: Any) -> None:
+    async def session_update(self, *, session_id: str, update: SessionUpdate, **kwargs: Any) -> None:
         self.updates.append((session_id, update))
 
-    async def request_permission(self, *args: object, **kwargs: object) -> Never:
+    async def request_permission(self, **kwargs: Any) -> schema.RequestPermissionResponse:
         raise NotImplementedError("RecordingClient does not implement permissions.")
 
-    async def write_text_file(self, *args: object, **kwargs: object) -> Never:
+    async def write_text_file(self, **kwargs: Any) -> schema.WriteTextFileResponse | None:
         raise NotImplementedError("RecordingClient does not implement fs/write_text_file.")
 
-    async def read_text_file(self, *args: object, **kwargs: object) -> Never:
+    async def read_text_file(self, **kwargs: Any) -> schema.ReadTextFileResponse:
         raise NotImplementedError("RecordingClient does not implement fs/read_text_file.")
 
-    async def create_terminal(self, *args: object, **kwargs: object) -> Never:
+    async def create_terminal(self, **kwargs: Any) -> schema.CreateTerminalResponse:
         raise NotImplementedError("RecordingClient does not implement terminals.")
-
-    terminal_output = release_terminal = wait_for_terminal_exit = kill_terminal = create_terminal
-
-    async def _unsupported(self, *args: object, **kwargs: object) -> Never:
-        raise NotImplementedError("RecordingClient does not implement this capability.")
-
-    mcp_message = create_elicitation = complete_elicitation = auth_status_update = _unsupported
 
     async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         raise NotImplementedError(f"RecordingClient does not implement ext method {method!r}.")
 
     async def ext_notification(self, method: str, params: dict[str, Any]) -> None:
         return None
+
+
+class _RecordingClientAdapter:
+    """Only the SDK boundary accepts positional arguments, not recorder overrides."""
+
+    def __init__(self, recorder: RecordingClient) -> None:
+        self.recorder = recorder
+        self.on_connect = recorder.on_connect
+        self.ext_method = recorder.ext_method
+        self.ext_notification = recorder.ext_notification
+
+    async def session_update(self, session_id: str, update: SessionUpdate, **kwargs: Any) -> None:
+        await self.recorder.session_update(session_id=session_id, update=update, **kwargs)
+
+    async def request_permission(
+        self, session_id: str, tool_call: schema.ToolCallUpdate, options: list[schema.PermissionOption], **kwargs: Any
+    ) -> schema.RequestPermissionResponse:
+        return await self.recorder.request_permission(
+            session_id=session_id, tool_call=tool_call, options=options, **kwargs
+        )
+
+    async def write_text_file(
+        self, session_id: str, path: str, content: str, **kwargs: Any
+    ) -> schema.WriteTextFileResponse | None:
+        return await self.recorder.write_text_file(session_id=session_id, path=path, content=content, **kwargs)
+
+    async def read_text_file(
+        self, session_id: str, path: str, line: int | None = None, limit: int | None = None, **kwargs: Any
+    ) -> schema.ReadTextFileResponse:
+        return await self.recorder.read_text_file(session_id=session_id, path=path, line=line, limit=limit, **kwargs)
+
+    async def create_terminal(
+        self,
+        session_id: str,
+        command: str,
+        args: list[str] | None = None,
+        env: list[schema.EnvVariable] | None = None,
+        cwd: str | None = None,
+        output_byte_limit: int | None = None,
+        **kwargs: Any,
+    ) -> schema.CreateTerminalResponse:
+        return await self.recorder.create_terminal(
+            session_id=session_id,
+            command=command,
+            args=args,
+            env=env,
+            cwd=cwd,
+            output_byte_limit=output_byte_limit,
+            **kwargs,
+        )
+
+    async def _unsupported(self, *args: object, **kwargs: object) -> Never:
+        raise NotImplementedError("RecordingClient does not implement this capability.")
+
+    terminal_output = release_terminal = wait_for_terminal_exit = kill_terminal = _unsupported
+    mcp_message = create_elicitation = complete_elicitation = auth_status_update = _unsupported
 
 
 @asynccontextmanager
@@ -582,7 +635,7 @@ async def connect(
     from .guard import serve
 
     agent_task = asyncio.create_task(serve(server.bind, agent_reader, agent_writer))
-    conn = ClientSideConnection(recorder, client_writer, client_reader)
+    conn = ClientSideConnection(recorder.as_client(), client_writer, client_reader)
     try:
         if initialize:
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)

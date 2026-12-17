@@ -82,6 +82,11 @@ class Gate:
         self._entered = asyncio.Event()
         self._released = asyncio.Event()
 
+    @property
+    def entered(self) -> bool:
+        """Whether a caller has ever paused here, even if it was later cancelled."""
+        return self.peak > 0
+
     async def wait_until_running(self, count: int = 1, *, timeout: float = 5.0) -> None:
         """Wait until at least ``count`` calls are paused at this gate."""
         async with asyncio.timeout(timeout):

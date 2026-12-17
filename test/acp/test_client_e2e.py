@@ -8,8 +8,6 @@ from typing import Any
 
 import pytest
 from acp import schema
-from mcp import ClientSession
-from mcp.client.streamable_http import streamable_http_client
 
 from ag2 import Agent, Context
 from ag2.acp import MCPCapabilityError
@@ -32,6 +30,7 @@ from ag2.testing import Gate
 from ag2.tools.builtin.mcp_server import MCPServerTool
 from ag2.tools.builtin.web_search import WebSearchTool
 from ag2.tools.final.function_tool import FunctionTool
+from test.acp._helpers import gateway_client
 
 
 def _text(text: str) -> schema.TextContentBlock:
@@ -720,15 +719,9 @@ async def test_function_tools_are_exposed_and_callable_over_mcp() -> None:
     async def drive_mcp() -> None:
         # Runs inside the fake agent's prompt turn — exactly when a real CLI
         # agent would call the gateway.
-        session = next(iter(cfg.sessions.values()))
-        assert session.gateway is not None and session.gateway.url is not None
         [conn] = cfg.scripted_connections
         observed["mcp_servers"] = conn.mcp_servers
-        async with (
-            streamable_http_client(session.gateway.url) as (read, write),
-            ClientSession(read, write) as mcp_session,
-        ):
-            await mcp_session.initialize()
+        async with gateway_client(cfg) as mcp_session:
             listed = await mcp_session.list_tools()
             observed["tool_names"] = [t.name for t in listed.tools]
             result = await mcp_session.call_tool("add", {"a": 2, "b": 3})
@@ -805,13 +798,7 @@ async def test_concurrent_tool_calls_are_correlated() -> None:
     cfg: FakeACPConfig
 
     async def drive_mcp() -> None:
-        session = next(iter(cfg.sessions.values()))
-        assert session.gateway is not None and session.gateway.url is not None
-        async with (
-            streamable_http_client(session.gateway.url) as (read, write),
-            ClientSession(read, write) as mcp_session,
-        ):
-            await mcp_session.initialize()
+        async with gateway_client(cfg) as mcp_session:
             calls = asyncio.gather(
                 mcp_session.call_tool("add", {"a": 1, "b": 2}),
                 mcp_session.call_tool("add", {"a": 3, "b": 4}),
@@ -844,13 +831,7 @@ async def test_unknown_tool_name_returns_error_not_hang() -> None:
     cfg: FakeACPConfig
 
     async def drive_mcp() -> None:
-        session = next(iter(cfg.sessions.values()))
-        assert session.gateway is not None and session.gateway.url is not None
-        async with (
-            streamable_http_client(session.gateway.url) as (read, write),
-            ClientSession(read, write) as mcp_session,
-        ):
-            await mcp_session.initialize()
+        async with gateway_client(cfg) as mcp_session:
             result = await asyncio.wait_for(mcp_session.call_tool("nope", {}), timeout=5)
             observed["is_error"] = result.is_error
             observed["text"] = tool_result_text(result)
@@ -903,13 +884,7 @@ async def test_second_turn_hot_updates_gateway_tools() -> None:
 
     def snapshot_tools(key: str):
         async def probe() -> None:
-            session = next(iter(cfg.sessions.values()))
-            assert session.gateway is not None and session.gateway.url is not None
-            async with (
-                streamable_http_client(session.gateway.url) as (read, write),
-                ClientSession(read, write) as mcp_session,
-            ):
-                await mcp_session.initialize()
+            async with gateway_client(cfg) as mcp_session:
                 listed = await mcp_session.list_tools()
                 observed[key] = sorted(t.name for t in listed.tools)
 
@@ -1015,13 +990,7 @@ class TestAnUnanswerableQuestionEndsTheACPBackedTurn:
         async def drive_mcp() -> None:
             # Runs inside the fake agent's prompt turn — exactly when a real CLI
             # agent would call the gateway.
-            session = next(iter(cfg_holder["cfg"].sessions.values()))
-            assert session.gateway is not None and session.gateway.url is not None
-            async with (
-                streamable_http_client(session.gateway.url) as (read, write),
-                ClientSession(read, write) as mcp_session,
-            ):
-                await mcp_session.initialize()
+            async with gateway_client(cfg_holder["cfg"]) as mcp_session:
                 result = await mcp_session.call_tool("ask_human", {})
                 cfg_holder["tool_text"] = tool_result_text(result)
 

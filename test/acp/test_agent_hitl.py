@@ -17,12 +17,12 @@ from ag2.acp.testing import connect
 from ag2.events import (
     HumanInputRequest,
     HumanMessage,
-    TextInput,
     ToolCallEvent,
+    ToolResult,
     ToolResultEvent,
     ToolResultsEvent,
 )
-from ag2.history import CANCELLED_TOOL_RESULT, HUMAN_INPUT_ABANDONED_TOOL_RESULT
+from ag2.history import HUMAN_INPUT_ABANDONED_TOOL_RESULT
 from ag2.hitl import HumanHook
 from ag2.middleware import approval_required
 from ag2.testing import TestConfig
@@ -332,6 +332,4 @@ class TestAnUnanswerableQuestionReachesTheClient:
         # Repaired at the turn boundary, where the reason is still known, so the
         # transcript says the question went unanswered rather than claiming a
         # cancellation the Client never asked for.
-        [result] = results
-        assert result.result.parts == [TextInput(HUMAN_INPUT_ABANDONED_TOOL_RESULT)]
-        assert TextInput(CANCELLED_TOOL_RESULT) not in result.result.parts
+        assert [event.result for event in results] == [ToolResult(HUMAN_INPUT_ABANDONED_TOOL_RESULT)]

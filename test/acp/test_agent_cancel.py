@@ -84,19 +84,23 @@ class TestCancel:
             cancelled = await conn.new_session(cwd="/tmp")
             other = await conn.new_session(cwd="/tmp")
 
-            held = asyncio.create_task(
-                conn.prompt(session_id=cancelled.session_id, prompt=[schema.TextContentBlock(type="text", text="slow")])
-            )
-            await gate.wait_until_running()
-            await conn.cancel(session_id=cancelled.session_id)
-            assert (await held).stop_reason == "cancelled"
+            async with asyncio.TaskGroup() as tasks:
+                held = tasks.create_task(
+                    conn.prompt(
+                        session_id=cancelled.session_id, prompt=[schema.TextContentBlock(type="text", text="slow")]
+                    )
+                )
+                survivor = tasks.create_task(
+                    conn.prompt(session_id=other.session_id, prompt=[schema.TextContentBlock(type="text", text="fine")])
+                )
+                await gate.wait_until_running(2)
+                await conn.cancel(session_id=cancelled.session_id)
+                response = await asyncio.wait_for(held, timeout=5)
+                assert response.stop_reason == "cancelled"
+                assert gate.running == 1
+                gate.release()
 
-            gate.release()
-            survivor = await conn.prompt(
-                session_id=other.session_id, prompt=[schema.TextContentBlock(type="text", text="fine")]
-            )
-
-        assert survivor.stop_reason == "end_turn"
+        assert survivor.result().stop_reason == "end_turn"
 
     async def test_cancelling_an_unknown_session_is_ignored(self) -> None:
         """``session/cancel`` is a notification — there is no channel for an error."""

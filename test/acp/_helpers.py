@@ -3,9 +3,32 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING
+
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 
 from ag2.acp.sessions import AgentSession
 from ag2.testing import Gate
+
+if TYPE_CHECKING:
+    from ag2.acp.testing import FakeACPConfig, FakeACPRemoteConfig
+
+
+@asynccontextmanager
+async def gateway_client(config: "FakeACPConfig | FakeACPRemoteConfig") -> AsyncGenerator[ClientSession]:
+    """Connect to the tool gateway of the sole active ACP session."""
+    [session] = config.sessions.values()
+    gateway = session.gateway
+    assert gateway is not None and gateway.url is not None
+    async with (
+        streamable_http_client(gateway.url) as (read, write),
+        ClientSession(read, write) as client,
+    ):
+        await client.initialize()
+        yield client
 
 
 async def hold_turn(session: AgentSession, gate: Gate) -> None:

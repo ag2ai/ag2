@@ -23,6 +23,7 @@ from ag2.events import ToolCallEvent
 from ag2.history import MemoryStorage
 from ag2.stream import MemoryStream
 from ag2.testing import Gate, TestConfig, TrackingConfig
+from test._helpers import assert_serialized_turns
 
 
 def _one_object() -> tuple[MemoryStream, MemoryStream]:
@@ -61,16 +62,10 @@ class TestSharedStreamSerialization:
         first, second = handles()
 
         async with asyncio.TaskGroup() as tasks:
-            tasks.create_task(agent.ask("first", stream=first))
+            owner = tasks.create_task(agent.ask("first", stream=first))
             await gate.wait_until_running(timeout=1)
             contender = tasks.create_task(agent.ask("second", stream=second))
-            await asyncio.sleep(0)  # let the second ask contend for the stream
-            assert not contender.done()
-            gate.release()
-
-        # The second request must not appear until the first tool's follow-up call has finished.
-        assert [call.input_texts for call in config.calls] == [("first",)] * 2 + [("first", "second")] * 2
-        assert gate.peak == 1
+            await assert_serialized_turns(gate, config, owner, contender)
 
     async def test_distinct_streams_may_overlap(self) -> None:
         gate = Gate()

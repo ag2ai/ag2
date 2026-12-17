@@ -65,7 +65,8 @@ class TestPromptTurn:
                 session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="hello agent")]
             )
 
-        assert config.calls[-1].input_texts == ("hello agent",)
+        [call] = config.calls
+        assert call.input_texts == ("hello agent",)
 
     async def test_multiple_text_blocks_all_reach_the_agent(self) -> None:
         agent, config = _recording_agent()
@@ -80,7 +81,8 @@ class TestPromptTurn:
                 ],
             )
 
-        assert config.calls[-1].input_texts == ("first", "second")
+        [call] = config.calls
+        assert call.input_texts == ("first", "second")
 
     async def test_an_embedded_text_resource_reaches_the_agent(self) -> None:
         agent, config = _recording_agent()
@@ -93,7 +95,8 @@ class TestPromptTurn:
             session = await conn.new_session(cwd="/tmp")
             await conn.prompt(session_id=session.session_id, prompt=[resource])
 
-        assert config.calls[-1].input_texts == ("the embedded body",)
+        [call] = config.calls
+        assert call.input_texts == ("the embedded body",)
 
     async def test_an_image_block_is_accepted(self) -> None:
         image = schema.ImageContentBlock(
@@ -117,7 +120,8 @@ class TestPromptTurn:
             session = await conn.new_session(cwd="/tmp")
             await conn.prompt(session_id=session.session_id, prompt=[link])
 
-        [rendered] = config.calls[-1].input_texts
+        [call] = config.calls
+        [rendered] = call.input_texts
         assert "file:///etc/passwd" in rendered  # the reference is visible
         assert "root:" not in rendered  # the file itself was not read
 
@@ -331,7 +335,10 @@ class TestSessionIsolation:
                 session_id=second.session_id, prompt=[schema.TextContentBlock(type="text", text="hello second")]
             )
 
-        assert config.calls[-1].input_texts == ("hello second",)
+        first_call, second_call = config.calls
+        assert first_call.input_texts == ("secret to first",)
+        assert second_call.input_texts == ("hello second",)
+        assert "secret to first" not in str(second_call.messages)
 
     async def test_history_accumulates_within_one_session(self) -> None:
         agent, config = _recording_agent()
@@ -345,7 +352,8 @@ class TestSessionIsolation:
                 session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="and now")]
             )
 
-        assert config.calls[-1].input_texts == ("remember this", "and now")
+        _, follow_up = config.calls
+        assert follow_up.input_texts == ("remember this", "and now")
 
     async def test_every_update_is_tagged_with_its_own_session(self) -> None:
         async with connect(ACPAgent(_agent("reply"))) as (conn, recorder):
@@ -410,7 +418,7 @@ class TestDeliveryFailures:
     """A turn must not report success for output the Client never received."""
 
     class _DeadClient(RecordingClient):
-        async def session_update(self, session_id: str, update: SessionUpdate, **kwargs: Any) -> None:
+        async def session_update(self, *, session_id: str, update: SessionUpdate, **kwargs: Any) -> None:
             raise ConnectionResetError("client went away")
 
     async def test_an_undeliverable_turn_is_not_reported_as_end_turn(self) -> None:
@@ -422,7 +430,7 @@ class TestDeliveryFailures:
             await executor.run_turn(
                 session=session,
                 store=store,
-                client=self._DeadClient(),
+                client=self._DeadClient().as_client(),
                 blocks=[schema.TextContentBlock(type="text", text="hi")],
             )
 
@@ -436,7 +444,7 @@ class TestDeliveryFailures:
             await executor.run_turn(
                 session=session,
                 store=store,
-                client=self._DeadClient(),
+                client=self._DeadClient().as_client(),
                 blocks=[schema.TextContentBlock(type="text", text="hi")],
             )
 
@@ -478,7 +486,8 @@ class TestRequestMetadata:
                 **{"ag2.space": {"event": "$abc"}},
             )
 
-        assert config.calls[-1].variables[META_VARIABLE] == {"ag2.space": {"event": "$abc"}}
+        [call] = config.calls
+        assert call.variables[META_VARIABLE] == {"ag2.space": {"event": "$abc"}}
 
 
 @pytest.mark.asyncio
@@ -503,7 +512,8 @@ class TestDynamicPrompt:
                 session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="refund me")]
             )
 
-        assert config.calls[-1].prompt == ("POLICY: decline refunds.",)
+        [call] = config.calls
+        assert call.prompt == ("POLICY: decline refunds.",)
 
     async def test_the_static_prompt_still_comes_first(self) -> None:
         config = TrackingConfig(TestConfig("ok"))
@@ -517,7 +527,8 @@ class TestDynamicPrompt:
             session = await conn.new_session(cwd="/tmp")
             await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="hi")])
 
-        assert config.calls[-1].prompt == ("You are workie.", "POLICY: decline refunds.")
+        [call] = config.calls
+        assert call.prompt == ("You are workie.", "POLICY: decline refunds.")
 
     async def test_a_dynamic_prompt_reads_a_context_variable(self) -> None:
         config = TrackingConfig(TestConfig("ok"))
@@ -531,7 +542,8 @@ class TestDynamicPrompt:
             session = await conn.new_session(cwd="/tmp")
             await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="hi")])
 
-        assert config.calls[-1].prompt == ("Caller tier: enterprise.",)
+        [call] = config.calls
+        assert call.prompt == ("Caller tier: enterprise.",)
 
     async def test_a_dynamic_prompt_reads_the_client_meta(self) -> None:
         """The Client's ``_meta`` is per-request, so a hook is where it gets used."""
@@ -547,12 +559,13 @@ class TestDynamicPrompt:
         await AgentExecutor(agent).run_turn(
             session=session,
             store=store,
-            client=RecordingClient(),
+            client=RecordingClient().as_client(),
             blocks=[schema.TextContentBlock(type="text", text="hi")],
             meta={"ag2.space": {"room": "!r"}},
         )
 
-        assert config.calls[-1].prompt == ("Room: !r.",)
+        [call] = config.calls
+        assert call.prompt == ("Room: !r.",)
 
     async def test_the_prompt_matches_what_ask_sends(self) -> None:
         """Parity is the whole point: one agent, one prompt, whatever the transport."""
