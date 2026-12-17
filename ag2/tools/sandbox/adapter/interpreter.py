@@ -14,11 +14,23 @@ if TYPE_CHECKING:
 
 @runtime_checkable
 class InterpreterFactory(Protocol):
-    """Open a direct execution session without requiring a command sandbox."""
+    """Open a direct execution session without requiring a command sandbox.
+
+    A factory may declare an ``interpreter_languages`` tuple to restrict the
+    languages enabled by the adapter. This is separate from any command backend.
+    """
 
     def open_interpreter(
         self, context: "ConversationContext | None" = None
     ) -> AbstractAsyncContextManager[CodeSandbox]: ...
+
+
+@runtime_checkable
+class _LanguageSupport(Protocol):
+    """Optional capability for interpreters with a fixed set of languages."""
+
+    @property
+    def interpreter_languages(self) -> tuple[CodeLanguage, ...]: ...
 
 
 class InterpreterAdapter:
@@ -37,6 +49,11 @@ class InterpreterAdapter:
         timeout: float | None = None,
     ) -> None:
         self._factory = factory
+        if isinstance(factory, _LanguageSupport):
+            available = factory.interpreter_languages
+            languages = tuple(lang for lang in languages if lang in available)
+            if not languages:
+                raise ValueError(f"No enabled language is supported by this interpreter: {available}")
         self._languages = languages
         self._timeout = timeout
 

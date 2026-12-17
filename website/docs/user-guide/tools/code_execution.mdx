@@ -39,7 +39,7 @@ See the [Built-in Tools page](/docs/user-guide/tools/builtin_tools#code-executio
 
 ## Client-side Code Execution
 
-`SandboxCodeTool` exposes a `run_code(code, language)` function the agent can call. Because it's a regular function tool, it works on **any** model provider. Pass either a `SandboxFactory` such as `MontyEnvironment`, which the tool wraps in a `CodeAdapter`, or a ready-to-use [`CodeEnvironment`](https://github.com/ag2ai/ag2/blob/main/ag2/tools/code/environment/base.py){.external-link target="_blank"}.
+`SandboxCodeTool` exposes a `run_code(code, language)` function the agent can call. Because it's a regular function tool, it works on **any** model provider. The tool wraps an `InterpreterFactory` such as `MontyEnvironment` in an `InterpreterAdapter` for direct execution. It wraps a command-based `SandboxFactory` in a `CodeAdapter`. You can also pass a ready-to-use [`CodeEnvironment`](https://github.com/ag2ai/ag2/blob/main/ag2/tools/code/environment/base.py){.external-link target="_blank"}.
 
 !!! note "`environment` is required"
     `SandboxCodeTool` has no default backend. Pass `MontyEnvironment`, `E2BEnvironment`, `TenkiEnvironment().code_environment()`, `DaytonaEnvironment`, `BoxdEnvironment`, `DockerEnvironment`, or your own `CodeEnvironment` implementation. Tenki needs the `code_environment()` call because its guest image ships `python3` rather than `python`.
@@ -58,17 +58,22 @@ pip install "ag2[monty]"
 ```
 
 ```python
+from ag2 import Agent
 from ag2.tools import MontyEnvironment, SandboxCodeTool
 
 env = MontyEnvironment()
-code_tool = SandboxCodeTool(env)
+agent = Agent("analyst", tools=[SandboxCodeTool(env)])
 ```
 
-Pass `tools=[code_tool]` to your agent. Monty runs a subset of Python in a local worker process. Use built-ins, loops, functions and comprehensions for calculations. It doesn't provide Bash or packages from your Python environment. Host files are inaccessible by default.
+Supply your model configuration when creating the agent or calling `agent.ask()`. Monty runs a subset of Python in a local worker process. Use built-ins, loops, functions and comprehensions for calculations. It doesn't provide Bash or packages from your Python environment. Host files are inaccessible by default.
 
 Each `MontyEnvironment` starts a worker pool on first use and shares it across calls on the same event loop. Each call checks out a fresh session with its own Python variables and mounts. After all calls finish, use `await env.aclose()` to stop the workers. You can also use `async with MontyEnvironment() as env:` for automatic cleanup.
 
-The tool returns printed output followed by the last expression's value, if not `None`. For example, `print('total'); sum(range(4))` returns `total` and `6` on separate lines. Python errors include a nonzero exit code. The default limits are 30 seconds of interpreter execution, 30 seconds of cumulative system sleep and 128 MiB of interpreter heap per call. Pass `limits` to override individual Monty `ResourceLimits` fields. An explicit `CodeAdapter` timeout also bounds elapsed time waiting for a worker and running the program, including sleep. Cancellation cannot undo host operations already in progress. Keep the final expression small: AG2 applies a 100,000-character rendering budget and rejects deeply nested results.
+The tool returns printed output followed by the last expression's value, if not `None`. For example, `print('total'); sum(range(4))` returns `total` and `6` on separate lines. Python errors include a nonzero exit code. Printed output and the final value or error share a 100,000-character budget. Oversized or deeply nested results return an error.
+
+A missing worker executable or an inaccessible host mount is an application setup error. By default, `agent.ask()` raises the exception instead of sending the host path to the model. Check the worker installation and mount permissions in your application.
+
+Each call defaults to 30 seconds of interpreter execution, 30 seconds of cumulative system sleep and 128 MiB of interpreter heap. Pass `limits` to override individual Monty `ResourceLimits` fields. For a wall-clock deadline, import `InterpreterAdapter` from `ag2.tools.sandbox` and use `SandboxCodeTool(InterpreterAdapter(env, timeout=5))`. This includes worker startup, queueing and sleep. A longer deadline does not increase the interpreter's execution limit. Cancellation cannot undo host operations already in progress.
 
 To let code read a directory, pass a `MontyMount` or a list of them. `MontyMount` only describes the directory. AG2 opens it for each interpreter session and closes it when the session ends, including on error or cancellation.
 
@@ -88,22 +93,21 @@ from ag2.tools import MontyEnvironment, MontyMount, SandboxCodeTool
 async def main():
     with TemporaryDirectory() as directory:
         Path(directory, "orders.csv").write_text("id,total\n1,42\n")
-        env = MontyEnvironment(
-            mount=MontyMount(host_path=directory, virtual_path="/data", mode="read-only"),
-            cwd="/data",
-            inputs=Variable("params"),
-        )
         args = {"code": "len(open(filename).read().splitlines())", "language": "python"}
         call = ToolCallEvent("run_code", arguments=json.dumps(args))
         config = TrackingConfig(TestConfig([call], "done"))
-        agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
-        try:
+        async with MontyEnvironment(
+            mount=MontyMount(host_path=directory, virtual_path="/data", mode="read-only"),
+            cwd="/data",
+            inputs=Variable("params"),
+        ) as env:
+            agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
             await agent.ask("Count lines", variables={"params": {"filename": "orders.csv"}})
-            batch = config.calls[1].messages[-1]
-            assert isinstance(batch, ToolResultsEvent)
-            print(batch.results[0].result.parts[0].content)  # 2
-        finally:
-            await env.aclose()
+        batch = config.calls[1].messages[-1]
+        assert isinstance(batch, ToolResultsEvent)
+        [result] = batch.results
+        [text] = result.result.parts
+        print(text.content)  # 2
 
 asyncio.run(main())
 ```
@@ -118,53 +122,86 @@ For virtual files, pass `os=OSAccess([MemoryFile("/data/orders.csv", content="id
 To make selected host functions importable, pass native `ExternalModule` objects or async module factories. Use `external_lookup` for names that should be available without an import:
 
 ```python
+import asyncio
+import json
 from pydantic_monty import ExternalModule
 
+from ag2 import Agent
+from ag2.events import ToolCallEvent, ToolResultsEvent
+from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import MontyEnvironment, SandboxCodeTool
 
-env = MontyEnvironment(
-    external_modules={"stats": ExternalModule({"total": sum})},
-    external_lookup={"base": 20},
-    max_processes=2,
-)
-code_tool = SandboxCodeTool(env)
+async def main():
+    args = {"code": "import stats; stats.total([base, 22])", "language": "python"}
+    call = ToolCallEvent("run_code", arguments=json.dumps(args))
+    config = TrackingConfig(TestConfig([call], "done"))
+    async with MontyEnvironment(
+        external_modules={"stats": ExternalModule({"total": sum})},
+        external_lookup={"base": 20},
+        max_processes=2,
+    ) as env:
+        agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
+        await agent.ask("Add 22 to the base value")
+    batch = config.calls[1].messages[-1]
+    assert isinstance(batch, ToolResultsEvent)
+    [result] = batch.results
+    [text] = result.result.parts
+    print(text.content)  # 42
+
+asyncio.run(main())
 ```
 
-Inside Monty, `import stats; stats.total([base, 22])` returns `42`. This exposes a specific function, not an installed package. Only expose functions the generated code may call directly: they run on the host without AG2 tool middleware or approval checks.
+This exposes a specific function, not an installed package. Only expose functions the generated code may call directly: they run on the host without AG2 tool middleware or approval checks.
+
+Synchronous host functions and print callbacks block the event loop. The adapter cannot interrupt them at the deadline. Keep them short and use async host functions for slow I/O.
 
 For example, with pandas and NumPy installed **on the host**, expose a small set of operations. Return ordinary Python values across the boundary: a raw `DataFrame`, `ndarray` or `numpy.int64` cannot be returned directly.
 
 ```python
+import asyncio
+import json
 import numpy as np
 import pandas as pd
 from pydantic_monty import ExternalModule
 
-from ag2.tools import MontyEnvironment
+from ag2 import Agent
+from ag2.events import ToolCallEvent, ToolResultsEvent
+from ag2.testing import TestConfig, TrackingConfig
+from ag2.tools import MontyEnvironment, SandboxCodeTool
 
 def totals(rows):
     return pd.DataFrame(rows).groupby("currency")["amount"].sum().to_dict()
 
-env = MontyEnvironment(
-    external_modules={
-        "pandas": ExternalModule({"totals": totals}),
-        "numpy": ExternalModule({"mean": np.mean}),
-    },
-)
-```
+def mean(values):
+    return float(np.mean(values))
 
-The agent can now run this snippet in Monty. Only the registered names are available, not the full libraries:
-
-```python
-import pandas as pd
-import numpy as np
-
+async def main():
+    # Only the registered functions are available inside Monty.
+    code = """
+import stats
 rows = [
     {"currency": "EUR", "amount": 1200},
     {"currency": "USD", "amount": 300},
     {"currency": "EUR", "amount": 800},
 ]
-print(pd.totals(rows)["EUR"])  # 2000
-np.mean([1200, 800])  # 1000.0
+print(stats.totals(rows)["EUR"])
+stats.mean([row["amount"] for row in rows if row["currency"] == "EUR"])
+"""
+    args = {"code": code, "language": "python"}
+    call = ToolCallEvent("run_code", arguments=json.dumps(args))
+    config = TrackingConfig(TestConfig([call], "done"))
+    async with MontyEnvironment(
+        external_modules={"stats": ExternalModule({"totals": totals, "mean": mean})},
+    ) as env:
+        agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
+        await agent.ask("Calculate the total and average for EUR")
+    batch = config.calls[1].messages[-1]
+    assert isinstance(batch, ToolResultsEvent)
+    [result] = batch.results
+    [text] = result.result.parts
+    print(text.content)  # 2000 and 1000.0 on separate lines
+
+asyncio.run(main())
 ```
 
 `MontyEnvironment` accepts the keyword options of the local Monty runtime at three levels:
@@ -313,7 +350,9 @@ Safety defaults are deliberately strict:
   </Tab>
 
   <Tab title="Custom">
-`SandboxCodeTool` accepts a `SandboxFactory` or a `CodeEnvironment`. Here is a `CodeEnvironment` for a custom backend such as an SSH host or an internal CI runner.
+`SandboxCodeTool` accepts an `InterpreterFactory`, a `SandboxFactory` or a `CodeEnvironment`. An `InterpreterFactory` can declare an `interpreter_languages` tuple to restrict the languages enabled by the adapter. The tool requires at least one enabled language and lists each language once in the model schema.
+
+Here is a `CodeEnvironment` for a custom backend such as an SSH host or an internal CI runner.
 
 ```python linenums="1"
 from ag2.tools import SandboxCodeTool

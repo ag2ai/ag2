@@ -58,8 +58,19 @@ class InterpreterEnvironment:
             self.closed.append(tenant)
 
 
+class LegacyInterpreterEnvironment(InterpreterEnvironment):
+    # This name predates the optional interpreter language declaration.
+    supported_languages = None
+
+
 @pytest.mark.asyncio
 class TestInterpreterAdapter:
+    async def test_unrelated_supported_languages_attribute_is_ignored(self) -> None:
+        tool = SandboxCodeTool(LegacyInterpreterEnvironment(), languages=("javascript",))
+        assert await tool.environment.run("42", "javascript") == CodeRunResult(
+            "default: javascript: 42 (timeout=None)", 0
+        )
+
     @pytest.mark.parametrize("timeout", [None, 5])
     async def test_opens_a_code_only_session_with_the_active_context(self, timeout: float | None) -> None:
         factory = InterpreterEnvironment()
