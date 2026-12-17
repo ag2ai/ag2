@@ -135,4 +135,7 @@ class Toolkit(Tool):
         middleware: Iterable["BaseMiddleware"] = (),
     ) -> None:
         for t in self.tools:
-            t.register(stack, context, middleware=middleware)
+            # FunctionTool members already carry the toolkit middleware (attached
+            # in _add_tool); other Tool members only receive it here.
+            extra = () if isinstance(t, FunctionTool) else self._middleware
+            t.register(stack, context, middleware=(*extra, *middleware))
