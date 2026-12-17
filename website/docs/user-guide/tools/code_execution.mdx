@@ -47,7 +47,7 @@ See the [Built-in Tools page](/docs/user-guide/tools/builtin_tools#code-executio
 !!! note "When to use this"
     You need custom packages or images, persistent state across calls, your own infrastructure, or you're working with a provider that doesn't have a native code-execution capability.
 
-Five environments are available: **E2B**, **Tenki**, **Daytona** and **boxd** (hosted), plus **Docker** (local container). You can also implement your own — see the **Custom** tab below.
+Six environments are available: **E2B**, **Tenki**, **Daytona**, **boxd**, and [**Sprites**](/docs/user-guide/extensions/sprites) (hosted), plus **Docker** (local container). You can also implement your own — see the **Custom** tab below.
 
 <Tabs>
   <Tab title="Tenki">
@@ -231,11 +231,11 @@ async with DaytonaEnvironment(image="python:3.12") as env:
 # sandbox deleted here
 ```
 
-The same pattern works with `E2BEnvironment`, `TenkiEnvironment`, `BoxdEnvironment`, `DockerEnvironment` (container stopped + removed), and any other backend that implements `__aenter__` / `__aexit__`.
+The same pattern works with `E2BEnvironment`, `TenkiEnvironment`, `BoxdEnvironment`, `DockerEnvironment` (container stopped + removed), and any other backend that implements `__aenter__` / `__aexit__`. [SpritesEnvironment](/docs/user-guide/extensions/sprites) also supports async context management, but leaves the caller-owned Sprite and SDK client open.
 
 ### Credentials and runtime config
 
-`DaytonaEnvironment` accepts [`Variable`](/docs/user-guide/context/variables) markers for `api_key`, `api_url`, `target`, `image`, `snapshot`, and `env_vars`. `TenkiEnvironment` accepts them for `api_key`, `api_url`, `workspace_id`, `image`, and `env_vars`. `E2BEnvironment` accepts them for `api_key`, `template`, and `env_vars`. `BoxdEnvironment` accepts them for `api_key`, `base_url`, `region`, `name`, `image`, `env_vars`, and `labels`. `DockerEnvironment` accepts them for `image`, `env_vars`, and `network_mode`. Variables resolve from `context.variables` on the first `run_code` call — useful for multi-tenant setups:
+`DaytonaEnvironment` accepts [`Variable`](/docs/user-guide/context/variables) markers for `api_key`, `api_url`, `target`, `image`, `snapshot`, and `env_vars`. `TenkiEnvironment` accepts them for `api_key`, `api_url`, `workspace_id`, `image`, and `env_vars`. `E2BEnvironment` accepts them for `api_key`, `template`, and `env_vars`. `BoxdEnvironment` accepts them for `api_key`, `base_url`, `region`, `name`, `image`, `env_vars`, and `labels`. `DockerEnvironment` accepts them for `image`, `env_vars`, and `network_mode`. [`SpritesEnvironment`](/docs/user-guide/extensions/sprites) accepts them for `env_vars`. Variables resolve from `context.variables` on the first `run_code` call — useful for multi-tenant setups:
 
 ```python linenums="1"
 from ag2 import Variable
