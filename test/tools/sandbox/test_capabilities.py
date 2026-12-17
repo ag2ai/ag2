@@ -6,7 +6,7 @@ from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from inspect import isabstract
 from pathlib import Path, PurePosixPath
-from typing import Any, Self, assert_type
+from typing import Any, Self, assert_type, cast
 
 import pytest
 from pydantic import JsonValue
@@ -58,8 +58,26 @@ class InterpreterEnvironment:
             self.closed.append(tenant)
 
 
+class LegacyInterpreterEnvironment(InterpreterEnvironment):
+    # This name predates the optional interpreter language declaration.
+    supported_languages = None
+    interpreter_languages = None
+
+
+class InterpreterWithLanguageMethod(InterpreterEnvironment):
+    def interpreter_languages(self) -> tuple[str, ...]:
+        return ("python",)
+
+
 @pytest.mark.asyncio
 class TestInterpreterAdapter:
+    @pytest.mark.parametrize("factory", [LegacyInterpreterEnvironment, InterpreterWithLanguageMethod])
+    async def test_unrelated_language_attributes_are_ignored(self, factory: type[InterpreterEnvironment]) -> None:
+        tool = SandboxCodeTool(factory(), languages=("javascript",))
+        assert await tool.environment.run("42", "javascript") == CodeRunResult(
+            "default: javascript: 42 (timeout=None)", 0
+        )
+
     @pytest.mark.parametrize("timeout", [None, 5])
     async def test_opens_a_code_only_session_with_the_active_context(self, timeout: float | None) -> None:
         factory = InterpreterEnvironment()
@@ -170,7 +188,8 @@ class TestExplicitExecutionPath:
 
     async def test_both_command_adapters_support_delegated_exec(self) -> None:
         proxy = CommandProxy()
-        factory = RecordingFactory(proxy)
+        # The proxy deliberately delegates Sandbox members via __getattr__.
+        factory = RecordingFactory(cast(Sandbox, proxy))
         assert await CodeAdapter(factory).run("42", "python") == CodeRunResult("ok", 0)
         assert await ShellAdapter(factory, allowed=["echo"]).run("echo hello") == "ok"
         assert proxy.backend.execs == [["python", "-c", "42"], ["echo", "hello"]]
@@ -219,7 +238,9 @@ class LazyWorkspace(RecordingSandbox):
 
 
 class IncompleteFiles(FileSandbox):
-    workdir = PurePosixPath("/workspace")
+    @property
+    def workdir(self) -> PurePosixPath:
+        return PurePosixPath("/workspace")
 
     async def remove_file(self, path: PurePosixPath) -> None: ...
 

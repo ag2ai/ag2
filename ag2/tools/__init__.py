@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from ag2.events import ToolResult
+from ag2.exceptions import missing_optional_dependency
 
 from .builtin import (
     AnthropicBashTool,
@@ -31,6 +32,12 @@ from .shell import SandboxShellTool
 from .skills import MemorySkill, SkillPlugin, SkillSearchToolkit, SkillsToolkit
 from .toolkits import FilesystemToolkit, MCPAnswerPolicy, MCPServerConfig, MCPStdioServerConfig, MCPToolkit
 
+try:
+    from .sandbox.monty import MontyEnvironment, MontyMount
+except ImportError as e:
+    MontyEnvironment = missing_optional_dependency("MontyEnvironment", "monty", e)  # type: ignore[misc]
+    MontyMount = missing_optional_dependency("MontyMount", "monty", e)  # type: ignore[misc]
+
 __all__ = (
     "AnthropicBashTool",
     "CodeExecutionTool",
@@ -49,6 +56,8 @@ __all__ = (
     "MCPToolkit",
     "MemorySkill",
     "MemoryTool",
+    "MontyEnvironment",
+    "MontyMount",
     "NetworkPolicy",
     "PerplexitySearchToolkit",
     "SandboxCodeTool",

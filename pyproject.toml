@@ -35,7 +35,7 @@ keywords = ["ai", "agent", "autogen", "ag2", "ag2.ai", "ag2ai", "agentic"]
 
 requires-python = ">=3.11"
 
-version = "1.4.2"
+version = "1.4.3"
 
 classifiers = [
     "Development Status :: 5 - Production/Stable",
@@ -108,6 +108,7 @@ bedrock = ["aiobotocore>=3.9.1,<4"]
 dashscope = ["dashscope>=2.1.2,<3"]
 typesafe = ["typesafe-sdk>=0.7.5,<0.8"]
 
+monty = ["pydantic-monty>=1.7.0,<2"]
 redis = ["redis>=8.2.0,<9"]
 # SDK only: ag2 builds spans and hands them to whatever SpanProcessor the caller
 # passes in, so the exporter (console, OTLP over http/grpc, vendor SDK) is the
@@ -168,6 +169,7 @@ test = [
 # collected and run. This has no dev-extra equivalent; it is consumed directly
 # by the test CI workflow alongside the `test` group.
 optionals = [
+    "ag2[monty]",
     "ag2[redis]",
     "ag2[ag-ui]",
     "ag2[a2a]", # ag2.a2a — without it `test/a2a` importorskips itself out of the run
@@ -237,6 +239,7 @@ docs = [
     "ag2[dashscope]",                  # DashScope is exposed in the public API by the optional `ag2.config` module
     "ag2[xai]",                        # xAI is exposed in the public API by the optional `ag2.config` module
     "ag2[mistral]",                    # Mistral is exposed in the public API by the optional `ag2.config` module
+    "ag2[monty]",                      # MontyEnvironment in ag2.tools
     "ag2[redis]",                      # Redis is exposed in the public API by the optional `ag2.streams` module
     "watchdog>=4.0,<7",                # DiskKnowledgeStore (ag2.knowledge) — additional dependency
     "websockets>=14.0,<17",            # WsLink (ag2.network) — additional dependency
@@ -277,6 +280,7 @@ types = [
     # without these their imports are Any, which hides real errors (redis) or trips
     # `disallow_any_unimported` (prometheus_client)
     "ag2[redis, metrics]",
+    "ag2[monty]",
     # `ag2/textual.py` subclasses textual's `App`; unresolved, the base class is Any
     # and trips `disallow_any_unimported`. Not an extra: the TUI is an optional demo.
     "textual",

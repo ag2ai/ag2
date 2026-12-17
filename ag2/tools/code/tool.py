@@ -4,7 +4,9 @@
 
 from collections.abc import Iterable
 from contextlib import AsyncExitStack, ExitStack
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated
+
+from pydantic import Field
 
 from ag2.annotations import Context
 from ag2.middleware import BaseMiddleware, ToolMiddleware
@@ -67,6 +69,7 @@ class SandboxCodeTool(Tool):
                      is used as-is.
         languages: Defaults to Python and Bash for command factories, Python
                    only for interpreters. Pre-built environments set their own.
+                   At least one language must be enabled. Duplicates are advertised only once.
         runners: Override the language→runner mapping for command factories only.
         name / description / middleware: Tool wiring.
     """
@@ -93,7 +96,16 @@ class SandboxCodeTool(Tool):
         else:
             env = environment
 
-        async def run_code(code: str, language: CodeLanguage, ctx: Context) -> str:
+        advertised = list(dict.fromkeys(env.supported_languages))
+        if not advertised:
+            raise ValueError("SandboxCodeTool requires at least one language.")
+
+        # Narrow only the schema: disabled languages still get the adapter's exit code.
+        async def run_code(
+            code: str,
+            language: Annotated[CodeLanguage, Field(json_schema_extra={"enum": advertised})],
+            ctx: Context,
+        ) -> str:
             result = await env.run(code, language, context=ctx)
             if result.exit_code != 0:
                 suffix = f"[exit code: {result.exit_code}]"
@@ -104,7 +116,7 @@ class SandboxCodeTool(Tool):
         self._tool: FunctionTool = tool(
             run_code,
             name=name,
-            description=description.format(languages=", ".join(env.supported_languages)),
+            description=description.format(languages=", ".join(advertised)),
             middleware=middleware,
         )
         self.name = name

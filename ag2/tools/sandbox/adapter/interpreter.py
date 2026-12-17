@@ -14,7 +14,11 @@ if TYPE_CHECKING:
 
 @runtime_checkable
 class InterpreterFactory(Protocol):
-    """Open a direct execution session without requiring a command sandbox."""
+    """Open a direct execution session without requiring a command sandbox.
+
+    A factory may declare an ``interpreter_languages`` tuple to restrict the
+    languages enabled by the adapter. This is separate from any command backend.
+    """
 
     def open_interpreter(
         self, context: "ConversationContext | None" = None
@@ -37,6 +41,12 @@ class InterpreterAdapter:
         timeout: float | None = None,
     ) -> None:
         self._factory = factory
+        # A runtime protocol checks the name only, so it also matches unrelated methods.
+        available = getattr(factory, "interpreter_languages", None)
+        if isinstance(available, tuple):
+            languages = tuple(lang for lang in languages if lang in available)
+            if not languages:
+                raise ValueError(f"No enabled language is supported by this interpreter: {available}")
         self._languages = languages
         self._timeout = timeout
 
