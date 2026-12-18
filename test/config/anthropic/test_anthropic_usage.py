@@ -13,8 +13,13 @@ from anthropic.types import Message, TextBlock
 from anthropic.types import Usage as AnthropicUsage
 
 from ag2 import Context
+from ag2.config.anthropic.mappers import normalize_usage
 from ag2.events import Usage
 from test.config.anthropic._helpers import call_with_mocked_response, stream_response
+
+
+def test_normalize_usage_none() -> None:
+    assert normalize_usage(None) == Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
 
 
 @pytest.mark.asyncio()
