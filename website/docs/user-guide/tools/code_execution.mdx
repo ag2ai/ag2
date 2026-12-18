@@ -51,15 +51,19 @@ Choose **Monty** for short Python calculations, **Docker** for a local container
 
 <Tabs>
   <Tab title="Monty">
-Install the optional interpreter:
+Install AG2 and the Monty runtime separately:
 
 ```bash
-pip install "ag2[monty]"
+pip install "ag2>=1.4.4" "pydantic-monty>=1.7.0,<2"
 ```
+
+!!! note "Upgrading from AG2 1.4.3"
+    Replace `ag2[monty]` in your dependencies with the two packages above. Import `MontyEnvironment` and `MontyMount` from `ag2.extensions.monty` instead of `ag2.tools`. `SandboxCodeTool` stays in `ag2.tools`.
 
 ```python
 from ag2 import Agent
-from ag2.tools import MontyEnvironment, SandboxCodeTool
+from ag2.extensions.monty import MontyEnvironment
+from ag2.tools import SandboxCodeTool
 
 env = MontyEnvironment()
 agent = Agent("analyst", tools=[SandboxCodeTool(env)])
@@ -87,8 +91,9 @@ from tempfile import TemporaryDirectory
 
 from ag2 import Agent, Variable
 from ag2.events import ToolCallEvent, ToolResultsEvent
+from ag2.extensions.monty import MontyEnvironment, MontyMount
 from ag2.testing import TestConfig, TrackingConfig
-from ag2.tools import MontyEnvironment, MontyMount, SandboxCodeTool
+from ag2.tools import SandboxCodeTool
 
 async def main():
     with TemporaryDirectory() as directory:
@@ -128,8 +133,9 @@ from pydantic_monty import ExternalModule
 
 from ag2 import Agent
 from ag2.events import ToolCallEvent, ToolResultsEvent
+from ag2.extensions.monty import MontyEnvironment
 from ag2.testing import TestConfig, TrackingConfig
-from ag2.tools import MontyEnvironment, SandboxCodeTool
+from ag2.tools import SandboxCodeTool
 
 async def main():
     args = {"code": "import stats; stats.total([base, 22])", "language": "python"}
@@ -166,8 +172,9 @@ from pydantic_monty import ExternalModule
 
 from ag2 import Agent
 from ag2.events import ToolCallEvent, ToolResultsEvent
+from ag2.extensions.monty import MontyEnvironment
 from ag2.testing import TestConfig, TrackingConfig
-from ag2.tools import MontyEnvironment, SandboxCodeTool
+from ag2.tools import SandboxCodeTool
 
 def totals(rows):
     return pd.DataFrame(rows).groupby("currency")["amount"].sum().to_dict()
