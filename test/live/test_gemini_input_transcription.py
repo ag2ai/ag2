@@ -151,6 +151,37 @@ class TestGeminiInputTranscription:
             TranscriptionCompletedEvent("the weather today?"),
         ]
 
+    @pytest.mark.parametrize("model", ["gemini-4-live", "gemini-4-live-translate", "gemini-live-1"])
+    async def test_newer_model_transcription_is_complete_as_it_arrives(
+        self, certificate: Certificate, model: str
+    ) -> None:
+        transcripts = await _completed_transcripts(
+            certificate,
+            heard("Hello."),
+            heard("What is the weather today?"),
+            said("Sunny."),
+            gtypes.LiveServerContent(turn_complete=True),
+            model=model,
+        )
+
+        assert transcripts == [
+            TranscriptionCompletedEvent("Hello."),
+            TranscriptionCompletedEvent("What is the weather today?"),
+        ]
+
+    @pytest.mark.parametrize("model", ["gemini-2.0-flash-live-001", "gemini-live-2.5-flash-native-audio"])
+    async def test_gemini_2_live_name_fragments_are_joined(self, certificate: Certificate, model: str) -> None:
+        # Gemini 2.x Live names carry the version first or after `live`.
+        transcripts = await _completed_transcripts(
+            certificate,
+            heard("What is"),
+            heard(" the weather today?"),
+            gtypes.LiveServerContent(turn_complete=True),
+            model=model,
+        )
+
+        assert transcripts == [TranscriptionCompletedEvent("What is the weather today?")]
+
     async def test_gemini_3_5_translate_transcription_is_complete_as_it_arrives(self, certificate: Certificate) -> None:
         first = "What is the weather like in Paris today?"
         second = "Thanks. And what about tomorrow?"
