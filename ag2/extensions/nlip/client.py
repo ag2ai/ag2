@@ -66,6 +66,7 @@ class NlipClient(LLMClient):
 
         outgoing = build_request_message(
             text,
+            serializer=serializer,
             history_events=past_events,
             context=export_peer_variables(context.variables) or None,
             tool_schemas=function_schemas,

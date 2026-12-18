@@ -6,11 +6,13 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from fast_depends.library.serializer import SerializerProto
 from nlip_sdk.nlip import NLIP_Factory, NLIP_Message
 
 from ag2.events import (
     BaseEvent,
     ClientToolHandoff,
+    DataInput,
     Input,
     ModelMessage,
     ModelRequest,
@@ -59,6 +61,7 @@ class ParsedNlipRequest:
 def build_request_message(
     text: str,
     *,
+    serializer: SerializerProto,
     history_events: Sequence[BaseEvent] = (),
     context: dict[str, Any] | None = None,
     tool_schemas: Sequence[FunctionToolSchema] = (),
@@ -69,17 +72,20 @@ def build_request_message(
     NLIP sessions are stateless, so every request carries the full
     conversation history as a JSON submessage (``ag2_chat_history``) in
     addition to the plain-text top-level content — non-AG2 NLIP servers
-    can ignore the submessage and just answer the text.
+    can ignore the submessage and just answer the text. ``serializer``
+    encodes structured tool results, in the history and in
+    ``tool_results``; pass the one the model client received, so the
+    server's model reads them as a local model would.
     """
     msg = NLIP_Factory.create_text(text, language="english")
     if history_events:
-        msg.add_json(events_to_payload(history_events), label=LABEL_HISTORY)
+        msg.add_json(events_to_payload(history_events, serializer), label=LABEL_HISTORY)
     if context:
         msg.add_json(context, label=LABEL_CONTEXT)
     if tool_schemas:
         msg.add_json(schemas_to_payload(tool_schemas), label=LABEL_CLIENT_TOOLS)
     if tool_results:
-        msg.add_json(results_to_payload(tool_results), label=LABEL_TOOL_RESULTS)
+        msg.add_json(results_to_payload(tool_results, serializer), label=LABEL_TOOL_RESULTS)
     return msg
 
 
@@ -220,15 +226,27 @@ def payload_to_calls(payload: Mapping[str, Any]) -> list[ToolCallEvent]:
     return [payload_to_call(c) for c in payload.get("calls", []) if isinstance(c, Mapping)]
 
 
-def _tool_result_to_text(result: ToolResult) -> str:
-    return "".join(part.content if isinstance(part, TextInput) else str(part) for part in result.parts)
+def _tool_result_to_text(result: ToolResult, serializer: SerializerProto) -> str:
+    # A ``DataInput`` part (a tool that returned a ``dict``, a number, a
+    # list, …) is encoded with ``serializer``, as the provider mappers encode
+    # a local tool's result for the model. Other non-text parts fall back to
+    # ``str()``.
+    return "".join(_result_part_to_text(part, serializer) for part in result.parts)
 
 
-def result_event_to_payload(ev: ToolResultEvent) -> dict[str, Any]:
+def _result_part_to_text(part: Input, serializer: SerializerProto) -> str:
+    if isinstance(part, TextInput):
+        return part.content
+    if isinstance(part, DataInput):
+        return serializer.encode(part.data).decode()
+    return str(part)
+
+
+def result_event_to_payload(ev: ToolResultEvent, serializer: SerializerProto) -> dict[str, Any]:
     return {
         "id": ev.parent_id,
         "name": ev.name,
-        "content": _tool_result_to_text(ev.result),
+        "content": _tool_result_to_text(ev.result, serializer),
         "error": str(ev.error) if isinstance(ev, ToolErrorEvent) else None,
     }
 
@@ -244,8 +262,8 @@ def payload_to_result_event(entry: Mapping[str, Any]) -> ToolResultEvent:
     return ToolResultEvent(parent_id=parent_id, name=name, result=result)
 
 
-def results_to_payload(results: Iterable[ToolResultEvent]) -> dict[str, Any]:
-    return {"results": [result_event_to_payload(r) for r in results]}
+def results_to_payload(results: Iterable[ToolResultEvent], serializer: SerializerProto) -> dict[str, Any]:
+    return {"results": [result_event_to_payload(r, serializer) for r in results]}
 
 
 def payload_to_results(payload: Mapping[str, Any]) -> list[ToolResultEvent]:
@@ -255,17 +273,18 @@ def payload_to_results(payload: Mapping[str, Any]) -> list[ToolResultEvent]:
 # --- chat history (de)serialization -----------------------------------------
 
 
-def events_to_payload(events: Sequence[BaseEvent]) -> dict[str, Any]:
+def events_to_payload(events: Sequence[BaseEvent], serializer: SerializerProto) -> dict[str, Any]:
     """Serialize AG2 events into the ``ag2_chat_history`` wire shape.
 
     Transient events (``ModelMessageChunk``, lifecycle events, etc.) are
     dropped — they are conversation deltas, not durable state. Unknown
     event types are skipped silently so future event additions don't break
-    older clients/servers.
+    older clients/servers. ``serializer`` encodes structured tool results,
+    as for the ``ag2_tool_results`` submessage.
     """
     out: list[dict[str, Any]] = []
     for ev in events:
-        encoded = _event_to_dict(ev)
+        encoded = _event_to_dict(ev, serializer)
         if encoded is not None:
             out.append(encoded)
     return {"events": out}
@@ -284,19 +303,19 @@ def payload_to_events(payload: Mapping[str, Any]) -> list[BaseEvent]:
     return out
 
 
-def _event_to_dict(ev: BaseEvent) -> dict[str, Any] | None:
+def _event_to_dict(ev: BaseEvent, serializer: SerializerProto) -> dict[str, Any] | None:
     if isinstance(ev, ClientToolHandoff):
         return None
     if isinstance(ev, ModelRequest):
         return {"kind": _KIND_USER_INPUT, "parts": [_input_to_dict(p) for p in ev.parts]}
     if isinstance(ev, ToolResultsEvent):
-        return {"kind": _KIND_TOOL_RESULTS, "results": [result_event_to_payload(r) for r in ev.results]}
+        return {"kind": _KIND_TOOL_RESULTS, "results": [result_event_to_payload(r, serializer) for r in ev.results]}
     if isinstance(ev, ToolCallsEvent):
         return {"kind": _KIND_TOOL_CALLS, "calls": [call_to_payload(c) for c in ev.calls]}
     if isinstance(ev, ToolErrorEvent):
-        return result_event_to_payload(ev) | {"kind": _KIND_TOOL_RESULT}
+        return result_event_to_payload(ev, serializer) | {"kind": _KIND_TOOL_RESULT}
     if isinstance(ev, ToolResultEvent):
-        return result_event_to_payload(ev) | {"kind": _KIND_TOOL_RESULT}
+        return result_event_to_payload(ev, serializer) | {"kind": _KIND_TOOL_RESULT}
     if isinstance(ev, ToolCallEvent):
         return {"kind": _KIND_TOOL_CALL, **call_to_payload(ev)}
     if isinstance(ev, ModelResponse):
