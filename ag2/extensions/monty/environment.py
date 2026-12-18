@@ -4,7 +4,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from os import PathLike, fspath
 from pathlib import Path
@@ -24,7 +24,7 @@ from pydantic_monty import (
 )
 
 from ag2.annotations import Variable
-from ag2.context import ConversationContext
+from ag2.context import ConversationContext, _TurnState
 from ag2.tools.builtin._resolve import resolve_variable
 from ag2.tools.code.environment.base import CodeLanguage, CodeRunResult
 
@@ -86,11 +86,18 @@ class _CheckoutOptions(TypedDict):
     print_flush_interval: float | None
 
 
+@dataclass(slots=True)
+class _TurnSession:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    snapshot: bytes | None = field(default=None, repr=False)
+
+
 @dataclass(slots=True, kw_only=True)
 class _MontySandbox:
     _result_limit: ClassVar[int] = 100_000
 
     environment: "MontyEnvironment"
+    turn_state: _TurnState | None
     mounts: list[MontyMount]
     cwd: str | None
     os: OsHandler | None
@@ -109,6 +116,19 @@ class _MontySandbox:
 
     async def aclose(self) -> None:
         self._open = False
+
+    def _session(self) -> _TurnSession | None:
+        # A retained interpreter must not keep the snapshot alive past turn exit.
+        if self.turn_state is None:
+            return None
+        resources = self.turn_state.resources
+        if resources is None:
+            raise ValueError("Monty scope='turn' requires an active agent turn")
+        key = self.environment._turn_key
+        if key not in resources:
+            resources[key] = _TurnSession()
+        session: _TurnSession = resources[key]
+        return session
 
     def _execution_limits(self, timeout: float | None) -> ResourceLimits:
         limits: ResourceLimits = {
@@ -146,13 +166,17 @@ class _MontySandbox:
         output = CollectString(max_bytes=4 * self._result_limit)
         callback = self.environment.print_callback
         try:
-            async with asyncio.timeout(timeout):
+            turn = self._session()
+            async with asyncio.timeout(timeout), turn.lock if turn else nullcontext():
                 pool = await self.environment._get_pool()
                 async with pool.checkout(
                     limits=self._execution_limits(timeout),
                     external_modules=self.environment.external_modules,
                     **self.checkout,
                 ) as session:
+                    # Only restore bytes produced locally by this environment and turn.
+                    if turn is not None and turn.snapshot is not None:
+                        await session.load_session(turn.snapshot)
                     with ExitStack() as stack:
                         mounts = [stack.enter_context(spec._open()) for spec in self.mounts]
                         value = await session.feed_run(
@@ -165,17 +189,29 @@ class _MontySandbox:
                             inputs=self.inputs,
                             external_lookup=self.environment.external_lookup,
                         )
+                    result = self._result(output.output, value, 0)
+                    if turn is None or result.exit_code:
+                        return result
+                    snapshot = await session.dump()
+                    if len(snapshot) > self.environment.max_snapshot_bytes:
+                        return CodeRunResult("Monty snapshot too large. State unchanged; retain less data.", 1)
+                # Commit only after checkout cleanup succeeds; no await after publication.
+                turn.snapshot = snapshot
+                return result
         except TimeoutError as exc:
             detail = str(exc) or f"execution exceeded {timeout}s"
             return self._result(output.output, f"TimeoutError: {detail}", 1)
         except MontyError as exc:
             return self._result(output.output, str(exc), 1)
-        return self._result(output.output, value, 0)
 
 
 @dataclass(slots=True, kw_only=True)
 class MontyEnvironment:
-    """Run Monty's Python subset in a fresh session with no filesystem access by default.
+    """Run Monty's Python subset with no filesystem access by default.
+
+    ``scope="call"`` starts fresh for each snippet. ``scope="turn"`` keeps
+    Python state across successful calls in one agent turn, up to
+    ``max_snapshot_bytes`` of serialized state, without reserving a worker.
 
     Pass one ``MontyMount`` or a list of them as ``mount``.
     Each session opens its own directories and closes them on exit.
@@ -189,6 +225,10 @@ class MontyEnvironment:
     by the adapter timeout. Worker startup and mount setup failures propagate
     to the caller rather than returning host paths in the model's output.
     """
+
+    scope: Literal["call", "turn"] = "call"
+    max_snapshot_bytes: int = 8 * 1024**2
+    _turn_key: object = field(default_factory=object, init=False, repr=False, compare=False)
 
     # AsyncMonty: fixed for the lifetime of the pool.
     binary_path: str | PathLike[str] | None = None
@@ -226,6 +266,12 @@ class MontyEnvironment:
 
     _pool: AsyncMonty | None = field(default=None, init=False, repr=False, compare=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self.scope not in ("call", "turn"):
+            raise ValueError("Monty scope must be 'call' or 'turn'")
+        if self.max_snapshot_bytes <= 0:
+            raise ValueError("max_snapshot_bytes must be positive")
 
     async def _get_pool(self) -> AsyncMonty:
         async with self._lock:
@@ -277,9 +323,15 @@ class MontyEnvironment:
 
     def open_interpreter(self, context: ConversationContext | None = None) -> _MontySandbox:
         """Resolve per-call options without starting a worker until code runs."""
+        turn_state = None
+        if self.scope == "turn":
+            if context is None or context._turn_state is None or context._turn_state.resources is None:
+                raise ValueError("Monty scope='turn' requires an active agent turn")
+            turn_state = context._turn_state
         cwd = self._resolve(self.cwd, "cwd", context)
         return _MontySandbox(
             environment=self,
+            turn_state=turn_state,
             mounts=[self.mount] if isinstance(self.mount, MontyMount) else self.mount or [],
             os=self.os,
             cwd=fspath(cwd) if cwd is not None else None,

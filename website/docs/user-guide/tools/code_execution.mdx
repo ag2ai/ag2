@@ -65,13 +65,21 @@ from ag2 import Agent
 from ag2.extensions.monty import MontyEnvironment
 from ag2.tools import SandboxCodeTool
 
-env = MontyEnvironment()
+env = MontyEnvironment(scope="turn")
 agent = Agent("analyst", tools=[SandboxCodeTool(env)])
 ```
 
 Supply your model configuration when creating the agent or calling `agent.ask()`. Monty runs a subset of Python in a local worker process. Use built-ins, loops, functions and comprehensions for calculations. It doesn't provide Bash or packages from your Python environment. Host files are inaccessible by default.
 
-Each `MontyEnvironment` starts a worker pool on first use and shares it across calls on the same event loop. Each call checks out a fresh session with its own Python variables and mounts. After all calls finish, use `await env.aclose()` to stop the workers. You can also use `async with MontyEnvironment() as env:` for automatic cleanup.
+For multi-step calculations, use `scope="turn"`. If the agent runs `x = 40` and then `x + 2` in separate `run_code` calls during one `agent.ask()`, the second call returns `42`. Variables, functions and imports survive successful steps. A new `ask()` starts clean, even on the same stream. Concurrent turns are isolated. Calls to the same environment within a turn run one at a time; request dependent steps in separate model responses rather than relying on the order of parallel calls.
+
+The default, `scope="call"`, starts each snippet with fresh Python state. Use it for independent snippets or when calling the adapter outside an agent turn.
+
+With `scope="turn"`, AG2 keeps the last successful Monty snapshot in memory until the turn ends or is cancelled. Errors, timeouts, cancellation and oversized results leave the previous snapshot unchanged. Set `max_snapshot_bytes` to change the 8 MiB limit on retained state. This limit applies after serialization, not to peak memory during execution.
+
+Snapshots preserve interpreter state, not host resources. Mounts reopen and `inputs` are supplied on each call. Host `ClassInstance` objects cannot resume their methods after restore. Writes to host files and side effects of host callbacks cannot be rolled back.
+
+Each `MontyEnvironment` starts a worker pool on first use and shares it across calls on the same event loop. Both scopes return the worker after each call, including while the model decides what to do next. After all calls finish, use `await env.aclose()` to stop the workers. You can also use `async with MontyEnvironment(scope="turn") as env:` for automatic cleanup.
 
 The tool returns printed output followed by the last expression's value, if not `None`. For example, `print('total'); sum(range(4))` returns `total` and `6` on separate lines. Python errors include a nonzero exit code. Printed output and the final value or error share a 100,000-character budget. Oversized or deeply nested results return an error.
 
