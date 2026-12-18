@@ -515,8 +515,12 @@ def test_toolkit_middleware_forwarded_to_non_function_tool() -> None:
     async def approval_middleware(call_next, event, context):  # type: ignore[no-untyped-def]
         return await call_next(event, context)
 
-    toolkit = Toolkit(RecordingTool(), middleware=[approval_middleware])
+    toolkit = Toolkit(RecordingTool(), RecordingTool(), middleware=[approval_middleware])
     with ExitStack() as stack:
-        toolkit.register(stack, context=None)  # type: ignore[arg-type]
+        # A generator must reach every tool, not just the first one.
+        toolkit.register(stack, context=None, middleware=(m for m in [approval_middleware]))  # type: ignore[arg-type]
 
-    assert forwarded == [(approval_middleware,)]
+    assert forwarded == [
+        (approval_middleware, approval_middleware),
+        (approval_middleware, approval_middleware),
+    ]
