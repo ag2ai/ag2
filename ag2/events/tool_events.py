@@ -102,13 +102,14 @@ class ToolCallEvent(ToolEvent):
     def replay_arguments(self) -> str:
         """Arguments as a JSON string for replaying this call to a provider.
 
-        If parsing fails, preserve the original string so the call and its
-        error result can still be sent together. Execution uses
-        :attr:`serialized_arguments` instead and reports the parse error.
+        Use the current raw arguments, not a decoded value cached before
+        middleware edited them. If parsing fails, preserve the original string
+        so the call and its error result can still be sent together. Execution
+        uses :attr:`serialized_arguments` instead and reports the parse error.
         """
         try:
-            return json.dumps(self.serialized_arguments)
-        except json.JSONDecodeError:
+            return json.dumps(json.loads(self.arguments or "{}"))
+        except (ValueError, RecursionError):
             return self.arguments
 
     def replay_arguments_dict(self) -> dict[str, Any]:
