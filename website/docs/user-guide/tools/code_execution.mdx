@@ -9,9 +9,9 @@ AG2 supports two ways to let an agent run code: have the LLM provider execute it
 
 | | Built-in Provider | Client-side (`SandboxCodeTool`) |
 | :--- | :--- | :--- |
-| **Where it runs** | Provider's sandbox | A backend you supply (Monty, E2B, Tenki, Daytona, boxd, Docker, custom) |
+| **Where it runs** | Provider's sandbox | A backend you supply (Monty, E2B, Tenki, Daytona, boxd, BlinkVM, Docker, custom) |
 | **Setup** | Add the tool, done | Choose / configure a backend |
-| **Cost** | Bundled in provider tokens | Your sandbox bill (E2B/Tenki/Daytona/boxd) or free (local Docker) |
+| **Cost** | Bundled in provider tokens | Your sandbox bill (E2B/Tenki/Daytona/boxd/BlinkVM) or free (local Docker) |
 | **Custom packages, images** | No | Backend-dependent |
 | **State persistence** | Provider-defined | Backend-dependent |
 | **Provider support** | Only providers with native code-exec | Any provider |
@@ -42,12 +42,12 @@ See the [Built-in Tools page](/docs/user-guide/tools/builtin_tools#code-executio
 `SandboxCodeTool` exposes a `run_code(code, language)` function the agent can call. Because it's a regular function tool, it works on **any** model provider. The tool wraps an `InterpreterFactory` such as `MontyEnvironment` in an `InterpreterAdapter` for direct execution. It wraps a command-based `SandboxFactory` in a `CodeAdapter`. You can also pass a ready-to-use [`CodeEnvironment`](https://github.com/ag2ai/ag2/blob/main/ag2/tools/code/environment/base.py){.external-link target="_blank"}.
 
 !!! note "`environment` is required"
-    `SandboxCodeTool` has no default backend. Pass `MontyEnvironment`, `E2BEnvironment`, `TenkiEnvironment().code_environment()`, `DaytonaEnvironment`, `BoxdEnvironment`, `DockerEnvironment`, or your own `CodeEnvironment` implementation. Tenki needs the `code_environment()` call because its guest image ships `python3` rather than `python`.
+    `SandboxCodeTool` has no default backend. Pass `MontyEnvironment`, `E2BEnvironment`, `TenkiEnvironment().code_environment()`, `DaytonaEnvironment`, `BoxdEnvironment`, `BlinkVMEnvironment`, `DockerEnvironment`, or your own `CodeEnvironment` implementation. Tenki needs the `code_environment()` call because its guest image ships `python3` rather than `python`.
 
 !!! note "When to use this"
     You need custom packages or images, persistent state across calls, your own infrastructure, or you're working with a provider that doesn't have a native code-execution capability.
 
-Choose **Monty** for short Python calculations, **Docker** for a local container, or **E2B**, **Tenki**, **Daytona** or **boxd** for hosted execution. You can also implement your own backend.
+Choose **Monty** for short Python calculations, **Docker** for a local container, or **E2B**, **Tenki**, **Daytona**, **boxd** or **BlinkVM** for hosted execution. You can also implement your own backend.
 
 <Tabs>
   <Tab title="Monty">
@@ -326,6 +326,33 @@ async with env:
 `BoxdEnvironment` reads `BOXD_API_KEY`, `BOXD_BASE_URL` and `BOXD_REGION` from the environment by default. The default Ubuntu image ships `python`, `bash` and `node`, so `python`, `bash` and `javascript` run with the default runners; `javascript` still has to be enabled with `SandboxCodeTool(env, languages=("python", "bash", "javascript"))`. See the [boxd extension guide](/docs/user-guide/extensions/boxd) for lifecycle, isolation and machine size.
   </Tab>
 
+  <Tab title="BlinkVM">
+[BlinkVM](https://blinkvm.dev/){.external-link target="_blank"} runs each sandbox in its own Linux microVM, with a bounded server-side lifetime.
+
+```bash
+pip install "ag2[anthropic]" "blinkvm>=1.0.4,<2"
+```
+
+```python linenums="1"
+from ag2 import Agent
+from ag2.config import AnthropicConfig
+from ag2.extensions.blinkvm import BlinkVMEnvironment
+from ag2.tools import SandboxCodeTool
+
+env = BlinkVMEnvironment()
+async with env:
+    agent = Agent(
+        "analyst",
+        config=AnthropicConfig(model="claude-sonnet-5"),
+        tools=[SandboxCodeTool(env)],
+    )
+    reply = await agent.ask("Compute the 50th Fibonacci number in Python.")
+    print(await reply.content())
+```
+
+`BlinkVMEnvironment` reads `BLINK_SANDBOX_API_KEY`. The default template ships `python`, `bash` and `node`, so `python`, `bash` and `javascript` run with the default runners; `javascript` still has to be enabled with `SandboxCodeTool(env, languages=("python", "bash", "javascript"))`. See the [BlinkVM Sandbox extension guide](/docs/user-guide/extensions/blinkvm) for templates, lifetime, and networking options.
+  </Tab>
+
   <Tab title="Docker">
 A local container managed via the Docker daemon. Free, cross-platform (Mac/Linux/Win via Docker Desktop), real container isolation.
 
@@ -402,11 +429,11 @@ async with DaytonaEnvironment(image="python:3.12") as env:
 # sandbox deleted here
 ```
 
-The same pattern works with `E2BEnvironment`, `TenkiEnvironment`, `BoxdEnvironment`, `DockerEnvironment` (container stopped + removed), and any other backend that implements `__aenter__` / `__aexit__`.
+The same pattern works with `E2BEnvironment`, `TenkiEnvironment`, `BoxdEnvironment`, `BlinkVMEnvironment`, `DockerEnvironment` (container stopped + removed), and any other backend that implements `__aenter__` / `__aexit__`.
 
 ### Credentials and runtime config
 
-`DaytonaEnvironment` accepts [`Variable`](/docs/user-guide/context/variables) markers for `api_key`, `api_url`, `target`, `image`, `snapshot`, and `env_vars`. `TenkiEnvironment` accepts them for `api_key`, `api_url`, `workspace_id`, `image`, and `env_vars`. `E2BEnvironment` accepts them for `api_key`, `template`, and `env_vars`. `BoxdEnvironment` accepts them for `api_key`, `base_url`, `region`, `name`, `image`, `env_vars`, and `labels`. `DockerEnvironment` accepts them for `image`, `env_vars`, and `network_mode`. Variables resolve from `context.variables` on the first `run_code` call — useful for multi-tenant setups:
+`DaytonaEnvironment` accepts [`Variable`](/docs/user-guide/context/variables) markers for `api_key`, `api_url`, `target`, `image`, `snapshot`, and `env_vars`. `TenkiEnvironment` accepts them for `api_key`, `api_url`, `workspace_id`, `image`, and `env_vars`. `E2BEnvironment` accepts them for `api_key`, `template`, and `env_vars`. `BoxdEnvironment` accepts them for `api_key`, `base_url`, `region`, `name`, `image`, `env_vars`, and `labels`. `BlinkVMEnvironment` accepts them for `api_key`, `template`, and `env_vars`. `DockerEnvironment` accepts them for `image`, `env_vars`, and `network_mode`. Variables resolve from `context.variables` on the first `run_code` call — useful for multi-tenant setups:
 
 ```python linenums="1"
 from ag2 import Variable
