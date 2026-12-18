@@ -61,7 +61,7 @@ wheels = [
 
 [[package]]
 name = "ag2"
-version = "1.4.3"
+version = "1.4.4"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
@@ -125,9 +125,6 @@ metrics = [
 mistral = [
     { name = "mistralai" },
 ]
-monty = [
-    { name = "pydantic-monty" },
-]
 ollama = [
     { name = "ollama" },
 ]
@@ -158,7 +155,7 @@ zai = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "ag2", extra = ["a2a", "acp", "ag-ui", "anthropic", "dashscope", "ddgs", "elevenlabs", "gemini", "mcp", "mcp-ui", "metrics", "mistral", "monty", "ollama", "openai", "perplexity", "redis", "tavily", "tracing", "typesafe", "xai", "zai"] },
+    { name = "ag2", extra = ["a2a", "acp", "ag-ui", "anthropic", "dashscope", "ddgs", "elevenlabs", "gemini", "mcp", "mcp-ui", "metrics", "mistral", "ollama", "openai", "perplexity", "redis", "tavily", "tracing", "typesafe", "xai", "zai"] },
     { name = "boxd" },
     { name = "codespell" },
     { name = "daytona" },
@@ -184,6 +181,7 @@ dev = [
     { name = "nlip-server" },
     { name = "pillow" },
     { name = "prek" },
+    { name = "pydantic-monty" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-cov" },
@@ -210,7 +208,7 @@ dev = [
     { name = "zizmor" },
 ]
 docs = [
-    { name = "ag2", extra = ["a2a", "ag-ui", "anthropic", "dashscope", "ddgs", "gemini", "metrics", "mistral", "monty", "ollama", "openai", "perplexity", "redis", "tavily", "tracing", "xai"] },
+    { name = "ag2", extra = ["a2a", "ag-ui", "anthropic", "dashscope", "ddgs", "gemini", "metrics", "mistral", "ollama", "openai", "perplexity", "redis", "tavily", "tracing", "xai"] },
     { name = "boxd" },
     { name = "daytona" },
     { name = "docker" },
@@ -229,6 +227,7 @@ docs = [
     { name = "mkdocs-redirects" },
     { name = "nlip-sdk" },
     { name = "nlip-server" },
+    { name = "pydantic-monty" },
     { name = "pyyaml" },
     { name = "safetensors" },
     { name = "tenki" },
@@ -247,7 +246,7 @@ lint = [
 ]
 optionals = [
     { name = "a2a-sdk", extra = ["signing", "sqlite", "telemetry"] },
-    { name = "ag2", extra = ["a2a", "a2ui", "acp", "ag-ui", "anthropic", "bedrock", "dashscope", "ddgs", "elevenlabs", "gemini", "mcp", "mcp-ui", "metrics", "mistral", "monty", "ollama", "openai", "perplexity", "redis", "tavily", "tracing", "typesafe", "xai", "zai"] },
+    { name = "ag2", extra = ["a2a", "a2ui", "acp", "ag-ui", "anthropic", "bedrock", "dashscope", "ddgs", "elevenlabs", "gemini", "mcp", "mcp-ui", "metrics", "mistral", "ollama", "openai", "perplexity", "redis", "tavily", "tracing", "typesafe", "xai", "zai"] },
     { name = "agent-client-protocol", extra = ["http"] },
     { name = "boxd" },
     { name = "daytona" },
@@ -256,6 +255,7 @@ optionals = [
     { name = "exa-py" },
     { name = "firecrawl-py" },
     { name = "mistralai", extra = ["realtime"] },
+    { name = "pydantic-monty" },
     { name = "safetensors" },
     { name = "tenki" },
     { name = "tinyfish" },
@@ -288,7 +288,7 @@ test-core = [
     { name = "pytest-timeout" },
 ]
 types = [
-    { name = "ag2", extra = ["a2a", "acp", "ag-ui", "anthropic", "dashscope", "ddgs", "elevenlabs", "gemini", "mcp", "mcp-ui", "metrics", "mistral", "monty", "ollama", "openai", "perplexity", "redis", "typesafe", "xai", "zai"] },
+    { name = "ag2", extra = ["a2a", "acp", "ag-ui", "anthropic", "dashscope", "ddgs", "elevenlabs", "gemini", "mcp", "mcp-ui", "metrics", "mistral", "ollama", "openai", "perplexity", "redis", "typesafe", "xai", "zai"] },
     { name = "boxd" },
     { name = "daytona" },
     { name = "dirty-equals" },
@@ -301,6 +301,7 @@ types = [
     { name = "nlip-sdk" },
     { name = "nlip-server" },
     { name = "pillow" },
+    { name = "pydantic-monty" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-cov" },
@@ -346,7 +347,6 @@ requires-dist = [
     { name = "perplexityai", marker = "extra == 'perplexity'", specifier = ">=0.30.0,<1" },
     { name = "prometheus-client", marker = "extra == 'metrics'", specifier = ">=0.20.0,<0.30.0" },
     { name = "pydantic", specifier = ">=2.6.1,<3" },
-    { name = "pydantic-monty", marker = "extra == 'monty'", specifier = ">=1.7.0,<2" },
     { name = "pyyaml", specifier = ">=6.0.2" },
     { name = "redis", marker = "extra == 'redis'", specifier = ">=8.2.0,<9" },
     { name = "starlette", marker = "extra == 'a2ui'", specifier = ">=0.40,<2" },
@@ -357,7 +357,7 @@ requires-dist = [
     { name = "xai-sdk", marker = "extra == 'xai'", specifier = ">=1.21.0,<2" },
     { name = "zai-sdk", marker = "extra == 'zai'", specifier = ">=0.2.3,<1" },
 ]
-provides-extras = ["a2a", "a2ui", "acp", "ag-ui", "openai", "anthropic", "gemini", "elevenlabs", "xai", "zai", "mistral", "ollama", "bedrock", "dashscope", "typesafe", "monty", "redis", "tracing", "metrics", "tavily", "ddgs", "perplexity", "mcp", "mcp-ui"]
+provides-extras = ["a2a", "a2ui", "acp", "ag-ui", "openai", "anthropic", "gemini", "elevenlabs", "xai", "zai", "mistral", "ollama", "bedrock", "dashscope", "typesafe", "redis", "tracing", "metrics", "tavily", "ddgs", "perplexity", "mcp", "mcp-ui"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -371,7 +371,6 @@ dev = [
     { name = "ag2", extras = ["mcp-ui"] },
     { name = "ag2", extras = ["metrics"] },
     { name = "ag2", extras = ["mistral"] },
-    { name = "ag2", extras = ["monty"] },
     { name = "ag2", extras = ["ollama"] },
     { name = "ag2", extras = ["openai"] },
     { name = "ag2", extras = ["openai", "anthropic", "gemini", "mistral", "xai", "zai", "ollama", "dashscope", "typesafe", "elevenlabs", "a2a", "ag-ui", "acp"] },
@@ -405,6 +404,7 @@ dev = [
     { name = "nlip-server", specifier = ">=0.1.3,<1" },
     { name = "pillow" },
     { name = "prek", specifier = "==0.5.4" },
+    { name = "pydantic-monty", specifier = ">=1.7.0,<2" },
     { name = "pytest", specifier = "==9.1.1" },
     { name = "pytest-asyncio", specifier = "==1.4.0" },
     { name = "pytest-cov", specifier = "==7.1.0" },
@@ -438,7 +438,6 @@ docs = [
     { name = "ag2", extras = ["gemini"] },
     { name = "ag2", extras = ["metrics"] },
     { name = "ag2", extras = ["mistral"] },
-    { name = "ag2", extras = ["monty"] },
     { name = "ag2", extras = ["ollama"] },
     { name = "ag2", extras = ["openai"] },
     { name = "ag2", extras = ["redis"] },
@@ -463,6 +462,7 @@ docs = [
     { name = "mkdocs-redirects", specifier = "==1.2.3" },
     { name = "nlip-sdk", specifier = ">=0.1.0,<1" },
     { name = "nlip-server", specifier = ">=0.1.3,<1" },
+    { name = "pydantic-monty", specifier = ">=1.7.0,<2" },
     { name = "pyyaml", specifier = "==6.0.3" },
     { name = "safetensors", specifier = ">=0.4.3,<1" },
     { name = "tenki", specifier = ">=1.4.0,<2" },
@@ -494,7 +494,6 @@ optionals = [
     { name = "ag2", extras = ["mcp-ui"] },
     { name = "ag2", extras = ["metrics"] },
     { name = "ag2", extras = ["mistral"] },
-    { name = "ag2", extras = ["monty"] },
     { name = "ag2", extras = ["ollama"] },
     { name = "ag2", extras = ["openai"] },
     { name = "ag2", extras = ["redis"] },
@@ -511,6 +510,7 @@ optionals = [
     { name = "exa-py", specifier = ">=2.12.1,<3" },
     { name = "firecrawl-py", specifier = ">=4.53,<5" },
     { name = "mistralai", extras = ["realtime"], specifier = ">=3.9.0,<4" },
+    { name = "pydantic-monty", specifier = ">=1.7.0,<2" },
     { name = "safetensors", specifier = ">=0.4.3,<1" },
     { name = "tenki", specifier = ">=1.4.0,<2" },
     { name = "tinyfish", specifier = ">=0.5,<0.6" },
@@ -547,7 +547,6 @@ types = [
     { name = "ag2", extras = ["ddgs", "perplexity"] },
     { name = "ag2", extras = ["mcp"] },
     { name = "ag2", extras = ["mcp-ui"] },
-    { name = "ag2", extras = ["monty"] },
     { name = "ag2", extras = ["openai", "anthropic", "gemini", "mistral", "xai", "zai", "ollama", "dashscope", "typesafe", "elevenlabs", "a2a", "ag-ui", "acp"] },
     { name = "ag2", extras = ["redis", "metrics"] },
     { name = "boxd", specifier = ">=0.3.0,<1" },
@@ -562,6 +561,7 @@ types = [
     { name = "nlip-sdk", specifier = ">=0.1.0,<1" },
     { name = "nlip-server", specifier = ">=0.1.3,<1" },
     { name = "pillow" },
+    { name = "pydantic-monty", specifier = ">=1.7.0,<2" },
     { name = "pytest", specifier = "==9.1.1" },
     { name = "pytest-asyncio", specifier = "==1.4.0" },
     { name = "pytest-cov", specifier = "==7.1.0" },
