@@ -31,6 +31,7 @@ from openai.types.realtime.realtime_audio_input_turn_detection_param import Sema
 
 from ag2.context import ConversationContext
 from ag2.events import (
+    AudioInterruptedEvent,
     DataInput,
     ModelMessage,
     ModelMessageChunk,
@@ -328,6 +329,9 @@ class RealTimeConfig(RealtimeConfig):
         audio_input = audio.get("input") if audio else None
         transcription = audio_input.get("transcription") if audio_input else None
         transcription_model = transcription.get("model") if transcription else None
+        turn_detection = audio_input.get("turn_detection") if audio_input else None
+        # With `interrupt_response` off, the server lets the reply continue while the user speaks.
+        interrupt_on_speech = turn_detection.get("interrupt_response", True) if turn_detection else True
 
         async with self.client.realtime.connect(model=self.model) as conn:
             await conn.session.update(session=final_session)
@@ -343,7 +347,13 @@ class RealTimeConfig(RealtimeConfig):
                 context.stream.where(ToolResultEvent).sub_scope(_forward_tool_result),
             ):
                 recv_task = asyncio.create_task(
-                    _pump_events(conn, context, self.model, transcription_model=transcription_model)
+                    _pump_events(
+                        conn,
+                        context,
+                        self.model,
+                        transcription_model=transcription_model,
+                        interrupt_on_speech=interrupt_on_speech,
+                    )
                 )
 
                 try:
@@ -428,6 +438,7 @@ async def _pump_events(
     model: str,
     *,
     transcription_model: str | None,
+    interrupt_on_speech: bool,
 ) -> None:
     text = ""
     async for event in conn:
@@ -441,6 +452,10 @@ async def _pump_events(
                     UsageEvent(usage, kind="transcription", model=transcription_model, provider="openai"),
                 )
             await context.send(TranscriptionCompletedEvent(event.transcript))
+        elif event.type == "input_audio_buffer.speech_started" and interrupt_on_speech:
+            # The user started talking. The server stops a reply in progress,
+            # but audio it already sent may still be queued in the player.
+            await context.send(AudioInterruptedEvent())
         elif event.type == "response.output_audio.delta":
             await context.send(SynthesizedAudioEvent(base64.b64decode(event.delta)))
         elif (
