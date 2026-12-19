@@ -4,6 +4,8 @@
 
 """Tests for the threshold combinator (``ag2.eval.scorers.threshold``)."""
 
+import math
+
 import pytest
 from dirty_equals import IsPartialDict
 
@@ -148,6 +150,20 @@ async def test_custom_key() -> None:
 async def test_no_bound_raises_at_construction() -> None:
     with pytest.raises(ValueError):
         threshold(raw)
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        {"at_least": 0.8, "at_most": 0.2},
+        {"at_least": math.nan},
+        {"at_most": math.nan},
+        {"at_least": 0.5, "at_most": math.nan},
+    ],
+)
+def test_unsatisfiable_bounds_raise_at_construction(bounds: dict[str, float]) -> None:
+    with pytest.raises(ValueError):
+        threshold(raw, **bounds)
 
 
 @pytest.mark.asyncio()
