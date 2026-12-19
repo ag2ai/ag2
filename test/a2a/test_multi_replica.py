@@ -22,7 +22,7 @@ from ag2.a2a.testing import ToolRoundsConfig, make_test_client_factory, make_tes
 from ag2.events import ToolCallEvent, ToolResultEvent, ToolResultsEvent
 from ag2.testing import TestConfig, TrackingConfig
 
-from ._helpers import GatedExecutor, Switchboard
+from ._helpers import GatedExecutor, HttpTransport, Switchboard
 from ._http_server import serve_over_http
 
 pytest.importorskip("aiosqlite")
@@ -76,7 +76,7 @@ async def test_a_task_created_on_one_replica_is_visible_on_another(tmp_path: Pat
 )
 @pytest.mark.asyncio
 async def test_every_http_transport_serves_the_shared_store(
-    tmp_path: Path, prefer: str, make_factory: Callable[..., Callable[[], httpx.AsyncClient]]
+    tmp_path: Path, prefer: HttpTransport, make_factory: Callable[..., Callable[[], httpx.AsyncClient]]
 ) -> None:
     # Wiring is per-transport, so one transport working proves nothing about the others.
     async with _replica(tmp_path) as one, _replica(tmp_path) as two:

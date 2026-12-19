@@ -42,7 +42,7 @@ from ag2.a2a.mappers.messages import build_user_message
 from ag2.a2a.mappers.parts import is_data_part_with_mime
 from ag2.a2a.testing import ObservedAgentExecutor, TaskStatusRecorder
 from ag2.context import ConversationContext
-from ag2.events import ClientToolCallEvent, ModelMessageChunk, TextInput, ToolCallEvent
+from ag2.events import BaseEvent, ClientToolCallEvent, ModelMessageChunk, TextInput, ToolCallEvent
 from ag2.observers import observer
 from ag2.testing import Gate, TestConfig
 from ag2.tools.final.function_tool import FunctionDefinition, FunctionToolSchema
@@ -437,6 +437,7 @@ class TestCancelRacingTheTurn:
 
     @pytest.mark.parametrize("kind", ["text", "tool-call", "custom-artifact"])
     async def test_cancel_waits_for_an_inflight_artifact(self, kind: str) -> None:
+        event: BaseEvent
         if kind == "text":
             event = ModelMessageChunk("thinking")
         elif kind == "tool-call":

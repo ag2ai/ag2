@@ -4,7 +4,7 @@
 
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import Literal, TypeAlias
 from uuid import uuid4
 
 import grpc.aio
@@ -31,7 +31,10 @@ from ag2.events import (
     BaseEvent,
     ModelMessageChunk,
 )
+from ag2.hitl import HumanHook
 from ag2.testing import Gate, TestConfig, TrackingConfig, Turn
+
+HttpTransport: TypeAlias = Literal["jsonrpc", "rest"]
 
 
 def a2a_config(agent: Agent) -> A2AConfig:
@@ -166,13 +169,7 @@ def make_pair(
     for tool in server_tools:
         server_agent.tool(tool)
 
-    server_kwargs: dict[str, Any] = {}
-    if task_store is not None:
-        server_kwargs["task_store"] = task_store
-    if push_config_store is not None:
-        server_kwargs["push_config_store"] = push_config_store
-
-    server = A2AServer(server_agent, **server_kwargs)
+    server = A2AServer(server_agent, task_store=task_store, push_config_store=push_config_store)
     factory = make_test_client_factory(server, url=server_url)
 
     client_config = A2AConfig(
@@ -194,27 +191,17 @@ def make_executor_pair(
     streaming: bool = False,
     task_store: TaskStore | None = None,
     push_config_store: PushNotificationConfigStore | None = None,
-    hitl_hook: Callable[..., Any] | None = None,
+    hitl_hook: HumanHook | None = None,
 ) -> ExecutorPair:
     server_agent = Agent("server-stub", config=TestConfig("unused"))
 
-    server_kwargs: dict[str, Any] = {}
-    if task_store is not None:
-        server_kwargs["task_store"] = task_store
-    if push_config_store is not None:
-        server_kwargs["push_config_store"] = push_config_store
-
-    server = A2AServer(server_agent, executor=executor, **server_kwargs)
+    server = A2AServer(server_agent, executor=executor, task_store=task_store, push_config_store=push_config_store)
     factory = make_test_client_factory(server, url=server_url)
-
-    client_kwargs: dict[str, Any] = {}
-    if hitl_hook is not None:
-        client_kwargs["hitl_hook"] = hitl_hook
 
     client = Agent(
         "client",
         config=A2AConfig(card_url=server_url, httpx_client_factory=factory, streaming=streaming),
-        **client_kwargs,
+        hitl_hook=hitl_hook,
     )
     return ExecutorPair(server=server, executor=executor, client=client)
 
