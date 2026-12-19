@@ -5,6 +5,7 @@
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
+from a2a.plugins import Plugin, sequential
 from a2a.server.agent_execution import AgentExecutor as A2AAgentExecutorBase
 from a2a.server.cluster import TaskEventStream, VersionedTaskStore
 from a2a.server.tasks import (
@@ -51,8 +52,11 @@ class A2AServer:
     :py:meth:`build_jsonrpc` and :py:meth:`build_rest` return a Starlette
     ASGI app; :py:meth:`build_grpc` returns a ``grpc.aio.Server``.
 
-    A2A spec doesn't define middleware — attach cross-cutting concerns
-    (CORS, auth, tracing) to the returned transport object directly.
+    Pass ``plugins`` to run A2A SDK plugins in registration order on this server's
+    request handlers across all transports. A non-empty sequence replaces the
+    SDK's global manager for those handlers without modifying it. Omitting plugins
+    keeps the SDK default. Attach transport middleware (such as CORS or auth) to
+    the returned transport object directly.
 
     Cluster mode: pass a ``VersionedTaskStore`` together with an
     ``event_stream`` (for example the SDK's ``VersionedDatabaseTaskStore``
@@ -87,6 +91,7 @@ class A2AServer:
         "_executor",
         "_extended_card",
         "_extended_card_modifier",
+        "_plugins",
         "_push_config_store",
         "_push_sender",
         "_push_url_validator",
@@ -109,6 +114,7 @@ class A2AServer:
         push_url_validator: Callable[[str], Awaitable[bool]] | None = None,
         executor: A2AAgentExecutorBase | None = None,
         validate_input_modes: bool = False,
+        plugins: Sequence[Plugin] = (),
     ) -> None:
         if push_url_validator is not None and push_config_store is None:
             raise ValueError(
@@ -140,6 +146,7 @@ class A2AServer:
         self._push_sender = push_sender
         self._push_url_validator = push_url_validator
         self._validate_input_modes = validate_input_modes
+        self._plugins = sequential(*plugins) if plugins else None
         # ``executor`` is escape-hatch for tests / advanced use cases that
         # need a custom ``AgentExecutor``. Default wraps the supplied agent.
         self._executor = executor if executor is not None else AgentExecutor(agent)
@@ -178,6 +185,7 @@ class A2AServer:
             "push_sender": self._push_sender,
             "push_url_validator": self._push_url_validator,
             "validate_input_modes": self._validate_input_modes,
+            "plugins": self._plugins,
         }
         if include_card_modifier:
             kwargs["card_modifier"] = self._card_modifier

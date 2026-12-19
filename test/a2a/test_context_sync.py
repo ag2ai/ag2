@@ -20,6 +20,7 @@ from a2a.server.agent_execution import RequestContext
 from a2a.server.events import EventQueue
 from a2a.server.tasks import TaskUpdater
 from a2a.types import Message, Part, SendMessageRequest, Task, TaskState, TaskStatus
+from dirty_equals import IsPartialDict
 
 from ag2 import Agent
 from ag2.a2a import A2AConfig, A2AServer, build_card
@@ -30,6 +31,7 @@ from ag2.events import HumanInputRequest, TextInput, ToolCallEvent
 from ag2.middleware import approval_required
 from ag2.middleware.builtin.tools.approval import BYPASS_KEY
 from ag2.testing import TestConfig, TrackingConfig
+from test._peer_variables import scoped_peer_scenario
 
 SERVER_URL = "http://test"
 PREAPPROVAL: dict[str, Any] = {BYPASS_KEY: {"delete_account": True}}
@@ -209,6 +211,21 @@ class TestDelegatingLeg:
 
         [sent] = executor.sent_variables
         assert sent == {"tenant_note": "acme"}
+
+
+@pytest.mark.asyncio
+async def test_two_agents_keep_ownership_of_scoped_variables() -> None:
+    scenario = scoped_peer_scenario()
+    config = TrackingConfig(TestConfig("ok"))
+    server = A2AServer(Agent("server-agent", config=config, variables=scenario.server_defaults))
+    client = client_for(server, variables=scenario.client_defaults)
+
+    reply = await client.ask("hi", variables=scenario.request_variables)
+
+    [call] = config.calls
+    assert call.variables == scenario.expected_server
+    assert dict(reply.context.variables) == IsPartialDict(scenario.expected_client)
+    assert "server_outline" not in reply.context.variables
 
 
 def test_reserved_keys_cannot_ride_extra_metadata() -> None:

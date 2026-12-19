@@ -5,8 +5,18 @@
 import pytest
 
 from ag2 import Agent
-from ag2.events import ModelRequest, TextInput
+from ag2.events import (
+    ClientToolHandoff,
+    ModelRequest,
+    ModelResponse,
+    TextInput,
+    ToolCallEvent,
+    ToolCallsEvent,
+    ToolResultEvent,
+    ToolResultsEvent,
+)
 from ag2.extensions.nlip import NlipConfig, NlipServer
+from ag2.extensions.nlip.mappers import build_request_message, parse_request_message
 from ag2.extensions.nlip.testing import make_test_client_factory
 from ag2.testing import TestConfig, TrackingConfig
 
@@ -26,6 +36,26 @@ def _make_pair(*events: str, server_url: str = "http://test") -> tuple[NlipServe
 
 @pytest.mark.asyncio
 class TestE2E:
+    async def test_mixed_tool_batch_resumes_after_history_round_trip(self) -> None:
+        local = ToolCallEvent(name="local")
+        remote = ToolCallEvent(name="remote")
+        response = ModelResponse(tool_calls=ToolCallsEvent([local, remote]))
+        local_result = ToolResultsEvent([ToolResultEvent.from_call(local, "amber")])
+        remote_result = ToolResultEvent.from_call(remote, "indigo")
+        handoff = ClientToolHandoff(tool_calls=ToolCallsEvent([remote]), response_force=True)
+        request = ModelRequest([TextInput("Call both tools")])
+        parsed = parse_request_message(
+            build_request_message(
+                "", history_events=[request, response, local_result, handoff], tool_results=[remote_result]
+            )
+        )
+        model = TrackingConfig(TestConfig("Done."))
+
+        await Agent("server", config=model).resume(*parsed.history_events, ToolResultsEvent(parsed.tool_results))
+
+        [call] = model.calls
+        assert call.messages == (request, response, local_result, ToolResultsEvent([remote_result]))
+
     async def test_single_turn_round_trip(self) -> None:
         _, client, _ = _make_pair("hello world")
 

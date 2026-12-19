@@ -10,6 +10,8 @@ The middleware follows the [OpenTelemetry GenAI Semantic Conventions](https://op
 !!! tip
     To trace the interactions *between* agents in a network — the hub's dispatch, channels, agent lifecycles, and tasks — see [Network Telemetry](/docs/user-guide/telemetry/network). The two compose: an agent's `#!python invoke_agent` span links back to the network envelope that triggered it.
 
+    If the agent is served over A2A, see [Tracing A2A requests](/docs/user-guide/a2a/server#tracing-a2a-requests).
+
 ## Installation
 
 ```bash
