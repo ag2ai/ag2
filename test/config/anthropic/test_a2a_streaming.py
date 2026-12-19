@@ -15,6 +15,7 @@ from a2a.server.agent_execution import RequestContext
 from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueueLegacy
 from a2a.types import SendMessageRequest, TaskArtifactUpdateEvent, TaskState, TaskStatusUpdateEvent
+from fast_depends.pydantic import PydanticSerializer
 
 from ag2 import Agent, Context, MemoryStream
 from ag2.a2a import A2AConfig, A2AServer, build_card
@@ -34,6 +35,8 @@ from ag2.middleware import BaseMiddleware, Middleware
 from ag2.middleware.base import LLMCall
 from ag2.testing import TestConfig
 from ag2.tools import tool
+
+_SERIALIZER = PydanticSerializer(pydantic_config={"arbitrary_types_allowed": True}, use_fastdepends_errors=False)
 
 
 class _EditFinal(BaseMiddleware):
@@ -125,7 +128,7 @@ async def test_middleware_edit_is_applied_before_client_tool_handoff(edited: str
     )
     lookup = tool(name="lookup")(_lookup)
     schemas = await lookup.schemas(Context(stream=MemoryStream()))
-    message = build_user_message([TextInput("Question")], tool_schemas=schemas)
+    message = build_user_message([TextInput("Question")], serializer=_SERIALIZER, tool_schemas=schemas)
     request = RequestContext(ServerCallContext(), request=SendMessageRequest(message=message))
     queue = EventQueueLegacy()
     agent = Agent("server", config=upstream, middleware=[Middleware(_EditFinal, text=edited)])

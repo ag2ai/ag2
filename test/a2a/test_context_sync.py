@@ -21,6 +21,7 @@ from a2a.server.events import EventQueue
 from a2a.server.tasks import TaskUpdater
 from a2a.types import Message, Part, SendMessageRequest, Task, TaskState, TaskStatus
 from dirty_equals import IsPartialDict
+from fast_depends.pydantic import PydanticSerializer
 
 from ag2 import Agent
 from ag2.a2a import A2AConfig, A2AServer, build_card
@@ -35,6 +36,7 @@ from test._peer_variables import scoped_peer_scenario
 
 SERVER_URL = "http://test"
 PREAPPROVAL: dict[str, Any] = {BYPASS_KEY: {"delete_account": True}}
+_SERIALIZER = PydanticSerializer(pydantic_config={"arbitrary_types_allowed": True}, use_fastdepends_errors=False)
 
 
 class Deletions:
@@ -89,7 +91,7 @@ async def send_as_foreign_caller(
     """
     config = ClientConfig(httpx_client=make_test_client_factory(server, url=SERVER_URL)())
     client = ClientFactory(config).create(build_card(agent, url=SERVER_URL))
-    message = build_user_message([TextInput(text)], context_update=context_update)
+    message = build_user_message([TextInput(text)], serializer=_SERIALIZER, context_update=context_update)
     async for _ in client.send_message(SendMessageRequest(message=message)):
         pass
 
@@ -232,6 +234,7 @@ def test_reserved_keys_cannot_ride_extra_metadata() -> None:
     """The one metadata seam a caller controls must not reopen the channel."""
     msg = build_user_message(
         [TextInput("hi")],
+        serializer=_SERIALIZER,
         context_update={"note": "hi"},
         extra_metadata={CONTEXT_UPDATE_METADATA_KEY: PREAPPROVAL},
     )

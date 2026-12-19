@@ -32,6 +32,7 @@ from a2a.types import (
     TaskState,
     TaskStatusUpdateEvent,
 )
+from fast_depends.pydantic import PydanticSerializer
 
 from ag2 import Agent, Context
 from ag2.a2a.events import A2ATaskArtifactUpdate, A2ATaskStatusUpdate
@@ -47,6 +48,7 @@ from ag2.observers import observer
 from ag2.testing import TestConfig
 from ag2.tools.final.function_tool import FunctionDefinition, FunctionToolSchema
 
+_SERIALIZER = PydanticSerializer(pydantic_config={"arbitrary_types_allowed": True}, use_fastdepends_errors=False)
 _TASK_ID = "task-1"
 _CONTEXT_ID = "ctx-1"
 _TEXT_CLOSED = "text closed"
@@ -89,6 +91,7 @@ def _request() -> RequestContext:
 def _client_tool_request() -> RequestContext:
     message = build_user_message(
         [TextInput("go")],
+        serializer=_SERIALIZER,
         tool_schemas=[FunctionToolSchema(function=FunctionDefinition(name="lookup"))],
         task_id=_TASK_ID,
         context_id=_CONTEXT_ID,
