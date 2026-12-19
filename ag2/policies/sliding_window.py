@@ -23,6 +23,8 @@ class SlidingWindowPolicy(AssemblyPolicy):
     name = "sliding_window"
 
     def __init__(self, max_events: int, transparent: bool = False) -> None:
+        if max_events < 0:
+            raise ValueError("max_events must be >= 0")
         self._max = max_events
         self._transparent = transparent
 
