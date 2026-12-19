@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from acp import schema
 from acp.exceptions import RequestError
-from dirty_equals import IsPartialDict
+from dirty_equals import IsPartialDict, IsStr
 
 from ag2 import Agent, Context
 from ag2.acp import ACPAgent
@@ -22,7 +22,7 @@ from ag2.events import (
     ToolResultEvent,
     ToolResultsEvent,
 )
-from ag2.history import HUMAN_INPUT_ABANDONED_TOOL_RESULT
+from ag2.history import CANCELLED_TOOL_RESULT, HUMAN_INPUT_ABANDONED_TOOL_RESULT
 from ag2.hitl import HumanHook
 from ag2.middleware import approval_required
 from ag2.testing import TestConfig
@@ -85,8 +85,7 @@ class TestWithoutAHook:
                     session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="go")]
                 )
 
-        assert isinstance(caught.value.data, dict)
-        assert "hitl_hook" in caught.value.data["reason"]
+        assert caught.value.data == IsPartialDict({"reason": IsStr(regex=r"(?s).*hitl_hook.*")})
 
     async def test_the_served_agents_own_hook_is_not_used(self) -> None:
         """An agent's own hook may read a console — which is the ACP transport.
@@ -332,4 +331,6 @@ class TestAnUnanswerableQuestionReachesTheClient:
         # Repaired at the turn boundary, where the reason is still known, so the
         # transcript says the question went unanswered rather than claiming a
         # cancellation the Client never asked for.
-        assert [event.result for event in results] == [ToolResult(HUMAN_INPUT_ABANDONED_TOOL_RESULT)]
+        [result] = [event.result for event in results]
+        assert result == ToolResult(HUMAN_INPUT_ABANDONED_TOOL_RESULT)
+        assert result != ToolResult(CANCELLED_TOOL_RESULT)

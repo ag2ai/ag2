@@ -18,7 +18,7 @@ from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import PurePath
-from typing import TYPE_CHECKING, Any, Never, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import acp
 from acp import schema
@@ -520,7 +520,7 @@ class RecordingClient:
         ]
 
     def as_client(self) -> acp.Client:
-        """Expose the recorder's keyword-only hooks through the SDK's positional API."""
+        """Expose the recorder to the ACP SDK. Pass optional hook arguments by keyword."""
         return _RecordingClientAdapter(self)
 
     def on_connect(self, conn: acp.Agent) -> None:
@@ -549,13 +549,32 @@ class RecordingClient:
 
 
 class _RecordingClientAdapter:
-    """Only the SDK boundary accepts positional arguments, not recorder overrides."""
+    """Adapt the recorder's built-in hooks and expose optional handlers unchanged."""
 
     def __init__(self, recorder: RecordingClient) -> None:
         self.recorder = recorder
         self.on_connect = recorder.on_connect
         self.ext_method = recorder.ext_method
         self.ext_notification = recorder.ext_notification
+
+        # The SDK discovers handlers by attribute presence. Registering even a
+        # no-op for a missing hook would suppress the router's per-method default.
+        if hasattr(recorder, "terminal_output"):
+            self.terminal_output = recorder.terminal_output
+        if hasattr(recorder, "wait_for_terminal_exit"):
+            self.wait_for_terminal_exit = recorder.wait_for_terminal_exit
+        if hasattr(recorder, "release_terminal"):
+            self.release_terminal = recorder.release_terminal
+        if hasattr(recorder, "kill_terminal"):
+            self.kill_terminal = recorder.kill_terminal
+        if hasattr(recorder, "mcp_message"):
+            self.mcp_message = recorder.mcp_message
+        if hasattr(recorder, "create_elicitation"):
+            self.create_elicitation = recorder.create_elicitation
+        if hasattr(recorder, "complete_elicitation"):
+            self.complete_elicitation = recorder.complete_elicitation
+        if hasattr(recorder, "auth_status_update"):
+            self.auth_status_update = recorder.auth_status_update
 
     async def session_update(self, session_id: str, update: SessionUpdate, **kwargs: Any) -> None:
         await self.recorder.session_update(session_id=session_id, update=update, **kwargs)
@@ -596,12 +615,6 @@ class _RecordingClientAdapter:
             output_byte_limit=output_byte_limit,
             **kwargs,
         )
-
-    async def _unsupported(self, *args: object, **kwargs: object) -> Never:
-        raise NotImplementedError("RecordingClient does not implement this capability.")
-
-    terminal_output = release_terminal = wait_for_terminal_exit = kill_terminal = _unsupported
-    mcp_message = create_elicitation = complete_elicitation = auth_status_update = _unsupported
 
 
 @asynccontextmanager

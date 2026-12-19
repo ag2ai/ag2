@@ -33,7 +33,7 @@ from ag2.events import BaseEvent, ModelReasoning
 from ag2.events.tool_events import BuiltinToolCallEvent
 from ag2.mcp.testing import tool_result_text
 from ag2.tools.final.function_tool import FunctionTool
-from test.acp._helpers import gateway_client
+from test.acp._helpers import GatewayToolSnapshots
 
 
 def _text(text: str) -> schema.TextContentBlock:
@@ -320,29 +320,21 @@ class TestToolExposure:
             """Multiply two integers."""
             return a * b
 
-        observed: dict[str, Any] = {}
-        cfg: FakeACPRemoteConfig
-
-        def snapshot(key: str) -> Any:
-            async def probe() -> None:
-                async with gateway_client(cfg) as mcp:
-                    observed[key] = sorted(t.name for t in (await mcp.list_tools()).tools)
-
-            return probe
-
+        snapshots = GatewayToolSnapshots()
         cfg = fake_remote_acp_config(
-            ACPTurn(updates=[_text_update("one")], on_prompt=snapshot("turn1")),
-            ACPTurn(updates=[_text_update("two")], on_prompt=snapshot("turn2")),
+            ACPTurn(updates=[_text_update("one")], on_prompt=snapshots.record),
+            ACPTurn(updates=[_text_update("two")], on_prompt=snapshots.record),
             gateway_address=routable_host,
             permission_policy="auto",
         )
+        snapshots.config = cfg
         try:
             reply = await Agent("acp", config=cfg, tools=[add]).ask("first")
             await reply.ask("second", tools=[FunctionTool.ensure_tool(mul)])
         finally:
             await cfg.aclose()
 
-        assert observed == {"turn1": ["add"], "turn2": ["add", "mul"]}
+        assert snapshots.turns == [["add"], ["add", "mul"]]
 
     async def test_a_local_config_keeps_its_loopback_gateway(self) -> None:
         cfg = fake_acp_config(ACPTurn(updates=[_text_update("hi")]), permission_policy="auto")

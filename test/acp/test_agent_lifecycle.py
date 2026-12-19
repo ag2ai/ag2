@@ -8,6 +8,7 @@ from typing import Any
 import acp
 import pytest
 from acp import schema
+from acp.client.router import build_client_router
 from acp.core import ClientSideConnection
 
 from ag2 import Agent, Context
@@ -188,6 +189,30 @@ async def test_recording_client_forwards_sdk_calls_to_keyword_only_overrides() -
     client = _FileClient().as_client()
     response = await client.read_text_file("session", "/notes.txt")
     assert response == schema.ReadTextFileResponse(content="/notes.txt")
+
+
+class _TerminalClient(RecordingClient):
+    async def terminal_output(
+        self, *, session_id: str, terminal_id: str, **kwargs: Any
+    ) -> schema.TerminalOutputResponse:
+        return schema.TerminalOutputResponse(output=f"{session_id}:{terminal_id}", truncated=False)
+
+
+@pytest.mark.asyncio
+class TestRecordingClientTerminals:
+    async def test_sdk_dispatches_to_the_recorders_keyword_only_handler(self) -> None:
+        router = build_client_router(_TerminalClient().as_client())
+        response = await router("terminal/output", {"sessionId": "s", "terminalId": "t"}, is_notification=False)
+        assert response == schema.TerminalOutputResponse(output="s:t", truncated=False)
+
+    @pytest.mark.parametrize(
+        ("method", "expected"),
+        [("terminal/output", None), ("terminal/wait_for_exit", None), ("terminal/release", {}), ("terminal/kill", {})],
+    )
+    async def test_absent_handlers_keep_the_sdk_defaults(self, method: str, expected: object) -> None:
+        router = build_client_router(RecordingClient().as_client())
+        response = await router(method, {"sessionId": "s", "terminalId": "t"}, is_notification=False)
+        assert response == expected
 
 
 @pytest.mark.asyncio

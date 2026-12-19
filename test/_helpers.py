@@ -9,7 +9,7 @@ from ag2.testing import Gate, TrackingConfig
 from ag2.tools import tool
 
 
-async def assert_serialized_turns(
+async def release_and_check_serialized_turns(
     gate: Gate, config: TrackingConfig, first: asyncio.Task[object], second: asyncio.Task[object]
 ) -> None:
     """Let the second turn contend while the first is paused inside its tool."""

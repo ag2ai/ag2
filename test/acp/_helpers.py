@@ -31,6 +31,21 @@ async def gateway_client(config: "FakeACPConfig | FakeACPRemoteConfig") -> Async
         yield client
 
 
+class GatewayToolSnapshots:
+    """Record the gateway's advertised tool names once per scripted prompt."""
+
+    def __init__(self) -> None:
+        # The config is built with this probe as its on_prompt callback.
+        self.config: FakeACPConfig | FakeACPRemoteConfig | None = None
+        self.turns: list[list[str]] = []
+
+    async def record(self) -> None:
+        assert self.config is not None
+        async with gateway_client(self.config) as client:
+            listed = await client.list_tools()
+            self.turns.append(sorted(tool.name for tool in listed.tools))
+
+
 async def hold_turn(session: AgentSession, gate: Gate) -> None:
     async with session.turn():
         await gate.pause()

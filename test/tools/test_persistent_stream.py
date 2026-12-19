@@ -15,7 +15,7 @@ from ag2.testing import Gate, TestConfig, TrackingConfig
 from ag2.tools.subagents.persistent_stream import persistent_stream
 from ag2.tools.subagents.run_task import run_task
 from ag2.usage import UsageReport
-from test._helpers import assert_serialized_turns
+from test._helpers import release_and_check_serialized_turns
 
 
 @pytest.fixture()
@@ -196,7 +196,7 @@ class TestConcurrentDelegationsToOnePersistentWorker:
             first = tasks.create_task(run_task(worker, "first", parent_context=ctx, stream=factory(worker, ctx)))
             await gate.wait_until_running()
             second = tasks.create_task(run_task(worker, "second", parent_context=ctx, stream=factory(worker, ctx)))
-            await assert_serialized_turns(gate, config, first, second)
+            await release_and_check_serialized_turns(gate, config, first, second)
 
         assert first.result().completed and second.result().completed
 

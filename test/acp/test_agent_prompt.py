@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
+import json
 import threading
 from typing import Any, Never
 
@@ -16,7 +17,7 @@ from ag2.acp.executor import META_VARIABLE, AgentExecutor, UpdateDeliveryError
 from ag2.acp.sessions import SessionStore
 from ag2.acp.testing import RecordingClient, connect, tool_call_text
 from ag2.acp.types import McpServer, SessionUpdate
-from ag2.events import ModelMessageChunk, ToolCallEvent
+from ag2.events import ModelMessageChunk, ModelRequest, TextInput, ToolCallEvent
 from ag2.testing import TestConfig, TrackingConfig, Turn
 
 
@@ -121,9 +122,10 @@ class TestPromptTurn:
             await conn.prompt(session_id=session.session_id, prompt=[link])
 
         [call] = config.calls
-        [rendered] = call.input_texts
-        assert "file:///etc/passwd" in rendered  # the reference is visible
-        assert "root:" not in rendered  # the file itself was not read
+        [reference] = call.input_texts
+        assert "file:///etc/passwd" in reference
+        assert call.messages == (ModelRequest([TextInput(reference)]),)
+        assert "root:" not in json.dumps([message.to_dict() for message in call.messages])
 
     async def test_an_unhandled_turn_failure_becomes_a_protocol_error(self) -> None:
         agent = _agent(ToolCallEvent(name="boom", arguments="{}"), "recovered")
@@ -338,7 +340,7 @@ class TestSessionIsolation:
         first_call, second_call = config.calls
         assert first_call.input_texts == ("secret to first",)
         assert second_call.input_texts == ("hello second",)
-        assert "secret to first" not in str(second_call.messages)
+        assert "secret to first" not in json.dumps([message.to_dict() for message in second_call.messages])
 
     async def test_history_accumulates_within_one_session(self) -> None:
         agent, config = _recording_agent()

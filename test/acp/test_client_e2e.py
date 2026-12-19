@@ -30,7 +30,7 @@ from ag2.testing import Gate
 from ag2.tools.builtin.mcp_server import MCPServerTool
 from ag2.tools.builtin.web_search import WebSearchTool
 from ag2.tools.final.function_tool import FunctionTool
-from test.acp._helpers import gateway_client
+from test.acp._helpers import GatewayToolSnapshots, gateway_client
 
 
 def _text(text: str) -> schema.TextContentBlock:
@@ -879,22 +879,13 @@ async def test_second_turn_hot_updates_gateway_tools() -> None:
         """Multiply two integers."""
         return a * b
 
-    observed: dict[str, Any] = {}
-    cfg: FakeACPConfig
-
-    def snapshot_tools(key: str):
-        async def probe() -> None:
-            async with gateway_client(cfg) as mcp_session:
-                listed = await mcp_session.list_tools()
-                observed[key] = sorted(t.name for t in listed.tools)
-
-        return probe
-
+    snapshots = GatewayToolSnapshots()
     cfg = fake_acp_config(
-        ACPTurn(updates=[_text_update("one")], on_prompt=snapshot_tools("turn1")),
-        ACPTurn(updates=[_text_update("two")], on_prompt=snapshot_tools("turn2")),
+        ACPTurn(updates=[_text_update("one")], on_prompt=snapshots.record),
+        ACPTurn(updates=[_text_update("two")], on_prompt=snapshots.record),
         permission_policy="auto",
     )
+    snapshots.config = cfg
     agent = Agent("acp", config=cfg, tools=[add])
     try:
         async with agent.run("first") as run:
@@ -903,8 +894,7 @@ async def test_second_turn_hot_updates_gateway_tools() -> None:
     finally:
         await cfg.aclose()
 
-    assert observed["turn1"] == ["add"]
-    assert observed["turn2"] == ["add", "mul"]  # the gateway serves the new turn's snapshot
+    assert snapshots.turns == [["add"], ["add", "mul"]]
 
 
 @pytest.mark.asyncio
