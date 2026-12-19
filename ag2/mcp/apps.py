@@ -310,14 +310,7 @@ class MCPApp:
         )
 
     async def _read(self, context: MCPExecutionContext) -> str:
-        try:
-            body = await _resolve_content(self._content, context)
-        except MCPError:
-            raise
-        except Exception as e:
-            # SDK 2.3 sends str(exc) to handshake clients. Keep provider and file details server-side.
-            logger.exception("Could not resolve MCP app document %s", self._uri)
-            raise MCPError(code=INTERNAL_ERROR, message="Internal server error") from e
+        body = await _resolve_content(self._content, context)
         inject_runtime = resolve_context_value(self._inject_runtime, context)
         if not inject_runtime:
             return body
