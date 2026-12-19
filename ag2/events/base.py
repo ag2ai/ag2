@@ -47,6 +47,9 @@ def is_conversational(event: Any) -> bool:
     observations. Model visibility is independent: retained status observations
     can be replayed without counting as conversation.
     """
+    # Single nested operations are retained for observers, not model replay.
+    if isinstance(event, ToolEvent) and event.outer_call_id is not None:
+        return False
     cls = type(event)
     return not getattr(cls, "__transient__", False) and getattr(cls, "__conversational__", True)
 
@@ -343,3 +346,10 @@ class BaseEvent(metaclass=_ConditionMeta):
         If an annotation cannot be resolved at runtime, only that field is left as-is.
         """
         return cls(**deserialize_event_fields(cls, data, field_decoders))
+
+
+class ToolEvent(BaseEvent):
+    """Base class for single tool calls and results."""
+
+    outer_call_id: str | None = None
+    """Host invocation that dispatched this child. Results still use parent_id for their own call."""

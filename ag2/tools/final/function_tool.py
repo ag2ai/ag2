@@ -5,7 +5,7 @@
 import asyncio
 from collections.abc import Callable, Iterable
 from contextlib import AsyncExitStack, ExitStack
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
 from typing import Any, TypeAlias, overload
 
@@ -141,6 +141,16 @@ class FunctionTool(Tool):
 
         async def execute(event: "ToolCallEvent", context: "Context") -> None:
             result = await execution(event.handled_by(self.source), context)
+            # A middleware replacement need not have used from_call. Keep the
+            # host's provenance even on a short circuit or cached result.
+            if isinstance(result, ToolResultEvent):
+                if result.parent_id != event.id or result.outer_call_id != event.outer_call_id:
+                    result = copy(result)
+                    result.parent_id = event.id
+                    result.outer_call_id = event.outer_call_id
+            elif result.outer_call_id != event.outer_call_id:
+                result = copy(result)
+                result.outer_call_id = event.outer_call_id
             await context.send(result)
 
         stack.enter_context(
