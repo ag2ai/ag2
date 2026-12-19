@@ -8,7 +8,8 @@ from typing import Any
 import pytest
 from mcp.client.extension import advertise
 from mcp.types import CallToolResult, DiscoverResult
-from mcp_types.version import LATEST_MODERN_VERSION
+from mcp_types.methods import serialize_server_result
+from mcp_types.version import LATEST_HANDSHAKE_VERSION, LATEST_MODERN_VERSION
 
 from ag2.mcp import MCPServer, mcp_tool
 from ag2.mcp.extensions import client_extension
@@ -56,17 +57,28 @@ class TestServerAdvertisesExtensions:
 
         assert discovered.capabilities.extensions == {_ID: {"level": 2}}
 
-    async def test_handshake_client_does_not_receive_it_and_that_is_expected(self) -> None:
-        # Not a bug to fix: ``ServerCapabilities.extensions`` does not exist in the
-        # 2025-11-25 wire schema, so handshake-era serialization drops the field.
-        # Advertising is modern-era only; reading a client's advertisement is not.
-        server = MCPServer(make_agent(), extensions={_ID: {"level": 2}})
+    async def test_handshake_client_receives_the_extensions_supported_by_the_wire_schema(self) -> None:
+        extensions = {_ID: {"level": 2}}
+        server = MCPServer(make_agent(), extensions=extensions)
+        assert server.server.create_initialization_options().capabilities.extensions == extensions
+
+        # SDK 2.3 drops extensions from initialize; 2.4 carries them. Probe the
+        # installed wire schema with a known advertisement, independent of AG2.
+        wire = serialize_server_result(
+            "initialize",
+            LATEST_HANDSHAKE_VERSION,
+            {
+                "protocolVersion": LATEST_HANDSHAKE_VERSION,
+                "serverInfo": {"name": "probe", "version": "1"},
+                "capabilities": {"extensions": extensions},
+            },
+        )
 
         async with connect(server) as session:
             capabilities = session.server_capabilities
 
         assert capabilities is not None
-        assert capabilities.extensions is None
+        assert capabilities.extensions == wire["capabilities"].get("extensions")
 
     async def test_invalid_identifier_raises_at_construction(self) -> None:
         # A reverse-DNS prefix is mandatory; "thing" has none.
