@@ -122,6 +122,7 @@ class ToolExecutor:
                                     metadata=result.metadata,
                                 ),
                                 response_force=True,
+                                final_tool_call_id=ev.parent_id,
                             )
                         )
                         return

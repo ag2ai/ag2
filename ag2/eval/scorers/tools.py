@@ -20,8 +20,8 @@ The closures inside each factory are created once per scorer instance
 which AGENTS.md explicitly permits.
 """
 
-from ag2._telemetry_consts import ATTR_SUBAGENT_NAME, ATTR_SUBAGENT_STATUS, SUBAGENT_STATUS_FAILED
-from ag2.events import ToolCallEvent, ToolErrorEvent, ToolResultEvent
+from ag2.events import BaseEvent, ToolCallEvent, ToolErrorEvent, ToolResultEvent
+from ag2.events.delegation import _DelegationOutcome
 
 from ..scorer import Scorer
 from ..trace import Trace
@@ -33,21 +33,11 @@ __all__ = (
 )
 
 
-def _subagent_outcome(event: ToolResultEvent) -> tuple[str | None, str] | None:
-    """Return ``(worker_name, status)`` for a delegation ``ToolResultEvent``, or ``None``."""
-    if isinstance(event, ToolErrorEvent):
+def _failed_subagent(event: BaseEvent) -> _DelegationOutcome | None:
+    if not isinstance(event, ToolResultEvent) or isinstance(event, ToolErrorEvent):
         return None
-    metadata = event.result.metadata
-    status = metadata.get(ATTR_SUBAGENT_STATUS)
-    if not isinstance(status, str) or not status:
-        return None
-    name = metadata.get(ATTR_SUBAGENT_NAME)
-    return (name if isinstance(name, str) and name else None, status)
-
-
-def _is_subagent_failure(event: ToolResultEvent) -> bool:
-    outcome = _subagent_outcome(event)
-    return outcome is not None and outcome[1] == SUBAGENT_STATUS_FAILED
+    outcome = _DelegationOutcome.from_metadata(event.result.metadata)
+    return outcome if outcome is not None and outcome.status == "failed" else None
 
 
 def tool_called(name: str, *, exactly: int | None = None) -> Scorer:
@@ -82,7 +72,7 @@ def no_tool_errors() -> Scorer:
 
 
 def no_subagent_failures() -> Scorer:
-    """Pass iff zero delegated sub-agents failed during the run.
+    """Pass iff none of the traced agent's direct delegations recorded a failure.
 
     Reads the structured ``ag2.subagent.status`` metadata attached by
     ``subagent_tool`` (and preserved across telemetry spans), rather than
@@ -91,6 +81,6 @@ def no_subagent_failures() -> Scorer:
     """
 
     def _check(trace: Trace) -> bool:
-        return not any(_is_subagent_failure(event) for event in trace.events_of(ToolResultEvent))
+        return not any(_failed_subagent(event) for event in trace.events)
 
     return Scorer(_check, key="no_subagent_failures")

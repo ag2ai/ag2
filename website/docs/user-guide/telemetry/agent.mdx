@@ -109,8 +109,19 @@ Spans carry standard [OpenTelemetry GenAI attributes](https://opentelemetry.io/d
 | `gen_ai.tool.name` | tool | Tool function name |
 | `gen_ai.tool.call.id` | tool | Tool call ID |
 | `gen_ai.tool.type` | tool | Tool type (always `function`) |
-| `ag2.subagent.name` | tool | Delegated sub-agent name (present on `subagent_tool` / `Agent.as_tool()` spans regardless of `capture_content`) |
-| `ag2.subagent.status` | tool | Delegated sub-agent outcome: `completed`, `failed`, or `cancelled` (present regardless of `capture_content` or truncation) |
+| `ag2.agent.turn_path` | agent | Primary agent span IDs from the outer turn to this turn. Nested and stacked spans carry this path so replay can find the nearest recorded ancestor when an exporter omits intermediate spans. |
+| `ag2.response.has_content` | agent | Whether the turn returned non-empty text, including a final tool result. Intermediate model text does not count. |
+| `ag2.subagent.name` | tool | Worker name, independent of the delegation tool's name. |
+| `ag2.subagent.status` | tool | Worker outcome: `completed`, `failed`, or `cancelled`. |
+
+`#!python Agent.as_tool()` and `#!python subagent_tool()` record the worker outcome even if the tool result is truncated. These two delegation fields are the only `#!python ToolResult.metadata` entries copied to the span. If argument validation fails before the worker starts, the tool span records an error instead.
+
+The first accepted task terminal determines the status, even if the worker later returns a different result. Expiry is an observation deadline, so `TaskExpired` has no delegation status. The parent still receives the worker's actual reply.
+
+When a trace includes nested AG2 or OpenInference agent spans, evaluation reconstructs the workers' operations as `ChildEvent` observations. Their paths use agent span IDs for replay, not live task addresses. `#!python trace.events_of(...)` still finds the underlying events.
+
+!!! warning "Older network traces"
+    Some older traces record the parent and worker as sibling spans under the same network envelope. Without a delegation link, evaluation cannot reliably distinguish a worker from a later turn of the parent. It may grade the worker's answer or failure instead, and a judge may see private worker messages or tool arguments. Check the span hierarchy before sending archived traces to a judge. Evaluation does not infer ownership from agent names or message text.
 
 ## Content Capture
 
@@ -124,12 +135,17 @@ TelemetryMiddleware(
 )
 ```
 
+Each `#!python TelemetryMiddleware` controls its own content capture. For example, `#!python run_agent()` captures content for grading even if your application's middleware does not. Both exporters record usage with the same source event IDs.
+
+With `#!python capture_content=False`, the worker name, status and `ag2.response.has_content` remain available. This lets [failure attribution](/docs/user-guide/evaluation/scorers#failure-attribution-failure_attribution) recognize a parent's recovery without storing the answer. It cannot assess answer quality from the flag. Older spans without the flag or recorded text cannot distinguish an omitted answer from an empty one.
+
 When content capture is enabled (the default), spans include these additional attributes:
 
 | Attribute | Span type | Content |
 |---|---|---|
 | `gen_ai.input.messages` | llm | JSON request messages (see below) |
 | `gen_ai.output.messages` | llm | JSON response messages (see below) |
+| `ag2.response.text` | agent | Non-empty reply from a final tool, which ends the turn without another model call |
 | `gen_ai.tool.call.arguments` | tool | Tool call arguments (JSON) |
 | `gen_ai.tool.call.result` | tool | Tool execution result (see below) |
 | `ag2.tool.call.result.truncated` | tool | Present and `true` when the result was truncated |
@@ -160,6 +176,10 @@ The tool result is always recorded as a string:
 - multi-part results as the above joined with newlines.
 
 Binary and provider-file parts (inline images, audio, documents) have no text and are omitted.
+
+When a tool returns `#!python ToolResult(final=True)`, `#!python ModelResponse.final_tool_call_id` identifies the call that supplied the answer. The agent span records that answer in `ag2.response.text`, even if several tools ran in parallel. Ordinary model replies stay on the `chat` span. If one request contains several turns, evaluation reads the final answer from the last outer agent turn.
+
+The `max_tool_result_chars` limit applies to the tool result, the selected answer and its replay in the next model input. A truncated JSON answer reaches scorers as text, not a parsed object. If a result needs truncation but the marker itself would exceed the limit, telemetry omits the text. The presence flag still tells scorers whether the agent answered.
 
 Results longer than `max_tool_result_chars` (default 8192) end with `...[truncated]` and carry
 `ag2.tool.call.result.truncated`; traces reconstructed by `ag2.eval` expose that flag as

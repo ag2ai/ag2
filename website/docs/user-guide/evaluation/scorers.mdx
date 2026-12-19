@@ -33,8 +33,10 @@ A scorer can declare any subset of these five parameters, by name:
 | `inputs` | `#!python dict[str, Any]` | The task's input payload — typically `{"input": "the user's prompt"}`. |
 | `outputs` | `#!python dict[str, Any]` | The agent's final answer projected from the trace, mirroring the reply API: `{"body": <final text>, "content": <typed answer>}`. `body` is the text (like `#!python reply.body`); `content` is the parsed value when the answer is JSON — e.g. a `response_schema` agent — otherwise the text (like `#!python await reply.content()`). Read structured fields via `#!python outputs["content"]["answer"]`. |
 | `reference_outputs` | `#!python dict[str, Any] \| None` | The task's expected output, if the dataset provided one. |
-| `trace` | `Trace` | The typed events (model responses, tool calls / results, …) plus tokens, duration, and exception. |
+| `trace` | `Trace` | Typed events, tokens, duration, and exception. `#!python trace.has_final_answer` tells you whether the traced agent returned non-empty text, even when [content capture](/docs/user-guide/telemetry/agent#content-capture) was disabled. |
 | `task` | `Task` | The task record (id, tags, metadata). |
+
+A [final tool reply](/docs/user-guide/telemetry/agent#content-capture) supplies `outputs` just like a model answer. If the answer was not captured, `outputs` is empty. Judges and pairwise comparisons show `(not captured)` when the trace records that the agent answered but has no text to grade.
 
 Declare only what you use:
 
@@ -117,13 +119,13 @@ def under_token_budget(trace) -> bool:
 
 ## Prebuilt scorers
 
-Seven ship under `ag2.eval.scorers`. Five are simple, deterministic checks (below); two richer ones — `agent_judge` and `failure_attribution` — get their own sections after.
+Start with these deterministic checks from `ag2.eval.scorers`. The sections below cover `agent_judge` and `failure_attribution`.
 
 | Scorer | Question | Type | When to use |
 |---|---|---|---|
 | `tool_called(name, *, exactly=None)` | Did the agent call this tool? | bool | Most tool-use scenarios. `exactly=N` for strict count. |
-| `no_tool_errors()` | Were there zero `ToolErrorEvent`s? | bool | Catch tools that raised, timed out, or rejected arguments. |
-| `no_subagent_failures()` | Were there zero failed sub-agent delegations? | bool | Catch delegated workers that failed, even when the parent recovered. |
+| `#!python no_tool_errors()` | Were there zero `ToolErrorEvent`s? | bool | Catch tools that raised, timed out, or rejected arguments. |
+| `#!python no_subagent_failures()` | Were there zero failures among direct delegations? | bool | Catch failed workers even when the parent recovered. |
 | `final_answer_matches(field, matcher)` | Does the answer match `reference_outputs[field]`? | bool | Closed-form correctness. Matcher: `"exact"`, `"casefold"`, `"contains"`. |
 | `token_budget(max_tokens)` | Did the run stay under `max_tokens` total? | bool | Cost discipline as a pass/fail signal. |
 
@@ -147,11 +149,22 @@ scorers = [
 ]
 ```
 
-!!! note "Tool errors vs sub-agent failures"
-    `no_tool_errors()` and `no_subagent_failures()` measure two distinct layers:
+### Tool errors vs sub-agent failures
 
-    - **Tool errors (`no_tool_errors()`)** check for `ToolErrorEvent`s — a plain tool that raised or timed out, or a delegation call whose arguments failed validation before the worker ever started.
-    - **Sub-agent failures (`no_subagent_failures()`)** check the structured `ag2.subagent.status` metadata attached by `subagent_tool` / `Agent.as_tool()` and preserved across telemetry spans. A failed worker returns a `ToolResult` with `ag2.subagent.status = "failed"` (never a `ToolErrorEvent`), so `no_tool_errors()` still passes while `no_subagent_failures()` fails — even if the parent recovers and answers. An intentional cancellation (`ag2.subagent.status = "cancelled"`) is not a failure, so both checks pass.
+A delegation tool can run correctly and report that its worker failed. For example, a worker hits a rate limit and the parent answers from a cache. The parent still sees the readable error in a `ToolResultEvent`. The two checks tell you what happened even after recovery:
+
+| What happened | `#!python no_tool_errors()` | `#!python no_subagent_failures()` |
+|---|---|---|
+| A tool raised, or invalid arguments prevented delegation (`ToolErrorEvent`) | `False` | `True` |
+| The worker failed (`TaskFailed`) | `True` | `False` |
+| The worker was intentionally stopped (`TaskCancelled`) or completed | `True` | `True` |
+
+Each row assumes no other errors. The task events are visible on the live stream. For evaluation, `#!python Agent.as_tool()` and `#!python subagent_tool()` put the worker's name and status in the result's [delegation metadata](/docs/user-guide/telemetry/agent#semantic-attributes).
+
+`#!python no_subagent_failures()` checks **direct delegations**. If a worker delegates again and recovers from that failure, the parent's check passes. Evaluate the worker's own trace to check its delegations. `#!python no_tool_errors()` still checks every recorded `ToolErrorEvent`, including those in child observations.
+
+!!! note "Older traces"
+    Without `ag2.subagent.status`, a passing check means **no worker failure was recorded**, not that every worker succeeded. Scorers never guess the outcome from the tool name or result text.
 
 !!! tip
     Two distinct `tool_called(...)` calls produce distinct keys (`tool_called[get_weather]` vs `tool_called[get_news]`), so multiple instances coexist in one run.
@@ -215,7 +228,18 @@ scorers = [failure_attribution(key="failure_mode")]
 # result.value_counts("failure_mode")  ->  {"none": 41, "tool_failure": 4, "subagent_failure": 2, "crash": 3}
 ```
 
-Out of the box it runs **deterministic detectors** (a crash/exception, a terminal tool error, a terminal sub-agent failure, or no final answer) — no model needed. When a worker fails and the parent produces no final answer, attribution is `subagent_failure` naming that worker (`responsible_agent`) and the decisive delegation step; if the parent recovers and answers, deterministic attribution stays `none` (while `no_subagent_failures()` still flags the worker failure). Pass a `config` to add an **LLM attributor** that sees each worker's outcome and captured failure text and classifies subtler, semantic failures the detectors can't see (wrong answer, gave up, looped):
+Without a judge, attribution follows these rules in order:
+
+1. If the run raised an exception, the mode is `crash`.
+2. If the parent gave a non-empty final answer, including through `#!python ToolResult(final=True)`, the mode is `none`. This does not verify the answer's correctness.
+3. Otherwise, the **first** tool error or failed delegation among the parent's own calls in the final turn wins in trace order. The mode is `tool_failure` or `subagent_failure`. `decisive_step` is the zero-based index of that event in `#!python trace.events`. For a failed delegation, `responsible_agent` names the worker when available.
+4. With neither an answer nor a recorded failure, the mode is `no_answer`. Cancellation alone is not a failure.
+
+If a request contains several turns, attribution uses the last outer turn recognized by the selected span conventions. Earlier failures still count toward `#!python no_tool_errors()` and `#!python no_subagent_failures()`. Without turn boundaries, attribution considers the whole trace.
+
+For parallel calls, trace order can differ between sources. Live results arrive as calls finish. Span reconstruction orders calls by start time and places each result next to its call.
+
+Pass a `config` to ask an **LLM attributor** about semantic failures when the deterministic checks find none. It sees direct delegation outcomes and captured failure text. It does not see the contents of `ChildEvent` observations. A successful verdict always maps to `none`. A failed verdict with mode `none` maps to `other`. The same applies if the judge reports `tool_failure` or `subagent_failure` without pointing to a matching error or failed delegation in the final turn.
 
 ```python linenums="1"
 failure_attribution(OpenAICompletionsConfig(model="gpt-4o-mini"), key="failure_mode")

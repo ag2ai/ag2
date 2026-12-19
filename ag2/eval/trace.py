@@ -17,11 +17,11 @@ exactly what those spans captured. Stream-only events that never become spans
 :mod:`ag2.eval.sources._spans`.
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TypeVar
 
-from ag2.events import BaseEvent
+from ag2.events import BaseEvent, ModelResponse, ToolCallEvent, ToolResultEvent
 from ag2.usage import UsageReport
 
 __all__ = (
@@ -60,14 +60,14 @@ class Trace:
 
     Scorers receive a Trace through the ``trace`` parameter (resolved by
     name by the ``@scorer`` decorator). Use :meth:`events_of` to filter
-    by event type, and :attr:`tokens` / :attr:`duration_ms` / :attr:`exception`
-    for run-level signals.
+    by event type, and :attr:`has_final_answer`, :attr:`tokens`,
+    :attr:`duration_ms` and :attr:`exception` for run-level signals.
 
     Trace is constructed by the eval runner and has no equivalent inside
     ``ag2`` itself — it is an eval-only view object.
     """
 
-    __slots__ = ("_events", "_exception", "_duration_ms")
+    __slots__ = ("_events", "_exception", "_duration_ms", "_has_final_answer", "_final_text", "_turn_steps")
 
     def __init__(
         self,
@@ -75,10 +75,39 @@ class Trace:
         events: Iterable[BaseEvent],
         exception: BaseException | None,
         duration_ms: int,
+        has_final_answer: bool | None = None,
+        _turn_text: str | None = None,
+        _turn_events: Sequence[BaseEvent] | None = None,
     ) -> None:
         self._events: tuple[BaseEvent, ...] = tuple(events)
         self._exception = exception
         self._duration_ms = duration_ms
+        # An empty last turn is distinct from a trace without turn boundaries.
+        local = self._events if _turn_events is None else _turn_events
+        # Keep global step numbers even after usage deduplication. Different turns
+        # can contain equal events, so match the actual mapped objects by identity.
+        self._turn_steps: Sequence[int] = range(len(self._events))
+        if _turn_events is not None:
+            local_ids = {id(event) for event in local}
+            self._turn_steps = tuple(i for i, event in enumerate(self._events) if id(event) in local_ids)
+        self._final_text = None if has_final_answer is False else _turn_text or self._reply_text(local)
+        self._has_final_answer = bool(self._final_text) if has_final_answer is None else has_final_answer
+
+    @staticmethod
+    def _reply_text(events: Sequence[BaseEvent]) -> str | None:
+        """Only a local reply can answer the turn. Never project a worker's private response."""
+        for event in reversed(events):
+            if isinstance(event, ModelResponse):
+                return event.content if not event.tool_calls or event.response_force else None
+            if isinstance(event, (ToolCallEvent, ToolResultEvent)):
+                # The last recorded response was intermediate, even if it had text.
+                break
+        return None
+
+    @property
+    def has_final_answer(self) -> bool:
+        """Whether the traced agent returned non-empty text, even if not captured."""
+        return self._has_final_answer
 
     @property
     def events(self) -> tuple[BaseEvent, ...]:

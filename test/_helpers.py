@@ -2,8 +2,18 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from ag2.events import BaseEvent, ModelReasoning, ProviderReplay
+from ag2.events import BaseEvent, ModelReasoning, ModelRequest, ProviderReplay, TextInput
+from ag2.testing import ModelCall
 from ag2.tools import tool
+
+
+def single_text_input(call: ModelCall) -> TextInput:
+    """The sole text input sent to the model for a single-message request."""
+    [request] = call.messages
+    assert isinstance(request, ModelRequest)
+    [part] = request.parts
+    assert isinstance(part, TextInput)
+    return part
 
 
 class DurableReasoning(ModelReasoning, ProviderReplay):

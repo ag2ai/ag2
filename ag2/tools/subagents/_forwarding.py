@@ -30,7 +30,7 @@ from ag2.events import (
 )
 from ag2.events.delegation import Delivery, delivery_of, routed
 from ag2.stream import Stream
-from ag2.task import TaskSpec
+from ag2.task import Task, TaskSpec
 from ag2.usage import usage_event_from
 
 PARENT_CANCELLED = "parent cancelled"
@@ -185,11 +185,17 @@ class Forwarder:
         self.objective = objective
         self.emit_events = emit_events
         self.bound = False
+        self.task: Task | None = None
         self.accounting: list[BaseEvent] = []
         self.caller_task: asyncio.Task[Any] | None = None
         ancestor = parent.dependencies.get(Forwarder)
         self.path = (*ancestor.path, task_id) if ancestor is not None else (task_id,)
         self.origin: _Endpoint | None = None
+
+    @property
+    def halt_reason(self) -> str | None:
+        """None until this delegation is explicitly halted; an empty reason still counts."""
+        return self.origin.reason if self.origin is not None and self.origin.halted else None
 
     def register(self, stack: ExitStack | AsyncExitStack, context: Context) -> None:
         self.origin = _Endpoint(context, self.task_id, self.path, self.agent_name, self.parent)
@@ -250,7 +256,7 @@ class Forwarder:
         publisher: Callable[[BaseEvent], Awaitable[Any]] | None = None,
     ) -> RunLifecycle:
         """The task lifecycle this delegation reports to its parent."""
-        return RunLifecycle(
+        lifecycle = RunLifecycle(
             self.agent_name,
             TaskSpec(title=self.objective, capability=capability),
             context,
@@ -262,6 +268,8 @@ class Forwarder:
             publisher=publisher,
             cancel_reason=PARENT_CANCELLED,
         )
+        self.task = lifecycle.task
+        return lifecycle
 
     def close(self) -> None:
         if self.origin is not None:
@@ -310,6 +318,8 @@ class Forwarder:
                 origin_event_id=getattr(event, "event_id", None) or uuid4().hex,
                 _origin=StreamHandle(self.origin, self.parent) if self.origin is not None else None,
             )
+        origin = self.origin
+        was_halted = origin is not None and origin.halted
         try:
             if isinstance(forwarded, InertEvent):
                 # Forward the existing publication without Context.send starting
@@ -317,6 +327,11 @@ class Forwarder:
                 await self.parent.stream.send(forwarded, self.parent)
             else:
                 await self.parent.send(forwarded)
+            # An ancestor may halt us inline on start, a request or a streaming
+            # chunk. Deliver the pending cancellation here, before synchronous
+            # work can fail or an async finally block takes its first await.
+            if origin is not None and not was_halted and origin.halted and origin.task is asyncio.current_task():
+                await asyncio.sleep(0)
         except BaseException:
             if usage_event_from(forwarded) is not None:
                 await persist_accounting(self.parent, [forwarded])

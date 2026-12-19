@@ -2,10 +2,12 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from copy import copy
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Self, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, TypeVar, cast, get_args
+
+from ag2._telemetry_consts import ATTR_SUBAGENT_NAME, ATTR_SUBAGENT_STATUS
 
 if TYPE_CHECKING:
     from ag2.tools.subagents._forwarding import StreamHandle
@@ -16,6 +18,32 @@ _E = TypeVar("_E", bound=BaseEvent)
 
 # Kept out of the event's fields: a delivery is never serialized or compared.
 _DELIVERY_ATTRIBUTE = "_delivery"
+_DelegationStatus = Literal["completed", "failed", "cancelled"]
+
+
+@dataclass(frozen=True, slots=True)
+class _DelegationOutcome:
+    """The only tool result metadata shared with telemetry and evaluation."""
+
+    agent_name: str | None
+    status: _DelegationStatus
+
+    def as_metadata(self) -> dict[str, str]:
+        metadata: dict[str, str] = {ATTR_SUBAGENT_STATUS: self.status}
+        if self.agent_name:
+            metadata[ATTR_SUBAGENT_NAME] = self.agent_name
+        return metadata
+
+    @classmethod
+    def from_metadata(cls, metadata: Mapping[str, Any]) -> Self | None:
+        name = metadata.get(ATTR_SUBAGENT_NAME)
+        return cls.from_status(name if isinstance(name, str) and name else None, metadata.get(ATTR_SUBAGENT_STATUS))
+
+    @classmethod
+    def from_status(cls, name: str | None, status: object) -> Self | None:
+        if not isinstance(status, str) or status not in get_args(_DelegationStatus):
+            return None
+        return cls(name, cast(_DelegationStatus, status))
 
 
 @dataclass(frozen=True, slots=True)

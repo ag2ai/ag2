@@ -28,7 +28,6 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from ag2._telemetry_consts import SUBAGENT_STATUS_COMPLETED, SUBAGENT_STATUS_FAILED
 from ag2.agent import Agent
 from ag2.config import ModelConfig
 from ag2.events import (
@@ -39,12 +38,14 @@ from ag2.events import (
     ToolErrorEvent,
     ToolResultEvent,
 )
+from ag2.events.delegation import _DelegationOutcome
 from ag2.middleware.base import MiddlewareFactory
 
 from .._types import Feedback
 from ..scorer import Scorer
 from ..trace import Trace
-from .tools import _subagent_outcome
+from .judge import _render_answer
+from .tools import _failed_subagent
 
 __all__ = (
     "ERROR_MODES",
@@ -100,6 +101,9 @@ def failure_attribution(
 ) -> Scorer:
     """Build a failure-attribution :class:`Scorer`.
 
+    A crash takes precedence. Without a final answer, the first tool error
+    or failed delegation in the final turn determines the mode and decisive step.
+
     Args:
         config: Optional judge model for the LLM attributor. Without it the
             scorer is deterministic-only (mechanical failures + ``none``).
@@ -151,33 +155,26 @@ def failure_attribution(
 
 def _detect_mechanical(trace: Trace, agent_name: str | None) -> Attribution | None:
     """Attribute mechanical failures using the final model response; ``None`` to defer to the LLM."""
-    events = trace.events
-
     if trace.exception is not None:
-        return _mech(
-            events,
-            events[-1] if events else None,
-            "crash",
-            agent_name,
-            f"run raised {type(trace.exception).__name__}: {trace.exception}",
-        )
-
-    responses = trace.events_of(ModelResponse)
-    has_answer = bool(responses and responses[-1].content)
-    if not has_answer:
-        terminal = _first_terminal_failure(events, agent_name)
-        if terminal is not None:
-            return terminal
         return Attribution(
-            failed=True, error_mode="no_answer", responsible_agent=agent_name, reasoning="run produced no final answer"
+            failed=True,
+            error_mode="crash",
+            decisive_step=trace._turn_steps[-1] if trace._turn_steps else None,
+            responsible_agent=agent_name,
+            reasoning=f"run raised {type(trace.exception).__name__}: {trace.exception}",
         )
-    return None
+
+    if trace.has_final_answer:
+        return None
+    return _first_terminal_failure(trace, agent_name) or Attribution(
+        failed=True, error_mode="no_answer", responsible_agent=agent_name, reasoning="run produced no final answer"
+    )
 
 
-def _first_terminal_failure(events: tuple[BaseEvent, ...], agent_name: str | None) -> Attribution | None:
-    """Return attribution for the earliest tool error or sub-agent failure in ``events``."""
-    for index, raw_event in enumerate(events):
-        event = raw_event.source_event
+def _first_terminal_failure(trace: Trace, agent_name: str | None) -> Attribution | None:
+    """Return the earliest direct failure in the turn that supplied the final answer."""
+    for index in trace._turn_steps:
+        event = trace.events[index]
         if isinstance(event, ToolErrorEvent):
             return Attribution(
                 failed=True,
@@ -186,36 +183,20 @@ def _first_terminal_failure(events: tuple[BaseEvent, ...], agent_name: str | Non
                 responsible_agent=agent_name,
                 reasoning=f"tool {event.name!r} errored and the run produced no answer",
             )
-        if isinstance(event, ToolResultEvent):
-            outcome = _subagent_outcome(event)
-            if outcome is not None and outcome[1] == SUBAGENT_STATUS_FAILED:
-                worker_name = outcome[0]
-                if worker_name:
-                    label = f"sub-agent {worker_name!r}"
-                elif event.name:
-                    label = f"sub-agent via tool {event.name!r}"
-                else:
-                    label = "sub-agent"
-                return Attribution(
-                    failed=True,
-                    error_mode="subagent_failure",
-                    decisive_step=index,
-                    responsible_agent=worker_name or agent_name,
-                    reasoning=f"{label} failed and the run produced no answer",
-                )
+        if outcome := _failed_subagent(event):
+            label = "sub-agent"
+            if outcome.agent_name:
+                label += f" {outcome.agent_name!r}"
+            elif isinstance(event, ToolResultEvent) and event.name:
+                label += f" via tool {event.name!r}"
+            return Attribution(
+                failed=True,
+                error_mode="subagent_failure",
+                decisive_step=index,
+                responsible_agent=outcome.agent_name or agent_name,
+                reasoning=f"{label} failed and the run produced no answer",
+            )
     return None
-
-
-def _mech(
-    events: tuple[BaseEvent, ...], target: BaseEvent | None, mode: str, agent_name: str | None, reasoning: str
-) -> Attribution:
-    return Attribution(
-        failed=True,
-        error_mode=mode,
-        decisive_step=_index_of(events, target),
-        responsible_agent=agent_name,
-        reasoning=reasoning,
-    )
 
 
 async def _llm_attribute(
@@ -233,40 +214,47 @@ async def _llm_attribute(
         return Attribution(
             failed=False, error_mode="other", responsible_agent=agent_name, reasoning="attributor returned no verdict"
         )
-    step = verdict.decisive_step if verdict.decisive_step is not None and verdict.decisive_step >= 0 else None
+    step = verdict.decisive_step if verdict.decisive_step >= 0 else None
+    mode = verdict.error_mode
     responsible = agent_name
-    if verdict.error_mode == "subagent_failure" and step is not None and 0 <= step < len(trace.events):
-        step_event = trace.events[step].source_event
-        if isinstance(step_event, ToolResultEvent):
-            outcome = _subagent_outcome(step_event)
-            if outcome is not None and outcome[0]:
-                responsible = outcome[0]
+    if not verdict.failed:
+        mode, step = "none", None
+    elif mode == "none":
+        mode, step = "other", None
+    elif mode in ("tool_failure", "subagent_failure"):
+        event = trace.events[step] if step is not None and step in trace._turn_steps else None
+        if mode == "tool_failure":
+            if not isinstance(event, ToolErrorEvent):
+                mode, step = "other", None
+        elif event is not None and (outcome := _failed_subagent(event)):
+            responsible = outcome.agent_name or agent_name
+        else:
+            # Keep the semantic judgment, not an unsupported attribution to a worker.
+            mode, step = "other", None
     return Attribution(
         failed=verdict.failed,
-        error_mode=verdict.error_mode,
+        error_mode=mode,
         decisive_step=step,
         responsible_agent=responsible,
         reasoning=verdict.reasoning,
     )
 
 
-def _index_of(events: tuple[BaseEvent, ...], target: BaseEvent | None) -> int | None:
-    if target is None:
-        return None
-    for index, event in enumerate(events):
-        if event is target:
-            return index
-    return None
-
-
 def _system_prompt(taxonomy: tuple[str, ...]) -> str:
-    return (
+    prompt = (
         "You analyze an agent run and attribute any failure. Given the task and the numbered "
         "trajectory, decide: whether the run failed; the single error_mode from this taxonomy — "
         f"[{', '.join(taxonomy)}] ('none' if it succeeded); the decisive_step (the step number where "
-        "it went wrong, or -1 if not applicable); and a brief reasoning. Judge the trajectory as a whole. "
-        "An intentionally cancelled sub-agent is not a worker failure."
+        "it went wrong, or -1 if not applicable); and a brief reasoning. Judge the trajectory as a whole."
     )
+    if "tool_failure" in taxonomy:
+        prompt += " Use tool_failure only when the decisive step is a tool error, not a tool result."
+    if "subagent_failure" in taxonomy:
+        prompt += (
+            " Use subagent_failure only when the decisive step is a failed sub-agent result, "
+            "not a completed or intentionally cancelled delegation."
+        )
+    return prompt
 
 
 def _render(
@@ -278,8 +266,7 @@ def _render(
         sections.append(f"## Task\n{task_input}")
     if reference_outputs:
         sections.append(f"## Reference\n{json.dumps(reference_outputs)}")
-    answer = outputs.get("body")
-    sections.append(f"## Final answer\n{answer if answer is not None else '(none)'}")
+    sections.append(f"## Final answer\n{_render_answer(trace, outputs.get('body'))}")
     sections.append(f"## Trajectory (numbered steps)\n{_render_steps(trace)}")
     return "\n\n".join(sections)
 
@@ -294,22 +281,20 @@ def _result_text(event: ToolResultEvent) -> str:
 
 
 def _describe(event: BaseEvent) -> str:
-    event = event.source_event
+    # Keep ChildEvent opaque: only the parent's delegation result belongs in the judge prompt.
     if isinstance(event, ToolErrorEvent):
         return f"tool error: {event.name} -> {event.error}"
     if isinstance(event, ToolResultEvent):
-        outcome = _subagent_outcome(event)
-        if outcome is not None:
-            worker_name, status = outcome
-            worker_label = f"sub-agent {worker_name!r}" if worker_name else "sub-agent"
-            header = f"tool result: {event.name} ({worker_label} {status})"
-            text = _result_text(event)
-            if status != SUBAGENT_STATUS_COMPLETED and text:
-                return f"{header} -> {text}"
-            return header
-        return f"tool result: {event.name}"
+        outcome = _DelegationOutcome.from_metadata(event.result.metadata)
+        if outcome is None:
+            return f"tool result: {event.name}"
+        worker = f"sub-agent {outcome.agent_name!r}" if outcome.agent_name else "sub-agent"
+        header = f"tool result: {event.name} ({worker} {outcome.status})"
+        if outcome.status != "completed" and (text := _result_text(event)):
+            return f"{header} -> {text}"
+        return header
     if isinstance(event, ToolCallEvent):
         return f"tool call: {event.name}({event.arguments})"
     if isinstance(event, ModelResponse):
-        return f"model: {event.content!r}"
+        return f"model: {event.content!r}" if event.content is not None else "model: (no recorded text)"
     return type(event).__name__

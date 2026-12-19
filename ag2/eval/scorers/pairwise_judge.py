@@ -24,14 +24,13 @@ from pydantic import BaseModel, Field
 
 from ag2.agent import Agent
 from ag2.config import ModelConfig
-from ag2.events import ModelResponse
 from ag2.middleware.base import MiddlewareFactory
 
 from .._types import Side, Winner, other_side
 from ..dataset import Task
 from ..pairwise import PairwiseComparator, PairwiseOutcome
 from ..trace import Trace
-from .judge import _render_trajectory
+from .judge import _render_answer, _render_trajectory
 
 __all__ = (
     "PairwiseVerdict",
@@ -117,7 +116,7 @@ class _PairwiseJudge:
         trace_b: Trace,
         reference_outputs: dict[str, Any] | None,
     ) -> PairwiseOutcome:
-        answer_a, answer_b = _final_text(trace_a), _final_text(trace_b)
+        answer_a, answer_b = _render_answer(trace_a), _render_answer(trace_b)
 
         v1 = await self._verdict(task, reference_outputs, answer_a, answer_b, trace_a, trace_b)
         if not self._swap:
@@ -168,13 +167,6 @@ def _pref_to_ab(preferred: str, first: Side) -> Winner:
     if preferred == "second":
         return other_side(first)
     return "tie"
-
-
-def _final_text(trace: Trace) -> str:
-    responses = trace.events_of(ModelResponse)
-    if responses and responses[-1].content is not None:
-        return responses[-1].content
-    return "(no answer)"
 
 
 def _system_prompt(criterion: str) -> str:

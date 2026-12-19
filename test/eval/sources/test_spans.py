@@ -7,13 +7,15 @@
 import json
 import logging
 from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from dirty_equals import IsPartialDict
 
 from ag2._telemetry_consts import (
     ATTR_HUMAN_INPUT_PROMPT,
     ATTR_HUMAN_INPUT_RESPONSE,
     ATTR_SPAN_TYPE,
-    ATTR_SUBAGENT_NAME,
-    ATTR_SUBAGENT_STATUS,
     ATTR_TOOL_RESULT_TRUNCATED,
     ATTR_USAGE_KIND,
     ATTR_USAGE_LABEL,
@@ -23,21 +25,14 @@ from ag2._telemetry_consts import (
     SPAN_TYPE_LLM,
     SPAN_TYPE_TOOL,
     SPAN_TYPE_USAGE,
-    SUBAGENT_STATUS_CANCELLED,
-    SUBAGENT_STATUS_FAILED,
 )
-from ag2.eval.scorers import no_subagent_failures, no_tool_errors, tool_called
-from ag2.eval.sources._spans import (
-    DEFAULT_CONVENTIONS,
-    AG2GenAIConvention,
-    OpenInferenceConvention,
-    SpanData,
-    SpanEvent,
-    span_data_from_dict,
-    span_data_to_dict,
-    spans_to_trace,
-)
+from ag2.eval import DirectoryTraceSource, Feedback, Scorer, Task, Trace, TraceRef, evaluate_traces, scorer
+from ag2.eval.scorers import failure_attribution, no_subagent_failures, no_tool_errors, tool_called
+from ag2.eval.sources import DEFAULT_CONVENTIONS, AG2GenAIConvention, OpenInferenceConvention, SpanData, spans_to_trace
+from ag2.eval.sources._spans import SpanEvent
+from ag2.eval.sources.trace_source import save_trace
 from ag2.events import (
+    ChildEvent,
     HumanInputRequest,
     HumanMessage,
     ModelResponse,
@@ -220,6 +215,17 @@ def _oi_tool(
         attributes={_OI_KIND: "TOOL", "tool.name": name, "tool.parameters": args, "output.value": result},
         status=status,
     )
+
+
+@scorer
+def recorded_answer(outputs: dict) -> Feedback:
+    return Feedback(key="answer", detail=outputs)
+
+
+async def _score(scorer: Scorer, trace: Trace) -> Feedback:
+    task = Task(task_id="t", inputs={})
+    [feedback] = await scorer(inputs={}, outputs={}, reference_outputs=None, trace=trace, task=task)
+    return feedback
 
 
 class TestAG2GenAIConvention:
@@ -526,8 +532,9 @@ class TestAG2GenAIConvention:
             TextInput('{"rows": ["x...[truncated]', metadata={"truncated": True})
         ]
 
-    def test_tool_span_restores_subagent_outcome_without_content_or_when_truncated(self) -> None:
-        """Delegation metadata survives disabled content capture, truncation, and dict round-trip."""
+    @pytest.mark.asyncio
+    async def test_tool_span_restores_subagent_outcome_without_content_or_when_truncated(self, tmp_path: Path) -> None:
+        """Delegation metadata survives disabled content capture, truncation, and disk round-trip."""
         no_content = SpanData(
             name="execute_tool custom_research",
             span_id="tool-c1",
@@ -538,42 +545,41 @@ class TestAG2GenAIConvention:
                 ATTR_SPAN_TYPE: SPAN_TYPE_TOOL,
                 "gen_ai.tool.name": "custom_research",
                 "gen_ai.tool.call.id": "c1",
-                ATTR_SUBAGENT_NAME: "researcher",
-                ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_FAILED,
+                "ag2.subagent.name": "researcher",
+                "ag2.subagent.status": "failed",
             },
         )
-        round_tripped = span_data_from_dict(span_data_to_dict(no_content))
-        trace_no_content = spans_to_trace([_agent_span(), round_tripped])
+        save_trace(tmp_path, "case", [_agent_span(), no_content])
+        trace_no_content = await DirectoryTraceSource(tmp_path).load(TraceRef("case"))
 
         [res] = trace_no_content.events_of(ToolResultEvent)
         assert res.result.metadata == {
-            ATTR_SUBAGENT_NAME: "researcher",
-            ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_FAILED,
+            "ag2.subagent.name": "researcher",
+            "ag2.subagent.status": "failed",
         }
-        assert no_tool_errors()._fn(trace=trace_no_content) is True
-        assert no_subagent_failures()._fn(trace=trace_no_content) is False
+        assert (await _score(no_subagent_failures(), trace_no_content)).score is False
 
+        tool = _tool_span(10 * _MS, name="custom_research", call_id="c2", result="Sub-task...[truncated]")
         truncated = replace(
-            _tool_span(10 * _MS, name="custom_research", call_id="c2", result="Sub-task...[truncated]"),
+            tool,
             attributes={
-                **_tool_span(
-                    10 * _MS, name="custom_research", call_id="c2", result="Sub-task...[truncated]"
-                ).attributes,
+                **tool.attributes,
                 ATTR_TOOL_RESULT_TRUNCATED: True,
-                ATTR_SUBAGENT_NAME: "researcher",
-                ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_CANCELLED,
+                "ag2.subagent.name": "researcher",
+                "ag2.subagent.status": "cancelled",
             },
         )
         trace_truncated = spans_to_trace([_agent_span(), truncated])
         [trunc_res] = trace_truncated.events_of(ToolResultEvent)
         assert trunc_res.result.parts == [TextInput("Sub-task...[truncated]", metadata={"truncated": True})]
         assert trunc_res.result.metadata == {
-            ATTR_SUBAGENT_NAME: "researcher",
-            ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_CANCELLED,
+            "ag2.subagent.name": "researcher",
+            "ag2.subagent.status": "cancelled",
         }
-        assert no_subagent_failures()._fn(trace=trace_truncated) is True
+        assert (await _score(no_subagent_failures(), trace_truncated)).score is True
 
-    def test_tool_span_does_not_infer_subagent_outcome_from_name_or_text(self) -> None:
+    @pytest.mark.asyncio
+    async def test_tool_span_does_not_infer_subagent_outcome_from_name_or_text(self) -> None:
         span = _tool_span(
             10 * _MS,
             name="task_worker",
@@ -584,22 +590,58 @@ class TestAG2GenAIConvention:
 
         [res] = trace.events_of(ToolResultEvent)
         assert res.result.metadata == {}
-        assert no_subagent_failures()._fn(trace=trace) is True
+        assert (await _score(no_subagent_failures(), trace)).score is True
 
-    def test_tool_span_ignores_non_string_subagent_attributes(self) -> None:
-        span = replace(
-            _tool_span(10 * _MS, name="custom", call_id="c1"),
-            attributes={
-                **_tool_span(10 * _MS, name="custom", call_id="c1").attributes,
-                ATTR_SUBAGENT_NAME: 123,
-                ATTR_SUBAGENT_STATUS: True,
-            },
-        )
+    @pytest.mark.parametrize("status", [True, "unknown", None])
+    def test_tool_span_ignores_invalid_subagent_attributes(self, status: object) -> None:
+        tool = _tool_span(10 * _MS, name="custom", call_id="c1")
+        span = replace(tool, attributes={**tool.attributes, "ag2.subagent.name": 123, "ag2.subagent.status": status})
         trace = spans_to_trace([_agent_span(), span])
 
         [res] = trace.events_of(ToolResultEvent)
         assert res.result.metadata == {}
-        assert no_subagent_failures()._fn(trace=trace) is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("has_content", "tool_error", "crash", "mode"),
+        [
+            (None, False, False, "no_answer"),  # legacy span without text or presence flag
+            (False, False, False, "no_answer"),
+            (False, True, False, "tool_failure"),
+            (True, True, False, "none"),
+            (True, True, True, "crash"),
+        ],
+    )
+    async def test_attribution_without_captured_text(
+        self, has_content: bool | None, tool_error: bool, crash: bool, mode: str
+    ) -> None:
+        wrapper = SpanData(name="network.envelope", span_id="envelope", parent_id=None, start_ns=0, end_ns=500 * _MS)
+        root = replace(_agent_span(), parent_id="envelope", status="ERROR" if crash else "OK")
+        tool = _tool_span(10 * _MS, name="lookup", call_id="c1")
+        if tool_error:
+            tool = replace(tool, status="ERROR")
+        if has_content is not None:
+            root = replace(root, attributes={**root.attributes, "ag2.response.has_content": has_content})
+        final = replace(_llm_span(30 * _MS), attributes={ATTR_SPAN_TYPE: SPAN_TYPE_LLM})
+        interim = _llm_span(0, content="Checking")
+        trace = spans_to_trace([wrapper, root, interim, tool, final])
+
+        assert trace.has_final_answer is (has_content is True)
+        assert (await _score(failure_attribution(), trace)).value == mode
+
+    @pytest.mark.asyncio
+    async def test_parallel_failures_follow_trace_order_not_completion_order(self) -> None:
+        slow = _tool_span(10 * _MS, name="research", call_id="slow")
+        slow = replace(
+            slow,
+            end_ns=100 * _MS,
+            attributes={**slow.attributes, "ag2.subagent.name": "worker", "ag2.subagent.status": "failed"},
+        )
+        fast = replace(_tool_span(20 * _MS, name="lookup", call_id="fast"), status="ERROR")
+        trace = spans_to_trace([fast, slow, _agent_span()])
+        feedback = await _score(failure_attribution(), trace)
+        assert feedback.value == "subagent_failure"
+        assert feedback.detail == IsPartialDict({"decisive_step": 1, "responsible_agent": "worker"})
 
     def test_tool_span_error_reconstructs_tool_error_event(self) -> None:
         err_span = _tool_span(10 * _MS, name="flaky", call_id="c2")
@@ -641,6 +683,17 @@ class TestAG2GenAIConvention:
 
 class TestOpenInferenceConvention:
     """The OpenInference dialect (openinference.span.kind + llm.*/tool.*) reconstructs into typed Trace events."""
+
+    def test_worker_reply_is_observable_but_not_the_parent_answer(self) -> None:
+        worker = replace(_oi_agent(), span_id="worker", parent_id="root")
+        response = replace(_oi_llm(10 * _MS, content="private plan"), parent_id="worker")
+        trace = spans_to_trace([_oi_agent(), worker, response])
+
+        [reply] = trace.events_of(ModelResponse)
+        assert reply.content == "private plan"
+        assert any(isinstance(event, ChildEvent) and event.inner is reply for event in trace.events)
+        assert not trace.has_final_answer
+        assert trace.tokens.total == 15
 
     def test_llm_reconstructs_model_response(self) -> None:
         trace = spans_to_trace([
@@ -724,6 +777,40 @@ class TestConventionDispatch:
         assert not trace.events
         assert "0 events" in caplog.text
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_answer", [False, True])
+    async def test_excluded_turn_cannot_supply_a_reply(self, tmp_path: Path, with_answer: bool) -> None:
+        spans = [_oi_agent(), _oi_llm(10 * _MS, content="OI answer")] if with_answer else []
+        excluded = replace(
+            _agent_span(600 * _MS, 700 * _MS),
+            span_id="excluded",
+            attributes={
+                ATTR_SPAN_TYPE: SPAN_TYPE_AGENT,
+                "ag2.response.has_content": True,
+                "ag2.response.text": "secret",
+            },
+        )
+        save_trace(tmp_path, "case", [*spans, excluded])
+        source = DirectoryTraceSource(tmp_path, conventions=[OpenInferenceConvention()])
+        run = await evaluate_traces(source, scorers=[recorded_answer], store_dir=None)
+        [task] = run.tasks
+        [answer] = task.feedback
+        assert task.trace.has_final_answer is with_answer
+        assert answer.detail == ({"body": "OI answer", "content": "OI answer"} if with_answer else {})
+
+    def test_openinference_reader_does_not_read_ag2_reply_fields_on_a_dual_tagged_span(self) -> None:
+        span = replace(
+            _oi_agent(),
+            attributes={_OI_KIND: "AGENT", ATTR_SPAN_TYPE: SPAN_TYPE_AGENT, "ag2.response.text": "secret"},
+        )
+        trace = spans_to_trace([span], conventions=[OpenInferenceConvention()])
+        assert not trace.has_final_answer
+
+    def test_excluded_turn_cannot_supply_a_crash(self) -> None:
+        excluded = replace(_agent_span(), status="ERROR")
+        trace = spans_to_trace([excluded], conventions=[OpenInferenceConvention()])
+        assert trace.exception is None
+
     def test_pinning_a_single_convention_skips_other_dialects(self) -> None:
         """conventions=[AG2GenAIConvention()] ignores OpenInference spans (the override escape hatch)."""
         ag2_only = spans_to_trace([_oi_agent(), _oi_llm(100 * _MS)], conventions=[AG2GenAIConvention()])
@@ -734,6 +821,30 @@ class TestConventionDispatch:
 
 class TestTraceAssembly:
     """Dialect-independent envelope: event ordering, duration, and root-span exception."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("second_failed", [False, True])
+    async def test_attribution_uses_last_turn_with_global_step_numbers(self, second_failed: bool) -> None:
+        first = _agent_span(end_ns=100 * _MS)
+        broken = replace(_tool_span(10 * _MS, name="broken", call_id="old"), status="ERROR")
+        second = replace(_agent_span(200 * _MS), span_id="second")
+        spans = [first, broken, _llm_span(40 * _MS, content="recovered"), second]
+        if second_failed:
+            delegation = _tool_span(220 * _MS, name="custom", call_id="new")
+            metadata = {"ag2.subagent.status": "failed", "ag2.subagent.name": "worker"}
+            spans.append(replace(delegation, parent_id="second", attributes={**delegation.attributes, **metadata}))
+        trace = spans_to_trace(spans)
+        failure = await _score(failure_attribution(), trace)
+        assert (await _score(no_tool_errors(), trace)).score is False
+        if second_failed:
+            [result] = trace.events_of(ToolResultEvent, name="custom")
+            assert failure.value == "subagent_failure"
+            assert failure.detail == IsPartialDict({
+                "responsible_agent": "worker",
+                "decisive_step": trace.events.index(result),
+            })
+        else:
+            assert failure.value == "no_answer"
 
     def test_events_are_ordered_by_span_start_time(self) -> None:
         trace = spans_to_trace([
@@ -764,6 +875,29 @@ class TestTraceAssembly:
     def test_explicit_duration_override(self) -> None:
         trace = spans_to_trace([_agent_span(end_ns=750 * _MS)], duration_ms=1234)
         assert trace.duration_ms == 1234
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "has_content", "mode"), [("ERROR", None, "crash"), ("OK", None, "no_answer"), ("OK", True, "none")]
+    )
+    async def test_turn_without_chat_does_not_reuse_prior_answer(
+        self, tmp_path: Path, status: str, has_content: bool | None, mode: str
+    ) -> None:
+        wrapper = SpanData(name="HTTP", span_id="request", parent_id=None, start_ns=0, end_ns=500 * _MS)
+        first = replace(_agent_span(end_ns=100 * _MS), parent_id="request")
+        second = replace(_agent_span(200 * _MS), span_id="second", parent_id="request", status=status)
+        if has_content is not None:
+            second = replace(second, attributes={**second.attributes, "ag2.response.has_content": has_content})
+        save_trace(tmp_path, "case", [wrapper, first, _llm_span(10 * _MS, content="prior answer"), second])
+        run = await evaluate_traces(
+            DirectoryTraceSource(tmp_path), scorers=[recorded_answer, failure_attribution()], store_dir=None
+        )
+        [task] = run.tasks
+        answer, failure = task.feedback
+        assert answer.detail == {}
+        assert task.trace.has_final_answer is (has_content is True)
+        assert failure.value == mode
+        assert task.trace.tokens.total == 15
 
     def test_errored_agent_span_reconstructs_trace_exception(self) -> None:
         """A root agent span recorded with an exception → trace.exception, so crash detection survives."""

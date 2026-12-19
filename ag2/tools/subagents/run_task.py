@@ -13,9 +13,10 @@ from ag2.events import Usage
 from ag2.exceptions import HumanInputError
 from ag2.scopes import derive_child_variables
 from ag2.stream import MemoryStream, Stream
+from ag2.task import TaskState
 from ag2.utils import CONFIGURED_DEPENDENCIES_CONTEXT_KEY
 
-from ._forwarding import PARENT_CANCELLED, DelegationRegistry, Forwarder
+from ._forwarding import DelegationRegistry, Forwarder
 
 if TYPE_CHECKING:
     from ag2.agent import Agent
@@ -32,6 +33,8 @@ class TaskResult:
     """Cumulative stream snapshot for inspection, never an additive record."""
     error: Exception | None = None
     cancelled: bool = False
+    terminal_state: TaskState | None = None
+    """The lifecycle may have adopted an external terminal before ask() settled."""
 
 
 def _inherited_dependencies(parent: Mapping[Any, Any], worker_keys: Collection[Any]) -> dict[Any, Any]:
@@ -89,23 +92,25 @@ async def run_task(
         )
     except asyncio.CancelledError as exc:
         await forwarder.reject(exc)
-        origin = forwarder.origin
-        reason = origin.reason if origin is not None and origin.halted else PARENT_CANCELLED
+        reason = forwarder.halt_reason
         usage = await forwarder.usage()
         task = asyncio.current_task()
         cancelling = getattr(task, "cancelling", None)
-        if origin is None or not origin.halted or cancelling is not None and cancelling():
+        if reason is None or cancelling is not None and cancelling():
             raise
-        return TaskResult(task_id, objective, None, False, task_stream, usage, RuntimeError(reason), cancelled=True)
+        result = TaskResult(task_id, objective, None, False, task_stream, usage, RuntimeError(reason), cancelled=True)
     except Exception as exc:
         await forwarder.reject(exc)
         usage = await forwarder.usage()
         if isinstance(exc, HumanInputError):
             raise
-        return TaskResult(task_id, objective, None, False, task_stream, usage, exc)
+        result = TaskResult(task_id, objective, None, False, task_stream, usage, exc)
     else:
         usage = await forwarder.usage()
-        return TaskResult(task_id, objective, reply.body, True, task_stream, usage)
+        result = TaskResult(task_id, objective, reply.body, True, task_stream, usage)
     finally:
         forwarder.close()
         registry.unregister(task_id)
+    if forwarder.task is not None:
+        result.terminal_state = forwarder.task.state
+    return result

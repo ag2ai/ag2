@@ -6,15 +6,9 @@ from collections.abc import Callable, Iterable
 from copy import copy, deepcopy
 from typing import TYPE_CHECKING, Any, TypeAlias
 
-from ag2._telemetry_consts import (
-    ATTR_SUBAGENT_NAME,
-    ATTR_SUBAGENT_STATUS,
-    SUBAGENT_STATUS_CANCELLED,
-    SUBAGENT_STATUS_COMPLETED,
-    SUBAGENT_STATUS_FAILED,
-)
 from ag2.annotations import Context
 from ag2.events import ToolResult
+from ag2.events.delegation import _DelegationOutcome
 from ag2.middleware.base import ToolMiddleware
 from ag2.stream import Stream
 from ag2.tools.final import FunctionTool, tool
@@ -102,29 +96,16 @@ def subagent_tool(
             stream=task_stream,
         )
 
-        if result.cancelled:
-            return ToolResult(
-                f"Sub-task '{agent.name}' cancelled: {result.error}",
-                metadata={
-                    ATTR_SUBAGENT_NAME: agent.name,
-                    ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_CANCELLED,
-                },
-            )
+        # The model still receives the actual reply. Evaluation follows the immutable
+        # task terminal, even when an external terminal preceded that reply (ADR 0035).
+        text = result.result or ""
         if not result.completed:
-            return ToolResult(
-                f"Sub-task '{agent.name}' failed: {result.error}",
-                metadata={
-                    ATTR_SUBAGENT_NAME: agent.name,
-                    ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_FAILED,
-                },
-            )
-        return ToolResult(
-            result.result or "",
-            metadata={
-                ATTR_SUBAGENT_NAME: agent.name,
-                ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_COMPLETED,
-            },
-        )
+            action = "cancelled" if result.cancelled else "failed"
+            text = f"Sub-task '{agent.name}' {action}: {result.error}"
+        state = result.terminal_state
+        # Expiry is an observation deadline, not a failure or cancellation.
+        outcome = _DelegationOutcome.from_status(agent.name, state.value if state is not None else None)
+        return ToolResult(text, metadata=outcome.as_metadata() if outcome else None)
 
     return SubagentTool(agent, delegate)
 

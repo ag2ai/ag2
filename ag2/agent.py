@@ -100,6 +100,7 @@ from .utils import (
     CONFIGURED_DEPENDENCIES_CONTEXT_KEY,
     CONFIGURED_PROMPT_CONTEXT_KEY,
     MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY,
+    TURN_ENTER_CONTEXT_KEY,
 )
 
 logger = logging.getLogger(__name__)
@@ -1519,6 +1520,7 @@ class Agent(PluginTarget, Generic[TResult]):
             _set_for_turn(stack, context.dependencies, CONFIGURED_DEPENDENCIES_CONTEXT_KEY, configured)
             # Refreshed before each LLM call by `_ConfiguredPrompt`.
             _set_for_turn(stack, context.dependencies, CONFIGURED_PROMPT_CONTEXT_KEY, ())
+            _set_for_turn(stack, context.dependencies, TURN_ENTER_CONTEXT_KEY, stack.enter_context)
             delegation = _owned_delegation(context)
             lifecycle: RunLifecycle | None = None
             if delegation is not None:
@@ -1788,12 +1790,8 @@ class Agent(PluginTarget, Generic[TResult]):
                         except BaseException as exc:
                             if lifecycle is not None:
                                 lifecycle.failure = exc
-                                if (
-                                    delegation is not None
-                                    and delegation.origin is not None
-                                    and delegation.origin.halted
-                                ):
-                                    lifecycle.cancel_reason = delegation.origin.reason
+                                if delegation is not None and (reason := delegation.halt_reason) is not None:
+                                    lifecycle.cancel_reason = reason
                             registry = context.dependencies.get(DelegationRegistry)
                             if registry is not None and (
                                 delegation is not None or registry.context.stream.id == context.stream.id

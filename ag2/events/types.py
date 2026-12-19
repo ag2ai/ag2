@@ -147,6 +147,8 @@ class ModelResponse(ModelEvent):
     tool_calls: ToolCallsEvent = Field(default_factory=ToolCallsEvent)
     usage: Usage = Field(default_factory=Usage)
     response_force: bool = False
+    final_tool_call_id: str | None = Field(default=None, compare=False, repr=False)
+    """Call that supplied this reply via ToolResult(final=True), even if history drops the tool batch."""
 
     files: list[BinaryResult] = Field(default_factory=list)
 

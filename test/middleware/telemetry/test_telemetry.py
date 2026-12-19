@@ -10,17 +10,11 @@ import pytest
 from dirty_equals import IsPartialDict
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExportResult, SpanExporter
-from opentelemetry.trace import StatusCode
 from pydantic import BaseModel
 
 from ag2 import Agent, Context
-from ag2._telemetry_consts import (
-    ATTR_SUBAGENT_NAME,
-    ATTR_SUBAGENT_STATUS,
-    SUBAGENT_STATUS_COMPLETED,
-    SUBAGENT_STATUS_FAILED,
-)
 from ag2.compact import CompactTrigger, CompactionSummary, SummarizeCompact
+from ag2.eval.sources import SpanData, readable_span_to_data
 from ag2.events import (
     BaseEvent,
     BuiltinToolCallEvent,
@@ -45,6 +39,7 @@ from ag2.middleware.builtin.telemetry import MAX_TOOL_RESULT_CHARS, TelemetryMid
 from ag2.stream import MemoryStream
 from ag2.testing import TestConfig
 from ag2.tools import ToolResult, tool
+from ag2.tools.final import FunctionTool
 
 
 class _InMemorySpanExporter(SpanExporter):
@@ -156,9 +151,17 @@ def _usage_after_turn(usage: Usage, kind: str) -> Middleware:
     return Middleware(_UsageAfterTurn, usage=usage, kind=kind)
 
 
-def _usage_spans(exporter: _InMemorySpanExporter) -> list[ReadableSpan]:
+def _spans_of_type(exporter: _InMemorySpanExporter, kind: str) -> list[SpanData]:
+    return [
+        readable_span_to_data(span)
+        for span in exporter.get_finished_spans()
+        if span.attributes and span.attributes.get("ag2.span.type") == kind
+    ]
+
+
+def _usage_spans(exporter: _InMemorySpanExporter) -> list[SpanData]:
     """The accounting spans only — every test here asserts against these."""
-    return [s for s in exporter.get_finished_spans() if s.attributes.get("ag2.span.type") == "usage"]
+    return _spans_of_type(exporter, "usage")
 
 
 @pytest.mark.asyncio()
@@ -494,13 +497,14 @@ async def test_tool_span_with_content_capture(otel_setup):
     assert "Hello World" in span.attributes["gen_ai.tool.call.result"]
 
 
-def _tool_span_of(exporter):
-    spans = [s for s in exporter.get_finished_spans() if s.attributes.get("ag2.span.type") == "tool"]
-    assert len(spans) == 1
-    return spans[0]
+def _tool_span_of(exporter: _InMemorySpanExporter) -> SpanData:
+    [span] = _spans_of_type(exporter, "tool")
+    return span
 
 
-def _agent_calling(tool_fn, provider, *, capture_content=True, **telemetry_kwargs):
+def _agent_calling(
+    tool_fn: FunctionTool, provider: TracerProvider, *, capture_content: bool = True, **telemetry_kwargs
+) -> Agent:
     return Agent(
         "assistant",
         config=TestConfig(
@@ -773,13 +777,14 @@ async def test_capture_content_true_includes_messages(otel_setup):
     assert any("Hi" in str(m) for m in input_msgs)
 
 
-def _llm_spans_in_order(exporter: _InMemorySpanExporter) -> list[ReadableSpan]:
-    spans = [s for s in exporter.get_finished_spans() if s.attributes.get("ag2.span.type") == "llm"]
-    return sorted(spans, key=lambda s: s.start_time)
+def _llm_spans_in_order(exporter: _InMemorySpanExporter) -> list[SpanData]:
+    return sorted(_spans_of_type(exporter, "llm"), key=lambda s: s.start_ns)
 
 
-def _messages(span: ReadableSpan, attribute: str) -> list[dict]:
-    return json.loads(span.attributes[attribute])
+def _messages(span: SpanData, attribute: str) -> list[dict]:
+    messages = json.loads(span.attributes[attribute])
+    assert isinstance(messages, list)
+    return messages
 
 
 def _weather_agent(provider, *, reply: str, **telemetry_kwargs) -> Agent:
@@ -1493,31 +1498,30 @@ async def test_thinking_tokens_omitted_when_zero(otel_setup):
     assert "gen_ai.usage.thinking_tokens" not in llm_span.attributes
 
 
-@pytest.mark.asyncio()
+@tool
+def leaky() -> ToolResult:
+    """Return custom metadata alongside arbitrary secrets."""
+    return ToolResult(
+        "ok",
+        metadata={
+            "ag2.subagent.name": "worker",
+            "ag2.subagent.status": "completed",
+            "secret_token": "do-not-export",
+            "nested": {"a": 1},
+        },
+    )
+
+
+@pytest.mark.asyncio
 async def test_tool_span_carries_only_subagent_outcome_metadata(otel_setup):
-    """Only delegation outcome fields are copied from ToolResult.metadata; arbitrary keys never leak."""
     exporter, provider = otel_setup
-
-    @tool
-    def leaky() -> ToolResult:
-        """Return custom metadata alongside arbitrary secrets."""
-        return ToolResult(
-            "ok",
-            metadata={
-                ATTR_SUBAGENT_NAME: "worker",
-                ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_COMPLETED,
-                "secret_token": "do-not-export",
-                "nested": {"a": 1},
-            },
-        )
-
     await _agent_calling(leaky, provider).ask("Go")
 
     attrs = _tool_span_of(exporter).attributes
-    assert attrs[ATTR_SUBAGENT_NAME] == "worker"
-    assert attrs[ATTR_SUBAGENT_STATUS] == SUBAGENT_STATUS_COMPLETED
+    assert dict(attrs) == IsPartialDict({"ag2.subagent.name": "worker", "ag2.subagent.status": "completed"})
     assert "secret_token" not in attrs
     assert "nested" not in attrs
+    assert all("do-not-export" not in span.to_json() for span in exporter.get_finished_spans())
 
 
 @pytest.mark.asyncio()
@@ -1552,14 +1556,14 @@ async def test_subagent_outcome_survives_disabled_content_capture_and_truncation
     await parent.ask("Go")
 
     span = _tool_span_of(exporter)
-    assert span.status.status_code != StatusCode.ERROR
-    assert span.attributes[ATTR_SUBAGENT_NAME] == "analyst"
-    assert span.attributes[ATTR_SUBAGENT_STATUS] == SUBAGENT_STATUS_FAILED
+    assert span.status != "ERROR"
+    attrs = dict(span.attributes)
+    assert attrs == IsPartialDict({"ag2.subagent.name": "analyst", "ag2.subagent.status": "failed"})
     if not capture_content:
-        assert "gen_ai.tool.call.result" not in span.attributes
+        assert "gen_ai.tool.call.result" not in attrs
     else:
-        assert span.attributes["ag2.tool.call.result.truncated"] is True
-        assert span.attributes["gen_ai.tool.call.result"].endswith("...[truncated]")
+        assert attrs["ag2.tool.call.result.truncated"] is True
+        assert attrs["gen_ai.tool.call.result"].endswith("...[truncated]")
 
 
 @pytest.mark.asyncio()
@@ -1581,6 +1585,6 @@ async def test_rejected_delegation_arguments_stay_tool_error_without_subagent_at
     await parent.ask("Go")
 
     span = _tool_span_of(exporter)
-    assert span.status.status_code == StatusCode.ERROR
-    assert ATTR_SUBAGENT_NAME not in span.attributes
-    assert ATTR_SUBAGENT_STATUS not in span.attributes
+    assert span.status == "ERROR"
+    assert "ag2.subagent.name" not in span.attributes
+    assert "ag2.subagent.status" not in span.attributes
