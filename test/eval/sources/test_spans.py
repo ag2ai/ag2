@@ -12,6 +12,8 @@ from ag2._telemetry_consts import (
     ATTR_HUMAN_INPUT_PROMPT,
     ATTR_HUMAN_INPUT_RESPONSE,
     ATTR_SPAN_TYPE,
+    ATTR_SUBAGENT_NAME,
+    ATTR_SUBAGENT_STATUS,
     ATTR_TOOL_RESULT_TRUNCATED,
     ATTR_USAGE_KIND,
     ATTR_USAGE_LABEL,
@@ -21,14 +23,18 @@ from ag2._telemetry_consts import (
     SPAN_TYPE_LLM,
     SPAN_TYPE_TOOL,
     SPAN_TYPE_USAGE,
+    SUBAGENT_STATUS_CANCELLED,
+    SUBAGENT_STATUS_FAILED,
 )
-from ag2.eval.scorers import no_tool_errors, tool_called
+from ag2.eval.scorers import no_subagent_failures, no_tool_errors, tool_called
 from ag2.eval.sources._spans import (
     DEFAULT_CONVENTIONS,
     AG2GenAIConvention,
     OpenInferenceConvention,
     SpanData,
     SpanEvent,
+    span_data_from_dict,
+    span_data_to_dict,
     spans_to_trace,
 )
 from ag2.events import (
@@ -519,6 +525,81 @@ class TestAG2GenAIConvention:
         assert trace.events_of(ToolResultEvent)[0].result.parts == [
             TextInput('{"rows": ["x...[truncated]', metadata={"truncated": True})
         ]
+
+    def test_tool_span_restores_subagent_outcome_without_content_or_when_truncated(self) -> None:
+        """Delegation metadata survives disabled content capture, truncation, and dict round-trip."""
+        no_content = SpanData(
+            name="execute_tool custom_research",
+            span_id="tool-c1",
+            parent_id="root",
+            start_ns=10 * _MS,
+            end_ns=30 * _MS,
+            attributes={
+                ATTR_SPAN_TYPE: SPAN_TYPE_TOOL,
+                "gen_ai.tool.name": "custom_research",
+                "gen_ai.tool.call.id": "c1",
+                ATTR_SUBAGENT_NAME: "researcher",
+                ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_FAILED,
+            },
+        )
+        round_tripped = span_data_from_dict(span_data_to_dict(no_content))
+        trace_no_content = spans_to_trace([_agent_span(), round_tripped])
+
+        [res] = trace_no_content.events_of(ToolResultEvent)
+        assert res.result.metadata == {
+            ATTR_SUBAGENT_NAME: "researcher",
+            ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_FAILED,
+        }
+        assert no_tool_errors()._fn(trace=trace_no_content) is True
+        assert no_subagent_failures()._fn(trace=trace_no_content) is False
+
+        truncated = replace(
+            _tool_span(10 * _MS, name="custom_research", call_id="c2", result="Sub-task...[truncated]"),
+            attributes={
+                **_tool_span(
+                    10 * _MS, name="custom_research", call_id="c2", result="Sub-task...[truncated]"
+                ).attributes,
+                ATTR_TOOL_RESULT_TRUNCATED: True,
+                ATTR_SUBAGENT_NAME: "researcher",
+                ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_CANCELLED,
+            },
+        )
+        trace_truncated = spans_to_trace([_agent_span(), truncated])
+        [trunc_res] = trace_truncated.events_of(ToolResultEvent)
+        assert trunc_res.result.parts == [TextInput("Sub-task...[truncated]", metadata={"truncated": True})]
+        assert trunc_res.result.metadata == {
+            ATTR_SUBAGENT_NAME: "researcher",
+            ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_CANCELLED,
+        }
+        assert no_subagent_failures()._fn(trace=trace_truncated) is True
+
+    def test_tool_span_does_not_infer_subagent_outcome_from_name_or_text(self) -> None:
+        span = _tool_span(
+            10 * _MS,
+            name="task_worker",
+            call_id="c1",
+            result="Sub-task 'worker' failed: rate limit exceeded",
+        )
+        trace = spans_to_trace([_agent_span(), span])
+
+        [res] = trace.events_of(ToolResultEvent)
+        assert res.result.metadata == {}
+        assert no_subagent_failures()._fn(trace=trace) is True
+
+    def test_tool_span_ignores_non_string_subagent_attributes(self) -> None:
+        span = replace(
+            _tool_span(10 * _MS, name="custom", call_id="c1"),
+            attributes={
+                **_tool_span(10 * _MS, name="custom", call_id="c1").attributes,
+                ATTR_SUBAGENT_NAME: 123,
+                ATTR_SUBAGENT_STATUS: True,
+            },
+        )
+        trace = spans_to_trace([_agent_span(), span])
+
+        [res] = trace.events_of(ToolResultEvent)
+        assert res.result.metadata == {}
+        assert no_subagent_failures()._fn(trace=trace) is True
 
     def test_tool_span_error_reconstructs_tool_error_event(self) -> None:
         err_span = _tool_span(10 * _MS, name="flaky", call_id="c2")

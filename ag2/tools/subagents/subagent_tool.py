@@ -6,7 +6,15 @@ from collections.abc import Callable, Iterable
 from copy import copy, deepcopy
 from typing import TYPE_CHECKING, Any, TypeAlias
 
+from ag2._telemetry_consts import (
+    ATTR_SUBAGENT_NAME,
+    ATTR_SUBAGENT_STATUS,
+    SUBAGENT_STATUS_CANCELLED,
+    SUBAGENT_STATUS_COMPLETED,
+    SUBAGENT_STATUS_FAILED,
+)
 from ag2.annotations import Context
+from ag2.events import ToolResult
 from ag2.middleware.base import ToolMiddleware
 from ag2.stream import Stream
 from ag2.tools.final import FunctionTool, tool
@@ -83,7 +91,7 @@ def subagent_tool(
         ctx: Context,
         objective: str,
         context: str = "",
-    ) -> str:
+    ) -> ToolResult:
         task_stream = stream_factory(agent, ctx) if stream_factory else None
 
         result = await run_task(
@@ -95,10 +103,28 @@ def subagent_tool(
         )
 
         if result.cancelled:
-            return f"Sub-task '{agent.name}' cancelled: {result.error}"
+            return ToolResult(
+                f"Sub-task '{agent.name}' cancelled: {result.error}",
+                metadata={
+                    ATTR_SUBAGENT_NAME: agent.name,
+                    ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_CANCELLED,
+                },
+            )
         if not result.completed:
-            return f"Sub-task '{agent.name}' failed: {result.error}"
-        return result.result or ""
+            return ToolResult(
+                f"Sub-task '{agent.name}' failed: {result.error}",
+                metadata={
+                    ATTR_SUBAGENT_NAME: agent.name,
+                    ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_FAILED,
+                },
+            )
+        return ToolResult(
+            result.result or "",
+            metadata={
+                ATTR_SUBAGENT_NAME: agent.name,
+                ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_COMPLETED,
+            },
+        )
 
     return SubagentTool(agent, delegate)
 

@@ -10,9 +10,16 @@ import pytest
 from dirty_equals import IsPartialDict
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExportResult, SpanExporter
+from opentelemetry.trace import StatusCode
 from pydantic import BaseModel
 
 from ag2 import Agent, Context
+from ag2._telemetry_consts import (
+    ATTR_SUBAGENT_NAME,
+    ATTR_SUBAGENT_STATUS,
+    SUBAGENT_STATUS_COMPLETED,
+    SUBAGENT_STATUS_FAILED,
+)
 from ag2.compact import CompactTrigger, CompactionSummary, SummarizeCompact
 from ag2.events import (
     BaseEvent,
@@ -1484,3 +1491,96 @@ async def test_thinking_tokens_omitted_when_zero(otel_setup):
     spans = exporter.get_finished_spans()
     llm_span = next(s for s in spans if s.attributes.get("ag2.span.type") == "llm")
     assert "gen_ai.usage.thinking_tokens" not in llm_span.attributes
+
+
+@pytest.mark.asyncio()
+async def test_tool_span_carries_only_subagent_outcome_metadata(otel_setup):
+    """Only delegation outcome fields are copied from ToolResult.metadata; arbitrary keys never leak."""
+    exporter, provider = otel_setup
+
+    @tool
+    def leaky() -> ToolResult:
+        """Return custom metadata alongside arbitrary secrets."""
+        return ToolResult(
+            "ok",
+            metadata={
+                ATTR_SUBAGENT_NAME: "worker",
+                ATTR_SUBAGENT_STATUS: SUBAGENT_STATUS_COMPLETED,
+                "secret_token": "do-not-export",
+                "nested": {"a": 1},
+            },
+        )
+
+    await _agent_calling(leaky, provider).ask("Go")
+
+    attrs = _tool_span_of(exporter).attributes
+    assert attrs[ATTR_SUBAGENT_NAME] == "worker"
+    assert attrs[ATTR_SUBAGENT_STATUS] == SUBAGENT_STATUS_COMPLETED
+    assert "secret_token" not in attrs
+    assert "nested" not in attrs
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize(
+    ("capture_content", "max_chars"),
+    [(False, MAX_TOOL_RESULT_CHARS), (True, 24)],
+    ids=["capture_content_false", "truncated_result"],
+)
+async def test_subagent_outcome_survives_disabled_content_capture_and_truncation(
+    otel_setup, capture_content: bool, max_chars: int
+):
+    """Sub-agent outcome attributes remain on the tool span even without content capture or when truncated."""
+    exporter, provider = otel_setup
+    worker = Agent("analyst", config=TestConfig(RuntimeError("rate limit " + ("x" * 200))))
+    parent = Agent(
+        "coordinator",
+        config=TestConfig(
+            ToolCallEvent(name="delegate_research", arguments='{"objective": "check"}'),
+            "fallback",
+        ),
+        tools=[worker.as_tool(description="Research", name="delegate_research")],
+        middleware=[
+            TelemetryMiddleware(
+                tracer_provider=provider,
+                agent_name="coordinator",
+                capture_content=capture_content,
+                max_tool_result_chars=max_chars,
+            )
+        ],
+    )
+
+    await parent.ask("Go")
+
+    span = _tool_span_of(exporter)
+    assert span.status.status_code != StatusCode.ERROR
+    assert span.attributes[ATTR_SUBAGENT_NAME] == "analyst"
+    assert span.attributes[ATTR_SUBAGENT_STATUS] == SUBAGENT_STATUS_FAILED
+    if not capture_content:
+        assert "gen_ai.tool.call.result" not in span.attributes
+    else:
+        assert span.attributes["ag2.tool.call.result.truncated"] is True
+        assert span.attributes["gen_ai.tool.call.result"].endswith("...[truncated]")
+
+
+@pytest.mark.asyncio()
+async def test_rejected_delegation_arguments_stay_tool_error_without_subagent_attrs(otel_setup):
+    """Validation failure on a delegation tool records an ERROR span with no sub-agent outcome."""
+    exporter, provider = otel_setup
+    worker = Agent("analyst", config=TestConfig("never called"))
+    parent = Agent(
+        "coordinator",
+        config=TestConfig(
+            ToolCallEvent(name="task_analyst", arguments="{}"),
+            "recovered",
+            raise_tool_errors=False,
+        ),
+        tools=[worker.as_tool(description="Research")],
+        middleware=[TelemetryMiddleware(tracer_provider=provider, agent_name="coordinator")],
+    )
+
+    await parent.ask("Go")
+
+    span = _tool_span_of(exporter)
+    assert span.status.status_code == StatusCode.ERROR
+    assert ATTR_SUBAGENT_NAME not in span.attributes
+    assert ATTR_SUBAGENT_STATUS not in span.attributes

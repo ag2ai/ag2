@@ -111,6 +111,8 @@ Spans carry standard [OpenTelemetry GenAI attributes](https://opentelemetry.io/d
 | `gen_ai.tool.name` | tool | Tool function name |
 | `gen_ai.tool.call.id` | tool | Tool call ID |
 | `gen_ai.tool.type` | tool | Tool type (always `function`) |
+| `ag2.subagent.name` | tool | Delegated sub-agent name (present on `subagent_tool` / `Agent.as_tool()` spans regardless of `capture_content`) |
+| `ag2.subagent.status` | tool | Delegated sub-agent outcome: `completed`, `failed`, or `cancelled` (present regardless of `capture_content` or truncation) |
 
 ## Content Capture
 

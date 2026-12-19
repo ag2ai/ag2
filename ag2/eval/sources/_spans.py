@@ -60,6 +60,8 @@ from ag2._telemetry_consts import (
     ATTR_HUMAN_INPUT_PROMPT,
     ATTR_HUMAN_INPUT_RESPONSE,
     ATTR_SPAN_TYPE,
+    ATTR_SUBAGENT_NAME,
+    ATTR_SUBAGENT_STATUS,
     ATTR_TOOL_RESULT_TRUNCATED,
     ATTR_USAGE_KIND,
     ATTR_USAGE_LABEL,
@@ -79,6 +81,7 @@ from ag2.events import (
     TextInput,
     ToolCallEvent,
     ToolErrorEvent,
+    ToolResult,
     ToolResultEvent,
     Usage,
     UsageEvent,
@@ -566,6 +569,16 @@ def _first_finish_reason(value: Any) -> str | None:
     return None
 
 
+def _subagent_metadata(attributes: Mapping[str, Any]) -> dict[str, str]:
+    """Restore delegation outcome fields from a tool span without inferring from name or text."""
+    metadata: dict[str, str] = {}
+    for key in (ATTR_SUBAGENT_NAME, ATTR_SUBAGENT_STATUS):
+        value = attributes.get(key)
+        if isinstance(value, str):
+            metadata[key] = value
+    return metadata
+
+
 def _tool_span_to_events(span: SpanData) -> list[BaseEvent]:
     a = span.attributes
     name = a.get(_ATTR_TOOL_NAME, "")
@@ -581,9 +594,10 @@ def _tool_span_to_events(span: SpanData) -> list[BaseEvent]:
         return [call, ToolErrorEvent.from_call(call, _exception_from_span(span))]
 
     text = a.get(_ATTR_TOOL_RESULT) or ""
-    if a.get(ATTR_TOOL_RESULT_TRUNCATED):
-        return [call, ToolResultEvent.from_call(call, TextInput(text, metadata={"truncated": True}))]
-    return [call, ToolResultEvent.from_call(call, text)]
+    part: str | TextInput = TextInput(text, metadata={"truncated": True}) if a.get(ATTR_TOOL_RESULT_TRUNCATED) else text
+    metadata = _subagent_metadata(a)
+    result: str | TextInput | ToolResult = ToolResult(part, metadata=metadata) if metadata else part
+    return [call, ToolResultEvent.from_call(call, result)]
 
 
 def _human_span_to_events(span: SpanData) -> list[BaseEvent]:
