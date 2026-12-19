@@ -40,6 +40,15 @@ class LoopDetector(BaseObserver):
         name: str = "loop-detector",
         timeout: float | None = None,
     ) -> None:
+        if window_size < 1:
+            raise ValueError(f"window_size must be >= 1, got {window_size}")
+        if repeat_threshold < 1:
+            raise ValueError(f"repeat_threshold must be >= 1, got {repeat_threshold}")
+        if repeat_threshold > window_size:
+            raise ValueError(
+                f"repeat_threshold ({repeat_threshold}) must not exceed window_size ({window_size}); "
+                "the detector could never fire"
+            )
         super().__init__(name, watch=EventWatch(ToolCallEvent | ChildEvent), timeout=timeout)
         self._window_size = window_size
         self._repeat_threshold = repeat_threshold
