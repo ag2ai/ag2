@@ -39,6 +39,7 @@ The `append` / `read_range` pair supports WAL-style workloads: `append` returns 
 | `SqliteKnowledgeStore` | Single-process durability on disk — the pragmatic default |
 | `DiskKnowledgeStore` | Files need to be human-readable on disk (artifacts, logs) |
 | `RedisKnowledgeStore` | Multi-process or cross-host sharing |
+| `SupabaseKnowledgeStore` | Shared Postgres storage through the Supabase Data API |
 | `LockedKnowledgeStore` | Wraps another store to serialize concurrent writers |
 
 ## Basic usage
@@ -67,6 +68,46 @@ await store.write("/config/model.txt", "claude-opus-5")
 store2 = SqliteKnowledgeStore("/var/agents/alice/knowledge.db")
 print(await store2.read("/config/model.txt"))  # "claude-opus-5"
 ```
+
+### Supabase — shared Postgres storage
+
+Run [schema.sql](https://github.com/ag2ai/ag2/blob/main/ag2/extensions/supabase/schema.sql) once in the Supabase SQL editor. Keep the `ag2_knowledge` schema private. The Data API exposes only the five functions in `public`. The extension uses AG2's existing HTTP client. No Supabase SDK is required.
+
+Set `SUPABASE_URL` to your project's HTTPS origin and `SUPABASE_KEY` to a server-side secret key or legacy service-role key. Keep these credentials in your server's secret manager. For user-owned data, use a publishable key and pass the signed-in user's JWT as `access_token=`. Supply a fresh token when creating a store after token expiry. Anonymous requests are denied.
+
+A namespace separates workloads **within one identity**. All callers sharing a server key share the same identity. Choose namespaces in trusted code. For mutually untrusted users, use separate user JWTs so row-level security enforces isolation.
+
+This example saves application state as JSON and conversation history using AG2's event log. Run it as a Python script after setting the environment variables.
+
+```python linenums="1"
+import asyncio
+import json
+from uuid import uuid4
+
+from ag2.events import ModelRequest, TextInput
+from ag2.extensions.supabase import SupabaseKnowledgeStore
+from ag2.knowledge import EventLogWriter
+
+async def main() -> None:
+    store = SupabaseKnowledgeStore(namespace="support")
+    try:
+        stream_id = uuid4()
+        history = EventLogWriter(store)
+        await history.persist(stream_id, [ModelRequest([TextInput("Hello!")])])
+        state = {"step": "triage", "metadata": {"language": "en"}}
+        path = f"/sessions/{stream_id}/state.json"
+        await store.write(path, json.dumps(state))
+        print(await store.read(path))
+        print(await history.load(stream_id))
+    finally:
+        await store.close()
+
+asyncio.run(main())
+```
+
+Pass the same store to `KnowledgePlugin(store=store)` for agent access. Close each subscription when finished. The store polls path versions every 0.5 seconds by default and closes outstanding subscriptions on shutdown. Adjust `poll_interval_s` and the HTTP `timeout` (default 10 seconds) as needed.
+
+Each append runs in one database statement and returns a UTF-8 byte offset. After a timeout, check the stored data before retrying an append because the transaction may have committed. Each file occupies one Postgres row. Use bounded files for growing logs and allow for base64 expansion in Data API request limits.
 
 ### Disk store — files on the filesystem
 
