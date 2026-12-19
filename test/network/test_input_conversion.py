@@ -10,7 +10,7 @@ keep every part, whatever its kind.
 
 import pytest
 
-from ag2.events import DataInput, ImageInput, ModelMessage, ModelRequest, TextInput
+from ag2.events import DataInput, ImageInput, ModelMessage, ModelRequest, ModelResponse, TextInput
 from ag2.network.adapters.base import ensure_parts
 from ag2.network.views.builtin import FullTranscript, NamedTranscript
 
@@ -64,4 +64,4 @@ class TestViewsWithNonTextParts:
             render_envelope=lambda envelope: [TextInput("here"), photo],  # noqa: ARG005
         )
 
-        assert projection == [ModelMessage("here")]
+        assert projection == [ModelResponse(ModelMessage("here"))]
