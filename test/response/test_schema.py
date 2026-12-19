@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import warnings
 from dataclasses import dataclass
 from enum import Enum
@@ -9,12 +10,13 @@ from typing import Annotated, Any, NamedTuple, Union
 
 import pytest
 from dirty_equals import IsPartialDict
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, RootModel, ValidationError
 from typing_extensions import TypedDict
 
-from ag2 import Context, MemoryStream
-from ag2.response import ResponseSchema
+from ag2 import Agent, Context, MemoryStream
+from ag2.response import PromptedSchema, ResponseSchema
 from ag2.response.schema import RawSchema
+from ag2.testing import TestConfig
 from ag2.types import ClassInfo
 
 
@@ -633,3 +635,88 @@ class TestAnnotatedSchemas:
 
     def test_description_matches_bare_type(self) -> None:
         assert ResponseSchema(Annotated[bool, "note"]).description == ResponseSchema(bool).description
+
+
+class _TagsResult(RootModel[list[str]]):
+    """The extracted result."""
+
+
+class _BoolResult(RootModel[bool]):
+    """The extracted result."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model, value", [(_TagsResult, ["docs", "tools"]), (_BoolResult, True)])
+async def test_root_model_response_is_embedded(model, value, context: Context) -> None:
+    schema = ResponseSchema(model)
+
+    assert schema.embedded
+    assert schema.name == model.__name__
+    assert schema.description == "The extracted result."
+    assert schema.json_schema == IsPartialDict({"type": "object", "required": ["data"]})
+    assert await schema.validate(json.dumps({"data": value}), context) == model(value)
+
+
+@pytest.mark.asyncio
+async def test_object_root_model_response_is_not_embedded(context: Context) -> None:
+    class Result(RootModel[dict[str, int]]):
+        pass
+
+    schema = ResponseSchema(Result)
+
+    assert not schema.embedded
+    assert await schema.validate('{"count": 2}', context) == Result({"count": 2})
+
+
+@pytest.mark.asyncio
+async def test_root_model_response_can_disable_embedding(context: Context) -> None:
+    class Result(RootModel[list[str]]):
+        pass
+
+    schema = ResponseSchema(Result, embed=False)
+
+    assert not schema.embedded
+    assert await schema.validate('["docs", "tools"]', context) == Result(["docs", "tools"])
+
+
+@pytest.mark.asyncio
+async def test_model_root_model_response_is_not_embedded(context: Context) -> None:
+    class Item(BaseModel):
+        count: int
+
+    class Result(RootModel[Item]):
+        pass
+
+    schema = ResponseSchema(Result)
+
+    assert not schema.embedded
+    assert await schema.validate('{"count": 2}', context) == Result(Item(count=2))
+
+
+@pytest.mark.asyncio
+async def test_enum_root_model_response_is_embedded(context: Context) -> None:
+    class Status(str, Enum):
+        READY = "ready"
+
+    class Result(RootModel[Status]):
+        pass
+
+    schema = ResponseSchema(Result)
+
+    assert schema.embedded
+    assert await schema.validate('{"data": "ready"}', context) == Result(Status.READY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompted", [False, True])
+async def test_agent_root_model_response(prompted: bool) -> None:
+    schema = ResponseSchema(_TagsResult)
+    agent = Agent(
+        "tagger",
+        config=TestConfig('{"data": ["docs", "tools"]}'),
+        response_schema=PromptedSchema(schema) if prompted else schema,
+    )
+
+    reply = await agent.ask("Extract the tags.")
+
+    assert await reply.content() == _TagsResult(["docs", "tools"])
