@@ -45,6 +45,11 @@ class ToolCallsEvent(BaseEvent):
     """Container event holding a collection of tool calls."""
 
     calls: list["ToolCallEvent"] = Field(default_factory=list, kw_only=False)
+    cut_off: bool = False
+    """True when the model response ended on an output token limit.
+
+    The last call in ``calls`` may be incomplete and must not be executed.
+    """
 
     def __len__(self) -> int:
         return len(self.calls)
