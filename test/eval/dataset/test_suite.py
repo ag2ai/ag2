@@ -49,6 +49,49 @@ class TestFromList:
         [task] = list(suite)
         assert task.task_id == "weather-001"
 
+    def test_all_unique_explicit_task_ids_are_preserved(self) -> None:
+        suite = Suite.from_list([
+            {"task_id": "alpha", "inputs": {"input": "a"}},
+            {"task_id": "beta", "inputs": {"input": "b"}},
+            {"task_id": "gamma", "inputs": {"input": "c"}},
+        ])
+
+        assert tuple(t.task_id for t in suite) == ("alpha", "beta", "gamma")
+
+    def test_mixed_unique_explicit_and_omitted_ids_keep_index_auto_fill(self) -> None:
+        suite = Suite.from_list([
+            {"task_id": "weather-001", "inputs": {"input": "a"}},
+            {"inputs": {"input": "b"}},
+            {"task_id": "weather-003", "inputs": {"input": "c"}},
+        ])
+
+        assert tuple(t.task_id for t in suite) == ("weather-001", "task-0001", "weather-003")
+
+    def test_auto_fill_skips_ids_already_used_by_explicit_task_id(self) -> None:
+        suite = Suite.from_list([
+            {"task_id": "task-0001", "inputs": {"input": "explicit"}},
+            {"inputs": {"input": "omitted-1"}},
+            {"inputs": {"input": "omitted-2"}},
+        ])
+
+        assert tuple(t.task_id for t in suite) == ("task-0001", "task-0002", "task-0003")
+        assert len({t.task_id for t in suite}) == 3
+
+    def test_auto_fill_skips_ids_reserved_by_later_explicit_task_id(self) -> None:
+        suite = Suite.from_list([
+            {"inputs": {"input": "omitted"}},
+            {"task_id": "task-0000", "inputs": {"input": "explicit"}},
+        ])
+
+        assert tuple(t.task_id for t in suite) == ("task-0001", "task-0000")
+
+    def test_duplicate_explicit_task_ids_raise_value_error(self) -> None:
+        with pytest.raises(ValueError, match=r"inline: duplicate task_id 'weather-001'"):
+            Suite.from_list([
+                {"task_id": "weather-001", "inputs": {"input": "a"}},
+                {"task_id": "weather-001", "inputs": {"input": "b"}},
+            ])
+
     def test_full_payload_round_trips(self) -> None:
         suite = Suite.from_list([
             {
@@ -136,6 +179,65 @@ class TestFromJsonl:
         suite = Suite.from_jsonl(path)
 
         assert tuple(t.task_id for t in suite) == ("a", "b")
+
+    def test_auto_fill_skips_ids_already_used_by_explicit_task_id(self, tmp_path: Path) -> None:
+        path = tmp_path / "dataset.jsonl"
+        path.write_text(
+            "\n".join([
+                json.dumps({"task_id": "task-0001", "inputs": {"input": "explicit"}}),
+                json.dumps({"inputs": {"input": "omitted-1"}}),
+                json.dumps({"inputs": {"input": "omitted-2"}}),
+            ]),
+            encoding="utf-8",
+        )
+
+        suite = Suite.from_jsonl(path)
+
+        assert tuple(t.task_id for t in suite) == ("task-0001", "task-0002", "task-0003")
+        assert len({t.task_id for t in suite}) == 3
+
+    def test_auto_fill_skips_ids_reserved_by_later_explicit_task_id(self, tmp_path: Path) -> None:
+        path = tmp_path / "dataset.jsonl"
+        path.write_text(
+            "\n".join([
+                json.dumps({"inputs": {"input": "omitted"}}),
+                json.dumps({"task_id": "task-0000", "inputs": {"input": "explicit"}}),
+            ]),
+            encoding="utf-8",
+        )
+
+        suite = Suite.from_jsonl(path)
+
+        assert tuple(t.task_id for t in suite) == ("task-0001", "task-0000")
+
+    def test_duplicate_explicit_task_ids_raise_value_error(self, tmp_path: Path) -> None:
+        path = tmp_path / "dataset.jsonl"
+        path.write_text(
+            "\n".join([
+                json.dumps({"task_id": "dup", "inputs": {"input": "a"}}),
+                json.dumps({"task_id": "dup", "inputs": {"input": "b"}}),
+            ]),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(ValueError, match=r"duplicate task_id 'dup'") as exc_info:
+            Suite.from_jsonl(path)
+        assert str(path) in str(exc_info.value)
+
+    def test_omitted_task_ids_are_still_sequential(self, tmp_path: Path) -> None:
+        path = tmp_path / "dataset.jsonl"
+        path.write_text(
+            "\n".join([
+                json.dumps({"inputs": {"input": "first"}}),
+                json.dumps({"inputs": {"input": "second"}}),
+                json.dumps({"inputs": {"input": "third"}}),
+            ]),
+            encoding="utf-8",
+        )
+
+        suite = Suite.from_jsonl(path)
+
+        assert tuple(t.task_id for t in suite) == ("task-0000", "task-0001", "task-0002")
 
     def test_name_is_filename_stem_and_source_is_path(self, tmp_path: Path) -> None:
         path = tmp_path / "weather.jsonl"
