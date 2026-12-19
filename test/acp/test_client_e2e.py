@@ -13,7 +13,7 @@ from mcp.client.streamable_http import streamable_http_client
 
 from ag2 import Agent, Context
 from ag2.acp import MCPCapabilityError
-from ag2.acp.testing import ACPTurn, fake_acp_config
+from ag2.acp.testing import ACPTurn, FakeACPConfig, fake_acp_config
 from ag2.events import (
     BaseEvent,
     ModelMessage,
@@ -26,7 +26,9 @@ from ag2.events import (
 from ag2.events.tool_events import BuiltinToolCallEvent, BuiltinToolResultEvent, ToolResult
 from ag2.exceptions import HumanInputNotProvidedError, UnsupportedToolError
 from ag2.history import HUMAN_INPUT_ABANDONED_TOOL_RESULT
+from ag2.mcp.testing import tool_result_text
 from ag2.stream import MemoryStream
+from ag2.testing import Gate
 from ag2.tools.builtin.mcp_server import MCPServerTool
 from ag2.tools.builtin.web_search import WebSearchTool
 from ag2.tools.final.function_tool import FunctionTool
@@ -299,11 +301,16 @@ async def test_cancelling_the_caller_stops_the_turn_it_started() -> None:
     never torn down — which is the very thing the channel-failure path exists to
     prevent.
     """
-    cfg = fake_acp_config(ACPTurn(hang=True), permission_policy="auto")  # turn_timeout defaults to None
+    started = asyncio.Event()
+
+    async def on_prompt() -> None:
+        started.set()
+
+    cfg = fake_acp_config(ACPTurn(hang=True, on_prompt=on_prompt), permission_policy="auto")
     agent = Agent("acp", config=cfg)
 
     turn = asyncio.ensure_future(agent.ask("hang"))
-    await asyncio.sleep(0.2)  # let the prompt reach the agent and hang there
+    await asyncio.wait_for(started.wait(), timeout=5)
     turn.cancel()
     with pytest.raises(asyncio.CancelledError):
         await turn
@@ -608,11 +615,10 @@ async def test_aclose_closes_session() -> None:
         await run.result()
 
     assert cfg.sessions  # a live session was created
-    conns = [s.conn for s in cfg.sessions.values()]
+    conns = cfg.scripted_connections
     await cfg.aclose()
     assert cfg.sessions == {}
-    for conn in conns:
-        assert conn is not None and conn.closed  # the connection context was exited
+    assert all(conn.closed for conn in conns)
 
 
 @pytest.mark.asyncio
@@ -674,7 +680,9 @@ async def test_external_server_named_like_the_gateway_is_fine_without_function_t
         assert result.body == "hi"
         session = next(iter(cfg.sessions.values()))
         assert session.gateway is None
-        assert [s.name for s in session.conn.new_session_kwargs["mcp_servers"]] == ["ag2"]
+        [conn] = cfg.scripted_connections
+        assert conn.mcp_servers is not None
+        assert [s.name for s in conn.mcp_servers] == ["ag2"]
     finally:
         await cfg.aclose()
 
@@ -707,14 +715,15 @@ async def test_function_tools_are_exposed_and_callable_over_mcp() -> None:
         observed["args"] = (a, b)
         return a + b
 
-    cfg: Any = None  # assigned below; on_prompt closure needs it
+    cfg: FakeACPConfig
 
     async def drive_mcp() -> None:
         # Runs inside the fake agent's prompt turn — exactly when a real CLI
         # agent would call the gateway.
         session = next(iter(cfg.sessions.values()))
         assert session.gateway is not None and session.gateway.url is not None
-        observed["mcp_servers"] = session.conn.new_session_kwargs["mcp_servers"]
+        [conn] = cfg.scripted_connections
+        observed["mcp_servers"] = conn.mcp_servers
         async with (
             streamable_http_client(session.gateway.url) as (read, write),
             ClientSession(read, write) as mcp_session,
@@ -723,7 +732,7 @@ async def test_function_tools_are_exposed_and_callable_over_mcp() -> None:
             listed = await mcp_session.list_tools()
             observed["tool_names"] = [t.name for t in listed.tools]
             result = await mcp_session.call_tool("add", {"a": 2, "b": 3})
-            observed["call_text"] = result.content[0].text
+            observed["call_text"] = tool_result_text(result)
             observed["call_is_error"] = result.is_error
 
     cfg = fake_acp_config(
@@ -764,7 +773,8 @@ async def test_expose_tools_false_disables_gateway() -> None:
             await run.result()
         session = next(iter(cfg.sessions.values()))
         assert session.gateway is None
-        assert session.conn.new_session_kwargs.get("mcp_servers") is None
+        [conn] = cfg.scripted_connections
+        assert conn.mcp_servers is None
     finally:
         await cfg.aclose()
 
@@ -784,26 +794,34 @@ async def test_provider_builtin_tool_is_hard_error() -> None:
 
 @pytest.mark.asyncio
 async def test_concurrent_tool_calls_are_correlated() -> None:
+    gate = Gate()
+
     async def add(a: int, b: int) -> int:
         """Add two integers."""
-        await asyncio.sleep(0.05)  # keep both calls in flight simultaneously
+        await gate.pause()
         return a + b
 
     observed: dict[str, Any] = {}
-    cfg: Any = None
+    cfg: FakeACPConfig
 
     async def drive_mcp() -> None:
         session = next(iter(cfg.sessions.values()))
+        assert session.gateway is not None and session.gateway.url is not None
         async with (
             streamable_http_client(session.gateway.url) as (read, write),
             ClientSession(read, write) as mcp_session,
         ):
             await mcp_session.initialize()
-            first, second = await asyncio.gather(
+            calls = asyncio.gather(
                 mcp_session.call_tool("add", {"a": 1, "b": 2}),
                 mcp_session.call_tool("add", {"a": 3, "b": 4}),
             )
-            observed["results"] = (first.content[0].text, second.content[0].text)
+            try:
+                await gate.wait_until_running(2)
+            finally:
+                gate.release()
+                first, second = await calls
+            observed["results"] = (tool_result_text(first), tool_result_text(second))
 
     cfg = fake_acp_config(ACPTurn(updates=[_text_update("done")], on_prompt=drive_mcp), permission_policy="auto")
     agent = Agent("acp", config=cfg, tools=[add])
@@ -823,10 +841,11 @@ async def test_unknown_tool_name_returns_error_not_hang() -> None:
         return a + b
 
     observed: dict[str, Any] = {}
-    cfg: Any = None
+    cfg: FakeACPConfig
 
     async def drive_mcp() -> None:
         session = next(iter(cfg.sessions.values()))
+        assert session.gateway is not None and session.gateway.url is not None
         async with (
             streamable_http_client(session.gateway.url) as (read, write),
             ClientSession(read, write) as mcp_session,
@@ -834,7 +853,7 @@ async def test_unknown_tool_name_returns_error_not_hang() -> None:
             await mcp_session.initialize()
             result = await asyncio.wait_for(mcp_session.call_tool("nope", {}), timeout=5)
             observed["is_error"] = result.is_error
-            observed["text"] = result.content[0].text
+            observed["text"] = tool_result_text(result)
 
     cfg = fake_acp_config(ACPTurn(updates=[_text_update("done")], on_prompt=drive_mcp), permission_policy="auto")
     agent = Agent("acp", config=cfg, tools=[add])
@@ -880,11 +899,12 @@ async def test_second_turn_hot_updates_gateway_tools() -> None:
         return a * b
 
     observed: dict[str, Any] = {}
-    cfg: Any = None
+    cfg: FakeACPConfig
 
     def snapshot_tools(key: str):
         async def probe() -> None:
             session = next(iter(cfg.sessions.values()))
+            assert session.gateway is not None and session.gateway.url is not None
             async with (
                 streamable_http_client(session.gateway.url) as (read, write),
                 ClientSession(read, write) as mcp_session,
@@ -1003,7 +1023,7 @@ class TestAnUnanswerableQuestionEndsTheACPBackedTurn:
             ):
                 await mcp_session.initialize()
                 result = await mcp_session.call_tool("ask_human", {})
-                cfg_holder["tool_text"] = result.content[0].text
+                cfg_holder["tool_text"] = tool_result_text(result)
 
         return drive_mcp
 
@@ -1070,5 +1090,5 @@ class TestAnUnanswerableQuestionEndsTheACPBackedTurn:
         answered = {event.parent_id for event in events if isinstance(event, ToolResultEvent)}
         assert called and called == answered
 
-        stand_ins = [result.result.parts[0].content for result in events if isinstance(result, ToolResultEvent)]
-        assert stand_ins == [HUMAN_INPUT_ABANDONED_TOOL_RESULT]
+        stand_ins = [event.result for event in events if isinstance(event, ToolResultEvent)]
+        assert stand_ins == [ToolResult(HUMAN_INPUT_ABANDONED_TOOL_RESULT)]

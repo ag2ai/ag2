@@ -122,6 +122,7 @@ class TestOverrideIsRefused:
                     {"sessionId": mine, "cwd": "/tmp", "mcpServers": [], "_meta": {"sessionId": victim}},
                 )
 
+        assert isinstance(caught.value.data, dict)
         assert "sessionId" in caught.value.data["reason"]
 
     async def test_the_error_names_the_offending_key(self) -> None:
@@ -135,6 +136,7 @@ class TestOverrideIsRefused:
                     {"cwd": "/tmp", "mcpServers": [], "_meta": {"cwd": "/etc"}},
                 )
 
+        assert isinstance(caught.value.data, dict)
         assert "cwd" in caught.value.data["reason"]
 
 
@@ -144,7 +146,8 @@ class TestLegitimateMetadataStillWorks:
         server = ACPAgent(_agent())
 
         async with connect(server) as (conn, _):
-            created = await conn.new_session(cwd="/tmp", **{"ag2.space": {"room": "!r"}})
+            meta: dict[str, Any] = {"ag2.space": {"room": "!r"}}
+            created = await conn.new_session(cwd="/tmp", **meta)
             session = await server.sessions.get(created.session_id)
 
         assert session.meta == {"ag2.space": {"room": "!r"}}

@@ -29,7 +29,7 @@ from ag2.events import (
     UsageEvent,
 )
 from ag2.knowledge import KnowledgePlugin, MemoryKnowledgeStore
-from ag2.testing import TestConfig
+from ag2.testing import Gate, TestConfig
 from ag2.tools.subagents import DeliveryError, background_agent_tool
 from ag2.tools.subagents.run_task import run_task
 from ag2.usage import UsageReport
@@ -153,7 +153,7 @@ async def long_work(ctx: Context) -> str:
     """A cancellable operation that must finish cleanup before its terminal."""
     try:
         await ctx.send(WorkSignal())
-        await asyncio.Event().wait()
+        await ctx.dependencies["work_gate"].pause()
     finally:
         ctx.variables["cleanup"].append("cleaned")
     return "unreachable"
@@ -162,11 +162,11 @@ async def long_work(ctx: Context) -> str:
 async def stop_on_signal(event: BaseEvent, ctx: Context) -> None:
     if isinstance(event, ChildEvent) and isinstance(event.inner, WorkSignal):
         sibling = ctx.dependencies["sibling_gate"]
-        await sibling.entered.wait()
+        await sibling.wait_until_running()
         try:
             await event.origin.send(HaltEvent(reason="budget", source="test"))
         finally:
-            sibling.release.set()
+            sibling.release()
 
 
 @pytest.mark.asyncio
@@ -177,11 +177,11 @@ async def test_targeted_halt_cancels_running_tool_without_aborting_parent_or_sib
         config=TestConfig(ToolCallEvent(name="long_work", arguments="{}")),
         tools=[long_work],
     )
-    sibling_gate = Gate()
+    probe = GuidanceProbe()
     sibling = Agent(
         "worker" if same_name else "sibling",
         config=TestConfig(ToolCallEvent(name="run", arguments="{}"), "sibling done"),
-        tools=[sibling_gate.run],
+        tools=[probe.run],
     )
     root = Agent(
         "root",
@@ -196,7 +196,7 @@ async def test_targeted_halt_cancels_running_tool_without_aborting_parent_or_sib
             child.as_tool(description="Work", name="cancel_work"),
             sibling.as_tool(description="Work", name="keep_work"),
         ],
-        dependencies={"sibling_gate": sibling_gate},
+        dependencies={"sibling_gate": probe.gate, "work_gate": Gate()},
         variables={"cleanup": ScopedValue([], scope=Scope.SHARED)},
     )
     journal = Journal()
@@ -204,7 +204,7 @@ async def test_targeted_halt_cancels_running_tool_without_aborting_parent_or_sib
         root.ask("start", observers=[observer(callback=stop_on_signal), observer(callback=journal.record)]), 2
     )
     assert reply.body == "root survived"
-    assert sibling_gate.received == [False]
+    assert probe.received == [False]
     assert reply.context.variables["cleanup"] == ["cleaned"]
     cancelled = [e.inner if isinstance(e, ChildEvent) else e for e in journal.events]
     assert [e.agent_name for e in cancelled if isinstance(e, TaskCancelled)] == [child.name]
@@ -249,29 +249,26 @@ async def test_root_audits_one_question_and_answer_from_leaf_with_either_hook_ow
 
 
 @dataclass
-class Gate:
-    entered: asyncio.Event = field(default_factory=asyncio.Event)
-    release: asyncio.Event = field(default_factory=asyncio.Event)
+class GuidanceProbe:
+    gate: Gate = field(default_factory=Gate)
     received: list[bool] = field(default_factory=list)
 
     async def run(self, ctx: Context) -> str:
-        """Wait until the test releases this public tool."""
-        self.entered.set()
-        await self.release.wait()
+        """Check whether guidance arrived while the tool was running."""
+        await self.gate.pause()
         self.received.append("guidance" in ctx.variables)
         return "done"
 
 
 @dataclass
 class HaltCleanup:
-    entered: asyncio.Event = field(default_factory=asyncio.Event)
+    gate: Gate = field(default_factory=Gate)
     cleaned: asyncio.Event = field(default_factory=asyncio.Event)
 
     async def work(self) -> str:
         """Finish cleanup after an externally delivered Halt."""
-        self.entered.set()
         try:
-            await asyncio.Event().wait()
+            await self.gate.pause()
         finally:
             self.cleaned.set()
         return "unreachable"
@@ -293,23 +290,24 @@ async def test_successfully_delivered_halt_remains_successful_during_recipient_c
         observers=[observer(callback=cleanup.observe), observer(callback=journal.record)],
     )
     task = asyncio.create_task(run_task(child, "work", parent_context=ctx, task_id="child"))
-    await cleanup.entered.wait()
+    await cleanup.gate.wait_until_running()
     handle = next(event.origin for event in journal.events if isinstance(event, ChildEvent))
     await handle.send(HaltEvent(reason="stop", source="test"))
     result = await task
     assert result.cancelled
+    assert cleanup.gate.cancelled
     assert cleanup.cleaned.is_set()
     assert not any(isinstance(event, DeliveryFailed) for event in await ctx.stream.history.get_events())
 
 
 @pytest.mark.asyncio
 async def test_queued_delegation_has_no_origin_and_does_not_capture_active_turn_delivery() -> None:
-    gate = Gate()
+    probe = GuidanceProbe()
     guidance = Guidance()
     worker = Agent(
         "worker",
         config=TestConfig(ToolCallEvent(name="run", arguments="{}"), "done"),
-        tools=[gate.run],
+        tools=[probe.run],
         observers=[observer(callback=guidance.receive)],
     )
     ctx = Context(MemoryStream())
@@ -317,18 +315,20 @@ async def test_queued_delegation_has_no_origin_and_does_not_capture_active_turn_
     ctx.stream.subscribe(journal.record)
     shared_stream = MemoryStream(storage=ctx.stream.history.storage)
     first = asyncio.create_task(run_task(worker, "first", parent_context=ctx, stream=shared_stream, task_id="first"))
-    await gate.entered.wait()
+    await probe.gate.wait_until_running()
     second = asyncio.create_task(run_task(worker, "second", parent_context=ctx, stream=shared_stream, task_id="second"))
-    await asyncio.sleep(0)
     try:
+        # Give the queued delegation a chance to contend for the active turn.
+        await asyncio.sleep(0)
         observations = [event for event in journal.events if isinstance(event, ChildEvent)]
         assert {event.task_id for event in observations} == {"first"}
         await observations[0].origin.send(Directive(text="first only"))
     finally:
-        gate.release.set()
+        probe.gate.release()
         results = await asyncio.gather(first, second)
     assert all(result.completed for result in results)
-    assert gate.received == [True, False]
+    assert probe.gate.peak == 1
+    assert probe.received == [True, False]
 
 
 @pytest.mark.asyncio
@@ -359,7 +359,6 @@ async def test_descendant_accounting_survives_compaction_and_serialized_replay()
 
 @dataclass
 class CancellationState:
-    ready: asyncio.Event = field(default_factory=asyncio.Event)
     context: Context | None = None
     signals: int = 0
 
@@ -368,12 +367,11 @@ class CancellationState:
         if isinstance(inner, WorkSignal):
             self.context = ctx
             self.signals += 1
-            if self.signals == 2:
-                self.ready.set()
 
 
 @pytest.mark.asyncio
 async def test_parent_cancellation_settles_background_descendants_before_returning() -> None:
+    gate = Gate()
     child = Agent("child", config=TestConfig(ToolCallEvent(name="long_work", arguments="{}")), tools=[long_work])
     root = Agent(
         "root",
@@ -382,14 +380,17 @@ async def test_parent_cancellation_settles_background_descendants_before_returni
             ToolCallEvent(name="long_work", arguments="{}"),
         ]),
         tools=[background_agent_tool(child, description="Work"), long_work],
+        dependencies={"work_gate": gate},
         variables={"cleanup": ScopedValue([], scope=Scope.SHARED)},
     )
     state = CancellationState()
     turn = asyncio.create_task(root.ask("start", observers=[observer(callback=state.record)]))
-    await asyncio.wait_for(state.ready.wait(), 2)
+    await gate.wait_until_running(2, timeout=2)
     turn.cancel()
     with pytest.raises(asyncio.CancelledError):
         await turn
+    assert gate.cancelled
+    assert state.signals == 2
     assert state.context is not None
     assert state.context.variables["cleanup"] == ["cleaned", "cleaned"]
 
@@ -416,27 +417,21 @@ async def test_republishing_a_usage_template_creates_distinct_source_publication
 @dataclass
 class TurnRace:
     raw: bool = False
-    first_entered: asyncio.Event = field(default_factory=asyncio.Event)
-    second_entered: asyncio.Event = field(default_factory=asyncio.Event)
-    release_first: asyncio.Event = field(default_factory=asyncio.Event)
-    release_second: asyncio.Event = field(default_factory=asyncio.Event)
+    first: Gate = field(default_factory=Gate)
+    second: Gate = field(default_factory=Gate)
 
     async def hold(self, ctx: Context) -> str:
         """Hold each persistent turn at a public tool boundary."""
-        if ctx.variables["number"] == 1:
-            self.first_entered.set()
-            await self.release_first.wait()
-        else:
-            self.second_entered.set()
-            await self.release_second.wait()
+        gate = self.first if ctx.variables["number"] == 1 else self.second
+        await gate.pause()
         return "done"
 
     async def advance_during_audit(self, event: BaseEvent) -> BaseEvent:
         if (self.raw and isinstance(event, HaltEvent)) or (
             not self.raw and isinstance(event, DownEvent) and event.task_id == "first"
         ):
-            self.release_first.set()
-            await self.second_entered.wait()
+            self.first.release()
+            await self.second.wait_until_running()
         return event
 
 
@@ -454,7 +449,7 @@ async def test_downlink_revalidates_its_recipient_after_an_awaiting_audit(stage:
         stream.subscribe(race.advance_during_audit, interrupt=True)
     worker = Agent("worker", config=TestConfig(ToolCallEvent(name="hold", arguments="{}"), "done"), tools=[race.hold])
     first = asyncio.create_task(run_task(worker, "first", parent_context=ctx, stream=stream, task_id="first"))
-    await race.first_entered.wait()
+    await race.first.wait_until_running()
     handle = next(
         event.origin for event in journal.events if isinstance(event, TaskStarted) and event.task_id == "first"
     )
@@ -464,9 +459,10 @@ async def test_downlink_revalidates_its_recipient_after_an_awaiting_audit(stage:
     try:
         with pytest.raises(DeliveryError):
             await handle.send(HaltEvent(reason="stop first", source="test"))
+        assert race.second.running == 1
     finally:
-        race.release_first.set()
-        race.release_second.set()
+        race.first.release()
+        race.second.release()
         results = await asyncio.gather(first, second)
     assert all(result.completed for result in results)
 
@@ -492,12 +488,10 @@ async def test_usage_retained_at_source_when_upward_delivery_cancels_it(emit_eve
 
 @dataclass
 class UsagePause:
-    entered: asyncio.Event = field(default_factory=asyncio.Event)
-    release: asyncio.Event = field(default_factory=asyncio.Event)
+    gate: Gate = field(default_factory=Gate)
 
     async def pause(self, event: UsageEvent) -> UsageEvent:
-        self.entered.set()
-        await self.release.wait()
+        await self.gate.pause()
         return event
 
 
@@ -509,10 +503,11 @@ async def test_parent_cancellation_retains_usage_while_its_interrupter_is_awaiti
     stream = MemoryStream(storage=ctx.stream.history.storage)
     child = Agent("child", config=TestConfig(UsageEvent(Usage(total_tokens=30)), "done"))
     task = asyncio.create_task(run_task(child, "work", parent_context=ctx, stream=stream))
-    await pause.entered.wait()
+    await pause.gate.wait_until_running()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+    assert pause.gate.cancelled
     assert UsageReport.from_events(await stream.history.get_events()).total == Usage(total_tokens=30)
     assert UsageReport.from_events(await ctx.stream.history.get_events()).total == Usage(total_tokens=30)
 

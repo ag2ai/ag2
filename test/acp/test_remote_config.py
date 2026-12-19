@@ -17,6 +17,7 @@ pytest.importorskip("h2")
 import subprocess
 import sys
 import textwrap
+from typing import Any
 
 from ag2.acp import ACPConfig, ACPRemoteConfig, ClaudeCodeConfig
 from ag2.acp.tool_gateway import GatewayAddress
@@ -143,8 +144,9 @@ class TestLaunchFields:
     def test_a_launch_field_is_refused(self, launch_field: str) -> None:
         # Refused rather than ignored: a caller who passes a command is telling
         # AG2 to launch something, and this config cannot.
+        launch_options: dict[str, Any] = {launch_field: ["agent"]}
         with pytest.raises(TypeError, match=launch_field):
-            ACPRemoteConfig(url="https://box.internal/acp", **{launch_field: ["agent"]})
+            ACPRemoteConfig(url="https://box.internal/acp", **launch_options)
 
     def test_a_launch_field_is_not_in_the_repr(self) -> None:
         assert "command" not in repr(ACPRemoteConfig(url="https://box.internal/acp"))
@@ -175,15 +177,18 @@ def test_import_without_the_extra_names_what_to_install() -> None:
         sys.meta_path.insert(0, Blocker())
 
         import ag2.acp
+        from ag2.acp.testing import fake_acp_config, fake_remote_acp_config
 
         assert ag2.acp.ACPConfig(command=["agent"]).command == ["agent"]  # the rest still works
+        assert fake_acp_config().sessions == {}
 
-        try:
-            ag2.acp.ACPRemoteConfig(url="https://box.internal/acp")
-        except ImportError as e:
-            print(e)
-        else:
-            print("NO ERROR RAISED")
+        for config in (ag2.acp.ACPRemoteConfig, fake_remote_acp_config):
+            try:
+                config(url="https://box.internal/acp")
+            except ImportError as e:
+                print(e)
+            else:
+                raise AssertionError("Expected the missing HTTP extra to be reported")
     """)
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
-    assert 'pip install "agent-client-protocol[http]"' in result.stdout
+    assert result.stdout.count('pip install "agent-client-protocol[http]"') == 2

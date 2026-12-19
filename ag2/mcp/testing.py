@@ -13,10 +13,20 @@ from mcp import ClientSession
 from mcp.client import Client
 from mcp.server.lowlevel import Server
 from mcp.shared.memory import MessageStream, create_client_server_memory_streams
+from mcp.types import CallToolResult, TextContent
 from mcp_types.version import LATEST_MODERN_VERSION
 from starlette.types import ASGIApp, Message
 
 from .server import MCPServer
+
+__all__ = ("connect", "connect_modern", "serve", "tool_result_text")
+
+
+def tool_result_text(result: CallToolResult) -> str:
+    """Read the first content block of a tool result expected to start with text."""
+    if not result.content or not isinstance(result.content[0], TextContent):
+        raise AssertionError(f"Expected a text block, got {result.content!r}")
+    return result.content[0].text
 
 
 @asynccontextmanager

@@ -12,16 +12,17 @@ from dirty_equals import IsPartialDict
 
 from ag2 import Agent, Context
 from ag2.acp import ACPAgent
-from ag2.acp.executor import CANCELLED_TOOL_RESULT, HUMAN_INPUT_ERROR_CATEGORY
+from ag2.acp.executor import HUMAN_INPUT_ERROR_CATEGORY
 from ag2.acp.testing import connect
 from ag2.events import (
     HumanInputRequest,
     HumanMessage,
+    TextInput,
     ToolCallEvent,
     ToolResultEvent,
     ToolResultsEvent,
 )
-from ag2.history import HUMAN_INPUT_ABANDONED_TOOL_RESULT
+from ag2.history import CANCELLED_TOOL_RESULT, HUMAN_INPUT_ABANDONED_TOOL_RESULT
 from ag2.hitl import HumanHook
 from ag2.middleware import approval_required
 from ag2.testing import TestConfig
@@ -84,7 +85,8 @@ class TestWithoutAHook:
                     session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="go")]
                 )
 
-        assert "hitl_hook" in caught.value.data["reason"]  # type: ignore[index]
+        assert isinstance(caught.value.data, dict)
+        assert "hitl_hook" in caught.value.data["reason"]
 
     async def test_the_served_agents_own_hook_is_not_used(self) -> None:
         """An agent's own hook may read a console — which is the ACP transport.
@@ -299,6 +301,7 @@ class TestAnUnanswerableQuestionReachesTheClient:
                     session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="go")]
                 )
 
+        assert isinstance(caught.value.data, dict)
         assert "category" not in caught.value.data
 
     async def test_the_session_survives_the_failed_turn(self) -> None:
@@ -329,6 +332,6 @@ class TestAnUnanswerableQuestionReachesTheClient:
         # Repaired at the turn boundary, where the reason is still known, so the
         # transcript says the question went unanswered rather than claiming a
         # cancellation the Client never asked for.
-        stand_ins = [result.result.parts[0].content for result in results]
-        assert stand_ins == [HUMAN_INPUT_ABANDONED_TOOL_RESULT]
-        assert CANCELLED_TOOL_RESULT not in stand_ins
+        [result] = results
+        assert result.result.parts == [TextInput(HUMAN_INPUT_ABANDONED_TOOL_RESULT)]
+        assert TextInput(CANCELLED_TOOL_RESULT) not in result.result.parts
