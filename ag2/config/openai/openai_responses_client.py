@@ -44,6 +44,7 @@ from ag2.events import (
     ModelMessage,
     ModelMessageChunk,
     ModelResponse,
+    MultipartModelMessage,
     ToolCallEvent,
     ToolCallsEvent,
     Usage,
@@ -105,6 +106,14 @@ def _generated_images(result_event: OpenAIServerToolResultEvent) -> list[BinaryR
         for part in result_event.result.parts
         if isinstance(part, BinaryInput)
     ]
+
+
+def _build_model_message(parts: list[str]) -> ModelMessage | MultipartModelMessage | None:
+    if not parts:
+        return None
+    if len(parts) == 1:
+        return ModelMessage(parts[0])
+    return MultipartModelMessage(parts)
 
 
 class OpenAIResponsesClient(LLMClient):
@@ -251,7 +260,7 @@ class OpenAIResponsesClient(LLMClient):
                 response, context, httpx2.Request("POST", self._client.base_url.join("responses"))
             )
 
-        model_msg: ModelMessage | None = None
+        text_parts: list[str] = []
         calls: list[ToolCallEvent] = []
         files: list[BinaryResult] = []
         shell_calls = ShellCallTracker()
@@ -268,8 +277,7 @@ class OpenAIResponsesClient(LLMClient):
             elif isinstance(item, ResponseOutputMessage):
                 for part in item.content:
                     if isinstance(part, ResponseOutputText) and part.text:
-                        model_msg = ModelMessage(part.text)
-                        await context.send(model_msg)
+                        text_parts.append(part.text)
 
             elif isinstance(item, ResponseFunctionToolCall):
                 calls.append(
@@ -293,6 +301,11 @@ class OpenAIResponsesClient(LLMClient):
             elif isinstance(item, ResponseFunctionShellToolCallOutput):
                 if shell_result := shell_calls.close(item):
                     await context.send(shell_result)
+
+        model_msg = _build_model_message(text_parts)
+        if model_msg is not None:
+            # Keep the completed ModelMessage event for existing stream observers.
+            await context.send(ModelMessage(model_msg.content))
 
         usage = normalize_responses_usage(response.usage) if response.usage else Usage()
 
@@ -337,7 +350,7 @@ class OpenAIResponsesClient(LLMClient):
         *,
         comparison_id: str | None = None,
     ) -> ModelResponse:
-        full_content: str = ""
+        text_parts_by_key: dict[tuple[str, int], list[str]] = {}
         calls: list[ToolCallEvent] = []
         files: list[BinaryResult] = []
         finish_reason: str | None = None
@@ -348,7 +361,7 @@ class OpenAIResponsesClient(LLMClient):
 
         async for event in response_stream:
             if isinstance(event, ResponseTextDeltaEvent):
-                full_content += event.delta
+                text_parts_by_key.setdefault((event.item_id, event.content_index), []).append(event.delta)
                 await context.send(ModelMessageChunk(event.delta))
 
             elif isinstance(event, ResponseShellCallCommandDeltaEvent):
@@ -430,10 +443,10 @@ class OpenAIResponsesClient(LLMClient):
 
                 await self._report_cache_diagnostics(event.response, context, comparison_id)
 
-        message: ModelMessage | None = None
-        if full_content:
-            message = ModelMessage(full_content)
-            await context.send(message)
+        text_parts = [text for chunks in text_parts_by_key.values() if (text := "".join(chunks))]
+        message = _build_model_message(text_parts)
+        if message is not None:
+            await context.send(ModelMessage(message.content))
 
         return ModelResponse(
             message=message,
