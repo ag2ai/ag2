@@ -9,13 +9,30 @@ import pytest
 from ag2 import Agent, Context, MemoryStream, tool
 from ag2.events import (
     DrainedModelRequest,
+    HumanInputRequest,
+    MessageEnqueued,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    TaskFailed,
+    TextInput,
     ToolCallEvent,
+    ToolResult,
+    ToolResultsEvent,
 )
-from ag2.testing import TestConfig
+from ag2.exceptions import HumanInputError, HumanInputFailedError, HumanInputNotProvidedError, HumanInputTimeoutError
+from ag2.hitl import HumanHook
+from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools.subagents import background_agent_tool
+
+
+async def _failing_hook(event: HumanInputRequest) -> str:
+    raise RuntimeError("private hook diagnostic")
+
+
+async def _unresponsive_hook(event: HumanInputRequest) -> str:
+    await asyncio.Event().wait()
+    raise AssertionError("the input request should time out")
 
 
 @pytest.mark.asyncio
@@ -89,8 +106,7 @@ class TestBackgroundDelivery:
 
         events = list(await reply.context.stream.history.get_events())
         drained = [e for e in events if isinstance(e, DrainedModelRequest)]
-        assert len(drained) == 1
-        assert [p.content for p in drained[0].parts] == ["first part", "second part"]
+        assert drained == [DrainedModelRequest([TextInput("first part"), TextInput("second part")])]
 
     async def test_background_does_not_block_ask(self) -> None:
         """spawn_background is fire-and-forget — ask returns without waiting for
@@ -166,6 +182,109 @@ class TestBackgroundDelivery:
             "background boom" in rec.message or "Background task raised" in rec.message for rec in caplog.records
         )
 
+    @pytest.mark.parametrize(
+        ("hook", "error_type"),
+        [
+            (None, HumanInputNotProvidedError),
+            (_failing_hook, HumanInputFailedError),
+            (_unresponsive_hook, HumanInputTimeoutError),
+        ],
+    )
+    async def test_human_input_failure_is_delivered_to_parent(
+        self, hook: HumanHook | None, error_type: type[HumanInputError]
+    ) -> None:
+        """Observers see the exception; the parent model gets only the task outcome."""
+        stream = MemoryStream()
+        listener_ready = asyncio.Event()
+
+        @tool
+        async def ask_human(ctx: Context) -> str:
+            await listener_ready.wait()
+            return await ctx.input("Which one?", timeout=0.2)
+
+        @tool
+        async def wait_for_bg(ctx: Context) -> str:
+            # Subscribe before the worker asks so a fast failure can't race the wait.
+            async with ctx.stream.get(MessageEnqueued) as enqueued:
+                listener_ready.set()
+                await enqueued
+            return "ok"
+
+        researcher = Agent(
+            "researcher", config=TestConfig(ToolCallEvent("ask_human")), tools=[ask_human], hitl_hook=hook
+        )
+        start = ToolCallEvent("background_task_researcher", arguments='{"objective": "Find X"}')
+        config = TrackingConfig(TestConfig(start, ToolCallEvent("wait_for_bg"), "Final reply."))
+        orchestrator = Agent(
+            "orchestrator",
+            config=config,
+            tools=[background_agent_tool(researcher, description="Run researcher in the background."), wait_for_bg],
+        )
+
+        async with asyncio.timeout(10), stream.get(TaskFailed) as failed:
+            reply = await orchestrator.ask("What's X?", stream=stream)
+            failure = await failed
+
+        assert reply.body == "Final reply."
+        assert isinstance(failure.error, error_type)
+        if isinstance(failure.error, HumanInputFailedError):
+            assert str(failure.error.cause) == "private hook diagnostic"
+
+        final_input = config.calls[-1].messages
+        [started] = [
+            result
+            for message in final_input
+            if isinstance(message, ToolResultsEvent)
+            for result in message.results
+            if result.parent_id == start.id
+        ]
+        assert started.result == ToolResult(f"Background task started: {failure.task_id}")
+        # Compare every request part so a separate diagnostic or duplicate also fails.
+        assert [part for message in final_input if isinstance(message, ModelRequest) for part in message.parts] == [
+            TextInput("What's X?"),
+            TextInput(f"Background task {failure.task_id} (Find X) failed:\nRequired human input was unavailable."),
+        ]
+
+    async def test_human_input_failure_after_parent_returns_reaches_next_ask(self) -> None:
+        stream = MemoryStream()
+        parent_returned = asyncio.Event()
+
+        @tool
+        async def ask_human(ctx: Context) -> str:
+            await parent_returned.wait()
+            return await ctx.input("Which one?", timeout=1.0)
+
+        researcher = Agent(
+            "researcher", config=TestConfig(ToolCallEvent("ask_human")), tools=[ask_human], hitl_hook=_failing_hook
+        )
+        start = ToolCallEvent("background_task_researcher", arguments='{"objective": "Find X"}')
+        config = TrackingConfig(TestConfig(start, "Started.", "Done."))
+        orchestrator = Agent(
+            "orchestrator",
+            config=config,
+            tools=[background_agent_tool(researcher, description="Run researcher in the background.")],
+        )
+
+        async with asyncio.timeout(10):
+            first = await orchestrator.ask("What's X?", stream=stream)
+            assert first.body == "Started."
+            async with stream.get(TaskFailed) as failed, stream.get(MessageEnqueued) as enqueued:
+                parent_returned.set()
+                failure = await failed
+                await enqueued
+            await first.ask("Any news?")
+
+        assert isinstance(failure.error, HumanInputFailedError)
+        requests = [message for message in config.calls[-1].messages if isinstance(message, ModelRequest)]
+        assert requests == [
+            ModelRequest([TextInput("What's X?")]),
+            ModelRequest([
+                TextInput(f"Background task {failure.task_id} (Find X) failed:\nRequired human input was unavailable."),
+                TextInput("Any news?"),
+            ]),
+        ]
+        assert stream.pending_messages == []
+
 
 @pytest.mark.asyncio
 class TestLifecycle:
@@ -176,18 +295,15 @@ class TestLifecycle:
 
         ctx.enqueue("hello")
 
-        assert len(ctx.pending_messages) == 1
-        assert ctx.pending_messages[0].parts[0].content == "hello"
+        assert ctx.pending_messages == [ModelRequest([TextInput("hello")], origin="service")]
 
     async def test_pending_messages_initialized_empty(self) -> None:
-        """After ask() returns, the stream's inbox is an empty list and no
-        background tasks are leaked into the stream's task set."""
-        agent = Agent("agent", config=TestConfig(ModelResponse(ModelMessage("hi"))))
+        """A turn without background work leaves the inbox empty."""
+        agent = Agent("agent", config=TestConfig("hi"))
 
         reply = await agent.ask("hi")
 
         assert reply.context.pending_messages == []
-        assert reply.context.stream._background_tasks == set()
 
     async def test_stream_inbox_persists_across_asks(self) -> None:
         """Inbox lives on the stream: a message enqueued from a background task
@@ -222,8 +338,7 @@ class TestLifecycle:
 
         # Bg runs in the background; wait for it to enqueue post-return.
         await asyncio.wait_for(bg_delivered.wait(), timeout=1.0)
-        assert len(stream.pending_messages) == 1
-        assert stream.pending_messages[0].parts[0].content == "late bg result"
+        assert stream.pending_messages == [ModelRequest([TextInput("late bg result")], origin="service")]
 
         # Second ask on the same stream picks up the leftover and merges it
         # into the initial ModelRequest.

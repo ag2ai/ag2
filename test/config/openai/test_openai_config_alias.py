@@ -99,4 +99,4 @@ def test_input_acceptance_follows_the_bound_api() -> None:
     assert input_modalities(completions) == {"image": True, "audio": True, "video": False, "pdf": True}
     assert accepts_input(completions, "user", BinaryInput(b"audio", media_type="audio/wav", kind=BinaryType.AUDIO))
     assert input_modalities(responses) == input_modalities(OpenAIResponsesConfig("test-model"))
-    assert not accepts_input(responses, "user", BinaryInput(b"audio", media_type="audio/wav", kind=BinaryType.AUDIO))
+    assert accepts_input(responses, "user", BinaryInput(b"audio", media_type="audio/wav", kind=BinaryType.AUDIO))

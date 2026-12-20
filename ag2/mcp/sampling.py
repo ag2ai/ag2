@@ -195,13 +195,17 @@ def _as_completion(result: Any) -> CreateMessageResult:
 def to_sampling_messages(messages: "Sequence[BaseEvent]") -> list[SamplingMessage]:
     """Render the agent's conversation as the sampling messages the peer receives.
 
-    Text, images and audio under the protocol's two roles; anything else is
-    logged and dropped rather than guessed at.
+    Render text, images and audio under the protocol's two roles. Tool calls
+    are not sent over this channel; other unsupported events are logged and dropped.
     """
     rendered: list[SamplingMessage] = []
     for message in messages:
-        if isinstance(message, ModelMessage):
-            rendered.append(SamplingMessage(role="assistant", content=TextContent(type="text", text=message.content)))
+        if isinstance(message, (ModelResponse, ModelMessage)):
+            # Replay stores ModelResponse, not the transient message inside it.
+            # Its content joins multipart text and is None for tool-only replies.
+            text = message.content
+            if text is not None:
+                rendered.append(SamplingMessage(role="assistant", content=TextContent(type="text", text=text)))
         elif isinstance(message, ModelRequest):
             rendered.extend(SamplingMessage(role="user", content=block) for block in _blocks(message))
         else:
