@@ -3,14 +3,14 @@ title: Bead Sandbox Integration
 sidebarTitle: Bead Sandbox
 ---
 
-The `ag2.extensions.bead` module runs AG2 shell and code tools in isolated [bead](https://bead.run){.external-link target="_blank"} cloud sandboxes. It reuses AG2 E2B-compatible sandbox behavior and binds it to the bead API.
+The `ag2.extensions.bead` module runs AG2 shell and code tools in isolated [bead](https://bead.run){.external-link target="_blank"} cloud sandboxes.
 
 ## Installation
 
-Install AG2, your model provider, and the E2B Python SDK:
+Install AG2, your model provider, and the bead Python SDK:
 
 ```bash
-pip install "ag2[anthropic]" "e2b>=2.0.0,<3"
+pip install "ag2[anthropic]" "beadrun>=0.2.0,<0.3"
 ```
 
 Create a [bead API key](https://docs.bead.run/api-key) and export it:
@@ -54,7 +54,7 @@ if __name__ == "__main__":
 
 BeadEnvironment reads `BEAD_API_KEY`, uses the `https://api.bead.run` endpoint, and accepts a bead template ID through `template`. Files remain available across tool calls in the same environment and are removed when the environment closes.
 
-The factory accepts the same `timeout`, `sandbox_timeout`, `workdir`, `env_vars`, and `create_options` settings as `E2BEnvironment`. Extra creation options cannot change its API endpoint.
+The factory accepts `timeout`, `sandbox_timeout`, `workdir`, `env_vars`, and `create_options` settings. Extra creation options cannot change its API endpoint.
 
 ## Configuration
 
@@ -66,6 +66,6 @@ The factory accepts the same `timeout`, `sandbox_timeout`, `workdir`, `env_vars`
 | `timeout` | `60` seconds | Per-command timeout |
 | `sandbox_timeout` | SDK default | Server-side lifetime backstop |
 | `workdir` | `/home/user` | Working directory for commands and files |
-| `create_options` | `{}` | Extra E2B SDK options; bead endpoint stays fixed |
+| `create_options` | `{}` | Extra bead SDK options; bead endpoint stays fixed |
 
 `api_key`, `template`, and `env_vars` accept [`Variable`](/docs/user-guide/context/variables) values for per-request resolution. Always close the environment with `async with` or `await env.aclose()`.

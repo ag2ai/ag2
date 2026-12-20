@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Offline unit tests for BeadEnvironment; the E2B SDK is fully mocked."""
+"""Offline unit tests for BeadEnvironment; the bead SDK is fully mocked."""
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -26,7 +26,7 @@ def _fake_remote() -> SimpleNamespace:
 @pytest.mark.asyncio
 async def test_binds_bead_endpoint_and_explicit_key() -> None:
     remote = _fake_remote()
-    with patch("ag2.extensions.e2b.sandbox.AsyncSandbox.create", new_callable=AsyncMock) as create:
+    with patch("ag2.extensions.bead.sandbox.AsyncSandbox.create", new_callable=AsyncMock) as create:
         create.return_value = remote
         environment = BeadEnvironment(api_key="bead-test-key", template="base")  # pragma: allowlist secret
 
@@ -47,7 +47,7 @@ async def test_requires_a_bead_key_even_with_an_e2b_key(monkeypatch: pytest.Monk
     monkeypatch.setenv("E2B_API_KEY", "test-e2b-key")
     environment = BeadEnvironment()
     with (
-        patch("ag2.extensions.e2b.sandbox.AsyncSandbox.create", new_callable=AsyncMock) as create,
+        patch("ag2.extensions.bead.sandbox.AsyncSandbox.create", new_callable=AsyncMock) as create,
         pytest.raises(ValueError, match="Set BEAD_API_KEY"),
     ):
         async with environment.open():

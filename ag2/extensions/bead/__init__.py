@@ -9,6 +9,6 @@ from ag2.exceptions import missing_additional_dependency
 try:
     from .environment import BeadEnvironment
 except ImportError as e:
-    BeadEnvironment = missing_additional_dependency("BeadEnvironment", "e2b>=2.0.0,<3", e)  # type: ignore[misc]
+    BeadEnvironment = missing_additional_dependency("BeadEnvironment", "beadrun>=0.2.0,<0.3", e)  # type: ignore[misc]
 
 __all__ = ("BeadEnvironment",)
