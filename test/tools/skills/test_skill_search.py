@@ -233,6 +233,72 @@ async def test_extract_skill_keeps_executable_bits_for_bundled_helpers(tmp_path:
     assert (skill_dir / "references/note.txt").stat().st_mode & 0o111 == 0
 
 
+def test_extract_skill_ignores_null_optional_frontmatter_fields(tmp_path: Path) -> None:
+    """YAML null/empty optional frontmatter fields must stay None, not stringify to 'None'."""
+    dest = tmp_path / "skills"
+    dest.mkdir()
+    skill_md = textwrap.dedent("""\
+        ---
+        name: null-fields-skill
+        description: Skill with null optional metadata
+        version: null
+        license:
+        compatibility: null
+        ---
+        # Null Fields Skill
+    """)
+    tar_path = tmp_path / "skill.tar.gz"
+    tar_path.write_bytes(_make_tarball({"owner-repo-abc123/SKILL.md": skill_md}))
+
+    meta = extract_skill(tar_path, "", dest)
+
+    assert meta.name == "null-fields-skill"
+    assert meta.description == "Skill with null optional metadata"
+    assert meta.version is None
+    assert meta.license is None
+    assert meta.compatibility is None
+
+
+def test_extract_skill_rejects_null_name_and_description(tmp_path: Path) -> None:
+    """YAML null name or description must not be coerced to the literal string 'None'."""
+    dest = tmp_path / "skills"
+    dest.mkdir()
+
+    null_name_tar = tmp_path / "null_name.tar.gz"
+    null_name_tar.write_bytes(
+        _make_tarball({"owner-repo-abc123/SKILL.md": "---\nname: null\ndescription: Valid\n---\n"})
+    )
+    with pytest.raises(SkillInstallError, match="No SKILL.md found"):
+        extract_skill(null_name_tar, "", dest)
+
+    null_desc_tar = tmp_path / "null_desc.tar.gz"
+    null_desc_tar.write_bytes(
+        _make_tarball({"owner-repo-abc123/SKILL.md": "---\nname: valid-skill\ndescription:\n---\n"})
+    )
+    with pytest.raises(InvalidSkillError):
+        extract_skill(null_desc_tar, "", dest)
+
+
+@pytest.mark.parametrize("skill_id", ["", "last30days"], ids=["standalone", "fuzzy_match"])
+def test_extract_skill_flat_tarball(tmp_path: Path, skill_id: str) -> None:
+    """Tarballs with SKILL.md directly at archive root (no wrapper dir) should extract cleanly."""
+    dest = tmp_path / "skills"
+    dest.mkdir()
+    tar_path = tmp_path / "flat.tar.gz"
+    tar_path.write_bytes(
+        _make_tarball({
+            "SKILL.md": STANDALONE_SKILL_MD,
+            "scripts/last30days.py": 'print("hello")\n',
+        })
+    )
+
+    meta = extract_skill(tar_path, skill_id, dest)
+
+    assert meta.name == "last30days"
+    assert (dest / "last30days" / "SKILL.md").exists()
+    assert (dest / "last30days" / "scripts" / "last30days.py").exists()
+
+
 def test_local_runtime_install_path_traversal_blocked(tmp_path: Path) -> None:
     install_dir = tmp_path / "skills"
     install_dir.mkdir()
