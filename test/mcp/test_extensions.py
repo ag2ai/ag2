@@ -56,17 +56,14 @@ class TestServerAdvertisesExtensions:
 
         assert discovered.capabilities.extensions == {_ID: {"level": 2}}
 
-    async def test_handshake_client_does_not_receive_it_and_that_is_expected(self) -> None:
-        # Not a bug to fix: ``ServerCapabilities.extensions`` does not exist in the
-        # 2025-11-25 wire schema, so handshake-era serialization drops the field.
-        # Advertising is modern-era only; reading a client's advertisement is not.
+    async def test_handshake_client_receives_the_extension_map(self) -> None:
         server = MCPServer(make_agent(), extensions={_ID: {"level": 2}})
 
         async with connect(server) as session:
             capabilities = session.server_capabilities
 
         assert capabilities is not None
-        assert capabilities.extensions is None
+        assert capabilities.extensions == {_ID: {"level": 2}}
 
     async def test_invalid_identifier_raises_at_construction(self) -> None:
         # A reverse-DNS prefix is mandatory; "thing" has none.

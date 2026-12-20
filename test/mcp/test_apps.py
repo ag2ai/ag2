@@ -24,7 +24,7 @@ from dirty_equals import IsPartialDict
 from mcp.client.extension import advertise
 from mcp.server.apps import APP_MIME_TYPE, EXTENSION_ID, ResourceCsp, ResourcePermissions
 from mcp.shared.exceptions import MCPError
-from mcp.types import CallToolResult, DiscoverResult, TextContent, TextResourceContents
+from mcp.types import INTERNAL_ERROR, CallToolResult, DiscoverResult, ErrorData, TextContent, TextResourceContents
 from mcp_types.version import LATEST_MODERN_VERSION
 
 from ag2 import Agent, Inject, Variable
@@ -272,15 +272,23 @@ class TestTheDocument:
         server = MCPServer(make_agent(), apps=[_card_app(document, inject_runtime=False)])
 
         async with connect(server, raise_exceptions=False) as session:
-            with pytest.raises(MCPError, match="Could not read MCP app document .*: not valid UTF-8"):
+            with pytest.raises(MCPError) as caught:
                 await session.read_resource("ui://shop/card")
+
+        assert caught.value.error == ErrorData(
+            code=INTERNAL_ERROR, message="Could not read MCP app document: not valid UTF-8."
+        )
 
     async def test_a_missing_pathlike_body_fails_on_read(self, tmp_path: Path) -> None:
         server = MCPServer(make_agent(), apps=[_card_app(tmp_path / "missing.html")])
 
         async with connect(server, raise_exceptions=False) as session:
-            with pytest.raises(MCPError, match="Could not read MCP app document"):
+            with pytest.raises(MCPError) as caught:
                 await session.read_resource("ui://shop/card")
+
+        assert caught.value.error == ErrorData(
+            code=INTERNAL_ERROR, message="Could not read MCP app document: file not found."
+        )
 
     async def test_a_variable_body_is_resolved_per_request(self) -> None:
         bodies = iter(["<p>north</p>", "<p>south</p>"])
@@ -303,8 +311,12 @@ class TestTheDocument:
         server = MCPServer(make_agent(), apps=[_card_app(lambda: 42)])
 
         async with connect(server, raise_exceptions=False) as session:
-            with pytest.raises(MCPError, match="content provider returned int"):
+            with pytest.raises(MCPError) as caught:
                 await session.read_resource("ui://shop/card")
+
+        assert caught.value.error == ErrorData(
+            code=INTERNAL_ERROR, message="MCP app content provider returned int; expected str."
+        )
 
     async def test_a_variable_body_resolving_to_an_unsupported_type_fails_on_read(self) -> None:
         async def provider(access: object) -> AskContext:
@@ -313,18 +325,34 @@ class TestTheDocument:
         server = MCPServer(make_agent(), apps=[_card_app(Variable("card"))], context_provider=provider)
 
         async with connect(server, raise_exceptions=False) as session:
-            with pytest.raises(MCPError, match="resolved to int"):
+            with pytest.raises(MCPError) as caught:
                 await session.read_resource("ui://shop/card")
 
-    async def test_a_content_provider_that_raises_surfaces_its_message(self) -> None:
+        assert caught.value.error == ErrorData(
+            code=INTERNAL_ERROR, message="MCP app content resolved to int; expected str, path-like, or callable."
+        )
+
+    async def test_a_content_provider_that_raises_does_not_expose_internal_details(self) -> None:
         def unavailable() -> str:
-            raise RuntimeError("bundle store offline")
+            raise RuntimeError("bundle store offline: token=private")
 
         server = MCPServer(make_agent(), apps=[_card_app(unavailable)])
 
         async with connect(server, raise_exceptions=False) as session:
-            with pytest.raises(MCPError, match="bundle store offline"):
+            with pytest.raises(MCPError) as caught:
                 await session.read_resource("ui://shop/card")
+
+        assert caught.value.error == ErrorData(code=INTERNAL_ERROR, message="Internal server error")
+
+    async def test_a_provider_can_send_an_explicit_protocol_error(self) -> None:
+        def unavailable() -> str:
+            raise MCPError(code=INTERNAL_ERROR, message="Document temporarily unavailable.")
+
+        async with connect(MCPServer(make_agent(), apps=[_card_app(unavailable)])) as session:
+            with pytest.raises(MCPError) as caught:
+                await session.read_resource("ui://shop/card")
+
+        assert caught.value.error == ErrorData(code=INTERNAL_ERROR, message="Document temporarily unavailable.")
 
     async def test_a_missing_body_variable_fails_on_read(self) -> None:
         async def provider(access: object) -> AskContext:
@@ -333,8 +361,10 @@ class TestTheDocument:
         server = MCPServer(make_agent(), apps=[_card_app(Variable("card"))], context_provider=provider)
 
         async with connect(server, raise_exceptions=False) as session:
-            with pytest.raises(MCPError):
+            with pytest.raises(MCPError) as caught:
                 await session.read_resource("ui://shop/card")
+
+        assert caught.value.error == ErrorData(code=INTERNAL_ERROR, message="Internal server error")
 
     async def test_sandbox_policy_reaches_the_documents_meta(self) -> None:
         app = _card_app(

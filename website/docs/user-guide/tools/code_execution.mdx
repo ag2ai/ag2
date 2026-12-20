@@ -7,13 +7,13 @@ sidebarTitle: Code Execution
 
 AG2 supports two ways to let an agent run code: have the LLM provider execute it inside their own sandbox, or run it client-side through a sandboxed backend you control. Both produce the same conversational pattern — the model writes code, code runs, results come back — but the trade-offs are different.
 
-| | Built-in Provider | Remote (`SandboxCodeTool`) |
+| | Built-in Provider | Client-side (`SandboxCodeTool`) |
 | :--- | :--- | :--- |
-| **Where it runs** | Provider's sandbox | A `CodeEnvironment` you supply (E2B, Tenki, Daytona, boxd, Docker, custom) |
+| **Where it runs** | Provider's sandbox | A backend you supply (Monty, E2B, Tenki, Daytona, boxd, Docker, custom) |
 | **Setup** | Add the tool, done | Choose / configure a backend |
 | **Cost** | Bundled in provider tokens | Your sandbox bill (E2B/Tenki/Daytona/boxd) or free (local Docker) |
-| **Custom packages, images** | No | Yes |
-| **State persistence** | Provider-defined | Per-environment instance |
+| **Custom packages, images** | No | Backend-dependent |
+| **State persistence** | Provider-defined | Backend-dependent |
 | **Provider support** | Only providers with native code-exec | Any provider |
 
 ## Built-in Provider Code Execution
@@ -37,19 +37,188 @@ See the [Built-in Tools page](/docs/user-guide/tools/builtin_tools#code-executio
 !!! note "When to use this"
     Cheapest to wire up, no infrastructure to run. The trade-off is no control over the runtime — you can't preinstall packages, persist files between calls, or use this on a provider without native code-execution support.
 
-## Remote Code Execution
+## Client-side Code Execution
 
-`SandboxCodeTool` exposes a `run_code(code, language)` function the agent can call. Because it's a regular function tool, it works on **any** model provider. Where the code actually runs is decided by the [`CodeEnvironment`](https://github.com/ag2ai/ag2/blob/main/ag2/tools/code/environment/base.py){.external-link target="_blank"} you hand it.
+`SandboxCodeTool` exposes a `run_code(code, language)` function the agent can call. Because it's a regular function tool, it works on **any** model provider. The tool wraps an `InterpreterFactory` such as `MontyEnvironment` in an `InterpreterAdapter` for direct execution. It wraps a command-based `SandboxFactory` in a `CodeAdapter`. You can also pass a ready-to-use [`CodeEnvironment`](https://github.com/ag2ai/ag2/blob/main/ag2/tools/code/environment/base.py){.external-link target="_blank"}.
 
 !!! note "`environment` is required"
-    `SandboxCodeTool` has no default backend. Pass `E2BEnvironment`, `TenkiEnvironment().code_environment()`, `DaytonaEnvironment`, `BoxdEnvironment`, `DockerEnvironment`, or your own `CodeEnvironment` implementation. Tenki needs the `code_environment()` call because its guest image ships `python3` rather than `python`.
+    `SandboxCodeTool` has no default backend. Pass `MontyEnvironment`, `E2BEnvironment`, `TenkiEnvironment().code_environment()`, `DaytonaEnvironment`, `BoxdEnvironment`, `DockerEnvironment`, or your own `CodeEnvironment` implementation. Tenki needs the `code_environment()` call because its guest image ships `python3` rather than `python`.
 
 !!! note "When to use this"
     You need custom packages or images, persistent state across calls, your own infrastructure, or you're working with a provider that doesn't have a native code-execution capability.
 
-Five environments are available: **E2B**, **Tenki**, **Daytona** and **boxd** (hosted), plus **Docker** (local container). You can also implement your own — see the **Custom** tab below.
+Choose **Monty** for short Python calculations, **Docker** for a local container, or **E2B**, **Tenki**, **Daytona** or **boxd** for hosted execution. You can also implement your own backend.
 
 <Tabs>
+  <Tab title="Monty">
+Install AG2 and the Monty runtime separately:
+
+```bash
+pip install "ag2>=1.4.4" "pydantic-monty>=1.7.0,<2"
+```
+
+!!! note "Upgrading from AG2 1.4.3"
+    Replace `ag2[monty]` in your dependencies with the two packages above. Import `MontyEnvironment` and `MontyMount` from `ag2.extensions.monty` instead of `ag2.tools`. `SandboxCodeTool` stays in `ag2.tools`.
+
+```python
+from ag2 import Agent
+from ag2.extensions.monty import MontyEnvironment
+from ag2.tools import SandboxCodeTool
+
+env = MontyEnvironment()
+agent = Agent("analyst", tools=[SandboxCodeTool(env)])
+```
+
+Supply your model configuration when creating the agent or calling `agent.ask()`. Monty runs a subset of Python in a local worker process. Use built-ins, loops, functions and comprehensions for calculations. It doesn't provide Bash or packages from your Python environment. Host files are inaccessible by default.
+
+Each `MontyEnvironment` starts a worker pool on first use and shares it across calls on the same event loop. Each call checks out a fresh session with its own Python variables and mounts. After all calls finish, use `await env.aclose()` to stop the workers. You can also use `async with MontyEnvironment() as env:` for automatic cleanup.
+
+The tool returns printed output followed by the last expression's value, if not `None`. For example, `print('total'); sum(range(4))` returns `total` and `6` on separate lines. Python errors include a nonzero exit code. Printed output and the final value or error share a 100,000-character budget. Oversized or deeply nested results return an error.
+
+A missing worker executable or an inaccessible host mount is an application setup error. By default, `agent.ask()` raises the exception instead of sending the host path to the model. Check the worker installation and mount permissions in your application.
+
+Each call defaults to 30 seconds of interpreter execution, 30 seconds of cumulative system sleep and 128 MiB of interpreter heap. Pass `limits` to override individual Monty `ResourceLimits` fields. For a wall-clock deadline, import `InterpreterAdapter` from `ag2.tools.sandbox` and use `SandboxCodeTool(InterpreterAdapter(env, timeout=5))`. This includes worker startup, queueing and sleep. A longer deadline does not increase the interpreter's execution limit. Cancellation cannot undo host operations already in progress.
+
+To let code read a directory, pass a `MontyMount` or a list of them. `MontyMount` only describes the directory. AG2 opens it for each interpreter session and closes it when the session ends, including on error or cancellation.
+
+This example uses `TestConfig` to run a fixed snippet without an API key:
+
+```python
+import asyncio
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from ag2 import Agent, Variable
+from ag2.events import ToolCallEvent, ToolResultsEvent
+from ag2.extensions.monty import MontyEnvironment, MontyMount
+from ag2.testing import TestConfig, TrackingConfig
+from ag2.tools import SandboxCodeTool
+
+async def main():
+    with TemporaryDirectory() as directory:
+        Path(directory, "orders.csv").write_text("id,total\n1,42\n")
+        args = {"code": "len(open(filename).read().splitlines())", "language": "python"}
+        call = ToolCallEvent("run_code", arguments=json.dumps(args))
+        config = TrackingConfig(TestConfig([call], "done"))
+        async with MontyEnvironment(
+            mount=MontyMount(host_path=directory, virtual_path="/data", mode="read-only"),
+            cwd="/data",
+            inputs=Variable("params"),
+        ) as env:
+            agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
+            await agent.ask("Count lines", variables={"params": {"filename": "orders.csv"}})
+        batch = config.calls[1].messages[-1]
+        assert isinstance(batch, ToolResultsEvent)
+        [result] = batch.results
+        [text] = result.result.parts
+        print(text.content)  # 2
+
+asyncio.run(main())
+```
+
+`read-only` rejects writes. Monty's default `overlay` mode discards writes after each call. `read-write` changes real files, even if a call is later cancelled. Only mount directories the agent may access. Use `write_bytes_limit` and `memory_usage_limit` on each `MontyMount` to bound writes and mount memory.
+
+!!! warning "Use a dedicated data directory for writable mounts"
+    Never mount application code, configuration directories or anything on `sys.path` as `read-write`. Your application could later import or execute a file written by the sandbox.
+
+For virtual files, pass `os=OSAccess([MemoryFile("/data/orders.csv", content="id,total\n1,42")])` using `OSAccess` and `MemoryFile` from `pydantic_monty`. A reused handler can retain state across calls. Custom OS handlers run with your application's privileges. See [Monty's filesystem guide](https://pydantic.dev/docs/monty/concepts/filesystem/){.external-link target="_blank"}.
+
+To make selected host functions importable, pass native `ExternalModule` objects or async module factories. Use `external_lookup` for names that should be available without an import:
+
+```python
+import asyncio
+import json
+from pydantic_monty import ExternalModule
+
+from ag2 import Agent
+from ag2.events import ToolCallEvent, ToolResultsEvent
+from ag2.extensions.monty import MontyEnvironment
+from ag2.testing import TestConfig, TrackingConfig
+from ag2.tools import SandboxCodeTool
+
+async def main():
+    args = {"code": "import stats; stats.total([base, 22])", "language": "python"}
+    call = ToolCallEvent("run_code", arguments=json.dumps(args))
+    config = TrackingConfig(TestConfig([call], "done"))
+    async with MontyEnvironment(
+        external_modules={"stats": ExternalModule({"total": sum})},
+        external_lookup={"base": 20},
+        max_processes=2,
+    ) as env:
+        agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
+        await agent.ask("Add 22 to the base value")
+    batch = config.calls[1].messages[-1]
+    assert isinstance(batch, ToolResultsEvent)
+    [result] = batch.results
+    [text] = result.result.parts
+    print(text.content)  # 42
+
+asyncio.run(main())
+```
+
+This exposes a specific function, not an installed package. Only expose functions the generated code may call directly: they run on the host without AG2 tool middleware or approval checks.
+
+Synchronous host functions and print callbacks block the event loop. The adapter cannot interrupt them at the deadline. Keep them short and use async host functions for slow I/O.
+
+For example, with pandas and NumPy installed **on the host**, expose a small set of operations. Return ordinary Python values across the boundary: a raw `DataFrame`, `ndarray` or `numpy.int64` cannot be returned directly.
+
+```python
+import asyncio
+import json
+import numpy as np
+import pandas as pd
+from pydantic_monty import ExternalModule
+
+from ag2 import Agent
+from ag2.events import ToolCallEvent, ToolResultsEvent
+from ag2.extensions.monty import MontyEnvironment
+from ag2.testing import TestConfig, TrackingConfig
+from ag2.tools import SandboxCodeTool
+
+def totals(rows):
+    return pd.DataFrame(rows).groupby("currency")["amount"].sum().to_dict()
+
+def mean(values):
+    return float(np.mean(values))
+
+async def main():
+    # Only the registered functions are available inside Monty.
+    code = """
+import stats
+rows = [
+    {"currency": "EUR", "amount": 1200},
+    {"currency": "USD", "amount": 300},
+    {"currency": "EUR", "amount": 800},
+]
+print(stats.totals(rows)["EUR"])
+stats.mean([row["amount"] for row in rows if row["currency"] == "EUR"])
+"""
+    args = {"code": code, "language": "python"}
+    call = ToolCallEvent("run_code", arguments=json.dumps(args))
+    config = TrackingConfig(TestConfig([call], "done"))
+    async with MontyEnvironment(
+        external_modules={"stats": ExternalModule({"totals": totals, "mean": mean})},
+    ) as env:
+        agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
+        await agent.ask("Calculate the total and average for EUR")
+    batch = config.calls[1].messages[-1]
+    assert isinstance(batch, ToolResultsEvent)
+    [result] = batch.results
+    [text] = result.result.parts
+    print(text.content)  # 2000 and 1000.0 on separate lines
+
+asyncio.run(main())
+```
+
+`MontyEnvironment` accepts the keyword options of the local Monty runtime at three levels:
+
+- **Worker pool** (`AsyncMonty`): `binary_path`, `min_processes`, `max_processes`, `checkout_timeout`, `request_timeout`, `execution_clock`, `max_checkouts_per_worker`, `feed_duration_limit_grace`, `turn_duration_limit_grace`, `stream_async_calls`, `pre_warm`. These apply when the pool starts.
+- **Session** (`checkout`): `script_name`, `limits`, `type_check`, `type_check_stubs`, `type_check_format`, `type_check_color`, `assert_message_annotations`, `print_flush_interval`, `os_policy`, `external_modules`.
+- **Execution** (`feed_run`): `inputs`, `external_lookup`, `print_callback`, `mount`, `cwd`, `os`, `skip_type_check`. Pass `MontyMount` declarations for `mount`. A custom `print_callback` receives printed text instead of including it in the tool result. The final expression or error still goes to the model.
+
+Session and execution options accept an AG2 `Variable` resolved per invocation, except for `external_modules`, `external_lookup`, `print_callback`, `mount` and `os`.
+  </Tab>
   <Tab title="Tenki">
 [Tenki](https://tenki.cloud/){.external-link target="_blank"} provides managed, isolated cloud sandboxes with a bounded server-side lifetime.
 
@@ -188,7 +357,9 @@ Safety defaults are deliberately strict:
   </Tab>
 
   <Tab title="Custom">
-`SandboxCodeTool` only depends on the `CodeEnvironment` protocol, so any backend that satisfies it works — an SSH host, an internal CI runner, or another sandbox service.
+`SandboxCodeTool` accepts an `InterpreterFactory`, a `SandboxFactory` or a `CodeEnvironment`. An `InterpreterFactory` can declare an `interpreter_languages` tuple to restrict the languages enabled by the adapter. The tool requires at least one enabled language and lists each language once in the model schema.
+
+Here is a `CodeEnvironment` for a custom backend such as an SSH host or an internal CI runner.
 
 ```python linenums="1"
 from ag2.tools import SandboxCodeTool
@@ -213,7 +384,7 @@ The `context` argument is the active `ConversationContext`, forwarded so backend
 
 ### Lifecycle
 
-The sandbox / container is created lazily on the first `run_code` call and reused for the lifetime of the environment instance. Cleanup is registered via `atexit` so resources are released even if you forget to close the environment. For tighter scoping, use the environment as an async context manager:
+Monty reuses workers, not interpreter sessions. For environments that reuse a container, the container is created lazily on the first call and reused for the lifetime of the environment instance. Cleanup is registered via `atexit` so resources are released even if you forget to close the environment. For tighter scoping, use the environment as an async context manager:
 
 ```python linenums="1"
 from ag2 import Agent
@@ -249,7 +420,7 @@ env = DaytonaEnvironment(
 
 ### State persistence
 
-A single `CodeEnvironment` instance reuses the **same** sandbox / container across every `run_code` call routed through it. Files written in one call are visible in the next, and packages installed once stay installed. Each snippet still runs as a fresh process, so Python globals defined in one call are not visible to the next — persist state on disk.
+For persistent container backends, a single `CodeEnvironment` instance reuses the **same** container across `run_code` calls. Files written in one call are visible in the next, and packages installed once stay installed. Each snippet still runs as a fresh process, so Python globals defined in one call are not visible to the next — persist state on disk.
 
 | Scenario | Same sandbox? |
 | :--- | :---: |
