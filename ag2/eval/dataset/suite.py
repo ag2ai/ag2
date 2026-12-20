@@ -42,7 +42,13 @@ class Suite:
         source: str = "inline",
     ) -> None:
         """Direct constructor — most callers should use :meth:`from_jsonl` or :meth:`from_list`."""
-        self._tasks: tuple[Task, ...] = tuple(tasks)
+        task_tuple = tuple(tasks)
+        seen_ids: set[str] = set()
+        for task in task_tuple:
+            if task.task_id in seen_ids:
+                raise ValueError(f"{source}: duplicate task_id {task.task_id!r}")
+            seen_ids.add(task.task_id)
+        self._tasks: tuple[Task, ...] = task_tuple
         self._name = name
         self._source = source
 

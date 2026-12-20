@@ -380,3 +380,13 @@ class TestReferenceOutputsCoercion:
     def test_non_mapping_raises_type_error(self) -> None:
         with pytest.raises(TypeError, match="reference_outputs must be a dict"):
             Suite.from_list([{"inputs": {"input": "q"}, "reference_outputs": ["Paris"]}])
+
+
+    def test_direct_constructor_rejects_duplicate_task_ids(self) -> None:
+        tasks = [
+            Task(task_id="dup", inputs={"input": "a"}),
+            Task(task_id="dup", inputs={"input": "b"}),
+        ]
+
+        with pytest.raises(ValueError, match=r"custom-src: duplicate task_id 'dup'"):
+            Suite(tasks, source="custom-src")
