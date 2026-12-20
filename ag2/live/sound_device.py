@@ -138,6 +138,9 @@ class Recorder:
 
 
 class Player(AudioPlayer[bytes]):
+    _SAMPLE_RATE = 24000
+    _BLOCK_BYTES = _SAMPLE_RATE * 20 // 1000 * 2  # 20 ms of mono PCM16
+
     def __init__(
         self,
         *,
@@ -166,7 +169,7 @@ class Player(AudioPlayer[bytes]):
         self._loop = asyncio.get_running_loop()
         if self._output_stream is None:
             self._output_stream = sd.OutputStream(
-                samplerate=24000,
+                samplerate=self._SAMPLE_RATE,
                 channels=1,
                 dtype=np.int16,
             )
@@ -196,9 +199,10 @@ class Player(AudioPlayer[bytes]):
             self._output_stream.__exit__(exc_type, exc_value, traceback)
 
     async def play(self, content: bytes) -> None:
-        if not content:
-            return
-        self._audio_queue.put(content)
+        # A provider chunk can span hundreds of milliseconds. Keep all but the
+        # current write in the queue so an interruption can still discard it.
+        for start in range(0, len(content), self._BLOCK_BYTES):
+            self._audio_queue.put(content[start : start + self._BLOCK_BYTES])
 
     def join(self) -> None:
         if self._worker is None:
@@ -220,9 +224,8 @@ class Player(AudioPlayer[bytes]):
         """Drop queued audio that has not reached the speaker yet.
 
         Barge-in: synthesis stops at the source, but everything already handed
-        to the player would otherwise still be played out. The chunk currently
-        being written is not interrupted — it is one block, so the tail is a
-        few tens of milliseconds, well below what a listener notices.
+        to the player would otherwise still be played out. The current write
+        (at most 20 ms) and audio already buffered by the device cannot be recalled.
         """
         stopping = False
         while True:
