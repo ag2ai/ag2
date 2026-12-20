@@ -22,6 +22,7 @@ Docs: https://docs.ag2.ai/latest/docs/user-guide/extensions/mi4afa
 """
 
 from ag2.exceptions import missing_additional_dependency
+from ag2.extensions._compat import warn_moved_extension
 
 from .prompt import (
     DEFAULT_POSTFIX,
@@ -34,6 +35,8 @@ from .prompt import (
 )
 from .trace import TraceConversation, conversation_from_trace, subagent_names
 from .types import ActivationSite, Component, Conversation, FitReport, SiteScore, Turn
+
+warn_moved_extension(__name__, has_extra=True)
 
 _DEPENDENCIES = 'torch>=2.5,<3" "transformers>=4.57,<6" "safetensors>=0.4.3,<1'
 
