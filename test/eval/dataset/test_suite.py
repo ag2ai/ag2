@@ -381,7 +381,6 @@ class TestReferenceOutputsCoercion:
         with pytest.raises(TypeError, match="reference_outputs must be a dict"):
             Suite.from_list([{"inputs": {"input": "q"}, "reference_outputs": ["Paris"]}])
 
-
     def test_direct_constructor_rejects_duplicate_task_ids(self) -> None:
         tasks = [
             Task(task_id="dup", inputs={"input": "a"}),
