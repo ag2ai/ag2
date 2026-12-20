@@ -39,6 +39,11 @@ from test._helpers import DurableReasoning, lookup
 
 
 class TestTailWindowCompact:
+    @pytest.mark.parametrize("target", [0, -1])
+    def test_rejects_nonpositive_target(self, target: int) -> None:
+        with pytest.raises(ValueError, match="target must be greater than 0"):
+            TailWindowCompact(target=target)
+
     @pytest.mark.asyncio
     async def test_no_op_below_target(self) -> None:
         compact = TailWindowCompact(target=10)
@@ -77,6 +82,13 @@ class TestTailWindowCompact:
         ctx = Context(stream=MemoryStream())
         result = await compact.compact(events, ctx, None)
         assert len(result) == 3
+
+
+class TestSummarizeCompact:
+    @pytest.mark.parametrize("target", [0, -1])
+    def test_rejects_nonpositive_target(self, target: int) -> None:
+        with pytest.raises(ValueError, match="target must be greater than 0"):
+            SummarizeCompact(target=target, config=TestConfig(ModelResponse(ModelMessage("summary"))))
 
 
 def _cycle(cid: str, name: str = "t") -> tuple[ModelResponse, ToolResultsEvent]:

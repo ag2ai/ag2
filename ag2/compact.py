@@ -100,10 +100,13 @@ class TailWindowCompact:
     """Keep the last N events. Drop the rest.
 
     Zero LLM cost. Simplest strategy. Suitable when old context
-    has diminishing value and recent events are most relevant.
+    has diminishing value and recent events are most relevant. Target must
+    be greater than zero.
     """
 
     def __init__(self, target: int) -> None:
+        if target < 1:
+            raise ValueError("target must be greater than 0")
         self._target = target
 
     async def compact(
@@ -136,10 +139,12 @@ class SummarizeCompact:
     Uses an LLM call to create a summary of dropped events. The summary
     becomes a CompactionSummary event at the head of the history.
 
-    Costs one LLM call per compaction.
+    Costs one LLM call per compaction. Target must be greater than zero.
     """
 
     def __init__(self, target: int, config: ModelConfig) -> None:
+        if target < 1:
+            raise ValueError("target must be greater than 0")
         self._target = target
         self._config = config
         self._serializer = PydanticSerializer(
