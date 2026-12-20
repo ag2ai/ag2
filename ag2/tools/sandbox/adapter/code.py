@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import uuid
-from contextlib import asynccontextmanager, suppress
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
@@ -13,8 +13,6 @@ from ag2.tools.sandbox.base import Sandbox
 from ag2.tools.sandbox.factory import SandboxFactory, SingletonFactory
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
-
     from ag2.context import ConversationContext
 
 
@@ -59,9 +57,9 @@ DEFAULT_RUNNERS: dict[CodeLanguage, LanguageRunner] = {
 
 
 class CodeAdapter:
-    """One :class:`~ag2.tools.code.CodeEnvironment` implementation
-    that works on every :class:`Sandbox`.
+    """Run code through a sandbox command runner.
 
+    For direct execution without commands, use :class:`InterpreterAdapter`.
     The language matrix (python/bash → inline; js/ts → file) lives here
     once. Backends only need to implement
     :meth:`Sandbox.exec` (always) plus :meth:`Sandbox.put_file` (only for
@@ -118,8 +116,7 @@ class CodeAdapter:
             )
 
         runner = self._runners[language]
-
-        async with self._open(context) as sandbox:
+        async with self._factory.open(context) as sandbox:
             if runner.inline_argv is not None:
                 result = await sandbox.exec(
                     [*runner.inline_argv, code],
@@ -128,11 +125,10 @@ class CodeAdapter:
                 return CodeRunResult(output=result.output, exit_code=result.exit_code)
 
             assert runner.file_extension is not None and runner.file_runner_argv is not None
-            filename = f"ag2_{uuid.uuid4().hex}.{runner.file_extension}"
-            path = PurePosixPath(filename)
+            path = PurePosixPath(f"ag2_{uuid.uuid4().hex}.{runner.file_extension}")
             await sandbox.put_file(path, code.encode("utf-8"))
-            target = sandbox.workdir / path
             try:
+                target = sandbox.workdir / path
                 result = await sandbox.exec(
                     [*runner.file_runner_argv, str(target)],
                     timeout=self._timeout,
@@ -144,11 +140,3 @@ class CodeAdapter:
                 with suppress(Exception):
                     await sandbox.remove_file(path)
             return CodeRunResult(output=result.output, exit_code=result.exit_code)
-
-    @asynccontextmanager
-    async def _open(
-        self,
-        context: "ConversationContext | None",
-    ) -> "AsyncGenerator[Sandbox]":
-        async with self._factory.open(context) as sb:
-            yield sb

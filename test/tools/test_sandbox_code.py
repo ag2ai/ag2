@@ -3,13 +3,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from pathlib import Path
 
 import pytest
+from dirty_equals import IsPartialDict
 
-from ag2 import Agent, MemoryStream
-from ag2.events import ModelResponse, ToolCallEvent, ToolCallsEvent, ToolResultEvent
-from ag2.testing import TestConfig
-from ag2.tools import SandboxCodeTool
+from ag2 import Agent, Context
+from ag2.events import ToolCallEvent, ToolResultEvent, ToolResultsEvent
+from ag2.testing import TestConfig, TrackingConfig
+from ag2.tools import LocalEnvironment, SandboxCodeTool
 from ag2.tools.code import CodeEnvironment, CodeLanguage, CodeRunResult
 
 
@@ -44,11 +46,14 @@ def _tool_call(code: str, language: str = "python") -> ToolCallEvent:
     )
 
 
-def _config(code: str, language: str = "python", final_reply: str = "done") -> TestConfig:
-    return TestConfig(
-        ModelResponse(tool_calls=ToolCallsEvent([_tool_call(code, language)])),
-        final_reply,
-    )
+async def _check_tool_result(env: CodeEnvironment, code: str, expected: str) -> None:
+    call = _tool_call(code)
+    config = TrackingConfig(TestConfig([call], "done"))
+    agent = Agent("a", config=config, tools=[SandboxCodeTool(env)])
+
+    await agent.ask("run")
+
+    config.mock.assert_called_with(ToolResultsEvent([ToolResultEvent.from_call(call, expected)]))
 
 
 class TestSandboxCodeToolConstruction:
@@ -61,96 +66,45 @@ class TestSandboxCodeToolConstruction:
         sandbox = SandboxCodeTool(env)
         assert sandbox.environment is env
 
+    def test_empty_languages_cannot_produce_an_empty_enum(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="at least one language"):
+            SandboxCodeTool(FakeEnv(languages=()))
+        with pytest.raises(ValueError, match="at least one language"):
+            SandboxCodeTool(LocalEnvironment(tmp_path), languages=())
+
     @pytest.mark.asyncio
-    async def test_supported_languages_in_description(self) -> None:
-        env = FakeEnv(languages=("python", "bash"))
-        sandbox = SandboxCodeTool(env)
-        [schema] = await sandbox.schemas(None)  # type: ignore[arg-type]
-        assert "python" in schema.function.description
-        assert "bash" in schema.function.description
+    async def test_languages_are_advertised_once_in_order(self, context: Context, tmp_path: Path) -> None:
+        languages: tuple[CodeLanguage, ...] = ("bash", "python", "bash")
+        for sandbox in (
+            SandboxCodeTool(FakeEnv(languages=languages)),
+            SandboxCodeTool(LocalEnvironment(tmp_path), languages=languages),
+        ):
+            [schema] = await sandbox.schemas(context)
+            assert schema.function.description.endswith("Supported languages: bash, python.")
+            assert schema.function.parameters == IsPartialDict({
+                "properties": IsPartialDict({"language": IsPartialDict({"enum": ["bash", "python"]})})
+            })
 
     def test_custom_name_used(self) -> None:
         sandbox = SandboxCodeTool(FakeEnv(), name="my_runner")
         assert sandbox.name == "my_runner"
 
 
+@pytest.mark.asyncio
 class TestSandboxCodeToolExecution:
-    @pytest.mark.asyncio
-    async def test_success_propagates_output(self) -> None:
-        results: list[str] = []
-        stream = MemoryStream()
-        stream.where(ToolResultEvent).subscribe(lambda e: results.append(str(e.result)))
+    @pytest.mark.parametrize(
+        ("output", "exit_code", "expected"),
+        [
+            ("42", 0, "42"),
+            ("boom", 7, "boom\n[exit code: 7]"),
+            ("", 7, "[exit code: 7]"),
+        ],
+    )
+    async def test_model_receives_exit_code_only_on_failure(self, output: str, exit_code: int, expected: str) -> None:
+        env = FakeEnv(output=output, exit_code=exit_code)
+        await _check_tool_result(env, "print(42)", expected)
 
-        env = FakeEnv(output="42", exit_code=0)
-        agent = Agent("a", config=_config("print(42)"), tools=[SandboxCodeTool(env)])
-        await agent.ask("compute", stream=stream)
-
-        assert results
-        assert "42" in results[0]
-
-    @pytest.mark.asyncio
-    async def test_failure_includes_exit_code(self) -> None:
-        results: list[str] = []
-        stream = MemoryStream()
-        stream.where(ToolResultEvent).subscribe(lambda e: results.append(str(e.result)))
-
-        env = FakeEnv(output="boom", exit_code=7)
-        agent = Agent("a", config=_config("import sys; sys.exit(7)"), tools=[SandboxCodeTool(env)])
-        await agent.ask("fail", stream=stream)
-
-        assert results
-        assert "exit code: 7" in results[0]
-
-    @pytest.mark.asyncio
-    async def test_success_omits_exit_code(self) -> None:
-        results: list[str] = []
-        stream = MemoryStream()
-        stream.where(ToolResultEvent).subscribe(lambda e: results.append(str(e.result)))
-
-        env = FakeEnv(output="ok", exit_code=0)
-        agent = Agent("a", config=_config("print('ok')"), tools=[SandboxCodeTool(env)])
-        await agent.ask("run", stream=stream)
-
-        assert results
-        assert "exit code" not in results[0]
-
-    @pytest.mark.asyncio
-    async def test_environment_receives_call(self) -> None:
-        env = FakeEnv(output="fake output", exit_code=0)
-        agent = Agent("a", config=_config("print(1)"), tools=[SandboxCodeTool(env)])
-        await agent.ask("run")
-
+    async def test_custom_environment_receives_call(self) -> None:
+        env = FakeEnv(languages=("python",), output="custom output")
+        await _check_tool_result(env, "print(1)", "custom output")
         assert env.calls == [("print(1)", "python")]
-
-
-class TestSandboxCodeToolWithCustomEnvironment:
-    """Verifies the tool only depends on the CodeEnvironment protocol —
-    any object satisfying it works.
-    """
-
-    @pytest.mark.asyncio
-    async def test_arbitrary_environment_is_invoked(self) -> None:
-        captured: list[tuple[str, str]] = []
-
-        class CustomEnv:
-            @property
-            def supported_languages(self) -> tuple[CodeLanguage, ...]:
-                return ("python",)
-
-            async def run(self, code: str, language: CodeLanguage, *, context=None) -> CodeRunResult:
-                captured.append((code, language))
-                return CodeRunResult(output="custom output", exit_code=0)
-
-        env: CodeEnvironment = CustomEnv()
-        sandbox = SandboxCodeTool(env)
-
-        results: list[str] = []
-        stream = MemoryStream()
-        stream.where(ToolResultEvent).subscribe(lambda e: results.append(str(e.result)))
-
-        agent = Agent("a", config=_config("print(1)"), tools=[sandbox])
-        await agent.ask("run", stream=stream)
-
-        assert captured == [("print(1)", "python")]
-        assert results
-        assert "custom output" in results[0]

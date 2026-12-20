@@ -18,6 +18,7 @@ from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import LocalEnvironment, SandboxShellTool
 from ag2.tools.sandbox import ExecResult, SandboxFactory
 from ag2.tools.sandbox.filter import check_ignore, contains_shell_operator, matches
+from test.tools.sandbox._helpers import RecordingSandbox
 
 
 def _blocking_command(workdir: Path) -> str:
@@ -492,31 +493,18 @@ class TestShellExecution:
         assert schemas[0].function.description == f"Inspect {tmp_path}"
 
 
-class _LoopRecordingSandbox:
-    """Minimal Sandbox that records the event loop each exec runs on."""
+class _LoopRecordingSandbox(RecordingSandbox):
+    """Record the event loop each exec runs on."""
 
     def __init__(self, loops: list[int]) -> None:
+        super().__init__()
         self._loops = loops
-
-    @property
-    def workdir(self) -> PurePosixPath:
-        return PurePosixPath("/workspace")
-
-    @property
-    def host_workdir(self) -> None:
-        return None
-
-    async def __aenter__(self) -> "_LoopRecordingSandbox":
-        return self
-
-    async def __aexit__(self, *exc: object) -> None:
-        return None
 
     async def exec(
         self, argv: list[str], *, env: dict[str, str] | None = None, timeout: float | None = None
     ) -> ExecResult:
         self._loops.append(id(asyncio.get_running_loop()))
-        return ExecResult(output="ok", exit_code=0)
+        return await super().exec(argv, env=env, timeout=timeout)
 
 
 class _RecordingFactory:
