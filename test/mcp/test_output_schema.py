@@ -147,7 +147,6 @@ class SerializedFields(BaseModel):
         return str(value)
 
     @computed_field(alias="doubleValue")
-    @property
     def doubled(self) -> int:
         return self.value * 2
 
@@ -233,8 +232,9 @@ class TestModelOutputSchema:
         validation_schema = deepcopy(response_schema.json_schema)
         agent = Agent("reporter", config=TestConfig(json.dumps(input_data)), response_schema=response_schema)
 
+        # The decorator derives the schema from the concrete model for this parameter set.
         @mcp_tool
-        def report() -> model:
+        def report() -> model:  # type: ignore[valid-type]
             return model.model_validate(input_data)
 
         async with connector(MCPServer(agent, tools=[report], sessions=False)) as session:
@@ -296,6 +296,7 @@ class TestModelOutputSchema:
             "properties": {"item_id": {"title": "Item Id", "type": "string"}},
             "required": ["item_id"],
         }
+        assert agent.response_schema is not None
         assert agent.response_schema.json_schema == IsPartialDict({
             "properties": {"itemId": {"title": "Itemid", "type": "string"}},
             "required": ["itemId"],

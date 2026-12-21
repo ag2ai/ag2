@@ -5,42 +5,43 @@
 """Shared scaffolding for the MCP suite: everything incidental to what a test asserts."""
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Self
+from typing import Any
+from unittest.mock import Mock
 
+from mcp import ClientSession
 from mcp.client.session import ClientRequestContext
+from mcp.server.context import ServerRequestContext
+from mcp.server.session import ServerSession
 from mcp.server.streamable_http import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
 from mcp.types import (
     CallToolResult,
+    ClientCapabilities,
     ElicitRequestParams,
     ElicitResult,
+    ElicitationCapability,
+    InputRequest,
     InputRequiredResult,
+    InputResponse,
+    InputResponses,
     ListToolsResult,
     TextContent,
 )
 from mcp.types import Tool as MCPTool
 from mcp_types.version import LATEST_HANDSHAKE_VERSION
 from pydantic import BaseModel
+from starlette.requests import Request
 
 from ag2 import Agent, Context
-from ag2.config.client import LLMClient
 from ag2.config.config import ModelConfig
-from ag2.events import (
-    BaseEvent,
-    ModelMessage,
-    ModelMessageChunk,
-    ModelRequest,
-    ModelResponse,
-    TextInput,
-    ToolCallEvent,
-)
+from ag2.events import BaseEvent, ModelRequest, TextInput, ToolCallEvent
 from ag2.hitl import HumanHook
 from ag2.mcp.elicitation import ANSWER_FIELD, input_request
 from ag2.mcp.pause import SuspendedTurn
 from ag2.mcp.sessions import CONVERSATION_META_KEY
 from ag2.mcp.testing import tool_result_text
-from ag2.testing import Gate, TestConfig
+from ag2.testing import Gate, TestConfig, TrackingConfig
 
 ElicitationCallback = Callable[[ClientRequestContext, ElicitRequestParams], Awaitable[ElicitResult]]
 
@@ -149,7 +150,7 @@ def refusing(action: str = "decline", *, seen: list[str] | None = None) -> Elici
     async def callback(context: ClientRequestContext, params: ElicitRequestParams) -> ElicitResult:
         if seen is not None:
             seen.append(params.message)
-        return ElicitResult(action=action)  # type: ignore[arg-type]
+        return ElicitResult(action=action)
 
     return callback
 
@@ -162,7 +163,14 @@ async def declares_elicitation(context: ClientRequestContext, params: ElicitRequ
     raise AssertionError("a modern-era question is answered by retrying, not through the callback")
 
 
-async def ask(session: Any, message: str = "go", *, conversation: str | None = None, **kwargs: Any) -> Any:
+async def ask(
+    session: ClientSession,
+    message: str = "go",
+    *,
+    conversation: str | None = None,
+    input_responses: InputResponses | None = None,
+    request_state: str | None = None,
+) -> CallToolResult | InputRequiredResult:
     """Call the conversational tool once, ready for the modern era's paused result.
 
     ``allow_input_required=True`` keeps a pause a *result* rather than a raised
@@ -171,23 +179,25 @@ async def ask(session: Any, message: str = "go", *, conversation: str | None = N
     arguments: dict[str, Any] = {"message": message}
     if conversation is not None:
         arguments["conversation"] = conversation
-    return await session.call_tool("ask", arguments, allow_input_required=True, **kwargs)
+    return await session.call_tool(
+        "ask", arguments, allow_input_required=True, input_responses=input_responses, request_state=request_state
+    )
 
 
-def outstanding(paused: InputRequiredResult) -> tuple[str, Any]:
+def outstanding(paused: InputRequiredResult) -> tuple[str, InputRequest]:
     """The one request a paused round came back with, and the key naming it."""
     ((key, request),) = (paused.input_requests or {}).items()
     return key, request
 
 
 async def answer(
-    session: Any,
+    session: ClientSession,
     paused: InputRequiredResult,
-    response: Any,
+    response: InputResponse,
     *,
     message: str = "go",
     conversation: str | None = None,
-) -> Any:
+) -> CallToolResult | InputRequiredResult:
     """Retry ``paused``'s call, answering the question it came back with.
 
     The boundary binds state to its call's arguments, so the retry repeats the
@@ -203,10 +213,12 @@ async def answer(
     )
 
 
-def handle_of(result: Any) -> str:
+def handle_of(result: CallToolResult) -> str:
     """The conversation handle a result carries, as a programmatic client reads it."""
     assert result.meta is not None
-    return str(result.meta[CONVERSATION_META_KEY])
+    handle = result.meta[CONVERSATION_META_KEY]
+    assert isinstance(handle, str)
+    return handle
 
 
 async def asks_twice(turn: SuspendedTurn) -> CallToolResult:
@@ -271,83 +283,33 @@ def initialize_request(*, request_id: int = 1, version: str = LATEST_HANDSHAKE_V
     }
 
 
-class ChunkConfig(ModelConfig):
-    """Test config whose client streams ``ModelMessageChunk`` events before the final reply.
-
-    ``pause`` holds the turn open between chunks, which is what lets a test drop
-    a stream part-way through one.
-    """
-
-    def __init__(self, *chunks: str, final: str | None = None, pause: float = 0.0) -> None:
-        self._chunks = chunks
-        self._final = final if final is not None else "".join(chunks)
-        self._pause = pause
-
-    def copy(self) -> Self:
-        return self
-
-    def create(self) -> "ChunkClient":
-        return ChunkClient(self._chunks, self._final, self._pause)
-
-    def create_files_client(self) -> None:
-        raise NotImplementedError
+def request_context(
+    request: Request | None = None, *, protocol_version: str = LATEST_HANDSHAKE_VERSION
+) -> ServerRequestContext[None, Request]:
+    """An executor call with no back-channel to the client."""
+    return ServerRequestContext(
+        session=Mock(
+            spec_set=ServerSession,
+            client_capabilities=ClientCapabilities(elicitation=ElicitationCapability()),
+            can_send_request=False,
+        ),
+        lifespan_context=None,
+        protocol_version=protocol_version,
+        method="tools/call",
+        request_id=1,
+        request=request,
+    )
 
 
-class ChunkClient(LLMClient):
-    def __init__(self, chunks: Sequence[str], final: str, pause: float = 0.0) -> None:
-        self._chunks = chunks
-        self._final = final
-        self._pause = pause
-
-    async def __call__(self, messages: Sequence[BaseEvent], context: Context, **kwargs: Any) -> ModelResponse:
-        for chunk in self._chunks:
-            await context.send(ModelMessageChunk(chunk))
-            if self._pause:
-                await asyncio.sleep(self._pause)
-        message = ModelMessage(self._final)
-        await context.send(message)
-        return ModelResponse(message=message)
+def user_texts(events: Iterable[BaseEvent]) -> list[str]:
+    """The user-side text of each turn recorded in ``events``."""
+    return [
+        part.content for e in events if isinstance(e, ModelRequest) for part in e.parts if isinstance(part, TextInput)
+    ]
 
 
-class RecordingConfig(ModelConfig):
-    """Records the whole message list the framework sends the LLM on each turn.
-
-    Continuity tests read it back through :attr:`prompts`.
-    """
-
-    def __init__(self, config: ModelConfig) -> None:
-        self.config = config
-        self.calls: list[list[BaseEvent]] = []
-
+class RecordingConfig(TrackingConfig):
     @property
     def prompts(self) -> list[list[str]]:
         """The text inputs replayed on each turn: one list per turn, in order."""
-        return [
-            [
-                part.content
-                for m in call
-                if isinstance(m, ModelRequest)
-                for part in m.parts
-                if isinstance(part, TextInput)
-            ]
-            for call in self.calls
-        ]
-
-    def copy(self) -> Self:
-        return self
-
-    def create(self) -> "RecordingClient":
-        return RecordingClient(self.config.create(), self.calls)
-
-    def create_files_client(self) -> None:
-        raise NotImplementedError
-
-
-class RecordingClient(LLMClient):
-    def __init__(self, client: LLMClient, sink: list[list[BaseEvent]]) -> None:
-        self.client = client
-        self.sink = sink
-
-    async def __call__(self, messages: Sequence[BaseEvent], context: Context, **kwargs: Any) -> ModelResponse:
-        self.sink.append(list(messages))
-        return await self.client(messages, context=context, **kwargs)
+        return [user_texts(call.messages) for call in self.calls]

@@ -7,23 +7,22 @@ Every assertion here is on what a client sees — the turns the agent was given 
 never on how the key behind them was derived.
 """
 
-from collections.abc import Iterable
 from typing import Any
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from dirty_equals import IsPartialDict, IsStr
-from mcp.server.streamable_http import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE, MCP_SESSION_ID_HEADER
+from mcp.server.streamable_http import MCP_SESSION_ID_HEADER
 from mcp.shared.inbound import MCP_METHOD_HEADER, MCP_NAME_HEADER, MCP_PROTOCOL_VERSION_HEADER
-from mcp.types import CallToolResult, TextContent
+from mcp.types import TextContent
 from mcp.types import Tool as MCPTool
 from mcp_types import CLIENT_CAPABILITIES_META_KEY, PROTOCOL_VERSION_META_KEY
 from mcp_types.version import LATEST_HANDSHAKE_VERSION, LATEST_MODERN_VERSION
 
 from ag2 import Agent, Context
 from ag2.context import StreamId
-from ag2.events import BaseEvent, ModelRequest, TextInput
+from ag2.events import BaseEvent
 from ag2.history import MemoryStorage
 from ag2.mcp import MCPFunctionTool, MCPServer, SessionConfig
 from ag2.mcp.security import AccessToken, oauth2_scheme, require
@@ -32,9 +31,8 @@ from ag2.mcp.testing import connect, connect_modern, serve
 from ag2.mcp.tools import ToolContext
 from ag2.testing import TestConfig
 
-from ._helpers import RecordingConfig, Weather
-
-_JSON = {"Accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}", "Content-Type": CONTENT_TYPE_JSON}
+from ._helpers import JSON_HEADERS, RecordingConfig, Weather, greeter, initialize_request, user_texts
+from ._helpers import handle_of as _handle
 
 
 def _agent(config: RecordingConfig) -> Agent:
@@ -63,13 +61,6 @@ class _RecordingStorage(MemoryStorage):
         if context.stream.id not in self.stream_ids:
             self.stream_ids.append(context.stream.id)
         await super().save_event(event, context)
-
-
-def _texts(events: Iterable[BaseEvent]) -> list[str]:
-    """The user-side text of each turn recorded in ``events``."""
-    return [
-        part.content for e in events if isinstance(e, ModelRequest) for part in e.parts if isinstance(part, TextInput)
-    ]
 
 
 async def _modern_call(
@@ -105,7 +96,7 @@ async def _modern_call_with_response(
     if conversation is not None:
         arguments["conversation"] = conversation
     headers = {
-        **_JSON,
+        **JSON_HEADERS,
         MCP_PROTOCOL_VERSION_HEADER: LATEST_MODERN_VERSION,
         MCP_METHOD_HEADER: "tools/call",
         MCP_NAME_HEADER: "ask",
@@ -137,21 +128,8 @@ async def _open_handshake_session(
     client: httpx.AsyncClient, *, request_id: int, token: str | None = None
 ) -> dict[str, str]:
     """Run the ``initialize`` handshake and return the headers its session needs."""
-    opening = _JSON if token is None else {**_JSON, "Authorization": f"Bearer {token}"}
-    response = await client.post(
-        "/mcp",
-        headers=opening,
-        json={
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": LATEST_HANDSHAKE_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "t", "version": "1"},
-            },
-        },
-    )
+    opening = JSON_HEADERS if token is None else {**JSON_HEADERS, "Authorization": f"Bearer {token}"}
+    response = await client.post("/mcp", headers=opening, json=initialize_request(request_id=request_id))
     assert response.status_code == 200
     session_id = response.headers[MCP_SESSION_ID_HEADER]
     headers = {**opening, MCP_PROTOCOL_VERSION_HEADER: LATEST_HANDSHAKE_VERSION, MCP_SESSION_ID_HEADER: session_id}
@@ -173,7 +151,9 @@ async def _handshake_call(
         },
     )
     assert response.status_code == 200
-    return response.json()["result"]
+    result = response.json()["result"]
+    assert isinstance(result, dict)
+    return result
 
 
 @pytest.mark.asyncio
@@ -248,12 +228,6 @@ class TestHandshakeEraContinuity:
         assert config.prompts == [["first"], ["second"]]
 
 
-def _handle(result: CallToolResult) -> str:
-    """The conversation handle a result carries, as a programmatic client reads it."""
-    assert result.meta is not None
-    return result.meta[CONVERSATION_META_KEY]
-
-
 def _modern_handle(result: dict[str, Any]) -> str:
     """:func:`_handle` for the raw JSON a modern-era POST returns."""
     return str(result["_meta"][CONVERSATION_META_KEY])
@@ -302,7 +276,7 @@ class TestConversationHandle:
         ]
 
     async def test_handle_is_readable_and_machine_readable_and_they_agree(self) -> None:
-        server = MCPServer(_agent(RecordingConfig(TestConfig("hello"))))
+        server = MCPServer(greeter("hello"))
 
         async with connect_modern(server) as session:
             result = await session.call_tool("ask", {"message": "hi"})
@@ -312,10 +286,11 @@ class TestConversationHandle:
         # the model can recover from an expired one without reading `_meta`.
         reply, trailer = result.content
         assert reply == TextContent(type="text", text="hello")
+        assert isinstance(trailer, TextContent)
         assert handle in trailer.text
 
     async def test_handles_are_unguessable(self) -> None:
-        server = MCPServer(_agent(RecordingConfig(TestConfig("ok", "ok"))))
+        server = MCPServer(greeter("ok"))
 
         async with connect_modern(server) as session:
             first = _handle(await session.call_tool("ask", {"message": "one"}))
@@ -420,7 +395,9 @@ class TestUnknownHandle:
 
 def _conversation_argument(tool: MCPTool) -> dict[str, Any]:
     """The advertised ``conversation`` argument, or ``{}`` when it is not offered."""
-    return tool.input_schema["properties"].get("conversation", {})
+    argument = tool.input_schema["properties"].get("conversation", {})
+    assert isinstance(argument, dict)
+    return argument
 
 
 @pytest.mark.asyncio
@@ -553,7 +530,7 @@ class TestRegistryGuaranteesApplyToHandles:
         # One conversation, its turns replayed from the backend the operator
         # configured — the same path a session-named conversation takes.
         (stream_id,) = storage.stream_ids
-        assert _texts(await storage.get_history(stream_id)) == ["first", "second"]
+        assert user_texts(await storage.get_history(stream_id)) == ["first", "second"]
 
 
 @pytest.mark.asyncio

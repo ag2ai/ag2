@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 import pytest
+from mcp import ClientSession
 from mcp.client.extension import advertise
 from mcp.types import CallToolResult, DiscoverResult
 from mcp_types.version import LATEST_MODERN_VERSION
@@ -36,7 +37,7 @@ def _reported(result: CallToolResult) -> Any:
     return json.loads(text_of(result))
 
 
-async def _discovered(session: Any) -> DiscoverResult:
+async def _discovered(session: ClientSession) -> DiscoverResult:
     """The server's own modern-era capability announcement.
 
     ``connect_modern`` adopts a synthesized handshake (the modern era has none),

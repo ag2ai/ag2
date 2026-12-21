@@ -87,6 +87,7 @@ class TestModernEraPause:
             second = await answer(session, first, accepting("one"))
             assert isinstance(second, InputRequiredResult)
             _key, request = outstanding(second)
+            assert isinstance(request, ElicitRequest)
             assert request.params.message == "Second?"
             final = await answer(session, second, accepting("two"))
 
@@ -114,6 +115,7 @@ class TestModernEraPause:
 
         assert isinstance(third, InputRequiredResult), "a stale answer completed the round"
         _key, request = outstanding(third)
+        assert isinstance(request, ElicitRequest)
         assert request.params.message == "Second?"
 
     async def test_a_client_that_cannot_answer_is_never_asked(self) -> None:

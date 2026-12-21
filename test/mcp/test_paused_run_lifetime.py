@@ -155,6 +155,7 @@ class TestTheTwoBoundsDoNotFight:
             await asyncio.sleep(PAST_BRIEF)
             late = await answer(session, first, accepting("blue"))
 
+        assert not isinstance(late, InputRequiredResult)
         assert late.is_error is True
         assert "requestState" not in first_text(late)
 

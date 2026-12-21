@@ -50,7 +50,8 @@ async def get_mapping() -> dict[str, Any]:
 @mcp_tool
 async def get_both() -> Item:
     """State the text and the data separately."""
-    return CallToolResult(
+    # Keep the advertised Item schema while supplying the complete wire result by hand.
+    return CallToolResult(  # type: ignore[return-value]
         content=[TextContent(type="text", text="one item, cheap")],
         structuredContent={"id": "a", "price": 1.0},
     )

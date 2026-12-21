@@ -195,7 +195,9 @@ class TestResourceTemplateRead:
     async def test_unknown_uri_fails_with_invalid_params(
         self, connect_client: Callable[..., AbstractAsyncContextManager[ClientSession]]
     ) -> None:
-        server = MCPServer(greeter(), resource_templates=[ResourceTemplate("weather:///{city}", "weather", dict)])
+        server = MCPServer(
+            greeter(), resource_templates=[ResourceTemplate("weather:///{city}", "weather", lambda args: args["city"])]
+        )
 
         async with connect_client(server, raise_exceptions=False) as session:
             with pytest.raises(MCPError) as caught:

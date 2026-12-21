@@ -3,31 +3,27 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from mcp_types.version import LATEST_HANDSHAKE_VERSION
+from mcp.server.context import ServerRequestContext
+from mcp.types import CallToolResult
+from starlette.requests import Request
 
 from ag2 import Agent
 from ag2.context import ConversationContext
 from ag2.events import ModelRequest, TextInput
 from ag2.mcp.errors import UnknownConversationError
-from ag2.mcp.executor import AgentExecutor, _session_id
+from ag2.mcp.executor import AgentExecutor
 from ag2.mcp.sessions import STDIO_SESSION, SessionConfig, SessionStore
 from ag2.testing import TestConfig
 
-from ._helpers import Clock, RecordingConfig
+from ._helpers import Clock, RecordingConfig, greeter, handle_of, request_context
 
 
-def _request_context(session_id: str | None) -> SimpleNamespace:
-    """A minimal stand-in for the transport's RequestContext, on a handshake-era protocol version."""
-    headers = {"mcp-session-id": session_id} if session_id is not None else {}
-    return SimpleNamespace(request=SimpleNamespace(headers=headers), protocol_version=LATEST_HANDSHAKE_VERSION)
-
-
-def _stdio_request_context() -> SimpleNamespace:
-    return SimpleNamespace(request=None, protocol_version=LATEST_HANDSHAKE_VERSION)
+def _http_context(session_id: str | None) -> ServerRequestContext[None, Request]:
+    headers = [(b"mcp-session-id", session_id.encode())] if session_id is not None else []
+    return request_context(Request({"type": "http", "headers": headers}))
 
 
 @pytest.mark.asyncio
@@ -35,45 +31,47 @@ class TestMultiTurnHistory:
     async def test_same_session_accumulates_history(self) -> None:
         config = RecordingConfig(TestConfig("ok"))
         executor = AgentExecutor(Agent("a", config=config), stream_progress=False, session_store=SessionStore())
-        rc = _request_context("sess-1")
+        await executor.call("ask", message="first", request_context=_http_context("sess-1"))
+        await executor.call("ask", message="second", request_context=_http_context("sess-1"))
 
-        await executor.call("ask", message="first", request_context=rc)
-        await executor.call("ask", message="second", request_context=rc)
-
-        # Second turn sees the first turn replayed from session history.
-        assert len(config.calls) == 2
-        assert len(config.calls[1]) > len(config.calls[0])
+        assert config.prompts == [["first"], ["first", "second"]]
+        first, second = config.calls
+        assert len(second.messages) > len(first.messages)
 
     async def test_different_sessions_are_isolated(self) -> None:
         config = RecordingConfig(TestConfig("ok"))
         executor = AgentExecutor(Agent("a", config=config), stream_progress=False, session_store=SessionStore())
 
-        await executor.call("ask", message="first", request_context=_request_context("sess-1"))
-        await executor.call("ask", message="hello", request_context=_request_context("sess-2"))
+        await executor.call("ask", message="first", request_context=_http_context("sess-1"))
+        await executor.call("ask", message="hello", request_context=_http_context("sess-2"))
 
-        # A brand-new session starts from an empty history, like the first turn.
-        assert len(config.calls[1]) == len(config.calls[0])
+        assert config.prompts == [["first"], ["hello"]]
+        first, second = config.calls
+        assert len(second.messages) == len(first.messages)
 
     async def test_stateless_when_sessions_disabled(self) -> None:
         config = RecordingConfig(TestConfig("ok"))
         executor = AgentExecutor(Agent("a", config=config), stream_progress=False, session_store=None)
-        rc = _request_context("sess-1")
+        await executor.call("ask", message="first", request_context=_http_context("sess-1"))
+        await executor.call("ask", message="second", request_context=_http_context("sess-1"))
 
-        await executor.call("ask", message="first", request_context=rc)
-        await executor.call("ask", message="second", request_context=rc)
+        assert config.prompts == [["first"], ["second"]]
+        first, second = config.calls
+        assert len(second.messages) == len(first.messages)
 
-        # No session store -> fresh stream each call -> no accumulation.
-        assert len(config.calls[1]) == len(config.calls[0])
-
-    async def test_stateless_http_without_session_id(self) -> None:
+    @pytest.mark.parametrize(("stateless", "session_id"), [(False, None), (True, None), (True, "client-supplied")])
+    async def test_http_without_a_server_issued_id_starts_fresh(self, stateless: bool, session_id: str | None) -> None:
         config = RecordingConfig(TestConfig("ok"))
-        executor = AgentExecutor(Agent("a", config=config), stream_progress=False, session_store=SessionStore())
+        executor = AgentExecutor(
+            Agent("a", config=config), stream_progress=False, session_store=SessionStore(), stateless_http=stateless
+        )
 
-        # HTTP request but no server-issued mcp-session-id (stateless transport).
-        await executor.call("ask", message="first", request_context=_request_context(None))
-        await executor.call("ask", message="second", request_context=_request_context(None))
+        await executor.call("ask", message="first", request_context=_http_context(session_id))
+        await executor.call("ask", message="second", request_context=_http_context(session_id))
 
-        assert len(config.calls[1]) == len(config.calls[0])
+        assert config.prompts == [["first"], ["second"]]
+        first, second = config.calls
+        assert len(second.messages) == len(first.messages)
 
 
 @pytest.mark.asyncio
@@ -255,21 +253,28 @@ def test_session_store_rejects_bad_config() -> None:
         SessionStore(ttl=0.0)
 
 
+@pytest.mark.asyncio
 class TestSessionId:
-    def test_reads_header(self) -> None:
-        assert _session_id(_request_context("abc")) == "abc"
+    async def test_http_uses_the_session_named_by_the_header(self) -> None:
+        store = SessionStore()
+        executor = AgentExecutor(greeter(), stream_progress=False, session_store=store)
 
-    def test_http_without_session_header_returns_none(self) -> None:
-        assert _session_id(_request_context(None)) is None
+        result = await executor.call("ask", message="hello", request_context=_http_context("abc"))
 
-    def test_stateless_http_ignores_session_header(self) -> None:
-        assert _session_id(_request_context("example"), stateless_http=True) is None
+        assert isinstance(result, CallToolResult)
+        async with store.session("abc") as session:
+            assert handle_of(result) == session.handle
 
-    def test_stateless_http_setting_does_not_change_stdio(self) -> None:
-        assert _session_id(_stdio_request_context(), stateless_http=True) == STDIO_SESSION
+    @pytest.mark.parametrize("stateless_http", [False, True])
+    async def test_stdio_uses_process_sentinel_regardless_of_http_settings(self, stateless_http: bool) -> None:
+        store = SessionStore()
+        executor = AgentExecutor(greeter(), stream_progress=False, session_store=store, stateless_http=stateless_http)
 
-    def test_stdio_uses_process_sentinel(self) -> None:
-        assert _session_id(_stdio_request_context()) == STDIO_SESSION
+        result = await executor.call("ask", message="hello", request_context=request_context())
+
+        assert isinstance(result, CallToolResult)
+        async with store.session(STDIO_SESSION) as session:
+            assert handle_of(result) == session.handle
 
 
 def test_session_config_defaults() -> None:
@@ -287,7 +292,7 @@ class TestEvictionSparesTurnsInFlight:
     async def test_idle_expiry_keeps_the_history_of_a_turn_slower_than_the_ttl(self) -> None:
         clock = Clock()
         store = SessionStore(ttl=10.0, clock=clock)
-        request = ModelRequest(TextInput("hello"))
+        request = ModelRequest([TextInput("hello")])
 
         async with store.session("a") as held:
             await held.stream.send(request, ConversationContext(stream=held.stream))
@@ -343,7 +348,7 @@ class TestEvictionSparesTurnsInFlight:
     async def test_idle_expiry_keeps_the_history_of_a_resumed_run(self) -> None:
         clock = Clock()
         store = SessionStore(ttl=10.0, clock=clock)
-        request = ModelRequest(TextInput("hello"))
+        request = ModelRequest([TextInput("hello")])
         async with store.fresh() as paused:
             handle, stream = paused.handle, paused.stream
             await stream.send(request, ConversationContext(stream=stream))

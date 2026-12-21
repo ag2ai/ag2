@@ -11,15 +11,17 @@ client, and the process going down with runs still held.
 """
 
 import asyncio
-from typing import Any, cast
 
 import pytest
-from mcp.types import ClientCapabilities, ElicitationCapability, InputRequiredResult
+from mcp import ClientSession
+from mcp.types import CallToolResult, InputRequiredResult
+from mcp_types.version import LATEST_MODERN_VERSION
+from starlette.types import Message
 
 from ag2.mcp import MCPServer
 from ag2.mcp.executor import AgentExecutor
 from ag2.mcp.pause import PauseState, PausedRuns, SuspendedTurn
-from ag2.mcp.sessions import Conversation, SessionStore
+from ag2.mcp.sessions import SessionStore
 from ag2.mcp.testing import connect_modern
 from ag2.stream import MemoryStream
 from ag2.testing import Gate
@@ -37,12 +39,24 @@ from ._helpers import (
     first_text,
     handle_of,
     held_turn,
+    request_context,
     settle,
 )
 
 # Only ever reached on a regression, and then it is the difference between a
 # failing test and a suite that never returns.
 NEVER_ON_A_PASSING_RUN = 5.0
+
+
+async def _paused_conversation(session: ClientSession) -> tuple[str, InputRequiredResult]:
+    opened = await ask(session)
+    assert isinstance(opened, InputRequiredResult)
+    completed = await answer(session, opened, accepting("blue"))
+    assert isinstance(completed, CallToolResult)
+    handle = handle_of(completed)
+    paused = await ask(session, "again", conversation=handle)
+    assert isinstance(paused, InputRequiredResult)
+    return handle, paused
 
 
 @pytest.mark.asyncio
@@ -58,18 +72,14 @@ class TestAConversationHoldingAPausedRun:
         server = MCPServer(asking_agent())
 
         async with connect_modern(server, raise_exceptions=False, elicitation_callback=declares_elicitation) as session:
-            opened = await ask(session)
-            assert isinstance(opened, InputRequiredResult)
-            handle = handle_of(await answer(session, opened, accepting("blue")))
-
-            paused = await ask(session, "again", conversation=handle)
-            assert isinstance(paused, InputRequiredResult)
+            handle, _ = await _paused_conversation(session)
 
             second = await asyncio.wait_for(
                 ask(session, "meanwhile", conversation=handle),
                 timeout=NEVER_ON_A_PASSING_RUN,
             )
 
+        assert isinstance(second, CallToolResult)
         assert second.is_error is True
         assert "waiting on an answer" in first_text(second)
 
@@ -78,12 +88,7 @@ class TestAConversationHoldingAPausedRun:
         server = MCPServer(asking_agent())
 
         async with connect_modern(server, raise_exceptions=False, elicitation_callback=declares_elicitation) as session:
-            opened = await ask(session)
-            assert isinstance(opened, InputRequiredResult)
-            handle = handle_of(await answer(session, opened, accepting("blue")))
-
-            paused = await ask(session, "again", conversation=handle)
-            assert isinstance(paused, InputRequiredResult)
+            handle, paused = await _paused_conversation(session)
             await answer(session, paused, accepting("green"), message="again", conversation=handle)
 
             after = await asyncio.wait_for(
@@ -106,15 +111,24 @@ class TestARoundThatDiesLeavesNothingBehind:
         gate = Gate()
         asked = Asked()
         runs = PausedRuns(ttl=1000.0)
+        store = SessionStore()
+        async with store.fresh() as convo:
+            handle = convo.handle
+        assert handle is not None
         executor = AgentExecutor(
             asking_agent(asked, gate=gate),
             stream_progress=False,
+            session_store=store,
             paused_runs=runs,
         )
-        convo = Conversation(stream=MemoryStream())
 
-        round_one = asyncio.ensure_future(
-            executor._start_suspendable(convo, "go", None, cast(Any, _Peer())),
+        round_one = asyncio.create_task(
+            executor.call(
+                "ask",
+                message="go",
+                conversation=handle,
+                request_context=request_context(protocol_version=LATEST_MODERN_VERSION),
+            )
         )
         await gate.wait_until_running(timeout=NEVER_ON_A_PASSING_RUN)
         round_one.cancel()
@@ -123,7 +137,7 @@ class TestARoundThatDiesLeavesNothingBehind:
         await settle()
 
         assert asked.outcomes == ["CancelledError"], "the run outlived the round that started it"
-        assert runs.holds_conversation(convo.handle) is False
+        assert runs.holds_conversation(handle) is False
 
     async def test_a_cancelled_resume_puts_the_run_back(self) -> None:
         """The client's state still names this run, so a later retry must find it."""
@@ -140,7 +154,15 @@ class TestARoundThatDiesLeavesNothingBehind:
 
         # The answer un-parks the run, which then blocks on the gate rather than
         # on a question — so this round is mid-flight, not parked, when it dies.
-        resume = asyncio.ensure_future(executor._resume(state, {key: accepting("blue")}, cast(Any, None)))
+        resume = asyncio.create_task(
+            executor.call(
+                "ask",
+                message="go",
+                request_state=state,
+                input_responses={key: accepting("blue")},
+                request_context=request_context(protocol_version=LATEST_MODERN_VERSION),
+            )
+        )
         await gate.wait_until_running(timeout=NEVER_ON_A_PASSING_RUN)
         resume.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -199,10 +221,12 @@ async def test_a_paused_turn_is_not_idle_evicted_between_its_own_rounds() -> Non
     executor = AgentExecutor(asking_agent(), stream_progress=False, session_store=store, paused_runs=runs)
 
     clock.advance(8.0)
-    await executor._resume(
-        PauseState.mint(run_id=turn.id, request_key=key).encode(),
-        {key: accepting("blue")},
-        cast(Any, None),
+    await executor.call(
+        "ask",
+        message="go",
+        request_state=PauseState.mint(run_id=turn.id, request_key=key).encode(),
+        input_responses={key: accepting("blue")},
+        request_context=request_context(protocol_version=LATEST_MODERN_VERSION),
     )
     clock.advance(8.0)
 
@@ -216,29 +240,15 @@ async def test_a_paused_turn_is_not_idle_evicted_between_its_own_rounds() -> Non
     turn.reclaim()
 
 
-class _Peer:
-    """Just enough request context for the paths under test."""
-
-    def __init__(self) -> None:
-        self.session = _PeerSession()
-        self.meta: dict[str, Any] | None = None
-        self.request_id = 1
-
-
-class _PeerSession:
-    client_capabilities = ClientCapabilities(elicitation=ElicitationCapability())
-    can_send_request = False
-
-
 async def _drive_asgi_lifespan(server: MCPServer) -> None:
     """Start and then shut down ``server``'s ASGI app, as a host would."""
-    events: list[dict[str, Any]] = [{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}]
-    sent: list[dict[str, Any]] = []
+    events: list[Message] = [{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}]
+    sent: list[Message] = []
 
-    async def receive() -> dict[str, Any]:
+    async def receive() -> Message:
         return events.pop(0) if events else {"type": "lifespan.shutdown"}
 
-    async def send(message: dict[str, Any]) -> None:
+    async def send(message: Message) -> None:
         sent.append(message)
 
     await server({"type": "lifespan", "asgi": {"version": "3.0"}}, receive, send)

@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+from collections.abc import Callable
+from functools import partial
 
 import pytest
 from dirty_equals import IsPartialDict, IsStr
@@ -290,24 +292,24 @@ class TestTransportValidation:
         MCPServer(greeter(), stateless=True, transport=TransportConfig(mcp_session_idle_timeout=None))
 
     @pytest.mark.parametrize(
-        "config",
+        "build_config",
         [
-            pytest.param({"mcp_session_idle_timeout": 0}, id="idle-timeout"),
-            pytest.param({"max_mcp_sessions": 0}, id="max-mcp-sessions"),
-            pytest.param({"max_request_body_size": 0}, id="request-body-size"),
-            pytest.param({"sse_retry_interval": 0}, id="sse-retry-interval"),
+            pytest.param(partial(TransportConfig, mcp_session_idle_timeout=0), id="idle-timeout"),
+            pytest.param(partial(TransportConfig, max_mcp_sessions=0), id="max-mcp-sessions"),
+            pytest.param(partial(TransportConfig, max_request_body_size=0), id="request-body-size"),
+            pytest.param(partial(TransportConfig, sse_retry_interval=0), id="sse-retry-interval"),
         ],
     )
-    def test_a_non_positive_bound_is_refused(self, config: dict[str, int]) -> None:
+    def test_a_non_positive_bound_is_refused(self, build_config: Callable[[], TransportConfig]) -> None:
         with pytest.raises(ValueError):
-            TransportConfig(**config)
+            build_config()
 
     @pytest.mark.parametrize(
         "config",
         [
-            pytest.param({"mcp_session_idle_timeout": None}, id="never-reap"),
-            pytest.param({"max_mcp_sessions": None}, id="no-cap"),
+            pytest.param(TransportConfig(mcp_session_idle_timeout=None), id="never-reap"),
+            pytest.param(TransportConfig(max_mcp_sessions=None), id="no-cap"),
         ],
     )
-    def test_the_off_value_is_not_a_non_positive_bound(self, config: dict[str, None]) -> None:
-        MCPServer(greeter(), transport=TransportConfig(**config))
+    def test_the_off_value_is_not_a_non_positive_bound(self, config: TransportConfig) -> None:
+        MCPServer(greeter(), transport=config)

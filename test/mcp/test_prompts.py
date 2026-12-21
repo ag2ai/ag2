@@ -28,9 +28,7 @@ class TestPromptGet:
 
         result = await provider.get("greet", {"name": "Sam"})
 
-        [message] = result.messages
-        assert message.role == "user"
-        assert message.content.text == "Hello Sam"
+        assert result.messages == [MCPPromptMessage(role="user", content=TextContent(type="text", text="Hello Sam"))]
 
     async def test_async_render(self) -> None:
         async def _render(_a: dict[str, str]) -> str:
@@ -40,7 +38,7 @@ class TestPromptGet:
 
         result = await provider.get("p", {})
 
-        assert result.messages[0].content.text == "async-prompt"
+        assert result.messages == [MCPPromptMessage(role="user", content=TextContent(type="text", text="async-prompt"))]
 
     async def test_explicit_message_sequence(self) -> None:
         provider = PromptProvider([
@@ -55,7 +53,10 @@ class TestPromptGet:
 
         result = await provider.get("chat", {})
 
-        assert [(m.role, m.content.text) for m in result.messages] == [("assistant", "Hi!"), ("user", "Continue")]
+        assert result.messages == [
+            MCPPromptMessage(role="assistant", content=TextContent(type="text", text="Hi!")),
+            MCPPromptMessage(role="user", content=TextContent(type="text", text="Continue")),
+        ]
 
     async def test_unknown_prompt_raises(self) -> None:
         provider = PromptProvider([])
@@ -69,7 +70,8 @@ class TestPromptGet:
 class TestPromptArguments:
     @pytest.fixture(params=[Mock, AsyncMock], ids=["sync-render", "async-render"])
     def render(self, request: pytest.FixtureRequest) -> Mock:
-        return request.param(return_value="rendered")
+        renderer: type[Mock] = request.param
+        return renderer(return_value="rendered")
 
     @pytest.fixture
     def server(self, render: Mock) -> MCPServer:
