@@ -32,7 +32,7 @@ from ag2.exceptions import ConfigNotProvidedError
 from ag2.history import MemoryStorage
 from ag2.stream import MemoryStream
 from ag2.task import Task, TaskSpec, TaskState
-from ag2.testing import TestConfig, TrackingConfig
+from ag2.testing import Gate, TestConfig, TrackingConfig
 from ag2.tools.subagents import DeliveryError
 
 TASK_EVENTS = (TaskStarted, TaskProgress, TaskCompleted, TaskFailed, TaskCancelled, TaskExpired)
@@ -49,14 +49,13 @@ async def fail() -> str:
 
 class SlowTool:
     def __init__(self) -> None:
-        self.entered = asyncio.Event()
+        self.gate = Gate()
         self.cleaned_up = asyncio.Event()
 
     async def wait(self) -> str:
         """Wait until the invocation is cancelled."""
-        self.entered.set()
         try:
-            await asyncio.Event().wait()
+            await self.gate.pause()
         finally:
             self.cleaned_up.set()
         return "unreachable"
@@ -96,7 +95,7 @@ class StallingStorage(MemoryStorage):
     def __init__(self) -> None:
         super().__init__()
         self.replied = False
-        self.stalled = asyncio.Event()
+        self.stalled = Gate()
 
     async def save_event(self, event: BaseEvent, context: Context) -> None:
         if isinstance(event, ModelResponse):
@@ -104,9 +103,8 @@ class StallingStorage(MemoryStorage):
         await super().save_event(event, context)
 
     async def get_history(self, stream_id: StreamId) -> list[BaseEvent]:
-        if self.replied and not self.stalled.is_set():
-            self.stalled.set()
-            await asyncio.Event().wait()
+        if self.replied and not self.stalled.entered:
+            await self.stalled.pause()
         return list(await super().get_history(stream_id))
 
 
@@ -130,7 +128,7 @@ class StallingRetentionStorage(MemoryStorage):
         super().__init__()
         self.source_id = source_id
         self.armed = False
-        self.stalled = asyncio.Event()
+        self.stalled = Gate()
 
     async def save_event(self, event: BaseEvent, context: Context) -> None:
         if context.stream.id == self.source_id:
@@ -141,9 +139,8 @@ class StallingRetentionStorage(MemoryStorage):
         await super().save_event(event, context)
 
     async def get_history(self, stream_id: StreamId) -> list[BaseEvent]:
-        if stream_id == self.source_id and self.armed and not self.stalled.is_set():
-            self.stalled.set()
-            await asyncio.Event().wait()
+        if stream_id == self.source_id and self.armed and not self.stalled.entered:
+            await self.stalled.pause()
         return list(await super().get_history(stream_id))
 
 
@@ -334,7 +331,7 @@ async def test_cancelled_ask_is_reported_after_tool_cleanup() -> None:
     agent = Agent("analyst", config=TestConfig(ToolCallEvent(name="wait")), tools=[tool.wait])
 
     driver = asyncio.create_task(agent.ask("analyse", capability="analysis", stream=stream))
-    await asyncio.wait_for(tool.entered.wait(), 1)
+    await tool.gate.wait_until_running(timeout=1)
     driver.cancel()
 
     with pytest.raises(asyncio.CancelledError):
@@ -351,7 +348,7 @@ async def test_run_left_while_a_tool_runs_is_cancelled_after_tool_cleanup() -> N
 
     async with agent.run("analyse", capability="analysis", stream=stream) as run:
         run.start()
-        await asyncio.wait_for(tool.entered.wait(), 1)
+        await tool.gate.wait_until_running(timeout=1)
 
     assert tool.cleaned_up.is_set()
     assert [type(event) for event in task_events(await stream.history.get_events())] == [TaskStarted, TaskCancelled]
@@ -363,7 +360,7 @@ async def test_cancelled_standalone_task_is_reported_as_cancelled() -> None:
     tool = SlowTool()
 
     driver = asyncio.create_task(index_documents(ctx, tool))
-    await asyncio.wait_for(tool.entered.wait(), 1)
+    await tool.gate.wait_until_running(timeout=1)
     driver.cancel()
 
     with pytest.raises(asyncio.CancelledError):
@@ -523,7 +520,7 @@ async def test_cancellation_while_the_store_reads_usage_is_still_reported() -> N
     agent = Agent("analyst", config=TestConfig("done"))
 
     driver = asyncio.create_task(agent.ask("analyse", capability="analysis", stream=stream))
-    await asyncio.wait_for(storage.stalled.wait(), 1)
+    await storage.stalled.wait_until_running(timeout=1)
     driver.cancel()
 
     with pytest.raises(asyncio.CancelledError):
@@ -548,7 +545,7 @@ async def test_cancellation_during_failed_worker_usage_retention_overrides_the_f
     )
 
     driver = asyncio.create_task(lead.ask("work", stream=stream, capability="lead"))
-    await asyncio.wait_for(storage.stalled.wait(), 1)
+    await storage.stalled.wait_until_running(timeout=1)
     driver.cancel()
 
     with pytest.raises(asyncio.CancelledError):

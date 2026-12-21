@@ -11,10 +11,11 @@ from ag2 import Agent, Context, tool
 from ag2.events import ModelMessage, ModelResponse, ToolCallEvent, ToolCallsEvent, Usage
 from ag2.history import MemoryStorage
 from ag2.stream import MemoryStream
-from ag2.testing import TestConfig
+from ag2.testing import Gate, TestConfig, TrackingConfig
 from ag2.tools.subagents.persistent_stream import persistent_stream
 from ag2.tools.subagents.run_task import run_task
 from ag2.usage import UsageReport
+from test._helpers import release_and_check_serialized_turns
 
 
 @pytest.fixture()
@@ -186,38 +187,18 @@ class TestConcurrentDelegationsToOnePersistentWorker:
     """
 
     async def test_concurrent_delegations_do_not_interleave(self, ctx: Context) -> None:
-        active = 0
-        peak = 0
-
-        @tool
-        async def slow_step() -> str:
-            """Holds long enough for a racing delegation to arrive."""
-            nonlocal active, peak
-            active += 1
-            peak = max(peak, active)
-            try:
-                await asyncio.sleep(0.05)
-            finally:
-                active -= 1
-            return "ok"
-
-        call_the_tool = ModelResponse(
-            tool_calls=ToolCallsEvent(calls=[ToolCallEvent(name="slow_step", arguments="{}")])
-        )
-        wrap_up = ModelResponse(ModelMessage("done"))
-        worker = Agent(
-            "worker",
-            config=TestConfig(call_the_tool, wrap_up, call_the_tool, wrap_up),
-            tools=[slow_step],
-        )
+        gate = Gate()
+        config = TrackingConfig(TestConfig(ToolCallEvent(name="pause"), "done"))
+        worker = Agent("worker", config=config, tools=[gate.pause])
         factory = persistent_stream()
 
-        await asyncio.gather(
-            run_task(worker, "first", parent_context=ctx, stream=factory(worker, ctx)),
-            run_task(worker, "second", parent_context=ctx, stream=factory(worker, ctx)),
-        )
+        async with asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(run_task(worker, "first", parent_context=ctx, stream=factory(worker, ctx)))
+            await gate.wait_until_running()
+            second = tasks.create_task(run_task(worker, "second", parent_context=ctx, stream=factory(worker, ctx)))
+            await release_and_check_serialized_turns(gate, config, first, second)
 
-        assert peak == 1, "delegations into one persistent worker must not overlap"
+        assert first.result().completed and second.result().completed
 
     async def test_concurrent_delegations_do_not_inflate_the_parent_total(self, ctx: Context) -> None:
         billed = Usage(prompt_tokens=100, completion_tokens=10, total_tokens=110)

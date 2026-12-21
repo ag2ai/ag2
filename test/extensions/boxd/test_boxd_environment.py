@@ -6,6 +6,7 @@
 
 import asyncio
 from copy import deepcopy
+from functools import partial
 from pathlib import PurePosixPath
 from types import SimpleNamespace
 from typing import Any
@@ -18,8 +19,10 @@ from boxd import ExecResult as BoxdExecResult
 from ag2 import Context, Variable
 from ag2.extensions.boxd import BoxdEnvironment, BoxdResources
 from ag2.extensions.boxd.sandbox import BoxdSandbox
+from ag2.testing import Gate
 from ag2.tools import SandboxCodeTool, SandboxShellTool
 from ag2.tools.sandbox import ExecResult, SandboxFactory, WorkdirAware
+from test.extensions.boxd._helpers import create_machine_after_release
 
 
 def _fake_client(machine_id: str = "m-1") -> Any:
@@ -44,15 +47,6 @@ def _patch_async_boxd(*clients: Any) -> Any:
 async def _run_ls(factory: BoxdEnvironment) -> ExecResult:
     async with factory.open() as sandbox:
         return await sandbox.exec(["ls"])
-
-
-def _released_by(gate: asyncio.Event) -> Any:
-    # A machine creation that takes until the test releases it, like a slow network round-trip.
-    async def create(**kwargs: Any) -> Any:
-        await gate.wait()
-        return SimpleNamespace(id="m-1", name="ag2-test")
-
-    return create
 
 
 def test_satisfies_factory_protocol() -> None:
@@ -251,15 +245,16 @@ class TestOpen:
 
     async def test_cancelled_open_leaves_a_machine_another_open_is_creating(self) -> None:
         client = _fake_client()
-        gate = asyncio.Event()
-        client.machines.create = AsyncMock(side_effect=_released_by(gate))
+        gate = Gate()
+        client.machines.create = AsyncMock(side_effect=partial(create_machine_after_release, gate))
         with _patch_async_boxd(client):
             factory = BoxdEnvironment()
             creating = asyncio.create_task(_run_ls(factory))
+            await gate.wait_until_running()
             waiting = asyncio.create_task(_run_ls(factory))
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0)  # Let the second open contend for the same machine.
             waiting.cancel()
-            gate.set()
+            gate.release()
             result, cancelled = await asyncio.gather(creating, waiting, return_exceptions=True)
             client.machines.delete.assert_not_awaited()
             client.close.assert_not_awaited()

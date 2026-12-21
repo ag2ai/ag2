@@ -29,7 +29,7 @@ from ag2.events import (
 from ag2.events.task_events import TaskEvent
 from ag2.knowledge import KnowledgePlugin, KnowledgeStore, MemoryKnowledgeStore
 from ag2.observers import BaseObserver
-from ag2.testing import TestConfig
+from ag2.testing import Gate, TestConfig
 from ag2.usage import UsageReport
 from ag2.watch import EventWatch
 
@@ -298,14 +298,12 @@ async def test_forwarded_events_do_not_run_the_roots_tools_model_or_hitl() -> No
 
 @dataclass
 class UsageHold:
-    entered: asyncio.Event = field(default_factory=asyncio.Event)
-    release: asyncio.Event = field(default_factory=asyncio.Event)
+    gate: Gate = field(default_factory=Gate)
     context: Context | None = None
 
     async def hold(self, event: UsageEvent, ctx: Context) -> None:
         self.context = ctx
-        self.entered.set()
-        await self.release.wait()
+        await self.gate.pause()
 
 
 @pytest.mark.asyncio
@@ -326,11 +324,12 @@ async def test_root_cancel_keeps_grandchild_usage_once_at_every_level() -> None:
     stream = MemoryStream()
 
     turn = asyncio.create_task(root.ask("start", stream=stream))
-    await asyncio.wait_for(hold.entered.wait(), 2)
+    await hold.gate.wait_until_running(timeout=2)
     turn.cancel()
     with pytest.raises(asyncio.CancelledError):
         await turn
 
+    assert hold.gate.cancelled
     assert hold.context is not None
     for history, cancelled in (
         (list(await stream.history.get_events()), "middle"),

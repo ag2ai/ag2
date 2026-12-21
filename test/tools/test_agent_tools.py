@@ -12,7 +12,7 @@ from pydantic import BaseModel
 
 from ag2 import Agent, ToolResult, tool
 from ag2.events import ModelResponse, ToolCallEvent, ToolCallsEvent
-from ag2.testing import TestConfig
+from ag2.testing import Gate, TestConfig
 
 DEFAULT_SCHEMA = {
     "function": {
@@ -111,27 +111,12 @@ async def test_final_tool() -> None:
 
 @pytest.mark.asyncio()
 async def test_concurrent_tool_execution() -> None:
-    """Test that multiple tools are executed concurrently, not sequentially.
-
-    Each tool blocks on a shared barrier that only releases once all three
-    have started. Concurrent execution releases it immediately; sequential
-    execution leaves the earlier tools waiting, so their bounded wait expires
-    and they never record completion — failing the ``finished`` assertion
-    fast instead of hanging.
-    """
-    started = 0
-    all_started = asyncio.Event()
+    """All three tools must be running before any of them can finish."""
+    gate = Gate()
     finished: list[str] = []
 
     async def _run(name: str) -> str:
-        nonlocal started
-        started += 1
-        if started == 3:
-            all_started.set()
-        try:
-            await asyncio.wait_for(all_started.wait(), timeout=2.0)
-        except TimeoutError:
-            return "not-concurrent"
+        await gate.pause()
         finished.append(name)
         return f"result_{name}"
 
@@ -161,7 +146,12 @@ async def test_concurrent_tool_execution() -> None:
         ),
     )
 
-    result = await agent.ask("Execute all tools")
+    task = asyncio.create_task(agent.ask("Execute all tools"))
+    try:
+        await gate.wait_until_running(3, timeout=2.0)
+    finally:
+        gate.release()
+        result = await task
     assert result.body == "result"
-    assert started == 3
+    assert gate.peak == 3
     assert sorted(finished) == ["a", "b", "c"]

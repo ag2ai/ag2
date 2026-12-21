@@ -22,6 +22,7 @@ from ag2.mcp.pause import PausedRuns, SuspendedTurn
 from ag2.mcp.sessions import SessionConfig
 from ag2.mcp.testing import connect_modern
 from ag2.stream import MemoryStream
+from ag2.testing import Gate
 
 from ._helpers import (
     Asked,
@@ -32,7 +33,7 @@ from ._helpers import (
     asking_agent,
     declares_elicitation,
     first_text,
-    parks_until_cancelled,
+    held_turn,
     settle,
 )
 
@@ -62,17 +63,17 @@ class TestTheStatesLifetimeBoundsTheRun:
         """The clock is injected rather than waited on: this is the registry's own bound."""
         clock = Clock()
         runs = PausedRuns(ttl=10.0, clock=clock)
-        closed: list[str] = []
+        gate = Gate()
         abandoned = SuspendedTurn(conversation=None, stream=MemoryStream(), created=runs.now())
-        abandoned.start(parks_until_cancelled(closed))
+        abandoned.start(held_turn(gate))
         runs.register(abandoned)
-        await settle()
+        await gate.wait_until_running()
 
         clock.advance(11.0)
         runs.register(SuspendedTurn(conversation=None, stream=MemoryStream(), created=runs.now()))
-        await settle()
 
-        assert closed == ["closed"], "the expired run's turn scope was left open"
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(abandoned.advance(), timeout=5)
         assert runs.take(abandoned.id) is None
 
     async def test_a_run_that_pauses_again_is_held_for_its_newest_state(self) -> None:
@@ -83,11 +84,11 @@ class TestTheStatesLifetimeBoundsTheRun:
         """
         clock = Clock()
         runs = PausedRuns(ttl=10.0, clock=clock)
-        closed: list[str] = []
+        gate = Gate()
         turn = SuspendedTurn(conversation=None, stream=MemoryStream(), created=runs.now())
-        turn.start(parks_until_cancelled(closed))
+        turn.start(held_turn(gate))
         runs.register(turn)
-        await settle()
+        await gate.wait_until_running()
 
         clock.advance(8.0)
         # A round arrives, does not finish the turn, and the run pauses again
@@ -98,10 +99,11 @@ class TestTheStatesLifetimeBoundsTheRun:
         # Sixteen seconds since the first pause, eight since the last one.
         clock.advance(8.0)
         runs.register(SuspendedTurn(conversation=None, stream=MemoryStream(), created=runs.now()))
-        await settle()
 
-        assert closed == [], "a run resumable by the state its client holds was reclaimed"
         assert runs.take(turn.id) is turn
+        gate.release()
+        await asyncio.wait_for(turn.advance(), timeout=5)
+        assert not gate.cancelled, "a run resumable by the state its client holds was reclaimed"
 
     async def test_a_run_is_reclaimed_when_its_conversation_is_evicted(self) -> None:
         """Neither bound elapsed — the registry that names the conversation dropped it."""

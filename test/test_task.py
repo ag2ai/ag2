@@ -34,7 +34,7 @@ from ag2.events import (
 from ag2.middleware import ToolExecution, ToolResultType
 from ag2.stream import MemoryStream
 from ag2.task import TERMINAL_TASK_STATES, Task, TaskSpec, TaskState
-from ag2.testing import TestConfig, TrackingConfig
+from ag2.testing import Gate, TestConfig, TrackingConfig
 from ag2.tools import tool
 
 
@@ -367,14 +367,12 @@ class TestTaskInject:
         each call's progress lands on its own task, not on the last one opened."""
         notes = ["A", "B", "C"]
         opened: set[str] = set()
-        all_open = asyncio.Event()
+        gate = Gate()
 
         async def task_per_call(call_next: ToolExecution, event: ToolCallEvent, ctx: Context) -> ToolResultType:
             async with Task(owner_id=agent.name, spec=TaskSpec(title=event.id), context=ctx):
                 opened.add(event.id)
-                if opened == set(notes):
-                    all_open.set()
-                await all_open.wait()
+                await gate.pause()
                 return await call_next(event, ctx)
 
         agent = Agent(
@@ -385,7 +383,13 @@ class TestTaskInject:
         stream = MemoryStream()
         events = _subscribe(stream)
 
-        await agent.ask("Run the steps.", stream=stream)
+        turn = asyncio.create_task(agent.ask("Run the steps.", stream=stream))
+        try:
+            await gate.wait_until_running(len(notes))
+            assert opened == set(notes)
+        finally:
+            gate.release()
+            await turn
 
         assert _progress(events) == IsList(*((n, {"note": n}) for n in notes), check_order=False)
 

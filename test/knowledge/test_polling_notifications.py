@@ -11,6 +11,7 @@ import pytest
 from dirty_equals import IsList, IsOneOf
 
 from ag2.knowledge import SqliteKnowledgeStore
+from ag2.testing import Gate
 
 TRIGGER = "/watched/trigger"
 PATHS = ["/watched/first.txt", "/watched/second.txt"]
@@ -87,8 +88,7 @@ async def test_polling_batch_respects_subscription_close(
 async def test_polling_batch_stops_when_closed_from_another_task(tmp_path: Path) -> None:
     store = SqliteKnowledgeStore(tmp_path / "knowledge.db", poll_interval_s=0.05)
     received: list[str] = []
-    in_first_callback = asyncio.Event()
-    release = asyncio.Event()
+    gate = Gate()
 
     async def changed(path: str) -> None:
         if path == TRIGGER:
@@ -97,21 +97,20 @@ async def test_polling_batch_stops_when_closed_from_another_task(tmp_path: Path)
 
         received.append(path)
         if len(received) == 1:
-            in_first_callback.set()
             # The first delivery is still in flight when close() is called and
             # finishes normally (a consumer may absorb an interruption); the
             # rest of the batch must not start either way.
             with contextlib.suppress(asyncio.CancelledError):
-                await release.wait()
+                await gate.pause()
 
     try:
         await _seed(store)
         subscription = await store.on_change("/watched", changed)
         try:
             await store.write(TRIGGER, "start batch")
-            await asyncio.wait_for(in_first_callback.wait(), timeout=5)
+            await gate.wait_until_running()
             closing = asyncio.create_task(subscription.close())
-            release.set()
+            gate.release()
             await asyncio.wait_for(closing, timeout=5)
 
             assert received == [IsOneOf(*PATHS)]

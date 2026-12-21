@@ -39,7 +39,8 @@ from ag2.hitl import HumanHook
 from ag2.mcp.elicitation import ANSWER_FIELD, input_request
 from ag2.mcp.pause import SuspendedTurn
 from ag2.mcp.sessions import CONVERSATION_META_KEY
-from ag2.testing import TestConfig
+from ag2.mcp.testing import tool_result_text
+from ag2.testing import Gate, TestConfig
 
 ElicitationCallback = Callable[[ClientRequestContext, ElicitRequestParams], Awaitable[ElicitResult]]
 
@@ -51,11 +52,7 @@ class Weather(BaseModel):
     temp_c: float
 
 
-def text_of(result: CallToolResult) -> str:
-    """The text carried by a result's first content block."""
-    block = result.content[0]
-    assert isinstance(block, TextContent)
-    return block.text
+text_of = first_text = tool_result_text
 
 
 def tool_named(result: ListToolsResult, name: str) -> MCPTool:
@@ -89,24 +86,12 @@ class Asked:
     runs: int = 0
 
 
-@dataclass
-class Gate:
-    """A hold placed inside the tool, just before it asks.
-
-    ``entered`` marks that the tool reached the hold, and nothing continues until
-    ``release`` is set.
-    """
-
-    entered: asyncio.Event = field(default_factory=asyncio.Event)
-    release: asyncio.Event = field(default_factory=asyncio.Event)
-
-
 def asking_agent(
     asked: "Asked | None" = None,
     *,
     questions: Sequence[str] = ("What colour?",),
     timeout: float | None = None,
-    gate: "Gate | None" = None,
+    gate: Gate | None = None,
     hitl_hook: HumanHook | None = None,
 ) -> Agent:
     """An agent whose one tool asks the human ``questions``, in order.
@@ -121,8 +106,7 @@ def asking_agent(
         collected: list[str] = []
         try:
             if gate is not None:
-                gate.entered.set()
-                await gate.release.wait()
+                await gate.pause()
             for question in questions:
                 answer = await ctx.input(question, timeout=timeout)
                 collected.append(answer)
@@ -219,13 +203,6 @@ async def answer(
     )
 
 
-def first_text(result: Any) -> str:
-    """The text of a result's first content block."""
-    block = result.content[0]
-    assert isinstance(block, TextContent), f"expected a text block, got {block.type!r}"
-    return block.text
-
-
 def handle_of(result: Any) -> str:
     """The conversation handle a result carries, as a programmatic client reads it."""
     assert result.meta is not None
@@ -239,20 +216,16 @@ async def asks_twice(turn: SuspendedTurn) -> CallToolResult:
     return _finished()
 
 
-async def asks_then_works(turn: SuspendedTurn, gate: asyncio.Event) -> CallToolResult:
+async def asks_then_works(turn: SuspendedTurn, gate: Gate) -> CallToolResult:
     """Stand in for a held turn that, once answered, is busy rather than parked."""
     await turn.ask(input_request("First?"))
-    await gate.wait()
+    return await held_turn(gate)
+
+
+async def held_turn(gate: Gate) -> CallToolResult:
+    """Keep a turn in flight until the test releases it or the server reclaims it."""
+    await gate.pause()
     return _finished()
-
-
-async def parks_until_cancelled(closed: list[str]) -> Any:
-    """Stand in for a held turn: parks forever, and records that it was closed."""
-    try:
-        await asyncio.Event().wait()
-    except asyncio.CancelledError:
-        closed.append("closed")
-        raise
 
 
 def _finished() -> CallToolResult:

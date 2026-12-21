@@ -16,12 +16,10 @@ import pytest
 pytest.importorskip("ag_ui")
 pytest.importorskip("starlette")
 
-from ag2 import Agent  # noqa: E402
 from ag2.a2ui import A2UIServer  # noqa: E402
 from ag2.a2ui.transports import AgUiTransport  # noqa: E402
-from ag2.events import ToolCallEvent  # noqa: E402
-from ag2.testing import TestConfig  # noqa: E402
-from test.ag_ui.harness import every, exploding_agent, outcome_of, types_of  # noqa: E402
+from ag2.testing import Gate  # noqa: E402
+from test.ag_ui.harness import every, exploding_agent, gated_delegation, outcome_of, types_of  # noqa: E402
 from test.ag_ui.serving import post_run, run_body, shut_down  # noqa: E402
 
 pytestmark = pytest.mark.asyncio
@@ -36,25 +34,11 @@ async def test_a_tool_that_raises_ends_the_body_after_run_error() -> None:
 
 
 async def test_shutting_down_during_a_live_run_ends_it_as_cancelled() -> None:
-    started = asyncio.Event()
-    worker = Agent("worker", config=TestConfig(ToolCallEvent(name="stall", arguments="{}"), "done"))
-
-    @worker.tool
-    async def stall() -> str:
-        """Wait for something that never comes."""
-        started.set()
-        await asyncio.Event().wait()
-        return "unreachable"
-
-    parent = Agent(
-        "ui",
-        config=TestConfig(ToolCallEvent(name="task_worker", arguments='{"objective": "stall"}'), "done"),
-        tools=[worker.as_tool(description="Delegate to the worker.")],
-    )
-    server = A2UIServer(parent, transport=AgUiTransport(), validate_responses=False)
+    gate = Gate()
+    server = A2UIServer(gated_delegation(gate), transport=AgUiTransport(), validate_responses=False)
 
     run = asyncio.ensure_future(post_run(server, run_body(thread_id="t1", run_id="r1")))
-    await started.wait()
+    await gate.wait_until_running()
     await shut_down(server)
     frames = await run
 
