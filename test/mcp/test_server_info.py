@@ -135,14 +135,14 @@ class TestAskTool:
     def test_no_output_schema_without_response_schema(self) -> None:
         agent = Agent("greeter", config=TestConfig("hi"))
 
-        tool = build_ask_tool(agent, response_schema=agent._response_schema)
+        tool = build_ask_tool(agent, response_schema=agent.response_schema)
 
         assert tool.output_schema is None
 
     def test_output_schema_from_response_schema(self) -> None:
         agent = Agent("weather", config=TestConfig("hi"), response_schema=Weather)
 
-        tool = build_ask_tool(agent, response_schema=agent._response_schema)
+        tool = build_ask_tool(agent, response_schema=agent.response_schema)
 
         assert tool.output_schema is not None
         assert tool.output_schema["type"] == "object"
