@@ -152,3 +152,49 @@ class TestDiff:
         diff = current.diff(baseline, strict=False)
         assert diff.scorers_only_in_current == ("b",)
         assert "a" in diff.pass_rate_deltas
+
+    def test_pass_rate_delta_pairs_only_tasks_scored_in_both_runs(self) -> None:
+        baseline = _run(
+            _tr("t1", (Feedback(key="check", score=True),)),
+            _tr("t2", (Feedback(key="check", score=False),)),
+        )
+        current = _run(
+            _tr("t1", (Feedback(key="check", score=True),)),
+            _tr("t2", (Feedback(key="check", score=None, comment="scorer raised"),)),
+        )
+
+        diff = current.diff(baseline)
+
+        assert diff.pass_rate_deltas["check"] == (1.0, 1.0)
+        assert diff.regressions == ()
+
+    def test_pass_rate_delta_omits_scorer_when_no_task_has_paired_bools(self) -> None:
+        baseline = _run(_tr("t1", (Feedback(key="check", score=True),)))
+        current = _run(_tr("t1", (Feedback(key="check", score=None, comment="scorer raised"),)))
+
+        diff = current.diff(baseline)
+
+        assert "check" not in diff.pass_rate_deltas
+        assert diff.regressions == ()
+
+    def test_mean_delta_pairs_only_tasks_scored_in_both_runs(self) -> None:
+        baseline = _run(
+            _tr("t1", (Feedback(key="cost", score=10),)),
+            _tr("t2", (Feedback(key="cost", score=20),)),
+        )
+        current = _run(
+            _tr("t1", (Feedback(key="cost", score=10),)),
+            _tr("t2", (Feedback(key="cost", score=None, comment="scorer raised"),)),
+        )
+
+        diff = current.diff(baseline)
+
+        assert diff.mean_deltas["cost"] == (10.0, 10.0)
+
+    def test_mean_delta_omits_scorer_when_no_task_has_paired_numbers(self) -> None:
+        baseline = _run(_tr("t1", (Feedback(key="cost", score=10),)))
+        current = _run(_tr("t1", (Feedback(key="cost", score=None, comment="scorer raised"),)))
+
+        diff = current.diff(baseline)
+
+        assert "cost" not in diff.mean_deltas
