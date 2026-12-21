@@ -10,6 +10,7 @@ import pytest
 from a2a.types import AgentCard
 from dirty_equals import IsPartialDict, IsStr
 from pydantic import JsonValue
+from starlette.types import ASGIApp
 
 from ag2 import Agent, AudioInput, DocumentInput, ImageInput
 from ag2.a2a import A2AConfig, A2AServer, build_card
@@ -33,12 +34,18 @@ def _server() -> A2AServer:
     return A2AServer(Agent("srv", config=TestConfig("ok")))
 
 
-async def _get_card(transport: HttpTransport, path: str, *, cache_control: str | None = None) -> httpx.Response:
-    server = _server()
+def _build_http_app(
+    server: A2AServer, transport: HttpTransport, *, card: AgentCard | None = None, cache_control: str | None = None
+) -> ASGIApp:
     build = server.build_jsonrpc if transport == "jsonrpc" else server.build_rest
-    url = "http://test"
-    app = build(url=url) if cache_control is None else build(url=url, card_cache_control=cache_control)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=url) as http:
+    if cache_control is None:
+        return build(url="http://test", card=card)
+    return build(url="http://test", card=card, card_cache_control=cache_control)
+
+
+async def _get_card(transport: HttpTransport, path: str, *, cache_control: str | None = None) -> httpx.Response:
+    app = _build_http_app(_server(), transport, cache_control=cache_control)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
         return await http.get(path)
 
 
@@ -92,10 +99,8 @@ class TestCardInputModes:
         with pytest.raises(ValueError, match="vnd.ag2"):
             if transport == "grpc":
                 server.build_grpc(bind="127.0.0.1:0", grpc_url="localhost:1", card=card)
-            elif transport == "rest":
-                server.build_rest(url="http://test", card=card)
             else:
-                server.build_jsonrpc(url="http://test", card=card)
+                _build_http_app(server, transport, card=card)
 
     def test_custom_card_without_ag2_types_fine_when_not_validating(self) -> None:
         card = build_card(Agent("srv", config=TestConfig("ok")), url="http://test")

@@ -2,9 +2,6 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Callable
-from typing import TypeAlias
-
 import httpx
 import pytest
 from a2a.server.context import ServerCallContext
@@ -21,10 +18,9 @@ from ag2 import Agent
 from ag2.a2a import A2AConfig, A2AServer, build_card
 from ag2.a2a.client import CardVerifier
 from ag2.a2a.errors import A2ACardSignatureError, A2AStaleCardSignatureError
+from ag2.a2a.server import CardSigner
 from ag2.a2a.testing import make_test_client_factory
 from ag2.testing import TestConfig
-
-CardSigner: TypeAlias = Callable[[AgentCard], AgentCard]
 
 
 def _keypair() -> tuple[bytes, bytes]:

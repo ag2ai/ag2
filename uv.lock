@@ -158,6 +158,7 @@ zai = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "a2a-sdk", extra = ["sqlite"] },
     { name = "ag2", extra = ["a2a", "acp", "ag-ui", "anthropic", "dashscope", "ddgs", "elevenlabs", "gemini", "mcp", "mcp-ui", "metrics", "mistral", "ollama", "openai", "perplexity", "redis", "tavily", "tracing", "typesafe", "xai", "zai"] },
     { name = "boxd" },
     { name = "codespell" },
@@ -291,6 +292,7 @@ test-core = [
     { name = "pytest-timeout" },
 ]
 types = [
+    { name = "a2a-sdk", extra = ["sqlite"] },
     { name = "ag2", extra = ["a2a", "acp", "ag-ui", "anthropic", "dashscope", "ddgs", "elevenlabs", "gemini", "mcp", "mcp-ui", "metrics", "mistral", "ollama", "openai", "perplexity", "redis", "typesafe", "xai", "zai"] },
     { name = "boxd" },
     { name = "daytona" },
@@ -364,6 +366,7 @@ provides-extras = ["a2a", "a2ui", "acp", "ag-ui", "openai", "anthropic", "gemini
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "a2a-sdk", extras = ["sqlite"] },
     { name = "ag2", extras = ["a2a"] },
     { name = "ag2", extras = ["ag-ui"] },
     { name = "ag2", extras = ["anthropic"] },
@@ -547,6 +550,7 @@ test-core = [
     { name = "pytest-timeout", specifier = ">=2.4.0,<3" },
 ]
 types = [
+    { name = "a2a-sdk", extras = ["sqlite"] },
     { name = "ag2", extras = ["ddgs", "perplexity"] },
     { name = "ag2", extras = ["mcp"] },
     { name = "ag2", extras = ["mcp-ui"] },

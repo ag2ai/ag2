@@ -8,7 +8,7 @@ import asyncio
 from pathlib import PurePosixPath
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from e2b import CommandExitException, InvalidArgumentException, NotFoundException, TimeoutException
@@ -351,6 +351,7 @@ class TestConcurrency:
 
     async def test_concurrent_first_use_waits_for_the_workdir(self) -> None:
         remote = _fake_remote()
+        write = remote.files.write
         gate, slow_make_dir = _gated(True)
         remote.files.make_dir = AsyncMock(side_effect=slow_make_dir)
         with _patch_create(remote):
@@ -359,10 +360,11 @@ class TestConcurrency:
             await gate.wait_until_running()
             second = asyncio.create_task(sandbox.put_file(PurePosixPath("b.txt"), b"b"))
             await asyncio.sleep(0)
-            remote.files.write.assert_not_awaited()
+            write.assert_not_awaited()
             gate.release()
             await asyncio.gather(first, second)
-        assert remote.files.write.await_count == 2
+        assert write.await_count == 2
+        write.assert_has_awaits([call("/workspace/a.txt", b"a"), call("/workspace/b.txt", b"b")], any_order=True)
 
     async def test_close_during_creation_kills_the_new_sandbox(self) -> None:
         remote = _fake_remote()

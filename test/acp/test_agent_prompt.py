@@ -30,6 +30,11 @@ def _recording_agent() -> tuple[Agent, TrackingConfig]:
     return Agent("workie", config=config), config
 
 
+def add(a: int, b: int) -> int:
+    """Add two numbers."""
+    return a + b
+
+
 def _streaming_agent(*chunks: str) -> Agent:
     return _agent(*(ModelMessageChunk(chunk) for chunk in chunks), "".join(chunks))
 
@@ -225,12 +230,7 @@ class TestUpdateProjection:
     @staticmethod
     def _adding_agent() -> Agent:
         agent = _agent(ToolCallEvent(name="add", arguments='{"a": 100, "b": 100}'), "200")
-
-        @agent.tool
-        def add(a: int, b: int) -> int:
-            """Add two numbers."""
-            return a + b
-
+        agent.tool(add)
         return agent
 
     async def test_tool_activity_is_reported_in_order(self) -> None:
@@ -593,23 +593,19 @@ class TestStreamingToolTurns:
     """De-dup must compare against the final model call, not the whole turn."""
 
     @staticmethod
-    def _agent_streaming_both_calls() -> Agent:
+    def _adding_agent(*preamble: ModelMessageChunk) -> Agent:
         agent = _agent(
-            ModelMessageChunk("Let me calculate. "),
+            *preamble,
             ToolCallEvent(name="add", arguments='{"a": 2, "b": 2}'),
             ModelMessageChunk("The answer is 4."),
             "The answer is 4.",
         )
-
-        @agent.tool
-        def add(a: int, b: int) -> int:
-            """Add two numbers."""
-            return a + b
-
+        agent.tool(add)
         return agent
 
     async def test_the_answer_is_not_sent_twice(self) -> None:
-        async with connect(ACPAgent(self._agent_streaming_both_calls())) as (conn, recorder):
+        agent = self._adding_agent(ModelMessageChunk("Let me calculate. "))
+        async with connect(ACPAgent(agent)) as (conn, recorder):
             session = await conn.new_session(cwd="/tmp")
             await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="2+2")])
 
@@ -619,7 +615,8 @@ class TestStreamingToolTurns:
         ]
 
     async def test_the_preamble_still_reaches_the_client(self) -> None:
-        async with connect(ACPAgent(self._agent_streaming_both_calls())) as (conn, recorder):
+        agent = self._adding_agent(ModelMessageChunk("Let me calculate. "))
+        async with connect(ACPAgent(agent)) as (conn, recorder):
             session = await conn.new_session(cwd="/tmp")
             await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="2+2")])
 
@@ -627,18 +624,7 @@ class TestStreamingToolTurns:
 
     async def test_a_silent_first_call_still_delivers_the_answer(self) -> None:
         """The common shape: the tool-selection call streams nothing."""
-        agent = _agent(
-            ToolCallEvent(name="add", arguments='{"a": 2, "b": 2}'),
-            ModelMessageChunk("The answer is 4."),
-            "The answer is 4.",
-        )
-
-        @agent.tool
-        def add(a: int, b: int) -> int:
-            """Add two numbers."""
-            return a + b
-
-        async with connect(ACPAgent(agent)) as (conn, recorder):
+        async with connect(ACPAgent(self._adding_agent())) as (conn, recorder):
             session = await conn.new_session(cwd="/tmp")
             await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="2+2")])
 
