@@ -39,7 +39,7 @@ from ._run_lifecycle import RunLifecycle
 from .annotations import Context
 from .assembly import AssemblerMiddleware, AssemblyPolicy
 from .config import LLMClient, ModelConfig
-from .context import StreamId
+from .context import StreamId, _TurnState
 from .events import (
     BaseEvent,
     DrainedModelRequest,
@@ -1510,6 +1510,10 @@ class Agent(PluginTarget, Generic[TResult]):
         additional_middleware = tuple(additional_middleware)
         validate_knowledge_middleware(chain(self._middleware, plugins.middleware, additional_middleware))
         async with _get_stream_turn_lock(context.stream), AsyncExitStack() as stack:
+            # Clear even references held by tool contexts on cancellation or failure.
+            stack.callback(setattr, context, "_turn_state", context._turn_state)
+            context._turn_state = _TurnState()
+            stack.callback(context._turn_state.close)
             # Served entry points (A2A, A2UI, NLIP) build their own context; the
             # running agent is always this one for the duration of the turn.
             _set_for_turn(stack, context.dependencies, AGENT_CONTEXT_DEPENDENCY_KEY, self)
