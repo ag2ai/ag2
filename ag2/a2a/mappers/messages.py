@@ -8,6 +8,7 @@ from typing import Any
 from uuid import uuid4
 
 from a2a.types import Message, Part, Role
+from fast_depends.library.serializer import SerializerProto
 
 from ag2.events import BaseEvent, Input, ToolCallEvent, ToolResultEvent
 from ag2.tools.final.function_tool import FunctionToolSchema
@@ -62,6 +63,7 @@ class ParsedMessage:
 def build_user_message(
     inputs: Iterable[Input],
     *,
+    serializer: SerializerProto,
     history_events: Sequence[BaseEvent] = (),
     tool_schemas: Sequence[FunctionToolSchema] = (),
     task_id: str | None = None,
@@ -78,6 +80,9 @@ def build_user_message(
     ``history_events`` is the full AG2 conversation history seen by the
     calling Agent up to this turn — serialized as an ``ag2.history+json``
     DataPart so the stateless server can re-hydrate it on each request.
+    ``serializer`` encodes the structured tool results in that history;
+    pass the one the model client received, so the server's model reads
+    them as a local model would.
     ``tool_schemas`` rides as a ``tool-schemas+json`` data Part on every
     turn (the server rebuilds ``ClientTool`` instances per execute).
     ``context_update``, when provided, is attached to ``Message.metadata``
@@ -93,7 +98,7 @@ def build_user_message(
     if tool_schemas:
         parts.append(data_part(schemas_to_payload(tool_schemas), media_type=MIME_TOOL_SCHEMAS))
     if history_events:
-        parts.append(data_part(events_to_payload(history_events), media_type=MIME_HISTORY))
+        parts.append(data_part(events_to_payload(history_events, serializer), media_type=MIME_HISTORY))
     parts.extend(extra_parts)
     return _build_message(
         parts,
@@ -111,6 +116,7 @@ def build_user_message(
 def build_tool_result_message(
     results: Iterable[ToolResultEvent],
     *,
+    serializer: SerializerProto,
     history_events: Sequence[BaseEvent] = (),
     tool_schemas: Sequence[FunctionToolSchema] = (),
     task_id: str,
@@ -127,12 +133,14 @@ def build_tool_result_message(
     Continuation messages also carry the full ``history_events`` and
     ``tool_schemas`` so the stateless server can rebuild conversation
     state and tool definitions without any session memory.
+    ``serializer`` encodes structured tool results, both in ``results``
+    and in the history, as in :func:`build_user_message`.
     """
-    parts: list[Part] = [data_part(results_to_payload(results), media_type=MIME_TOOL_RESULT)]
+    parts: list[Part] = [data_part(results_to_payload(results, serializer), media_type=MIME_TOOL_RESULT)]
     if tool_schemas:
         parts.append(data_part(schemas_to_payload(tool_schemas), media_type=MIME_TOOL_SCHEMAS))
     if history_events:
-        parts.append(data_part(events_to_payload(history_events), media_type=MIME_HISTORY))
+        parts.append(data_part(events_to_payload(history_events, serializer), media_type=MIME_HISTORY))
     return _build_message(
         parts,
         role=Role.ROLE_USER,

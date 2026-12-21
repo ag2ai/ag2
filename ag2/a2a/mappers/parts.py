@@ -10,6 +10,7 @@ from decimal import Decimal
 from typing import Any
 
 from a2a.types import Part
+from fast_depends.library.serializer import SerializerProto
 from google.protobuf import json_format, struct_pb2
 
 from ag2.config.input_acceptance import binary_kind_of
@@ -123,16 +124,27 @@ def part_data_to_python(part: Part) -> Any:
     return _value_to_python(part.data)
 
 
-def tool_result_to_text(result: ToolResult) -> str:
+def tool_result_to_text(result: ToolResult, serializer: SerializerProto) -> str:
     """Render a ``ToolResult`` to a flat text payload.
 
     Used by every wire shape that needs the textual content of a tool
     result (``tool-result+json`` Part, ``ag2.history+json`` events).
-    Non-text parts fall back to ``str()`` because the wire layer carries
-    text only — binary results must be re-attached at the message level
-    if ever needed.
+    A ``DataInput`` part (a tool that returned a ``dict``, a number, a
+    list, …) is encoded with ``serializer``, as the provider mappers
+    encode a local tool's result for the model. Other non-text parts
+    fall back to ``str()`` because the wire layer carries text only —
+    binary results must be re-attached at the message level if ever
+    needed.
     """
-    return "".join(part.content if isinstance(part, TextInput) else str(part) for part in result.parts)
+    return "".join(_result_part_to_text(part, serializer) for part in result.parts)
+
+
+def _result_part_to_text(part: Input, serializer: SerializerProto) -> str:
+    if isinstance(part, TextInput):
+        return part.content
+    if isinstance(part, DataInput):
+        return serializer.encode(part.data).decode()
+    return str(part)
 
 
 def _value_from(value: Any) -> struct_pb2.Value:

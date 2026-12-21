@@ -5,6 +5,8 @@
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from fast_depends.library.serializer import SerializerProto
+
 from ag2.events import (
     ToolCallEvent,
     ToolErrorEvent,
@@ -65,7 +67,7 @@ def payload_to_call(payload: Mapping[str, Any]) -> ToolCallEvent:
     )
 
 
-def result_event_to_payload(ev: ToolResultEvent) -> dict[str, Any]:
+def result_event_to_payload(ev: ToolResultEvent, serializer: SerializerProto) -> dict[str, Any]:
     """Serialize one ``ToolResultEvent`` to a wire dict.
 
     Mirrors :func:`payload_to_result_event`. Wire key is ``id`` to stay
@@ -75,7 +77,7 @@ def result_event_to_payload(ev: ToolResultEvent) -> dict[str, Any]:
     return {
         "id": ev.parent_id,
         "name": ev.name,
-        "content": tool_result_to_text(ev.result),
+        "content": tool_result_to_text(ev.result, serializer),
         "error": str(ev.error) if isinstance(ev, ToolErrorEvent) else None,
     }
 
@@ -104,7 +106,7 @@ def payload_to_result_event(entry: Mapping[str, Any]) -> ToolResultEvent:
     return ToolResultEvent(parent_id=parent_id, name=name, result=result)
 
 
-def results_to_payload(results: Iterable[ToolResultEvent]) -> dict[str, Any]:
+def results_to_payload(results: Iterable[ToolResultEvent], serializer: SerializerProto) -> dict[str, Any]:
     """Serialize tool results for the ``tool-result+json`` Part.
 
     Sent by the client back to the server after locally executing the tools
@@ -112,7 +114,7 @@ def results_to_payload(results: Iterable[ToolResultEvent]) -> dict[str, Any]:
     threaded through so the stateless server can rebuild a
     ``ToolResultEvent`` without consulting any session state.
     """
-    return {"results": [result_event_to_payload(r) for r in results]}
+    return {"results": [result_event_to_payload(r, serializer) for r in results]}
 
 
 def payload_to_results(payload: Mapping[str, Any]) -> list[ToolResultEvent]:

@@ -6,6 +6,8 @@ import base64
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from fast_depends.library.serializer import SerializerProto
+
 from ag2.events import (
     BaseEvent,
     BinaryInput,
@@ -40,17 +42,18 @@ KIND_AGENT_MESSAGE = "agent_message"
 KIND_MODEL_RESPONSE = "model_response"
 
 
-def events_to_payload(events: Sequence[BaseEvent]) -> dict[str, Any]:
+def events_to_payload(events: Sequence[BaseEvent], serializer: SerializerProto) -> dict[str, Any]:
     """Serialize a sequence of AG2 events into the ``ag2.history+json`` shape.
 
     Transient events (``ModelMessageChunk``, ``ModelReasoning``, lifecycle
     events) are dropped — they are conversation deltas, not durable state.
     Unknown event types are also skipped silently so future event additions
-    don't break older clients/servers.
+    don't break older clients/servers. ``serializer`` encodes structured
+    tool results, as for the ``tool-result+json`` Part.
     """
     out: list[dict[str, Any]] = []
     for ev in events:
-        encoded = _event_to_dict(ev)
+        encoded = _event_to_dict(ev, serializer)
         if encoded is not None:
             out.append(encoded)
     return {"events": out}
@@ -73,7 +76,7 @@ def payload_to_events(payload: Mapping[str, Any]) -> list[BaseEvent]:
     return out
 
 
-def _event_to_dict(ev: BaseEvent) -> dict[str, Any] | None:
+def _event_to_dict(ev: BaseEvent, serializer: SerializerProto) -> dict[str, Any] | None:
     if isinstance(ev, ClientToolHandoff):
         return None
     if isinstance(ev, ModelRequest):
@@ -91,7 +94,7 @@ def _event_to_dict(ev: BaseEvent) -> dict[str, Any] | None:
     if isinstance(ev, ToolResultsEvent):
         return {
             "kind": KIND_TOOL_RESULTS,
-            "results": [_tool_result_event_to_dict(r) for r in ev.results],
+            "results": [_tool_result_event_to_dict(r, serializer) for r in ev.results],
         }
     if isinstance(ev, ToolCallsEvent):
         return {
@@ -101,9 +104,9 @@ def _event_to_dict(ev: BaseEvent) -> dict[str, Any] | None:
     # ToolErrorEvent is a subclass of ToolResultEvent — check it first so the
     # ``error`` field is captured.
     if isinstance(ev, ToolErrorEvent):
-        return _tool_result_event_to_dict(ev)
+        return _tool_result_event_to_dict(ev, serializer)
     if isinstance(ev, ToolResultEvent):
-        return _tool_result_event_to_dict(ev)
+        return _tool_result_event_to_dict(ev, serializer)
     if isinstance(ev, ToolCallEvent):
         return {"kind": KIND_TOOL_CALL, **call_to_payload(ev)}
     if isinstance(ev, ModelResponse):
@@ -120,12 +123,12 @@ def _event_to_dict(ev: BaseEvent) -> dict[str, Any] | None:
     return None
 
 
-def _tool_result_event_to_dict(ev: ToolResultEvent) -> dict[str, Any]:
+def _tool_result_event_to_dict(ev: ToolResultEvent, serializer: SerializerProto) -> dict[str, Any]:
     return {
         "kind": KIND_TOOL_RESULT,
         "parent_id": ev.parent_id,
         "name": ev.name,
-        "content": tool_result_to_text(ev.result),
+        "content": tool_result_to_text(ev.result, serializer),
         "error": str(ev.error) if isinstance(ev, ToolErrorEvent) else None,
     }
 

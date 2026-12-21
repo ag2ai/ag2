@@ -11,6 +11,7 @@ from a2a.client import ClientCallInterceptor
 from a2a.client.interceptors import BeforeArgs
 from a2a.types import Message, Part, Task, TaskState
 from dirty_equals import IsPartialDict
+from fast_depends.pydantic import PydanticSerializer
 from google.protobuf.json_format import MessageToDict, ParseDict
 
 from ag2 import Agent, Context, Depends, Scope, ScopedValue
@@ -39,6 +40,7 @@ from ._helpers import (
     synthesized_text,
 )
 
+_SERIALIZER = PydanticSerializer(pydantic_config={"arbitrary_types_allowed": True}, use_fastdepends_errors=False)
 VERSION = "v0.9"
 CATALOG = "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json"
 
@@ -538,7 +540,7 @@ class TestCallAgentFunction:
         ]
         async with make_test_client_factory(server)() as http:
             first = await _send_a2a_message(
-                http, build_user_message([TextInput("Look it up")], tool_schemas=tool_schemas)
+                http, build_user_message([TextInput("Look it up")], serializer=_SERIALIZER, tool_schemas=tool_schemas)
             )
             assert MessageToDict(first) == IsPartialDict({
                 "status": IsPartialDict({"state": "TASK_STATE_INPUT_REQUIRED"}),
@@ -550,6 +552,7 @@ class TestCallAgentFunction:
                 http,
                 build_user_message(
                     [],
+                    serializer=_SERIALIZER,
                     task_id=first.id,
                     context_id=first.context_id,
                     extra_parts=[data_part([CALL_AGENT_FUNCTION_ENVELOPE], media_type=A2UI_MIME_TYPE)],
@@ -579,6 +582,7 @@ class TestCallAgentFunction:
             if pending == "renderer_function":
                 continuation = build_user_message(
                     [],
+                    serializer=_SERIALIZER,
                     task_id=first.id,
                     context_id=first.context_id,
                     extra_parts=[data_part([FUNCTION_RESPONSE_ENVELOPE], media_type=A2UI_MIME_TYPE)],
@@ -586,6 +590,7 @@ class TestCallAgentFunction:
             else:
                 continuation = build_tool_result_message(
                     [ToolResultEvent.from_call(tool_call, "Found it")],
+                    serializer=_SERIALIZER,
                     task_id=first.id,
                     context_id=first.context_id,
                 )

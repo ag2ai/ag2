@@ -341,7 +341,7 @@ class A2AClient(LLMClient):
                 self._consumed_calls = set()
 
             function_schemas = self._validate_and_extract_tools(tools)
-            outgoing = self._build_outgoing(messages, function_schemas, context)
+            outgoing = self._build_outgoing(messages, function_schemas, context, serializer)
 
             # The drive works on a copy that is committed once it ends, so a drive that raises leaves
             # the task's artifacts and calls as they were, and a retry of this turn starts from them.
@@ -487,6 +487,7 @@ class A2AClient(LLMClient):
         messages: Sequence[BaseEvent],
         function_schemas: Sequence[FunctionToolSchema],
         context: ConversationContext,
+        serializer: SerializerProto,
     ) -> Message:
         context_id = self._read_context_id(context)
         last = messages[-1] if messages else None
@@ -503,6 +504,7 @@ class A2AClient(LLMClient):
         if isinstance(last, ToolResultsEvent) and self._task_id is not None:
             return build_tool_result_message(
                 last.results,
+                serializer=serializer,
                 history_events=past_events,
                 tool_schemas=function_schemas,
                 task_id=self._task_id,
@@ -518,6 +520,7 @@ class A2AClient(LLMClient):
         extra_parts = _read_extra_parts(context)
         return build_user_message(
             inputs,
+            serializer=serializer,
             history_events=past_events,
             tool_schemas=function_schemas,
             task_id=self._task_id,
