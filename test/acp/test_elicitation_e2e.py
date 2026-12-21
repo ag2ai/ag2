@@ -18,7 +18,6 @@ import pytest
 from acp import schema
 
 from ag2 import Agent
-from ag2.acp import ACPConfig
 from ag2.acp.testing import duplex_acp_config
 from ag2.events import HumanInputRequest
 
@@ -72,10 +71,6 @@ class ElicitingAgent:
         return response.action
 
 
-def _config(**overrides: str) -> ACPConfig:
-    return duplex_acp_config(ElicitingAgent, **overrides)
-
-
 @pytest.mark.asyncio
 async def test_the_agent_can_ask_and_gets_the_answer() -> None:
     prompts: list[str] = []
@@ -84,7 +79,7 @@ async def test_the_agent_can_ask_and_gets_the_answer() -> None:
         prompts.append(event.content)
         return "yes"
 
-    cfg = _config()
+    cfg = duplex_acp_config(ElicitingAgent)
     agent = Agent("acp", config=cfg, hitl_hook=human)
 
     try:
@@ -107,7 +102,7 @@ async def test_declining_the_policy_stops_the_agent_asking_at_all() -> None:
         prompts.append(event.content)
         return "yes"
 
-    cfg = _config(elicitation_policy="decline")
+    cfg = duplex_acp_config(ElicitingAgent, elicitation_policy="decline")
     agent = Agent("acp", config=cfg, hitl_hook=human)
 
     try:

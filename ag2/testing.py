@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -18,7 +19,9 @@ from ag2.events import (
     BaseEvent,
     BuiltinToolCallEvent,
     ModelMessage,
+    ModelRequest,
     ModelResponse,
+    TextInput,
     ToolCallEvent,
     ToolCallsEvent,
     ToolErrorEvent,
@@ -31,6 +34,7 @@ if TYPE_CHECKING:
     from ag2.files.protocol import FilesClient
 
 __all__ = (
+    "Gate",
     "ModelCall",
     "TestComparator",
     "TestConfig",
@@ -39,17 +43,75 @@ __all__ = (
     "Turn",
 )
 
-Turn: TypeAlias = "str | ModelResponse | ToolCallEvent | Iterable[ToolCallEvent] | BaseEvent | BaseException"
+Turn: TypeAlias = "str | ModelResponse | ToolCallEvent | Iterable[ToolCallEvent] | BaseEvent | BaseException | Gate"
 """One scripted LLM turn.
 
 * ``str`` — the model replies with that text.
 * ``ToolCallEvent`` (or an iterable of them) — the model calls tools.
 * ``ModelResponse`` — the response, spelled out in full.
 * ``BaseException`` — the call fails with it, the way a provider client would.
+* ``Gate`` — pause inside the model call, then continue the script on release.
 * any other ``BaseEvent`` — published to the stream *during* the turn, exactly as
   a provider client streams chunks or reasoning, then the script is read on for
   whatever ends the turn.
 """
+
+
+class Gate:
+    """Pause async work at a known point in a test.
+
+    Use ``await gate.pause()`` in a tool or middleware, or pass the gate to
+    :class:`TestConfig` to pause a model call without ending the turn::
+
+        gate = Gate()
+        agent = Agent("worker", config=TestConfig(gate, "done"))
+        task = asyncio.create_task(agent.ask("go"))
+        await gate.wait_until_running()
+        gate.release()
+        reply = await task
+
+    ``running`` counts calls currently paused, ``peak`` is the largest number
+    paused at once, and ``cancelled`` records whether any waiter was cancelled.
+    Once released, the gate stays open. Use a new gate for the next pause.
+    """
+
+    def __init__(self) -> None:
+        self.running = 0
+        self.peak = 0
+        self.cancelled = False
+        self._entered = asyncio.Event()
+        self._released = asyncio.Event()
+
+    @property
+    def entered(self) -> bool:
+        """Whether a caller has ever paused here, even if it was later cancelled."""
+        return self.peak > 0
+
+    async def wait_until_running(self, count: int = 1, *, timeout: float = 5.0) -> None:
+        """Wait until at least ``count`` calls are paused at this gate."""
+        async with asyncio.timeout(timeout):
+            while self.running < count:
+                self._entered.clear()
+                await self._entered.wait()
+
+    def release(self) -> None:
+        """Resume all waiting calls and let future calls pass through."""
+        self._released.set()
+
+    async def pause(self) -> None:
+        """Wait for release, propagating cancellation to the caller."""
+        if self._released.is_set():
+            return
+        self.running += 1
+        self.peak = max(self.peak, self.running)
+        self._entered.set()
+        try:
+            await self._released.wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        finally:
+            self.running -= 1
 
 
 class TestClient(LLMClient):
@@ -76,6 +138,10 @@ class TestClient(LLMClient):
 
         while True:
             scripted = next(self.events)
+
+            if isinstance(scripted, Gate):
+                await scripted.pause()
+                continue
 
             if isinstance(scripted, BaseException):
                 raise scripted
@@ -118,6 +184,17 @@ class ModelCall:
     dependencies: Mapping[Any, Any]
     variables: Mapping[Any, Any]
     messages: tuple[BaseEvent, ...] = field(default=(), compare=False)
+
+    @property
+    def input_texts(self) -> tuple[str, ...]:
+        """Text parts of all model requests in this call, including replayed history."""
+        return tuple(
+            part.content
+            for message in self.messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, TextInput)
+        )
 
 
 class TrackingClient(LLMClient):

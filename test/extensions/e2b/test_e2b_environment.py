@@ -16,6 +16,7 @@ import pytest
 from ag2 import Context, Variable
 from ag2.extensions.e2b import E2BEnvironment
 from ag2.extensions.e2b.sandbox import E2BSandbox
+from ag2.testing import Gate
 from ag2.tools import SandboxCodeTool, SandboxShellTool
 from ag2.tools.sandbox import ExecResult, SandboxFactory, WorkdirAware
 
@@ -37,7 +38,7 @@ def _fake_remote(sandbox_id: str = "sbx-1") -> Any:
     )
 
 
-def _first_call_waits(gate: asyncio.Event) -> Any:
+def _first_call_waits(gate: Gate) -> Any:
     # The first call blocks until the test releases it; later calls succeed at once.
     calls = 0
 
@@ -45,16 +46,16 @@ def _first_call_waits(gate: asyncio.Event) -> Any:
         nonlocal calls
         calls += 1
         if calls == 1:
-            await gate.wait()
+            await gate.pause()
         return True
 
     return call
 
 
-def _released_by(gate: asyncio.Event, remote: Any) -> Any:
+def _released_by(gate: Gate, remote: Any) -> Any:
     # A sandbox creation that takes until the test releases it, like a slow network round-trip.
     async def create(*args: Any, **kwargs: Any) -> Any:
-        await gate.wait()
+        await gate.pause()
         return remote
 
     return create
@@ -232,15 +233,16 @@ class TestOpen:
 
     async def test_cancelled_open_leaves_a_sandbox_another_open_is_creating(self) -> None:
         remote = _fake_remote()
-        gate = asyncio.Event()
+        gate = Gate()
         create = AsyncMock(side_effect=_released_by(gate, remote))
         with patch("ag2.extensions.e2b.sandbox.AsyncSandbox.create", create):
             factory = E2BEnvironment()
             creating = asyncio.create_task(_run_ls(factory))
+            await gate.wait_until_running()
             waiting = asyncio.create_task(_run_ls(factory))
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0)  # Let the second open contend for the same sandbox.
             waiting.cancel()
-            gate.set()
+            gate.release()
             result, cancelled = await asyncio.gather(creating, waiting, return_exceptions=True)
             remote.kill.assert_not_awaited()
             await factory.aclose()
@@ -251,15 +253,15 @@ class TestOpen:
 
     async def test_cancelled_close_leaves_the_rest_for_the_next_close(self) -> None:
         first, second = _fake_remote("sbx-a"), _fake_remote("sbx-b")
-        hang = asyncio.Event()
-        first.kill = AsyncMock(side_effect=_first_call_waits(hang))
+        gate = Gate()
+        first.kill = AsyncMock(side_effect=_first_call_waits(gate))
         with _patch_create(first, second):
             factory = E2BEnvironment(api_key=Variable("key"))
             for key in ("a", "b"):
                 async with factory.open(Context(stream=MagicMock(), variables={"key": key})):
                     pass
             closing = asyncio.create_task(factory.aclose())
-            await asyncio.sleep(0.01)
+            await gate.wait_until_running()
             closing.cancel()
             await asyncio.gather(closing, return_exceptions=True)
             await factory.aclose()

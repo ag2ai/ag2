@@ -22,7 +22,7 @@ from ag2.events import (
 )
 from ag2.exceptions import HumanInputError, HumanInputFailedError, HumanInputNotProvidedError, HumanInputTimeoutError
 from ag2.hitl import HumanHook
-from ag2.testing import TestConfig, TrackingConfig
+from ag2.testing import Gate, TestConfig, TrackingConfig
 from ag2.tools.subagents import background_agent_tool
 
 
@@ -35,29 +35,30 @@ async def _unresponsive_hook(event: HumanInputRequest) -> str:
     raise AssertionError("the input request should time out")
 
 
+async def _await_delivery(ctx: Context, gate: Gate) -> str:
+    """Subscribe before releasing the worker so a fast delivery cannot race the wait."""
+    await gate.wait_until_running()
+    async with ctx.stream.get(MessageEnqueued) as enqueued:
+        gate.release()
+        await enqueued
+    return "ok"
+
+
 @pytest.mark.asyncio
 class TestBackgroundDelivery:
     async def test_delivery_via_enqueue(self) -> None:
         """Background tool returns a task id; its enqueued result lands in the
-        inbox before the next LLM call thanks to a follow-up tool that polls
+        inbox before the next LLM call thanks to a follow-up tool that waits
         until the bg subagent has delivered its message."""
+        gate = Gate()
 
         @tool
         async def wait_for_bg(ctx: Context) -> str:
-            """Yield until the background subagent's message has been drained."""
-            for _ in range(300):
-                events = list(await ctx.stream.history.get_events())
-                drained = [e for e in events if isinstance(e, DrainedModelRequest)]
-                if any("Research findings." in p.content for r in drained for p in r.parts if hasattr(p, "content")):
-                    return "ok"
-                if ctx.pending_messages:
-                    return "ok"
-                await asyncio.sleep(0.01)
-            raise AssertionError("background never delivered")
+            return await _await_delivery(ctx, gate)
 
         researcher = Agent(
             "researcher",
-            config=TestConfig(ModelResponse(ModelMessage("Research findings."))),
+            config=TestConfig(gate, ModelResponse(ModelMessage("Research findings."))),
         )
 
         bg_tool = background_agent_tool(
@@ -111,13 +112,12 @@ class TestBackgroundDelivery:
     async def test_background_does_not_block_ask(self) -> None:
         """spawn_background is fire-and-forget — ask returns without waiting for
         the task to complete."""
-        bg_started = asyncio.Event()
+        gate = Gate()
         bg_finished = asyncio.Event()
 
         async def long_bg() -> None:
-            bg_started.set()
             try:
-                await asyncio.sleep(5)
+                await gate.pause()
             finally:
                 bg_finished.set()
 
@@ -135,12 +135,14 @@ class TestBackgroundDelivery:
             tools=[fire_and_forget],
         )
 
-        reply = await asyncio.wait_for(agent.ask("go"), timeout=1.0)
-
-        assert reply.body == "done"
-        assert bg_started.is_set()
-        # ask returned without awaiting the long-running bg task.
-        assert not bg_finished.is_set()
+        try:
+            reply = await asyncio.wait_for(agent.ask("go"), timeout=1.0)
+            assert reply.body == "done"
+            assert gate.running == 1
+            assert not bg_finished.is_set()
+        finally:
+            gate.release()
+        await asyncio.wait_for(bg_finished.wait(), timeout=1.0)
 
     async def test_background_exception_is_logged_not_raised(self, caplog: pytest.LogCaptureFixture) -> None:
         """An exception inside a spawn_background coroutine is captured by the
@@ -195,20 +197,16 @@ class TestBackgroundDelivery:
     ) -> None:
         """Observers see the exception; the parent model gets only the task outcome."""
         stream = MemoryStream()
-        listener_ready = asyncio.Event()
+        gate = Gate()
 
         @tool
         async def ask_human(ctx: Context) -> str:
-            await listener_ready.wait()
+            await gate.pause()
             return await ctx.input("Which one?", timeout=0.2)
 
         @tool
         async def wait_for_bg(ctx: Context) -> str:
-            # Subscribe before the worker asks so a fast failure can't race the wait.
-            async with ctx.stream.get(MessageEnqueued) as enqueued:
-                listener_ready.set()
-                await enqueued
-            return "ok"
+            return await _await_delivery(ctx, gate)
 
         researcher = Agent(
             "researcher", config=TestConfig(ToolCallEvent("ask_human")), tools=[ask_human], hitl_hook=hook
@@ -247,11 +245,11 @@ class TestBackgroundDelivery:
 
     async def test_human_input_failure_after_parent_returns_reaches_next_ask(self) -> None:
         stream = MemoryStream()
-        parent_returned = asyncio.Event()
+        gate = Gate()
 
         @tool
         async def ask_human(ctx: Context) -> str:
-            await parent_returned.wait()
+            await gate.pause()
             return await ctx.input("Which one?", timeout=1.0)
 
         researcher = Agent(
@@ -268,8 +266,9 @@ class TestBackgroundDelivery:
         async with asyncio.timeout(10):
             first = await orchestrator.ask("What's X?", stream=stream)
             assert first.body == "Started."
+            await gate.wait_until_running(timeout=10)
             async with stream.get(TaskFailed) as failed, stream.get(MessageEnqueued) as enqueued:
-                parent_returned.set()
+                gate.release()
                 failure = await failed
                 await enqueued
             await first.ask("Any news?")
@@ -311,12 +310,11 @@ class TestLifecycle:
         next ``ask`` on the same stream — the LLM sees both as one user turn."""
 
         stream = MemoryStream()
+        gate = Gate()
         bg_delivered = asyncio.Event()
 
         async def deliver_later(ctx: Context) -> None:
-            # Yield, then enqueue *after* the first ask returns. The result
-            # sits in stream.pending_messages until the second ask picks it up.
-            await asyncio.sleep(0.05)
+            await gate.pause()
             ctx.enqueue("late bg result")
             bg_delivered.set()
 
@@ -333,8 +331,12 @@ class TestLifecycle:
 
         agent = Agent("agent", config=first_config, tools=[start_bg])
 
-        first = await asyncio.wait_for(agent.ask("go", stream=stream), timeout=1.0)
-        assert first.body == "kicked off bg"
+        try:
+            first = await asyncio.wait_for(agent.ask("go", stream=stream), timeout=1.0)
+            assert first.body == "kicked off bg"
+            await gate.wait_until_running(timeout=1.0)
+        finally:
+            gate.release()
 
         # Bg runs in the background; wait for it to enqueue post-return.
         await asyncio.wait_for(bg_delivered.wait(), timeout=1.0)

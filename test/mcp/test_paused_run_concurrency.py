@@ -22,11 +22,11 @@ from ag2.mcp.pause import PauseState, PausedRuns, SuspendedTurn
 from ag2.mcp.sessions import Conversation, SessionStore
 from ag2.mcp.testing import connect_modern
 from ag2.stream import MemoryStream
+from ag2.testing import Gate
 
 from ._helpers import (
     Asked,
     Clock,
-    Gate,
     accepting,
     answer,
     ask,
@@ -36,7 +36,7 @@ from ._helpers import (
     declares_elicitation,
     first_text,
     handle_of,
-    parks_until_cancelled,
+    held_turn,
     settle,
 )
 
@@ -116,7 +116,7 @@ class TestARoundThatDiesLeavesNothingBehind:
         round_one = asyncio.ensure_future(
             executor._start_suspendable(convo, "go", None, cast(Any, _Peer())),
         )
-        await asyncio.wait_for(gate.entered.wait(), timeout=NEVER_ON_A_PASSING_RUN)
+        await gate.wait_until_running(timeout=NEVER_ON_A_PASSING_RUN)
         round_one.cancel()
         with pytest.raises(asyncio.CancelledError):
             await round_one
@@ -127,7 +127,7 @@ class TestARoundThatDiesLeavesNothingBehind:
 
     async def test_a_cancelled_resume_puts_the_run_back(self) -> None:
         """The client's state still names this run, so a later retry must find it."""
-        gate = asyncio.Event()
+        gate = Gate()
         runs = PausedRuns(ttl=1000.0)
         turn = SuspendedTurn(conversation=None, stream=MemoryStream(), created=runs.now())
         turn.start(asks_then_works(turn, gate))
@@ -141,7 +141,7 @@ class TestARoundThatDiesLeavesNothingBehind:
         # The answer un-parks the run, which then blocks on the gate rather than
         # on a question — so this round is mid-flight, not parked, when it dies.
         resume = asyncio.ensure_future(executor._resume(state, {key: accepting("blue")}, cast(Any, None)))
-        await settle()
+        await gate.wait_until_running(timeout=NEVER_ON_A_PASSING_RUN)
         resume.cancel()
         with pytest.raises(asyncio.CancelledError):
             await resume
@@ -152,31 +152,32 @@ class TestARoundThatDiesLeavesNothingBehind:
     async def test_shutdown_reclaims_every_held_run(self) -> None:
         """Nothing else does: retention is swept on the next call, and there is none."""
         runs = PausedRuns(ttl=1000.0)
-        closed: list[str] = []
-        for _ in range(3):
-            turn = SuspendedTurn(conversation=None, stream=MemoryStream(), created=runs.now())
-            turn.start(parks_until_cancelled(closed))
+        gate = Gate()
+        turns = [SuspendedTurn(conversation=None, stream=MemoryStream(), created=runs.now()) for _ in range(3)]
+        for turn in turns:
+            turn.start(held_turn(gate))
             runs.register(turn)
-        await settle()
+        await gate.wait_until_running(3)
 
         runs.reclaim_all()
-        await settle()
 
-        assert closed == ["closed", "closed", "closed"]
+        for turn in turns:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(turn.advance(), timeout=NEVER_ON_A_PASSING_RUN)
 
     async def test_the_http_app_reclaims_them_from_its_lifespan(self) -> None:
         """The wiring, not the registry: a server torn down must take its runs with it."""
         server = MCPServer(asking_agent())
-        closed: list[str] = []
+        gate = Gate()
         turn = SuspendedTurn(conversation=None, stream=MemoryStream(), created=server._paused_runs.now())
-        turn.start(parks_until_cancelled(closed))
+        turn.start(held_turn(gate))
         server._paused_runs.register(turn)
-        await settle()
+        await gate.wait_until_running()
 
         await _drive_asgi_lifespan(server)
-        await settle()
 
-        assert closed == ["closed"], "shutting the app down left a held run parked"
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(turn.advance(), timeout=NEVER_ON_A_PASSING_RUN)
 
 
 @pytest.mark.asyncio
