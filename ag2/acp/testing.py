@@ -14,7 +14,7 @@ keep it out of the extra-free :mod:`ag2.testing`.
 
 import asyncio
 import socket
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterator, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import PurePath
@@ -551,6 +551,16 @@ class RecordingClient:
 class _RecordingClientAdapter:
     """Adapt the recorder's built-in hooks and expose optional handlers unchanged."""
 
+    # These declarations double as the list of optional hooks to forward.
+    terminal_output: Callable[..., Coroutine[Any, Any, schema.TerminalOutputResponse]]
+    wait_for_terminal_exit: Callable[..., Coroutine[Any, Any, schema.WaitForTerminalExitResponse]]
+    release_terminal: Callable[..., Coroutine[Any, Any, schema.ReleaseTerminalResponse | None]]
+    kill_terminal: Callable[..., Coroutine[Any, Any, schema.KillTerminalResponse | None]]
+    mcp_message: Callable[..., Coroutine[Any, Any, schema.MessageMcpResponse]]
+    create_elicitation: Callable[..., Coroutine[Any, Any, schema.CreateElicitationResponse]]
+    complete_elicitation: Callable[..., Coroutine[Any, Any, None]]
+    auth_status_update: Callable[..., Coroutine[Any, Any, None]]
+
     def __init__(self, recorder: RecordingClient) -> None:
         self.recorder = recorder
         self.on_connect = recorder.on_connect
@@ -559,22 +569,9 @@ class _RecordingClientAdapter:
 
         # The SDK discovers handlers by attribute presence. Registering even a
         # no-op for a missing hook would suppress the router's per-method default.
-        if hasattr(recorder, "terminal_output"):
-            self.terminal_output = recorder.terminal_output
-        if hasattr(recorder, "wait_for_terminal_exit"):
-            self.wait_for_terminal_exit = recorder.wait_for_terminal_exit
-        if hasattr(recorder, "release_terminal"):
-            self.release_terminal = recorder.release_terminal
-        if hasattr(recorder, "kill_terminal"):
-            self.kill_terminal = recorder.kill_terminal
-        if hasattr(recorder, "mcp_message"):
-            self.mcp_message = recorder.mcp_message
-        if hasattr(recorder, "create_elicitation"):
-            self.create_elicitation = recorder.create_elicitation
-        if hasattr(recorder, "complete_elicitation"):
-            self.complete_elicitation = recorder.complete_elicitation
-        if hasattr(recorder, "auth_status_update"):
-            self.auth_status_update = recorder.auth_status_update
+        for name in _RecordingClientAdapter.__annotations__:
+            if hasattr(recorder, name):
+                setattr(self, name, getattr(recorder, name))
 
     async def session_update(self, session_id: str, update: SessionUpdate, **kwargs: Any) -> None:
         await self.recorder.session_update(session_id=session_id, update=update, **kwargs)

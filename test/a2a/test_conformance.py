@@ -6,7 +6,6 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from functools import partial
-from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -48,7 +47,7 @@ from ag2.events import (
 )
 from ag2.observers import observer
 from ag2.stream import MemoryStream
-from ag2.testing import Gate, TestConfig
+from ag2.testing import Gate, TestConfig, Turn
 
 from ._helpers import (
     EventCollector,
@@ -379,7 +378,7 @@ def _closing_flags_per_artifact(updates: Sequence[A2ATextArtifact]) -> list[list
     return list(flags.values())
 
 
-def _client(server_agent: Agent, *, streaming: bool = True, tools: Sequence[Any] = ()) -> Agent:
+def _client(server_agent: Agent, *, streaming: bool = True, tools: Sequence[Callable[..., object]] = ()) -> Agent:
     server = A2AServer(server_agent)
     return Agent(
         "client",
@@ -389,7 +388,7 @@ def _client(server_agent: Agent, *, streaming: bool = True, tools: Sequence[Any]
             streaming=streaming,
             polling_interval=0.01,
         ),
-        tools=list(tools),
+        tools=tools,
     )
 
 
@@ -499,7 +498,7 @@ def weather(city: str) -> str:
     ],
 )
 async def test_server_turn_with_several_model_calls_sends_its_final_text_once(
-    streaming: bool, final_turn: tuple[Any, ...]
+    streaming: bool, final_turn: tuple[Turn, ...]
 ) -> None:
     config = TestConfig(
         ModelMessageChunk("Let me check. "),
@@ -573,7 +572,11 @@ async def test_server_works_on_a_continuation_turn_again() -> None:
     reply = await pair.client.ask("weather?", stream=stream)
 
     assert reply.body == "done"
-    assert [event.update.status.state for event in wire.events] == [
+    states = []
+    for event in wire.events:
+        assert isinstance(event, A2ATaskStatusUpdate)
+        states.append(event.update.status.state)
+    assert states == [
         TaskState.TASK_STATE_WORKING,
         TaskState.TASK_STATE_INPUT_REQUIRED,
         TaskState.TASK_STATE_WORKING,

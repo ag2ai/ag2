@@ -17,7 +17,7 @@ pytest.importorskip("h2")
 import subprocess
 import sys
 import textwrap
-from inspect import Parameter, signature
+from typing import Any
 
 from ag2.acp import ACPConfig, ACPRemoteConfig, ClaudeCodeConfig
 from ag2.acp.tool_gateway import GatewayAddress
@@ -42,9 +42,17 @@ class TestTransportResolution:
 
 
 class TestConstruction:
-    def test_url_is_required(self) -> None:
-        url = signature(ACPRemoteConfig).parameters["url"]
-        assert url.default is Parameter.empty
+    @pytest.mark.parametrize(
+        ("kwargs", "field"),
+        [
+            ({}, "url"),
+            ({"url": "https://box.internal/acp", "command": ["agent"]}, "command"),
+            ({"url": "https://box.internal/acp", "env": {"MODE": "test"}}, "env"),
+        ],
+    )
+    def test_missing_url_or_launch_fields_are_rejected(self, kwargs: dict[str, Any], field: str) -> None:
+        with pytest.raises(TypeError, match=field):
+            ACPRemoteConfig(**kwargs)
 
     def test_create_returns_llmclient(self) -> None:
         assert isinstance(ACPRemoteConfig(url="https://box.internal/acp").create(), LLMClient)
@@ -134,11 +142,6 @@ class TestGatewayAddress:
 
 class TestLaunchFields:
     """A remote config drives an agent the same way, and launches nothing."""
-
-    def test_remote_constructor_has_no_launch_fields(self) -> None:
-        parameters = signature(ACPRemoteConfig).parameters
-        assert {"command", "env"}.isdisjoint(parameters)
-        assert all(param.kind != Parameter.VAR_KEYWORD for param in parameters.values())
 
     def test_a_launch_field_is_not_in_the_repr(self) -> None:
         assert "command" not in repr(ACPRemoteConfig(url="https://box.internal/acp"))

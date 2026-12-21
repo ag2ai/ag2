@@ -3,13 +3,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import Generator
-from typing import Literal
 
 import grpc.aio
 import httpx
 import pytest
 from a2a import plugins
-from a2a.types import Message, Part, Role, SendMessageRequest, SendMessageResponse, TaskState, a2a_pb2_grpc
+from a2a.client import ClientCallContext
+from a2a.client.transports import ClientTransport, GrpcTransport
+from a2a.types import Message, Part, Role, SendMessageRequest, TaskState
 from a2a.utils import telemetry as legacy_telemetry
 from a2a.utils.constants import PROTOCOL_VERSION_CURRENT, VERSION_HEADER
 from dirty_equals import IsPartialDict
@@ -25,8 +26,11 @@ from opentelemetry.trace import SpanKind
 from ag2 import Agent
 from ag2.a2a import A2AServer
 from ag2.a2a.testing import pick_free_port
+from ag2.a2a.transports import TransportName
 from ag2.middleware import TelemetryMiddleware
 from ag2.testing import TestConfig
+
+from ._helpers import HttpTransport
 
 
 @pytest.fixture()
@@ -43,7 +47,7 @@ def telemetry() -> Generator[tuple[TracerProvider, InMemorySpanExporter]]:
         provider.shutdown()
 
 
-async def _send_http(server: A2AServer, transport: Literal["jsonrpc", "rest"], message_id: str) -> None:
+async def _send_http(server: A2AServer, transport: HttpTransport, message_id: str) -> None:
     url = "http://test"
     payload: dict[str, object] = {
         "message": {"messageId": message_id, "role": "ROLE_USER", "parts": [{"text": "ping"}]}
@@ -76,15 +80,15 @@ async def _send_grpc(server: A2AServer, message_id: str) -> None:
             request = SendMessageRequest(
                 message=Message(message_id=message_id, role=Role.ROLE_USER, parts=[Part(text="ping")]),
             )
-            stub = a2a_pb2_grpc.A2AServiceStub(channel)  # type: ignore[no-untyped-call]
-            response: SendMessageResponse = await stub.SendMessage(request, timeout=5.0)
+            transport: ClientTransport = GrpcTransport(channel, agent_card=None)
+            response = await transport.send_message(request, context=ClientCallContext(timeout=5.0))
         status = response.task.status
         assert status.state == TaskState.TASK_STATE_COMPLETED
     finally:
         await grpc_server.stop(grace=None)
 
 
-async def _send(server: A2AServer, transport: Literal["jsonrpc", "rest", "grpc"], message_id: str) -> None:
+async def _send(server: A2AServer, transport: TransportName, message_id: str) -> None:
     if transport == "grpc":
         await _send_grpc(server, message_id)
     else:
@@ -94,7 +98,7 @@ async def _send(server: A2AServer, transport: Literal["jsonrpc", "rest", "grpc"]
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["jsonrpc", "rest", "grpc"])
 async def test_only_opted_in_server_emits_a2a_spans(
-    telemetry: tuple[TracerProvider, InMemorySpanExporter], transport: Literal["jsonrpc", "rest", "grpc"]
+    telemetry: tuple[TracerProvider, InMemorySpanExporter], transport: TransportName
 ) -> None:
     provider, exporter = telemetry
     global_manager = plugins.get_global()
@@ -117,7 +121,7 @@ async def test_only_opted_in_server_emits_a2a_spans(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["jsonrpc", "rest", "grpc"])
 async def test_a2a_request_span_parents_agent_turn(
-    telemetry: tuple[TracerProvider, InMemorySpanExporter], transport: Literal["jsonrpc", "rest", "grpc"]
+    telemetry: tuple[TracerProvider, InMemorySpanExporter], transport: TransportName
 ) -> None:
     provider, exporter = telemetry
     agent = Agent("traced", config=TestConfig("pong"), middleware=[TelemetryMiddleware(tracer_provider=provider)])

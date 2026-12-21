@@ -5,6 +5,7 @@
 """Offline unit tests for BoxdSandbox; the boxd SDK is fully mocked."""
 
 import asyncio
+from functools import partial
 from pathlib import PurePosixPath
 from types import SimpleNamespace
 from typing import Any
@@ -18,6 +19,7 @@ from ag2.annotations import Variable
 from ag2.extensions.boxd.sandbox import BoxdSandbox
 from ag2.testing import Gate
 from ag2.tools.sandbox import ExecResult
+from test.extensions.boxd._helpers import create_machine_after_release
 
 
 def _result(stdout: str = "", stderr: str = "", exit_code: int = 0) -> BoxdExecResult:
@@ -316,7 +318,7 @@ class TestLifecycle:
     async def test_close_waits_for_a_machine_being_created(self) -> None:
         client = _fake_client()
         gate = Gate()
-        client.machines.create = AsyncMock(side_effect=_released_by(gate))
+        client.machines.create = AsyncMock(side_effect=partial(create_machine_after_release, gate))
         sandbox = BoxdSandbox(client=client, create_options={})
 
         running = asyncio.create_task(sandbox.exec(["true"]))
@@ -329,12 +331,3 @@ class TestLifecycle:
 
         client.machines.delete.assert_awaited_once_with("m-1")
         assert sandbox.machine_id is None
-
-
-def _released_by(gate: Gate) -> Any:
-    # A machine creation that takes until the test releases it, like a slow network round-trip.
-    async def create(**kwargs: Any) -> Any:
-        await gate.pause()
-        return SimpleNamespace(id="m-1", name="ag2-test")
-
-    return create
