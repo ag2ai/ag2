@@ -35,7 +35,7 @@ keywords = ["ai", "agent", "autogen", "ag2", "ag2.ai", "ag2ai", "agentic"]
 
 requires-python = ">=3.11"
 
-version = "1.4.3"
+version = "1.4.4"
 
 classifiers = [
     "Development Status :: 5 - Production/Stable",
@@ -108,7 +108,6 @@ bedrock = ["aiobotocore>=3.9.1,<4"]
 dashscope = ["dashscope>=2.1.2,<3"]
 typesafe = ["typesafe-sdk>=0.7.5,<0.8"]
 
-monty = ["pydantic-monty>=1.7.0,<2"]
 redis = ["redis>=8.2.0,<9"]
 # SDK only: ag2 builds spans and hands them to whatever SpanProcessor the caller
 # passes in, so the exporter (console, OTLP over http/grpc, vendor SDK) is the
@@ -123,8 +122,8 @@ perplexity = ["perplexityai>=0.30.0,<1"]
 
 # === MCP (ag2.mcp) ===
 mcp = [
-    "mcp>=2.3.0,<3",
-    "mcp-types>=2.3.0,<3",
+    "mcp>=2.4.0,<3",
+    "mcp-types>=2.4.0,<3",
     # imported directly to validate tool arguments; `mcp` requires it too, so this
     # only pins what is already installed
     "jsonschema>=4.20.0,<5",
@@ -132,7 +131,7 @@ mcp = [
 # MCP-UI resources (ag2.mcp_ui) — return renderable UI blobs from tool results
 mcp-ui = [
     "mcp-ui-server>=1.0.0",
-    "mcp>=2.3.0,<3",
+    "mcp>=2.4.0,<3",
 ]
 
 [dependency-groups]
@@ -161,7 +160,7 @@ test = [
     "respx>=0.23.0,<0.24.0", # search tests
     # starlette >=1.0 drives `starlette.testclient.TestClient` with httpx2 and warns
     # (StarletteDeprecationWarning) when it has to fall back to httpx 0.x; the 2.10
-    # floor is what mcp>=2.3 requires
+    # floor is what mcp>=2.4 requires
     "httpx2>=2.10.0,<3",
 ]
 
@@ -169,7 +168,6 @@ test = [
 # collected and run. This has no dev-extra equivalent; it is consumed directly
 # by the test CI workflow alongside the `test` group.
 optionals = [
-    "ag2[monty]",
     "ag2[redis]",
     "ag2[ag-ui]",
     "ag2[a2a]", # ag2.a2a — without it `test/a2a` importorskips itself out of the run
@@ -188,6 +186,7 @@ optionals = [
     "websockets>=14.0,<17",  # WsLink (ag2.network)
     "mistralai[realtime]>=3.9.0,<4",  # MistralRealtimeTranscriber, MistralRealtimeTTSConfig (ag2.live)
     "docker>=6.0.0,<8",  # code execution (ag2.extensions.docker)
+    "pydantic-monty>=1.7.0,<2",
     "daytona>=0.171.0,<1",
     "tenki>=1.4.0,<2",
     "boxd>=0.3.0,<1",
@@ -219,6 +218,7 @@ docs = [
     "ag2[ag-ui]",   # AG-UI is exposed in the public API by the optional `ag2.ag_ui` module
     # Extensions are not shipped as extras; install their packages directly so docs can import the modules
     "tinyfish>=0.5,<0.6",
+    "pydantic-monty>=1.7.0,<2",
     "daytona>=0.171.0,<1",
     "tenki>=1.4.0,<2",
     "boxd>=0.3.0,<1",
@@ -239,7 +239,6 @@ docs = [
     "ag2[dashscope]",                  # DashScope is exposed in the public API by the optional `ag2.config` module
     "ag2[xai]",                        # xAI is exposed in the public API by the optional `ag2.config` module
     "ag2[mistral]",                    # Mistral is exposed in the public API by the optional `ag2.config` module
-    "ag2[monty]",                      # MontyEnvironment in ag2.tools
     "ag2[redis]",                      # Redis is exposed in the public API by the optional `ag2.streams` module
     "watchdog>=4.0,<7",                # DiskKnowledgeStore (ag2.knowledge) — additional dependency
     "websockets>=14.0,<17",            # WsLink (ag2.network) — additional dependency
@@ -256,7 +255,7 @@ docs = [
     "mkdocs-redirects==1.2.3",                          # required for handling redirects natively
     "jinja2==3.1.6",
     "pyyaml==6.0.3",
-    "mcp>=2.3.0,<3",
+    "mcp>=2.4.0,<3",
 ]
 
 types = [
@@ -280,12 +279,12 @@ types = [
     # without these their imports are Any, which hides real errors (redis) or trips
     # `disallow_any_unimported` (prometheus_client)
     "ag2[redis, metrics]",
-    "ag2[monty]",
     # `ag2/textual.py` subclasses textual's `App`; unresolved, the base class is Any
     # and trips `disallow_any_unimported`. Not an extra: the TUI is an optional demo.
     "textual",
     # Extensions are not shipped as extras. Unresolved, their packages are Any, which hides
     # real errors or trips `disallow_any_unimported` in `ag2/extensions/*`.
+    "pydantic-monty>=1.7.0,<2",
     "daytona>=0.171.0,<1",
     "tenki>=1.4.0,<2",
     "boxd>=0.3.0,<1",
