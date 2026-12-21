@@ -27,6 +27,7 @@ from mcp.types import (
     ElicitRequestParams,
     ElicitResult,
     InputRequiredResult,
+    InputResponses,
     ListRootsRequest,
     ListRootsResult,
     Root,
@@ -107,8 +108,16 @@ async def accepts_blue(context: ClientRequestContext, params: ElicitRequestParam
     return accepts("blue")
 
 
-async def _call(session: ClientSession) -> CallToolResult | InputRequiredResult:
-    return await session.call_tool("paint", {"room": "kitchen"}, allow_input_required=True)
+async def _call(
+    session: ClientSession, *, input_responses: InputResponses | None = None, request_state: str | None = None
+) -> CallToolResult | InputRequiredResult:
+    return await session.call_tool(
+        "paint",
+        {"room": "kitchen"},
+        allow_input_required=True,
+        input_responses=input_responses,
+        request_state=request_state,
+    )
 
 
 async def _answer(
@@ -116,13 +125,7 @@ async def _answer(
 ) -> CallToolResult | InputRequiredResult:
     """Retry the paused call, answering the question it came back with."""
     key, _request = outstanding(paused)
-    return await session.call_tool(
-        "paint",
-        {"room": "kitchen"},
-        allow_input_required=True,
-        input_responses={key: response},
-        request_state=paused.request_state,
-    )
+    return await _call(session, input_responses={key: response}, request_state=paused.request_state)
 
 
 @pytest.mark.asyncio

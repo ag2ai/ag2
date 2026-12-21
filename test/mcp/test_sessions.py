@@ -38,36 +38,29 @@ class TestMultiTurnHistory:
         first, second = config.calls
         assert len(second.messages) > len(first.messages)
 
-    async def test_different_sessions_are_isolated(self) -> None:
-        config = RecordingConfig(TestConfig("ok"))
-        executor = AgentExecutor(Agent("a", config=config), stream_progress=False, session_store=SessionStore())
-
-        await executor.call("ask", message="first", request_context=_http_context("sess-1"))
-        await executor.call("ask", message="hello", request_context=_http_context("sess-2"))
-
-        assert config.prompts == [["first"], ["hello"]]
-        first, second = config.calls
-        assert len(second.messages) == len(first.messages)
-
-    async def test_stateless_when_sessions_disabled(self) -> None:
-        config = RecordingConfig(TestConfig("ok"))
-        executor = AgentExecutor(Agent("a", config=config), stream_progress=False, session_store=None)
-        await executor.call("ask", message="first", request_context=_http_context("sess-1"))
-        await executor.call("ask", message="second", request_context=_http_context("sess-1"))
-
-        assert config.prompts == [["first"], ["second"]]
-        first, second = config.calls
-        assert len(second.messages) == len(first.messages)
-
-    @pytest.mark.parametrize(("stateless", "session_id"), [(False, None), (True, None), (True, "client-supplied")])
-    async def test_http_without_a_server_issued_id_starts_fresh(self, stateless: bool, session_id: str | None) -> None:
+    @pytest.mark.parametrize(
+        ("first_id", "second_id", "sessions", "stateless_http"),
+        [
+            pytest.param("a", "b", True, False, id="different-sessions"),
+            pytest.param("a", "a", False, False, id="sessions-disabled"),
+            pytest.param(None, None, True, False, id="missing-header"),
+            pytest.param(None, None, True, True, id="stateless-http"),
+            pytest.param("a", "a", True, True, id="stateless-ignores-client-supplied-id"),
+        ],
+    )
+    async def test_http_turns_start_fresh_without_a_shared_session(
+        self, first_id: str | None, second_id: str | None, sessions: bool, stateless_http: bool
+    ) -> None:
         config = RecordingConfig(TestConfig("ok"))
         executor = AgentExecutor(
-            Agent("a", config=config), stream_progress=False, session_store=SessionStore(), stateless_http=stateless
+            Agent("a", config=config),
+            stream_progress=False,
+            session_store=SessionStore() if sessions else None,
+            stateless_http=stateless_http,
         )
 
-        await executor.call("ask", message="first", request_context=_http_context(session_id))
-        await executor.call("ask", message="second", request_context=_http_context(session_id))
+        await executor.call("ask", message="first", request_context=_http_context(first_id))
+        await executor.call("ask", message="second", request_context=_http_context(second_id))
 
         assert config.prompts == [["first"], ["second"]]
         first, second = config.calls

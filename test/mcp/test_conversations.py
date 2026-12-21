@@ -194,9 +194,10 @@ class TestHandshakeEraContinuity:
     era must not withdraw it from the era whose revisions prescribe it.
     """
 
-    async def test_stdio_style_stream_accumulates(self) -> None:
-        config = RecordingConfig(TestConfig("ok", "ok"))
-        server = MCPServer(_agent(config))
+    @pytest.mark.parametrize("stateless_http", [False, True])
+    async def test_stdio_style_stream_accumulates(self, stateless_http: bool) -> None:
+        config = RecordingConfig(TestConfig("ok"))
+        server = MCPServer(_agent(config), stateless=stateless_http)
 
         async with connect(server) as session:
             await session.call_tool("ask", {"message": "first"})
@@ -359,7 +360,7 @@ class TestUnknownHandle:
     """
 
     async def test_is_an_error_flagged_result_not_a_protocol_error(self) -> None:
-        server = MCPServer(_agent(RecordingConfig(TestConfig("ok"))))
+        server = MCPServer(greeter())
 
         async with connect_modern(server) as session:
             result = await session.call_tool("ask", {"message": "hi", "conversation": str(uuid4())})
@@ -403,7 +404,7 @@ def _conversation_argument(tool: MCPTool) -> dict[str, Any]:
 @pytest.mark.asyncio
 class TestAdvertisedConversationArgument:
     async def test_present_when_conversations_are_enabled(self) -> None:
-        server = MCPServer(_agent(RecordingConfig(TestConfig("ok"))))
+        server = MCPServer(greeter())
 
         async with connect(server) as session:
             (tool,) = (await session.list_tools()).tools
@@ -412,7 +413,7 @@ class TestAdvertisedConversationArgument:
         assert tool.input_schema["required"] == ["message"]
 
     async def test_absent_when_conversations_are_disabled(self) -> None:
-        server = MCPServer(_agent(RecordingConfig(TestConfig("ok"))), sessions=False)
+        server = MCPServer(greeter(), sessions=False)
 
         async with connect(server) as session:
             (tool,) = (await session.list_tools()).tools
@@ -421,7 +422,7 @@ class TestAdvertisedConversationArgument:
 
     async def test_description_states_the_configured_lifetime(self) -> None:
         server = MCPServer(
-            _agent(RecordingConfig(TestConfig("ok"))),
+            greeter(),
             sessions=SessionConfig(max_sessions=64, ttl=900.0),
         )
 
@@ -537,7 +538,7 @@ class TestRegistryGuaranteesApplyToHandles:
 async def test_custom_tools_are_untouched() -> None:
     """The handle applies to the conversational tool; a custom tool's state is its own."""
     server = MCPServer(
-        _agent(RecordingConfig(TestConfig("ok"))),
+        greeter(),
         tools=[MCPFunctionTool(name="echo", description="Echo", handler=_echo)],
     )
 

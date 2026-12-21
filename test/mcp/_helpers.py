@@ -92,7 +92,8 @@ def asking_agent(
     *,
     questions: Sequence[str] = ("What colour?",),
     timeout: float | None = None,
-    gate: Gate | None = None,
+    before_input: Gate | None = None,
+    after_input: Gate | None = None,
     hitl_hook: HumanHook | None = None,
 ) -> Agent:
     """An agent whose one tool asks the human ``questions``, in order.
@@ -106,14 +107,16 @@ def asking_agent(
             asked.runs += 1
         collected: list[str] = []
         try:
-            if gate is not None:
-                await gate.pause()
+            if before_input is not None:
+                await before_input.pause()
             for question in questions:
                 answer = await ctx.input(question, timeout=timeout)
                 collected.append(answer)
                 if asked is not None:
                     asked.answers.append(answer)
                     asked.outcomes.append("answered")
+            if after_input is not None:
+                await after_input.pause()
         except BaseException as exc:
             if asked is not None:
                 asked.outcomes.append(type(exc).__name__)
@@ -226,12 +229,6 @@ async def asks_twice(turn: SuspendedTurn) -> CallToolResult:
     await turn.ask(input_request("First?"))
     await turn.ask(input_request("Second?"))
     return _finished()
-
-
-async def asks_then_works(turn: SuspendedTurn, gate: Gate) -> CallToolResult:
-    """Stand in for a held turn that, once answered, is busy rather than parked."""
-    await turn.ask(input_request("First?"))
-    return await held_turn(gate)
 
 
 async def held_turn(gate: Gate) -> CallToolResult:
