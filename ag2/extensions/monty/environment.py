@@ -12,6 +12,7 @@ from typing import Any, ClassVar, Literal, Self, TypedDict
 
 from pydantic_monty import (
     AsyncMonty,
+    AsyncMontySession,
     CollectString,
     ExternalModule,
     MontyError,
@@ -86,6 +87,12 @@ class _CheckoutOptions(TypedDict):
     print_flush_interval: float | None
 
 
+def _require_active_turn(state: _TurnState | None) -> dict[object, Any]:
+    if state is None or state.resources is None:
+        raise ValueError("Monty scope='turn' requires an active agent turn")
+    return state.resources
+
+
 @dataclass(slots=True)
 class _TurnSession:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -117,18 +124,20 @@ class _MontySandbox:
     async def aclose(self) -> None:
         self._open = False
 
-    def _session(self) -> _TurnSession | None:
-        # A retained interpreter must not keep the snapshot alive past turn exit.
-        if self.turn_state is None:
-            return None
-        resources = self.turn_state.resources
-        if resources is None:
-            raise ValueError("Monty scope='turn' requires an active agent turn")
+    def _turn_session(self) -> _TurnSession:
+        resources = _require_active_turn(self.turn_state)
         key = self.environment._turn_key
         if key not in resources:
             resources[key] = _TurnSession()
         session: _TurnSession = resources[key]
         return session
+
+    async def _restore_turn(self, session: AsyncMontySession) -> None:
+        # Look up the snapshot only after checkout, and check again before running user code.
+        previous = self._turn_session().snapshot
+        if previous is not None:
+            await session.load_session(previous)
+            _require_active_turn(self.turn_state)
 
     def _execution_limits(self, timeout: float | None) -> ResourceLimits:
         limits: ResourceLimits = {
@@ -166,17 +175,19 @@ class _MontySandbox:
         output = CollectString(max_bytes=4 * self._result_limit)
         callback = self.environment.print_callback
         try:
-            turn = self._session()
-            async with asyncio.timeout(timeout), turn.lock if turn else nullcontext():
+            # Keep only the lock while queued: the turn can end during either wait.
+            lock = self._turn_session().lock if self.turn_state is not None else nullcontext()
+            async with asyncio.timeout(timeout), lock:
+                if self.turn_state is not None:
+                    _require_active_turn(self.turn_state)
                 pool = await self.environment._get_pool()
                 async with pool.checkout(
                     limits=self._execution_limits(timeout),
                     external_modules=self.environment.external_modules,
                     **self.checkout,
                 ) as session:
-                    # Only restore bytes produced locally by this environment and turn.
-                    if turn is not None and turn.snapshot is not None:
-                        await session.load_session(turn.snapshot)
+                    if self.turn_state is not None:
+                        await self._restore_turn(session)
                     with ExitStack() as stack:
                         mounts = [stack.enter_context(spec._open()) for spec in self.mounts]
                         value = await session.feed_run(
@@ -190,13 +201,14 @@ class _MontySandbox:
                             external_lookup=self.environment.external_lookup,
                         )
                     result = self._result(output.output, value, 0)
-                    if turn is None or result.exit_code:
+                    if self.turn_state is None or result.exit_code:
                         return result
+                    _require_active_turn(self.turn_state)
                     snapshot = await session.dump()
                     if len(snapshot) > self.environment.max_snapshot_bytes:
                         return CodeRunResult("Monty snapshot too large. State unchanged; retain less data.", 1)
                 # Commit only after checkout cleanup succeeds; no await after publication.
-                turn.snapshot = snapshot
+                self._turn_session().snapshot = snapshot
                 return result
         except TimeoutError as exc:
             detail = str(exc) or f"execution exceeded {timeout}s"
@@ -325,9 +337,8 @@ class MontyEnvironment:
         """Resolve per-call options without starting a worker until code runs."""
         turn_state = None
         if self.scope == "turn":
-            if context is None or context._turn_state is None or context._turn_state.resources is None:
-                raise ValueError("Monty scope='turn' requires an active agent turn")
-            turn_state = context._turn_state
+            turn_state = context._turn_state if context is not None else None
+            _require_active_turn(turn_state)
         cwd = self._resolve(self.cwd, "cwd", context)
         return _MontySandbox(
             environment=self,
