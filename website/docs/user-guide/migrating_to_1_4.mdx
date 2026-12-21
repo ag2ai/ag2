@@ -16,7 +16,7 @@ Before upgrading:
 | `#!python OpenAIConfig` selecting Chat Completions | `#!python OpenAICompletionsConfig`, or `#!python OpenAIConfig` / `#!python OpenAIResponsesConfig` for the Responses API |
 | `#!python temperature`, `#!python top_p`, `#!python top_k` on `#!python AnthropicConfig` | Remove these arguments; the API rejects them |
 | `anthropic` 1.x | `anthropic>=2,<3` |
-| `google-genai` 2.x | `google-genai>=3.2,<4` |
+| `google-genai` versions below 3.11 | `google-genai>=3.11,<4` |
 | `#!python Agent(assembly=...)` | `#!python middleware=[Middleware(AssemblerMiddleware, ...), Middleware(HaltCheckMiddleware)]` |
 | `#!python Agent(knowledge=KnowledgeConfig(...))` | `#!python plugins=[KnowledgePlugin(...)]` |
 | `#!python Agent(tasks=TaskConfig(...))`, `#!python Agent.tasks`, `#!python run_subtask` / `#!python run_subtasks` | Worker Agents exposed through `#!python Agent.as_tool()` |
@@ -65,7 +65,7 @@ If you pass `#!python AnthropicConfig` options positionally, rewrite them as nam
 
 ## google-genai 3.x
 
-`ag2[gemini]` requires `google-genai>=3.2,<4`. Upgrade with `pip install -U "google-genai>=3.2,<4"`. Developer API requests now go to `v1` by default; set `#!python api_version="v1beta"` for the `-latest` aliases and the `-preview` models that exist only there. See [Gemini API Version and HTTP Client](/docs/user-guide/model_configuration#gemini-api-version-and-http-client). For realtime sessions, see [Gemini Live configuration](/docs/user-guide/live/live_agent#providers).
+`ag2[gemini]` requires `google-genai>=3.11,<4`. Upgrade with `pip install -U "google-genai>=3.11,<4"`. Developer API requests now go to `v1` by default; set `#!python api_version="v1beta"` for the `-latest` aliases and the `-preview` models that exist only there. See [Gemini API Version and HTTP Client](/docs/user-guide/model_configuration#gemini-api-version-and-http-client). For realtime sessions, see [Gemini Live configuration](/docs/user-guide/live/live_agent#providers).
 
 ## Context policies: `#!python assembly=`
 
