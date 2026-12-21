@@ -1,0 +1,96 @@
+---
+title: ImagineArt
+sidebarTitle: ImagineArt
+---
+
+`ImagineArtToolkit` gives an agent two media tools powered by [ImagineArt](https://www.imagine.art){.external-link target="_blank"}: image generation from a text prompt, and a lip-synced talking video from a photo plus a voice clip. Use it when an agent needs to produce a picture or a short presenter-style clip and hand back a URL.
+
+!!! note
+    An ImagineArt API key is required, and no extra package is needed: the toolkit talks to the REST API with `httpx`, which AG2 already depends on. Create a key at [platform.imagine.art](https://platform.imagine.art){.external-link target="_blank"}, then pass `api_key=...` or set the `IMAGINE_API_KEY` environment variable, which is read at call time when `api_key` is omitted.
+
+```python linenums="1"
+from ag2 import Agent
+from ag2.config import AnthropicConfig
+from ag2.extensions.tools.media import ImagineArtToolkit
+
+agent = Agent(
+    "illustrator",
+    config=AnthropicConfig(model="claude-sonnet-5"),
+    tools=[ImagineArtToolkit()],
+)
+```
+
+Generation runs asynchronously on ImagineArt's side. Each tool submits the job, polls the status endpoint until it finishes, and returns the output URLs, so one tool call takes a few seconds for an image and longer for video. A failed generation raises `RuntimeError` with ImagineArt's message; a generation still running after `max_wait` seconds (600 by default) raises `TimeoutError` naming the generation id.
+
+## Tools
+
+| Tool | Description |
+| :--- | :--- |
+| `imagineart_generate_image` | Generate an image from a text prompt and return its URLs. The model can also pass an `aspect_ratio` such as `16:9` per call |
+| `imagineart_generate_video` | Turn a photo and a 1-60 second voice clip, both public https URLs, into a lip-synced 720p video and return its URL |
+
+## Shared defaults
+
+Constructor defaults are applied to the toolkit's default `imagineart_generate_image` tool:
+
+```python linenums="1"
+toolkit = ImagineArtToolkit(
+    model="imagineart-2.0",  # image model id
+    aspect_ratio="16:9",     # omit for the model's own default
+    poll_interval=3.0,       # seconds between status checks
+    max_wait=600.0,          # give up after this many seconds
+)
+```
+
+The image `model` is any text-to-image model id from the [ImagineArt model reference](https://docs.imagine.art/api/model-reference){.external-link target="_blank"}. Which aspect ratios are accepted depends on the model; an unsupported value comes back as an API error.
+
+## Picking a subset of tools
+
+Each tool is exposed as a factory method on the toolkit (`toolkit.generate_image()`, `toolkit.generate_video()`). Call the method to get a ready-to-use tool, then pass only the ones you need to the agent:
+
+```python linenums="1"
+toolkit = ImagineArtToolkit()
+
+agent = Agent(
+    "illustrator",
+    config=config,
+    tools=[toolkit.generate_image(aspect_ratio="9:16")],
+)
+```
+
+Every factory method also accepts `name` and `description` overrides for the registered tool. The `toolkit.generate_image()` defaults (`model`, `aspect_ratio`) also accept a `Variable` for deferred context resolution.
+
+## Connection settings
+
+The toolkit opens one `httpx.AsyncClient` per request. Override how that client connects:
+
+```python linenums="1"
+toolkit = ImagineArtToolkit(
+    base_url="https://api.imagine.art",  # override to route through your own gateway
+    timeout=60.0,                         # per-request timeout in seconds
+    proxy="http://proxy.internal:3128",
+    verify=True,                          # set False only to skip TLS verification
+)
+```
+
+A non-2xx response raises `httpx.HTTPStatusError` with ImagineArt's own error message, for example for an unknown model or an invalid input URL. A rate-limited response also reports its `Retry-After` value.
+
+## Result
+
+`imagineart_generate_image` returns an `ImagineArtImageResult`:
+
+| Field | Description |
+| :--- | :--- |
+| `generation_id` | The ImagineArt generation id |
+| `model` | The image model that ran |
+| `image_urls` | URLs of the generated images |
+
+`imagineart_generate_video` returns an `ImagineArtVideoResult`:
+
+| Field | Description |
+| :--- | :--- |
+| `generation_id` | The ImagineArt generation id |
+| `model` | The video model that ran |
+| `video_urls` | URLs of the generated videos |
+
+Request parameters and response fields are documented in the [ImagineArt API docs](https://docs.imagine.art/api/model-reference){.external-link target="_blank"}.
