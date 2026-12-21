@@ -54,24 +54,24 @@ AG2 supports both ways MCP servers are typically wired into an agent:
 
 ### Authenticate to a remote server
 
-Most real-world MCP servers require authentication. `MCPServerConfig` is keyword-only, so every setting names itself:
+Read the token from the environment and use `allowed_tools` to select the tools the agent can see. For example, set `GAINFLOW_API_KEY` in the environment to expose only `scrape_url` from Gainflow's hosted server. `MCPServerConfig` takes keyword arguments.
 
 ```python linenums="1"
+import os
 from ag2 import Agent
 from ag2.tools import MCPServerConfig, MCPToolkit
 
-agent = Agent(
-    name="Weather bot",
-    tools=[
-        MCPToolkit(
-            MCPServerConfig(
-                server_url="https://my-mcp-url.example.com",
-                authorization_token="XXXXXX",
-            )
-        )
-    ],
+pages = MCPToolkit(
+    MCPServerConfig(
+        server_url="https://mcp.gainflow.ai/mcp",
+        authorization_token=os.environ["GAINFLOW_API_KEY"],
+        allowed_tools=["scrape_url"],
+    )
 )
+agent = Agent(name="Page reader", tools=[pages])
 ```
+
+Discovery happens on first use. To check a price with your configured model, ask the agent to read a public pricing page and quote the source URL, rate and billing period together. A page read consumes Gainflow credits. The allowlist limits the tools visible to this agent. It does not change the token's permissions on the server.
 
 ### Launch a local server over stdio
 
