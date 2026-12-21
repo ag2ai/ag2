@@ -31,6 +31,7 @@ from openai.types.realtime.realtime_audio_input_turn_detection_param import Sema
 
 from ag2.context import ConversationContext
 from ag2.events import (
+    AudioInterruptedEvent,
     DataInput,
     ModelMessage,
     ModelMessageChunk,
@@ -328,6 +329,11 @@ class RealTimeConfig(RealtimeConfig):
         audio_input = audio.get("input") if audio else None
         transcription = audio_input.get("transcription") if audio_input else None
         transcription_model = transcription.get("model") if transcription else None
+        # Use the requested policy until session.updated confirms the server settings.
+        interrupt_on_speech = True
+        if audio_input and "turn_detection" in audio_input:
+            turn_detection = audio_input["turn_detection"]
+            interrupt_on_speech = turn_detection is not None and turn_detection.get("interrupt_response", True)
 
         async with self.client.realtime.connect(model=self.model) as conn:
             await conn.session.update(session=final_session)
@@ -343,7 +349,13 @@ class RealTimeConfig(RealtimeConfig):
                 context.stream.where(ToolResultEvent).sub_scope(_forward_tool_result),
             ):
                 recv_task = asyncio.create_task(
-                    _pump_events(conn, context, self.model, transcription_model=transcription_model)
+                    _pump_events(
+                        conn,
+                        context,
+                        self.model,
+                        transcription_model=transcription_model,
+                        interrupt_on_speech=interrupt_on_speech,
+                    )
                 )
 
                 try:
@@ -428,10 +440,21 @@ async def _pump_events(
     model: str,
     *,
     transcription_model: str | None,
+    interrupt_on_speech: bool,
 ) -> None:
     text = ""
     async for event in conn:
-        if event.type == "conversation.item.input_audio_transcription.delta":
+        if event.type == "session.updated" and event.session.type == "realtime":
+            audio = event.session.audio
+            audio_input = audio.input if audio else None
+            # A missing field leaves the policy unchanged; explicit null disables VAD.
+            if audio_input is not None and "turn_detection" in audio_input.model_fields_set:
+                turn_detection = audio_input.turn_detection
+                if turn_detection is None:
+                    interrupt_on_speech = False
+                elif turn_detection.interrupt_response is not None:
+                    interrupt_on_speech = turn_detection.interrupt_response
+        elif event.type == "conversation.item.input_audio_transcription.delta":
             if event.delta is not None:
                 await context.send(TranscriptionChunkEvent(event.delta))
         elif event.type == "conversation.item.input_audio_transcription.completed":
@@ -441,6 +464,10 @@ async def _pump_events(
                     UsageEvent(usage, kind="transcription", model=transcription_model, provider="openai"),
                 )
             await context.send(TranscriptionCompletedEvent(event.transcript))
+        elif event.type == "input_audio_buffer.speech_started" and interrupt_on_speech:
+            # The user started talking. The server stops a reply in progress,
+            # but audio it already sent may still be queued in the player.
+            await context.send(AudioInterruptedEvent())
         elif event.type == "response.output_audio.delta":
             await context.send(SynthesizedAudioEvent(base64.b64decode(event.delta)))
         elif (
