@@ -412,14 +412,17 @@ async def _handle_server_content(
 class _InputTranscription:
     """The user's speech in the current utterance, sent as chunks and then as one completed transcript.
 
-    Conversational Live models since Gemini 3 send whole utterances without
-    `finished`. Gemini 2.x sends fragments. Live Translate also sends fragments,
-    but instead of turn boundaries we observed empty input transcriptions
-    during silence. Use the first empty one to complete the buffered speech.
+    The Live API does not guarantee the order of input transcriptions relative
+    to other server messages. A fragment arriving after a turn boundary can
+    therefore join the next utterance.
+    https://ai.google.dev/api/live#BidiGenerateContentServerContent
 
-    The Live API does not order the input transcription against the other
-    server messages, so a fragment that arrives after one of those boundaries
-    completes with the next utterance.
+    Live Translate processes speech continuously without waiting for turns.
+    https://ai.google.dev/gemini-api/docs/live-api/live-translate#live-agent-vs-live-translation
+
+    In live API tests, both 3.5 and 4 Live Translate sent empty input
+    transcriptions during pauses. We use the first one after speech as a
+    heuristic, not a documented end-of-utterance signal.
     """
 
     mode: Literal["utterance", "fragments", "translate"]
@@ -427,6 +430,9 @@ class _InputTranscription:
 
     @classmethod
     def for_model(cls, model: str) -> "_InputTranscription":
+        # This split is based on live API tests, not a model naming guarantee.
+        # Gemini 2.5 and Live Translate sent fragments. Conversational Gemini 3.x,
+        # Gemini 4 Live and Gemini Live 1 sent whole utterances without `finished`.
         name = model.rsplit("/", 1)[-1]
         if not name.startswith("gemini-") or "-live" not in name:
             return cls("fragments")
