@@ -3,14 +3,46 @@ title: Code Execution
 sidebarTitle: Code Execution
 ---
 
+`DaytonaEnvironment` accepts [`Variable`](/docs/user-guide/context/variables) markers for `api_key`, `api_url`, `target`, `image`, `snapshot`, and `env_vars`. `TenkiEnvironment` accepts them for `api_key`, `api_url`, `workspace_id`, `image`, and `env_vars`. `E2BEnvironment` accepts them for `api_key`, `template`, and `env_vars`. `BoxdEnvironment` accepts them for `api_key`, `base_url`, `region`, `name`, `image`, `env_vars`, and `labels`. `Kosa8Environment` accepts them for `api_key`, `base_url`, `template`, `region`, `name`, `env_vars`, and `labels`. `DockerEnvironment` accepts them for `image`, `env_vars`, and `network_mode`. Variables resolve from `context.variables` on the first `run_code` call — useful for multi-tenant setups:
+The same pattern works with `E2BEnvironment`, `TenkiEnvironment`, `BoxdEnvironment`, `Kosa8Environment`, `DockerEnvironment` (container stopped + removed), and any other backend that implements `__aenter__` / `__aexit__`.
+  <Tab title="kosa8">
+[kosa8](https://kosa8.com/){.external-link target="_blank"} runs each sandbox as a microVM, with sleep/wake that keeps memory, fork and a per-sandbox egress policy. It can also run on your own hosts.
+
+```bash
+pip install "ag2[anthropic]"
+```
+
+```python linenums="1"
+from ag2 import Agent
+from ag2.config import AnthropicConfig
+from ag2.extensions.kosa8 import Kosa8Environment
+from ag2.tools import SandboxCodeTool
+
+env = Kosa8Environment()
+async with env:
+    agent = Agent(
+        "analyst",
+        config=AnthropicConfig(model="claude-sonnet-5"),
+        tools=[SandboxCodeTool(env.code_environment())],
+    )
+    reply = await agent.ask("Compute the 50th Fibonacci number in Python.")
+    print(await reply.content())
+```
+
+`Kosa8Environment` talks to the kosa8 REST API with `httpx`, so it needs no extra package. It reads `KOSA8_API_KEY` and `KOSA8_API_URL` from the environment by default. The default `python` template is Python 3.12 on Alpine, with `python` and busybox `sh` but no `bash`; `code_environment()` runs `bash` snippets with `sh`. See the [kosa8 extension guide](/docs/user-guide/extensions/kosa8) for templates, lifetime and networking.
+  </Tab>
+
+Six environments are available: **E2B**, **Tenki**, **Daytona**, **boxd** and **kosa8** (hosted), plus **Docker** (local container). You can also implement your own — see the **Custom** tab below.
 # Code Execution
 
 AG2 supports two ways to let an agent run code: have the LLM provider execute it inside their own sandbox, or run it client-side through a sandboxed backend you control. Both produce the same conversational pattern — the model writes code, code runs, results come back — but the trade-offs are different.
 
 | | Built-in Provider | Client-side (`SandboxCodeTool`) |
 | :--- | :--- | :--- |
+| **Where it runs** | Provider's sandbox | A `CodeEnvironment` you supply (E2B, Tenki, Daytona, boxd, kosa8, Docker, custom) |
 | **Where it runs** | Provider's sandbox | A backend you supply (Monty, E2B, Tenki, Daytona, boxd, Docker, custom) |
 | **Setup** | Add the tool, done | Choose / configure a backend |
+| **Cost** | Bundled in provider tokens | Your sandbox bill (E2B/Tenki/Daytona/boxd/kosa8) or free (local Docker) |
 | **Cost** | Bundled in provider tokens | Your sandbox bill (E2B/Tenki/Daytona/boxd) or free (local Docker) |
 | **Custom packages, images** | No | Backend-dependent |
 | **State persistence** | Provider-defined | Backend-dependent |
@@ -42,6 +74,7 @@ See the [Built-in Tools page](/docs/user-guide/tools/builtin_tools#code-executio
 `SandboxCodeTool` exposes a `run_code(code, language)` function the agent can call. Because it's a regular function tool, it works on **any** model provider. The tool wraps an `InterpreterFactory` such as `MontyEnvironment` in an `InterpreterAdapter` for direct execution. It wraps a command-based `SandboxFactory` in a `CodeAdapter`. You can also pass a ready-to-use [`CodeEnvironment`](https://github.com/ag2ai/ag2/blob/main/ag2/tools/code/environment/base.py){.external-link target="_blank"}.
 
 !!! note "`environment` is required"
+    `SandboxCodeTool` has no default backend. Pass `E2BEnvironment`, `TenkiEnvironment().code_environment()`, `DaytonaEnvironment`, `BoxdEnvironment`, `Kosa8Environment().code_environment()`, `DockerEnvironment`, or your own `CodeEnvironment` implementation. Tenki needs the `code_environment()` call because its guest image ships `python3` rather than `python`; kosa8 needs it because its Alpine templates ship `sh` rather than `bash`.
     `SandboxCodeTool` has no default backend. Pass `MontyEnvironment`, `E2BEnvironment`, `TenkiEnvironment().code_environment()`, `DaytonaEnvironment`, `BoxdEnvironment`, `DockerEnvironment`, or your own `CodeEnvironment` implementation. Tenki needs the `code_environment()` call because its guest image ships `python3` rather than `python`.
 
 !!! note "When to use this"
