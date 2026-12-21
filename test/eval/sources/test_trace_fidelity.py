@@ -12,6 +12,7 @@ a divergence between what telemetry emits and what scorers expect surfaces here
 rather than silently scoring a replayed trace incorrectly.
 """
 
+import asyncio
 import gc
 
 import pytest
@@ -20,11 +21,11 @@ from dirty_equals import HasAttributes, IsInstance, IsJson, IsPartialDict, IsStr
 pytest.importorskip("opentelemetry.sdk")
 
 from opentelemetry.propagate import inject
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from ag2 import Agent, MemoryStream
+from ag2 import Agent, Context, MemoryStream, observer
 from ag2.eval import (
     DirectoryTraceSource,
     Feedback,
@@ -50,9 +51,15 @@ from ag2.eval.sources import readable_span_to_data
 from ag2.eval.sources.trace_source import save_trace
 from ag2.eval.trace import TokenUsage, Trace
 from ag2.events import (
+    ChildEvent,
     DataInput,
+    HaltEvent,
     ModelMessage,
+    ModelRequest,
     ModelResponse,
+    ObserverCompleted,
+    ObserverStarted,
+    TaskCancelled,
     TextInput,
     ToolCallEvent,
     ToolCallsEvent,
@@ -64,6 +71,7 @@ from ag2.events import (
 )
 from ag2.middleware import ConditionalMiddleware, HistoryLimiter
 from ag2.middleware.builtin.telemetry import TelemetryMiddleware
+from ag2.observers import Observer
 from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import tool
 from ag2.tools.final import ClientTool
@@ -547,10 +555,36 @@ class TestFinalToolReplay:
         assert failure.value == "none"
         assert trace.exception is None
 
-    async def test_forced_model_reply_is_not_a_final_tool(self, otel_provider) -> None:
+    async def test_uncaptured_final_tool_does_not_grade_the_plan(self, otel_provider) -> None:
+        exporter, provider = otel_provider
+        telemetry = TelemetryMiddleware(tracer_provider=provider, max_tool_result_chars=0)
+        plan = ModelResponse(ModelMessage("checking cache"), tool_calls=ToolCallsEvent([ToolCallEvent("cache")]))
+        agent = Agent(
+            "assistant",
+            tools=[cache],
+            config=TestConfig(plan),
+            middleware=[ConditionalMiddleware(telemetry, ModelRequest)],
+        )
+        reply = await agent.ask("Go")
+        assert reply.body == "cached answer"
+        trace = readable_spans_to_trace(exporter.get_finished_spans())
+        source = InMemoryTraceSource([(TraceRef("case"), trace)])
+        run = await evaluate_traces(source, scorers=[recorded_answer], store_dir=None)
+        [task] = run.tasks
+        [answer] = task.feedback
+        assert trace.has_final_answer
+        assert answer.detail == {}
+
+    @pytest.mark.parametrize("with_calls", [False, True])
+    async def test_forced_model_reply_is_not_a_final_tool(self, otel_provider, with_calls: bool) -> None:
         exporter, provider = otel_provider
         text = "partial model answer longer than the tool limit"
-        response = ModelResponse(ModelMessage(text), response_force=True, finish_reason="incomplete")
+        response = ModelResponse(
+            ModelMessage(text),
+            response_force=True,
+            finish_reason="incomplete",
+            tool_calls=ToolCallsEvent([ToolCallEvent("cache")] if with_calls else []),
+        )
         agent = Agent(
             "assistant",
             config=TestConfig(response),
@@ -644,8 +678,199 @@ async def test_run_agent_with_application_telemetry(otel_provider, worker_failur
     assert app_answer.detail == answer.detail
 
 
+class FailingUsageProcessor(SpanProcessor):
+    def on_end(self, span: ReadableSpan) -> None:
+        if span.name.startswith("record_usage "):
+            raise RuntimeError("export failed")
+
+
+@observer(ObserverStarted)
+async def spend_at_start(event: ObserverStarted, ctx: Context) -> None:
+    await ctx.send(UsageEvent(Usage(prompt_tokens=3)))
+
+
+@observer(UsageEvent)
+async def yield_during_accounting(event: UsageEvent) -> None:
+    await asyncio.sleep(0)
+
+
+@observer(UsageEvent)
+async def halt_on_worker_budget(event: UsageEvent) -> None:
+    if event.agent_name == "worker" and event.usage.prompt_tokens == 7:
+        await event.origin.send(HaltEvent(reason="budget", source="test"))
+
+
+@observer(UsageEvent)
+async def synchronize_spend(event: UsageEvent, ctx: Context) -> None:
+    if event.usage.prompt_tokens == 7:
+        await ctx.dependencies["barrier"].wait()
+
+
+@observer(UsageEvent)
+async def halt_via_gather(event: UsageEvent) -> None:
+    if event.agent_name == "worker" and event.usage.prompt_tokens == 7:
+        await asyncio.gather(event.origin.send(HaltEvent(reason="budget", source="test")))
+
+
+@observer(UsageEvent)
+async def block_accounting(event: UsageEvent, ctx: Context) -> None:
+    ctx.dependencies["blocked"].set()
+    await asyncio.Event().wait()
+
+
+@observer(UsageEvent)
+async def fail_during_accounting(event: UsageEvent) -> None:
+    if event.usage.prompt_tokens == 7:
+        raise RuntimeError("observer failed")
+
+
+@tool
+async def spend(ctx: Context) -> str:
+    try:
+        await ctx.send(UsageEvent(Usage(prompt_tokens=7)))
+    finally:
+        if ctx.tool_call_id == "slow":
+            await asyncio.sleep(0.01)
+        ctx.dependencies["cleaned"].append(ctx.tool_call_id)
+    return "done"
+
+
+@observer(ObserverCompleted)
+async def spend_on_cleanup(event: ObserverCompleted, ctx: Context) -> None:
+    await ctx.send(UsageEvent(Usage(prompt_tokens=7)))
+
+
+@observer(UsageEvent)
+async def spend_during_accounting(event: UsageEvent, ctx: Context) -> None:
+    if event.usage.prompt_tokens == 3:
+        await ctx.send(UsageEvent(Usage(prompt_tokens=7)))
+
+
 @pytest.mark.asyncio
 class TestStackedTelemetry:
+    async def test_usage_before_telemetry_starts_reaches_both_exporters(self, otel_provider) -> None:
+        app, provider = otel_provider
+        child, other = _local_provider()
+        worker = Agent(
+            "worker",
+            config=TestConfig("done"),
+            observers=[spend_at_start],
+            middleware=[TelemetryMiddleware(tracer_provider=other)],
+        )
+        parent = Agent(
+            "lead",
+            config=TestConfig(ToolCallEvent("task_worker", arguments='{"objective":"try"}'), "ok"),
+            tools=[worker.as_tool(description="Research")],
+            middleware=[TelemetryMiddleware(tracer_provider=provider)],
+        )
+        reply = await parent.ask("Go")
+        [record] = await reply.history.where(UsageEvent).all()
+        for exporter in (app, child):
+            trace = readable_spans_to_trace(exporter.get_finished_spans())
+            assert [e.event_id for e in trace.events_of(UsageEvent)] == [record.event_id]
+
+    async def test_failing_usage_processor_does_not_prevent_other_exports_or_persistence(self, otel_provider) -> None:
+        app, provider = otel_provider
+        broken = TracerProvider()
+        broken.add_span_processor(FailingUsageProcessor())
+        agent = Agent(
+            "worker",
+            config=TestConfig(UsageEvent(Usage(prompt_tokens=7)), "ok"),
+            middleware=[TelemetryMiddleware(tracer_provider=broken), TelemetryMiddleware(tracer_provider=provider)],
+        )
+        reply = await agent.ask("Go")
+        [record] = await reply.history.where(UsageEvent).all()
+        trace = readable_spans_to_trace(app.get_finished_spans())
+        assert [e.event_id for e in trace.events_of(UsageEvent)] == [record.event_id]
+
+    async def test_external_cancel_interrupts_delivery_without_leaking_usage(self, otel_provider) -> None:
+        app, provider = otel_provider
+        child, other = _local_provider()
+        worker_stream, parent_stream = MemoryStream(), MemoryStream()
+        worker = Agent(
+            "worker",
+            config=TestConfig(UsageEvent(Usage(prompt_tokens=7)), "unreachable"),
+            middleware=[TelemetryMiddleware(tracer_provider=other)],
+        )
+        parent = Agent(
+            "lead",
+            config=TestConfig(ToolCallEvent("task_worker", arguments='{"objective":"try"}'), "unreachable"),
+            tools=[worker.as_tool(description="Research", stream=worker_stream)],
+            middleware=[TelemetryMiddleware(tracer_provider=provider)],
+            observers=[halt_on_worker_budget, block_accounting],
+        )
+        blocked = asyncio.Event()
+        async with asyncio.timeout(3):
+            turn = asyncio.create_task(parent.ask("Go", stream=parent_stream, dependencies={"blocked": blocked}))
+            await blocked.wait()
+            turn.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await turn
+        for stream, exporter in ((worker_stream, child), (parent_stream, app)):
+            [record] = await stream.history.where(UsageEvent).all()
+            plain = Agent("other", config=TestConfig(UsageEvent(Usage(prompt_tokens=5)), "ok"))
+            await plain.ask("Again", stream=stream)
+            trace = readable_spans_to_trace(exporter.get_finished_spans())
+            assert trace.tokens == TokenUsage(input=7, output=0)
+            assert [e.event_id for e in trace.events_of(UsageEvent)] == [record.event_id]
+
+    @pytest.mark.parametrize(
+        ("source", "worker_observers", "parent_observers"),
+        [
+            pytest.param("model", [yield_during_accounting], [halt_on_worker_budget], id="model"),
+            pytest.param("tool", [yield_during_accounting], [halt_on_worker_budget], id="tool"),
+            pytest.param("observer", [spend_on_cleanup], [halt_on_worker_budget], id="cleanup"),
+            pytest.param("observer", [spend_during_accounting], [halt_on_worker_budget], id="nested"),
+            pytest.param("parallel", [synchronize_spend], [halt_on_worker_budget], id="parallel"),
+            pytest.param("parallel", [], [halt_on_worker_budget, synchronize_spend], id="parent_barrier"),
+            pytest.param("model", [yield_during_accounting], [halt_via_gather], id="gather"),
+            pytest.param("tool", [fail_during_accounting], [halt_on_worker_budget], id="error"),
+        ],
+    )
+    async def test_inline_halt_keeps_the_triggering_usage_in_both_exports(
+        self, otel_provider, source: str, worker_observers: list[Observer], parent_observers: list[Observer]
+    ) -> None:
+        app, provider = otel_provider
+        child, other = _local_provider()
+        initial = UsageEvent(Usage(prompt_tokens=3))
+        calls = [ToolCallEvent("spend", id="slow")] if source in ("tool", "parallel") else []
+        if source == "parallel":
+            calls.append(ToolCallEvent("spend", id="fast"))
+        if calls:
+            config = TestConfig(initial, calls, "done", raise_tool_errors=False)
+        elif source == "model":
+            config = TestConfig(initial, UsageEvent(Usage(prompt_tokens=7)), "done")
+        else:
+            config = TestConfig(initial, "done")
+        worker = Agent(
+            "worker",
+            config=config,
+            tools=[spend],
+            middleware=[TelemetryMiddleware(tracer_provider=other)],
+            observers=worker_observers,
+        )
+        parent = Agent(
+            "lead",
+            config=TestConfig(ToolCallEvent("task_worker", arguments='{"objective":"try"}'), "stopped"),
+            tools=[worker.as_tool(description="Research")],
+            middleware=[TelemetryMiddleware(tracer_provider=provider)],
+            observers=parent_observers,
+        )
+        cleaned: list[str] = []
+        async with asyncio.timeout(3):
+            reply = await parent.ask("Go", dependencies={"barrier": asyncio.Barrier(2), "cleaned": cleaned})
+        assert sorted(cleaned) == sorted(call.id for call in calls)
+        [cancelled] = await reply.history.where(TaskCancelled).all()
+        assert cancelled.reason == "budget"
+        parent_trace = readable_spans_to_trace(app.get_finished_spans())
+        child_trace = readable_spans_to_trace(child.get_finished_spans())
+        expected = TokenUsage(input=17 if source == "parallel" else 10, output=0)
+        assert parent_trace.tokens == expected
+        assert child_trace.tokens == expected
+        history_ids = {e.event_id for e in await reply.history.where(UsageEvent).all()}
+        for trace in (parent_trace, child_trace):
+            assert {e.event_id for e in trace.events_of(UsageEvent)} == history_ids
+
     @pytest.mark.parametrize("capture", [True, False])
     @pytest.mark.parametrize("failed", [True, False])
     async def test_split_exporters_keep_worker_private(self, otel_provider, capture: bool, failed: bool) -> None:
@@ -832,6 +1057,107 @@ class TestStackedTelemetry:
 
 @pytest.mark.asyncio
 class TestDelegationReplay:
+    @pytest.mark.parametrize("failed", [False, True])
+    async def test_missing_outer_span_does_not_promote_worker(self, otel_provider, failed: bool) -> None:
+        exporter, provider = otel_provider
+        worker = Agent(
+            "worker",
+            config=TestConfig(RuntimeError("429") if failed else "PRIVATE"),
+            middleware=[TelemetryMiddleware(tracer_provider=provider, agent_name="worker")],
+        )
+        parent = Agent(
+            "lead",
+            config=TestConfig(ToolCallEvent("task_worker", arguments='{"objective":"try"}'), "public"),
+            tools=[worker.as_tool(description="Research")],
+            middleware=[TelemetryMiddleware(tracer_provider=provider, agent_name="lead")],
+        )
+        await parent.ask("Go")
+        spans = [s for s in exporter.get_finished_spans() if s.name != "invoke_agent lead"]
+        trace = readable_spans_to_trace(spans)
+        judge = TrackingConfig(TestConfig('{"failed":false,"error_mode":"none","decisive_step":-1,"reasoning":"ok"}'))
+        run = await evaluate_traces(
+            InMemoryTraceSource([(TraceRef("case"), trace)]),
+            scorers=[recorded_answer, no_subagent_failures(), failure_attribution(judge)],
+            store_dir=None,
+        )
+        [task] = run.tasks
+        answer, workers, failure = task.feedback
+        assert trace.exception is None
+        assert answer.detail == {"body": "public", "content": "public"}
+        assert workers.score is not failed
+        assert failure.value == "none"
+        [call] = judge.calls
+        assert "PRIVATE" not in single_text_input(call).content
+
+    @pytest.mark.parametrize("earlier_answer", [False, True])
+    async def test_tool_only_validation_error_is_not_a_crash(self, otel_provider, earlier_answer: bool) -> None:
+        exporter, provider = otel_provider
+        worker = Agent("worker", config=TestConfig("unreachable"))
+        telemetry = TelemetryMiddleware(tracer_provider=provider)
+        parent = Agent(
+            "lead",
+            config=TestConfig(ToolCallEvent("custom"), ModelResponse(None), raise_tool_errors=False),
+            tools=[worker.as_tool(description="Research", name="custom")],
+            middleware=[ConditionalMiddleware(telemetry, ToolCallEvent)],
+        )
+        envelope = {"ag2.otel.traceparent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"}
+        if earlier_answer:
+            earlier = Agent("lead", config=TestConfig("prior answer"), middleware=[telemetry])
+            await earlier.ask("Previous turn", dependencies=envelope)
+        await parent.ask("Go", dependencies=envelope if earlier_answer else {})
+        trace = readable_spans_to_trace(exporter.get_finished_spans())
+        run = await evaluate_traces(
+            InMemoryTraceSource([(TraceRef("case"), trace)]),
+            scorers=[no_tool_errors(), no_subagent_failures(), failure_attribution()],
+            store_dir=None,
+        )
+        [task] = run.tasks
+        tools, workers, failure = task.feedback
+        assert (tools.score, workers.score, failure.value) == (False, True, "tool_failure")
+        assert trace.exception is None
+
+    @pytest.mark.parametrize("remote", [False, True])
+    @pytest.mark.parametrize("failed", [False, True])
+    async def test_tool_only_parent_does_not_grade_the_worker(self, otel_provider, failed: bool, remote: bool) -> None:
+        exporter, provider = otel_provider
+        telemetry = TelemetryMiddleware(tracer_provider=provider)
+        worker = Agent(
+            "worker", config=TestConfig(RuntimeError("429") if failed else "PRIVATE"), middleware=[telemetry]
+        )
+        parent = Agent(
+            "lead",
+            config=TestConfig(ToolCallEvent("task_worker", arguments='{"objective":"try"}'), ModelResponse(None)),
+            tools=[worker.as_tool(description="Research")],
+            middleware=[ConditionalMiddleware(telemetry, ToolCallEvent)],
+        )
+        envelope = {"ag2.otel.traceparent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"}
+        reply = await parent.ask("Go", dependencies=envelope if remote else {})
+        assert reply.body is None
+        spans = exporter.get_finished_spans()
+        trace = readable_spans_to_trace(spans)
+        run = await evaluate_traces(
+            InMemoryTraceSource([(TraceRef("case"), trace)]),
+            scorers=[recorded_answer, no_subagent_failures(), failure_attribution()],
+            store_dir=None,
+        )
+        [task] = run.tasks
+        answer, workers, failure = task.feedback
+        assert trace.exception is None
+        assert answer.detail == {}
+        assert workers.score is not failed
+        assert failure.value == ("subagent_failure" if failed else "no_answer")
+        assert any(isinstance(event, ChildEvent) for event in trace.events)
+
+        if remote:
+            assert {s.context.trace_id for s in spans} == {0x0123456789ABCDEF0123456789ABCDEF}
+
+        # A separate worker export may not include even the caller's tool span.
+        worker_spans = [s for s in exporter.get_finished_spans() if not s.name.startswith("execute_tool ")]
+        partial = readable_spans_to_trace(worker_spans)
+        assert partial.exception is None
+        assert not partial.has_final_answer
+        assert any(isinstance(event, ChildEvent) for event in partial.events)
+
     async def test_envelope_parents_the_receiving_agent_even_inside_a_transport_span(self, otel_provider) -> None:
         exporter, provider = otel_provider
         tracer = provider.get_tracer("app")

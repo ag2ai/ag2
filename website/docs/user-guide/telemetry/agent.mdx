@@ -111,16 +111,17 @@ Spans carry standard [OpenTelemetry GenAI attributes](https://opentelemetry.io/d
 | `gen_ai.tool.name` | tool | Tool function name |
 | `gen_ai.tool.call.id` | tool | Tool call ID |
 | `gen_ai.tool.type` | tool | Tool type (always `function`) |
-| `ag2.agent.turn_path` | agent | Primary agent span IDs from the outer turn to this turn. Nested and stacked spans carry this path so replay can find the nearest recorded ancestor when an exporter omits intermediate spans. |
+| `ag2.agent.turn_path` | agent, llm, tool, human input | Span IDs from the outer turn to the current turn. When there is no agent span, the first recorded operation identifies the turn. A worker's path includes its parent's delegation span if the parent records only tools. |
+| `ag2.response.force` | llm | Present and `true` when the model reply ends the turn even if it includes tool calls. Replay treats the captured text as the answer rather than an intermediate plan. |
 | `ag2.response.has_content` | agent | Whether the turn returned non-empty text, including a final tool result. Intermediate model text does not count. |
 | `ag2.subagent.name` | tool | Worker name, independent of the delegation tool's name. |
 | `ag2.subagent.status` | tool | Worker outcome: `completed`, `failed`, or `cancelled`. |
 
 `#!python Agent.as_tool()` and `#!python subagent_tool()` record the worker outcome even if the tool result is truncated. These two delegation fields are the only `#!python ToolResult.metadata` entries copied to the span. If argument validation fails before the worker starts, the tool span records an error instead.
 
-The first accepted task terminal determines the status, even if the worker later returns a different result. Expiry is an observation deadline, so `TaskExpired` has no delegation status. The parent still receives the worker's actual reply.
+The first accepted task terminal determines the status. The parent still receives the worker's actual reply. If the task already accepted an external terminal, telemetry and judges omit the late reply from the tool result, even if both outcomes have the same status. For example, a late success does not explain an earlier `TaskFailed`. Expiry is an observation deadline, so `TaskExpired` has no delegation status.
 
-When a trace includes nested AG2 or OpenInference agent spans, evaluation reconstructs the workers' operations as `ChildEvent` observations. Their paths use agent span IDs for replay, not live task addresses. `#!python trace.events_of(...)` still finds the underlying events.
+When a trace includes nested AG2 or OpenInference agent spans, evaluation reconstructs the workers' operations as `ChildEvent` observations. Their paths use span IDs for replay, not live task addresses. `#!python trace.events_of(...)` still finds the underlying events.
 
 !!! warning "Older network traces"
     Some older traces record the parent and worker as sibling spans under the same network envelope. Without a delegation link, evaluation cannot reliably distinguish a worker from a later turn of the parent. It may grade the worker's answer or failure instead, and a judge may see private worker messages or tool arguments. Check the span hierarchy before sending archived traces to a judge. Evaluation does not infer ownership from agent names or message text.

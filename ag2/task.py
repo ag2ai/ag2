@@ -277,6 +277,7 @@ class Task:
         self._emit_events = True
         self._publisher: Callable[[BaseEvent], Awaitable[Any]] | None = None
         self._terminal_subscription: SubId | None = None
+        self._terminal_adopted = False
 
     @property
     def task_id(self) -> str:
@@ -578,6 +579,7 @@ class Task:
             metadata.error = event.reason
         else:
             return event
+        self._terminal_adopted = True
         metadata.completed_at = _now_iso()
         return event
 

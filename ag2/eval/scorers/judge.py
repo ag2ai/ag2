@@ -34,6 +34,7 @@ from pydantic import BaseModel, Field
 from ag2.agent import Agent
 from ag2.config import ModelConfig
 from ag2.events import ToolCallEvent, ToolErrorEvent, ToolResultEvent
+from ag2.events.delegation import _evidence_parts
 from ag2.middleware.base import MiddlewareFactory
 
 from .._types import Feedback
@@ -195,7 +196,7 @@ def _render_trajectory(trace: Trace) -> str:
 
 
 def _first_text(event: ToolResultEvent) -> str:
-    parts = event.result.parts
+    parts = _evidence_parts(event.result)
     if parts and hasattr(parts[0], "content"):
         return str(parts[0].content)
     return "(result)"

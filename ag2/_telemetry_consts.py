@@ -129,6 +129,8 @@ ATTR_HUMAN_INPUT_RESPONSE = "ag2.human_input.response"
 
 # Presence of a non-empty turn reply, including a final tool result, even without content capture.
 ATTR_RESPONSE_HAS_CONTENT = "ag2.response.has_content"
+# This model reply ends the turn even if it also contains tool calls.
+ATTR_RESPONSE_FORCE = "ag2.response.force"
 # A final tool can supply the turn's reply without another chat span.
 ATTR_RESPONSE_TEXT = "ag2.response.text"
 

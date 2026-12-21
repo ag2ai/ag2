@@ -7,12 +7,12 @@ import json
 from collections.abc import Sequence
 from dataclasses import asdict, is_dataclass
 from typing import Any
-from weakref import ReferenceType, ref
 
 from ag2._telemetry_consts import (
     ATTR_AGENT_TURN_PATH,
     ATTR_HUMAN_INPUT_PROMPT,
     ATTR_HUMAN_INPUT_RESPONSE,
+    ATTR_RESPONSE_FORCE,
     ATTR_RESPONSE_HAS_CONTENT,
     ATTR_RESPONSE_TEXT,
     ATTR_SPAN_TYPE,
@@ -50,7 +50,7 @@ from ag2.events import (
     UrlInput,
     UsageEvent,
 )
-from ag2.events.delegation import _DelegationOutcome
+from ag2.events.delegation import _DelegationOutcome, _evidence_parts
 from ag2.middleware.base import (
     AgentTurn,
     BaseMiddleware,
@@ -61,8 +61,7 @@ from ag2.middleware.base import (
     ToolResultType,
 )
 from ag2.middleware.describe import MiddlewareDescription
-from ag2.usage import usage_event_from
-from ag2.utils import TURN_ENTER_CONTEXT_KEY
+from ag2.usage import _TurnUsage
 
 try:
     from opentelemetry import context as otel_context
@@ -126,7 +125,7 @@ def _serialize_tool_result(result: ToolResult, max_chars: int | None) -> tuple[s
     because the attribute is read as free text. ``max_chars=None`` disables
     truncation.
     """
-    rendered = "\n".join(text for p in result.parts if (text := _render_tool_result_part(p)) is not None)
+    rendered = "\n".join(text for p in _evidence_parts(result) if (text := _render_tool_result_part(p)) is not None)
     return _truncate_tool_text(rendered, max_chars)
 
 
@@ -205,22 +204,25 @@ def _build_input_messages(events: Sequence[BaseEvent], max_tool_result_chars: in
 
 
 class _TurnTelemetry:
-    """One logical turn and usage subscription, shared by its stacked exporters."""
+    """One logical turn path, shared by its stacked exporters."""
 
     def __init__(self, context: Context, span: trace.Span, parent: "_TurnTelemetry | None") -> None:
         self.context_id = id(context)
         turn_id = trace.format_span_id(span.get_span_context().span_id)
         self.path: tuple[str, ...] = (*parent.path, turn_id) if parent else (turn_id,)
-        self.owners: list[ReferenceType[_TelemetryMiddlewareInstance]] = []
-        self.seen: set[str] = set()
 
-    async def __call__(self, event: BaseEvent) -> None:
-        record = usage_event_from(event)
-        if record is not None and record.event_id not in self.seen:
-            self.seen.add(record.event_id)
-            for owner in self.owners:
-                if (middleware := owner()) is not None:
-                    await middleware.record_usage_span(record)
+
+def _turn_parent(context: Context) -> tuple[_TurnTelemetry | None, otel_context.Context | None]:
+    """Resolve the same network parent for full turns and operation-only instrumentation."""
+    active = otel_context.get_value("ag2.otel.turn")
+    turn = active if isinstance(active, _TurnTelemetry) else None
+    if traceparent := context.dependencies.get(TRACEPARENT_DEP_KEY):
+        envelope = extract({"traceparent": traceparent})
+        # Only a turn inside this envelope can supply a more specific parent.
+        active_trace_id = trace.get_current_span().get_span_context().trace_id
+        if turn is None or active_trace_id != trace.get_current_span(envelope).get_span_context().trace_id:
+            return None, envelope
+    return turn, None
 
 
 class TelemetryMiddleware(MiddlewareFactory):
@@ -328,23 +330,7 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
         event: BaseEvent,
         context: Context,
     ) -> ModelResponse:
-        # When this turn was triggered by a network envelope, the hub's
-        # network.envelope span traceparent is relayed via dependencies
-        # (the Envelope itself never reaches middleware). Parent the
-        # invoke_agent span under it. Absent → fresh root, as before.
-        turn_key = "ag2.otel.turn"
-        active = otel_context.get_value(turn_key)
-        turn = active if isinstance(active, _TurnTelemetry) else None
-        parent_ctx = None
-        traceparent = context.dependencies.get(TRACEPARENT_DEP_KEY)
-        if traceparent:
-            envelope = extract({"traceparent": traceparent})
-            # Only an agent already running inside this envelope can supply
-            # a more specific parent (e.g. the delegating tool).
-            active_trace_id = trace.get_current_span().get_span_context().trace_id
-            if turn is None or active_trace_id != trace.get_current_span(envelope).get_span_context().trace_id:
-                parent_ctx = envelope
-                turn = None
+        turn, parent_ctx = _turn_parent(context)
 
         self._stacked = turn is not None and turn.context_id == id(context)
         with self._span(
@@ -366,19 +352,16 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
             self._turn_context = trace.set_span_in_context(span)
             if turn is None or not self._stacked:
                 turn = _TurnTelemetry(context, span, turn)
-                # Outer middleware can emit usage after this span closes (ADR 0014).
-                # Release the shared watcher before the run gives up the stream lock,
-                # even if a failed worker's traceback keeps its middleware alive.
-                enter_context = context.dependencies[TURN_ENTER_CONTEXT_KEY]
-                enter_context(context.stream.where(UsageEvent).sub_scope(turn))
             # Keep the primary span IDs so a partial export can find the nearest
             # recorded ancestor even when a whole intermediate agent is absent.
             if self._stacked or len(turn.path) > 1:
                 span.set_attribute(ATTR_AGENT_TURN_PATH, turn.path)
             self._turn_path = turn.path
-            turn.owners.append(ref(self))
+            # The run owns delivery through outer middleware cleanup (ADR 0047).
+            usage: _TurnUsage = context.dependencies[_TurnUsage]
+            usage.subscribe(self.record_usage_span)
 
-            token = otel_context.attach(otel_context.set_value(turn_key, turn))
+            token = otel_context.attach(otel_context.set_value("ag2.otel.turn", turn))
             try:
                 response = await call_next(event, context)
             except Exception as exc:
@@ -398,7 +381,7 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
                     span.set_attribute(ATTR_RESPONSE_TEXT, text)
             return response
 
-    async def record_usage_span(self, event: UsageEvent) -> None:
+    def record_usage_span(self, event: UsageEvent) -> None:
         """Record one accounting event as its own span.
 
         Parented at the turn rather than at the ambient context: this runs in a
@@ -451,14 +434,15 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
         span.set_attribute(ATTR_SPAN_TYPE, kind)
         if not self._turn_path:
             # Conditional middleware can record operations without invoking on_turn.
-            # Reuse a sibling exporter's turn, or identify this otherwise unrecorded
-            # child turn by its first operation, not by the enclosing parent's span.
+            # Its first operation identifies the turn even at the root, so a
+            # partial turn cannot inherit an earlier full turn's answer.
             active = otel_context.get_value("ag2.otel.turn")
-            if isinstance(active, _TurnTelemetry):
+            if isinstance(active, _TurnTelemetry) and active.context_id == id(self.context):
                 self._turn_path = active.path
-                if active.context_id != id(self.context):
-                    self._turn_path = (*active.path, trace.format_span_id(span.get_span_context().span_id))
-        if len(self._turn_path) > 1:
+            else:
+                path = active.path if isinstance(active, _TurnTelemetry) else ()
+                self._turn_path = (*path, trace.format_span_id(span.get_span_context().span_id))
+        if self._turn_context is None or len(self._turn_path) > 1:
             span.set_attribute(ATTR_AGENT_TURN_PATH, self._turn_path)
 
     async def on_llm_call(
@@ -503,6 +487,8 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
                 span.set_attribute("gen_ai.response.model", model)
             if response.finish_reason:
                 span.set_attribute("gen_ai.response.finish_reasons", [response.finish_reason])
+            if response.response_force:
+                span.set_attribute(ATTR_RESPONSE_FORCE, True)
 
             usage = response.usage
             if usage.prompt_tokens:
@@ -536,7 +522,8 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
         event: ToolCallEvent,
         context: Context,
     ) -> ToolResultType:
-        with self._span(f"execute_tool {event.name}", kind=SpanKind.INTERNAL) as span:
+        parent, parent_ctx = _turn_parent(context)
+        with self._span(f"execute_tool {event.name}", kind=SpanKind.INTERNAL, context=parent_ctx) as span:
             self._operation_attributes(span, SPAN_TYPE_TOOL)
             span.set_attribute("gen_ai.operation.name", "execute_tool")
             span.set_attribute("gen_ai.tool.name", event.name)
@@ -546,12 +533,21 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
             if self._capture_content:
                 span.set_attribute("gen_ai.tool.call.arguments", event.arguments)
 
+            # A tool-only parent has no invoke_agent span. Give nested agents
+            # an explicit ancestor even if they export to a different backend.
+            token = None
+            if parent is None or parent.context_id != id(self.context):
+                turn = _TurnTelemetry(self.context, span, parent)
+                token = otel_context.attach(otel_context.set_value("ag2.otel.turn", turn))
             try:
                 result = await call_next(event, context)
             except Exception as exc:
                 span.record_exception(exc)
                 span.set_status(StatusCode.ERROR, str(exc))
                 raise
+            finally:
+                if token is not None:
+                    otel_context.detach(token)
 
             if isinstance(result, ToolErrorEvent):
                 span.record_exception(result.error)

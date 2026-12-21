@@ -5,6 +5,11 @@ date: 2026-08-15
 
 # Anything that adds up tokens reads `UsageEvent`
 
+> Telemetry update (2026-12-21):
+> [ADR 0047](0047-telemetry-usage-subscriptions-are-run-scoped.md) supersedes
+> the process-wide watcher registry below. The subscription now outlives the
+> telemetry span but closes before the run releases the stream lock.
+>
 > Subagents v2 update (2026-10-29):
 > [ADR 0032](0032-account-descendant-usage-from-source-events.md) supersedes the
 > original rollup mechanism with direct consumption of source descendant events.

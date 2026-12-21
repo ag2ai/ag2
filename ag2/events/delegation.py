@@ -12,6 +12,9 @@ from ag2._telemetry_consts import ATTR_SUBAGENT_NAME, ATTR_SUBAGENT_STATUS
 if TYPE_CHECKING:
     from ag2.tools.subagents._forwarding import StreamHandle
 
+    from .input_events import Input
+    from .tool_events import ToolResult
+
 from .base import BaseEvent, Field
 
 _E = TypeVar("_E", bound=BaseEvent)
@@ -19,6 +22,12 @@ _E = TypeVar("_E", bound=BaseEvent)
 # Kept out of the event's fields: a delivery is never serialized or compared.
 _DELIVERY_ATTRIBUTE = "_delivery"
 _DelegationStatus = Literal["completed", "failed", "cancelled"]
+_LATE_REPLY = "ag2.subagent.late_reply"
+
+
+def _evidence_parts(result: "ToolResult") -> list["Input"]:
+    """Keep the parent's actual reply separate from evidence for an adopted terminal."""
+    return [part for part in result.parts if not part.metadata.get(_LATE_REPLY)]
 
 
 @dataclass(frozen=True, slots=True)

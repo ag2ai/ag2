@@ -24,8 +24,6 @@ CONFIGURED_DEPENDENCIES_CONTEXT_KEY = "__ag2_configured_dependencies__"
 # LLM call: after the agent's own middleware, before anything supplied for the
 # current invocation only (plugin prompts, invocation middleware).
 CONFIGURED_PROMPT_CONTEXT_KEY = "__ag2_configured_prompt__"
-# Register a context manager for the full run, including outer middleware cleanup.
-TURN_ENTER_CONTEXT_KEY = "__ag2_turn_enter_context__"
 
 
 def _validate_timeout(timeout: float | None) -> None:

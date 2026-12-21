@@ -39,7 +39,7 @@ from ._run_lifecycle import RunLifecycle
 from .annotations import Context
 from .assembly import AssemblerMiddleware, AssemblyPolicy
 from .config import LLMClient, ModelConfig
-from .context import StreamId
+from .context import StreamId, _UsageDelivery
 from .events import (
     BaseEvent,
     DrainedModelRequest,
@@ -94,13 +94,12 @@ from .tools.subagents._forwarding import PARENT_CANCELLED, DelegationRegistry, F
 from .tools.subagents.subagent_tool import StreamOrFactory, SubagentTool, subagent_tool
 from .tools.tool import Tool
 from .types import Omit, Omittable, RequestOrigin, SendableMessage, omit
-from .usage import UsageReport
+from .usage import UsageReport, _TurnUsage
 from .utils import (
     AGENT_CONTEXT_DEPENDENCY_KEY,
     CONFIGURED_DEPENDENCIES_CONTEXT_KEY,
     CONFIGURED_PROMPT_CONTEXT_KEY,
     MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY,
-    TURN_ENTER_CONTEXT_KEY,
 )
 
 logger = logging.getLogger(__name__)
@@ -1520,7 +1519,10 @@ class Agent(PluginTarget, Generic[TResult]):
             _set_for_turn(stack, context.dependencies, CONFIGURED_DEPENDENCIES_CONTEXT_KEY, configured)
             # Refreshed before each LLM call by `_ConfiguredPrompt`.
             _set_for_turn(stack, context.dependencies, CONFIGURED_PROMPT_CONTEXT_KEY, ())
-            _set_for_turn(stack, context.dependencies, TURN_ENTER_CONTEXT_KEY, stack.enter_context)
+            usage = _TurnUsage()
+            _set_for_turn(stack, context.dependencies, _TurnUsage, usage)
+            stack.callback(usage.close)
+            stack.enter_context(context.stream.where(UsageEvent).sub_scope(EventHandler(usage.record), interrupt=True))
             delegation = _owned_delegation(context)
             lifecycle: RunLifecycle | None = None
             if delegation is not None:
@@ -1539,6 +1541,9 @@ class Agent(PluginTarget, Generic[TResult]):
                 # Entered before any further setup so a setup failure still
                 # publishes a terminal.
                 await stack.enter_async_context(lifecycle.scope())
+                if delegation is not None:
+                    stack.callback(delegation.apply_halt_reason, lifecycle)
+                    _set_for_turn(stack, context.dependencies, _UsageDelivery, _UsageDelivery(context.stream.id))
             if context_overrides is not None:
                 context_overrides.apply(context)
             if plugins.has_conflicting_hitl_hooks:
@@ -1790,8 +1795,6 @@ class Agent(PluginTarget, Generic[TResult]):
                         except BaseException as exc:
                             if lifecycle is not None:
                                 lifecycle.failure = exc
-                                if delegation is not None and (reason := delegation.halt_reason) is not None:
-                                    lifecycle.cancel_reason = reason
                             registry = context.dependencies.get(DelegationRegistry)
                             if registry is not None and (
                                 delegation is not None or registry.context.stream.id == context.stream.id

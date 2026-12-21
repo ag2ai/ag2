@@ -846,6 +846,30 @@ class TestTraceAssembly:
         else:
             assert failure.value == "no_answer"
 
+    def test_legacy_delegation_link_without_turn_path_keeps_worker_private(self) -> None:
+        tool = _tool_span(1, name="custom", call_id="call")
+        delegation = replace(tool, parent_id=None, attributes={**tool.attributes, "ag2.subagent.status": "completed"})
+        worker = replace(_worker_agent_span(2, agent_name="worker"), parent_id=delegation.span_id)
+        chat = replace(_llm_span(3, content="private"), parent_id=worker.span_id)
+        trace = spans_to_trace([delegation, worker, chat])
+        assert not trace.has_final_answer
+        [observation] = [e for e in trace.events if isinstance(e, ChildEvent)]
+        assert observation.path == (worker.span_id,)
+
+    def test_orphan_worker_chat_cannot_supply_a_crash(self) -> None:
+        chat = _llm_span(1, content="private")
+        worker = replace(
+            chat,
+            parent_id="worker",
+            status="ERROR",
+            attributes={**chat.attributes, "ag2.agent.turn_path": ["root", "worker"]},
+        )
+        trace = spans_to_trace([worker])
+        assert trace.exception is None
+        assert not trace.has_final_answer
+        [observation] = [e for e in trace.events if isinstance(e, ChildEvent)]
+        assert observation.path == ("worker",)
+
     def test_events_are_ordered_by_span_start_time(self) -> None:
         trace = spans_to_trace([
             _tool_span(300 * _MS, name="second", call_id="c2"),

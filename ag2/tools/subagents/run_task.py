@@ -35,6 +35,7 @@ class TaskResult:
     cancelled: bool = False
     terminal_state: TaskState | None = None
     """The lifecycle may have adopted an external terminal before ask() settled."""
+    terminal_adopted: bool = False
 
 
 def _inherited_dependencies(parent: Mapping[Any, Any], worker_keys: Collection[Any]) -> dict[Any, Any]:
@@ -113,4 +114,5 @@ async def run_task(
         registry.unregister(task_id)
     if forwarder.task is not None:
         result.terminal_state = forwarder.task.state
+        result.terminal_adopted = forwarder.task._terminal_adopted
     return result

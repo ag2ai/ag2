@@ -11,8 +11,8 @@ import pytest
 from dirty_equals import IsPartialDict
 
 from ag2 import Agent, Context, MemoryStream, Toolkit, observer, tool
-from ag2.eval import run_agent
-from ag2.eval.scorers import failure_attribution, no_subagent_failures, no_tool_errors
+from ag2.eval import InMemoryTraceSource, Trace, TraceRef, evaluate_traces, run_agent
+from ag2.eval.scorers import agent_judge, failure_attribution, no_subagent_failures, no_tool_errors
 from ag2.events import (
     BaseEvent,
     ChildEvent,
@@ -51,9 +51,11 @@ async def stop_on_request(event: ChildEvent) -> None:
 
 
 @observer(ChildEvent)
-async def stop_on_chunk(event: ChildEvent) -> None:
+async def stop_on_chunk(event: ChildEvent, ctx: Context) -> None:
     if isinstance(event.source_event, ModelMessageChunk):
         await event.origin.send(HaltEvent(reason="budget exceeded", source="test"))
+        if ctx.dependencies.get("raise_after_halt"):
+            raise RuntimeError("observer failed")
 
 
 async def settle_early(event: TaskStarted, ctx: Context) -> None:
@@ -157,8 +159,8 @@ class TestParentDelegation:
         [result] = [e for e in history if isinstance(e, ToolResultEvent)]
         assert result.result.metadata == {"ag2.subagent.name": "worker", "ag2.subagent.status": "cancelled"}
 
-    @pytest.mark.parametrize("streaming", [False, True], ids=["request", "chunk"])
-    async def test_inline_halt_allows_async_worker_cleanup(self, streaming: bool) -> None:
+    @pytest.mark.parametrize(("streaming", "raise_after_halt"), [(False, False), (True, False), (True, True)])
+    async def test_inline_halt_allows_async_worker_cleanup(self, streaming: bool, raise_after_halt: bool) -> None:
         log: list[str] = []
         chunks = [ModelMessageChunk("working")] if streaming else []
         config = TrackingConfig(TestConfig(*chunks, RuntimeError("429")))
@@ -169,7 +171,7 @@ class TestParentDelegation:
             tools=[worker.as_tool(description="Research", name="custom_research")],
             observers=[stop_on_chunk if streaming else stop_on_request],
         )
-        reply = await parent.ask("Go", dependencies={"log": log})
+        reply = await parent.ask("Go", dependencies={"log": log, "raise_after_halt": raise_after_halt})
 
         assert len(config.calls) == (1 if streaming else 0)
         assert log == ["opened", "closing", "closed"]
@@ -209,7 +211,8 @@ class TestParentDelegation:
         assert isinstance(results, ToolResultsEvent)
         [result] = results.results
         metadata = {} if terminal == "expired" else {"ag2.subagent.name": "worker", "ag2.subagent.status": terminal}
-        assert result.result == ToolResult(text, metadata=metadata)
+        part = TextInput(text, metadata={"ag2.subagent.late_reply": True})
+        assert result.result == ToolResult(part, metadata=metadata)
 
     async def test_parent_cancellation_propagates_instead_of_returning_a_result(self) -> None:
         started = asyncio.Event()
@@ -302,6 +305,36 @@ class TestDelegationEvaluation:
             "responsible_agent": "analyst" if mode == "subagent_failure" else "coordinator",
             "decisive_step": task.trace.events.index(result) if mode in ("tool_failure", "subagent_failure") else None,
         })
+
+    @pytest.mark.parametrize("live", [True, False])
+    @pytest.mark.parametrize("late_reply", ["PRIVATE late success", RuntimeError("PRIVATE late failure")])
+    async def test_judges_do_not_use_late_reply_as_failure_evidence(
+        self, live: bool, late_reply: str | Exception
+    ) -> None:
+        stream = MemoryStream()
+        stream.where(TaskStarted).subscribe(settle_early, sync_to_thread=False)
+        worker = Agent("worker", config=TestConfig(late_reply))
+        parent = Agent(
+            "parent",
+            config=TestConfig(research(), "Recovered"),
+            dependencies={"terminal": "failed"},
+            tools=[worker.as_tool(description="Research", name="custom_research", stream=stream)],
+        )
+        judge = TrackingConfig(TestConfig('{"failed":false,"error_mode":"none","decisive_step":-1,"reasoning":"ok"}'))
+        quality = TrackingConfig(TestConfig('{"score":1,"reasoning":"ok"}'))
+        scorers = [failure_attribution(judge), agent_judge(quality, criterion="accuracy", key="q", include_trace=True)]
+        if live:
+            reply = await parent.ask("Go")
+            trace = Trace(events=await reply.history.get_events(), exception=None, duration_ms=0)
+            await evaluate_traces(InMemoryTraceSource([(TraceRef("live"), trace)]), scorers=scorers, store_dir=None)
+        else:
+            await run_agent("Go", agent=parent, scorers=scorers, store_dir=None)
+        [call] = judge.calls
+        prompt = single_text_input(call).content
+        assert "sub-agent 'worker' failed" in prompt
+        assert "PRIVATE" not in prompt
+        [quality_call] = quality.calls
+        assert "PRIVATE" not in single_text_input(quality_call).content
 
     async def test_judge_sees_failure_text_after_parent_recovery(self) -> None:
         worker = Agent("analyst", config=TestConfig(RuntimeError("429 rate limit")))

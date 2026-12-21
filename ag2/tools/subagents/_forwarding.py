@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from ag2._run_lifecycle import RunLifecycle, persist_accounting, snapshot_usage
 from ag2.annotations import Context
-from ag2.context import ConversationContext
+from ag2.context import ConversationContext, _UsageDelivery
 from ag2.events import (
     BaseEvent,
     ChildEvent,
@@ -110,7 +110,8 @@ class _Endpoint:
         self.halted = True
         self.reason = event.reason
         DelegationRegistry.for_context(self.parent).cancel_descendants(self.path, event.reason)
-        if self.task is not None:
+        delivery: _UsageDelivery | None = self.context.dependencies.get(_UsageDelivery)
+        if self.task is not None and (delivery is None or not delivery.defer_halt(self.task)):
             self.task.cancel()
 
     def close(self) -> None:
@@ -196,6 +197,11 @@ class Forwarder:
     def halt_reason(self) -> str | None:
         """None until this delegation is explicitly halted; an empty reason still counts."""
         return self.origin.reason if self.origin is not None and self.origin.halted else None
+
+    def apply_halt_reason(self, lifecycle: RunLifecycle) -> None:
+        """Observer cleanup may receive a halt after the driver has returned."""
+        if (reason := self.halt_reason) is not None:
+            lifecycle.cancel_reason = reason
 
     def register(self, stack: ExitStack | AsyncExitStack, context: Context) -> None:
         self.origin = _Endpoint(context, self.task_id, self.path, self.agent_name, self.parent)
@@ -322,18 +328,25 @@ class Forwarder:
         was_halted = origin is not None and origin.halted
         try:
             if isinstance(forwarded, InertEvent):
-                # Forward the existing publication without Context.send starting
-                # a new one, which drops its provenance and usage identity (ADR 0004).
+                # Forward the existing publication without resetting its provenance
+                # or usage identity through Context.send (ADR 0004).
                 await self.parent.stream.send(forwarded, self.parent)
             else:
                 await self.parent.send(forwarded)
-            # An ancestor may halt us inline on start, a request or a streaming
-            # chunk. Deliver the pending cancellation here, before synchronous
-            # work can fail or an async finally block takes its first await.
-            if origin is not None and not was_halted and origin.halted and origin.task is asyncio.current_task():
-                await asyncio.sleep(0)
         except BaseException:
             if usage_event_from(forwarded) is not None:
                 await persist_accounting(self.parent, [forwarded])
             raise
+        finally:
+            # Deliver an inline cancel before worker cleanup takes its first
+            # await, even when the observer raised after requesting the halt.
+            if (
+                origin is not None
+                and not was_halted
+                and origin.halted
+                and origin.task is not None
+                and origin.task is asyncio.current_task()
+                and origin.task.cancelling()
+            ):
+                await asyncio.sleep(0)
         return event

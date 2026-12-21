@@ -38,7 +38,7 @@ from ag2.events import (
     ToolErrorEvent,
     ToolResultEvent,
 )
-from ag2.events.delegation import _DelegationOutcome
+from ag2.events.delegation import _DelegationOutcome, _evidence_parts
 from ag2.middleware.base import MiddlewareFactory
 
 from .._types import Feedback
@@ -277,7 +277,9 @@ def _render_steps(trace: Trace) -> str:
 
 
 def _result_text(event: ToolResultEvent) -> str:
-    return "\n".join(part.content for part in event.result.parts if isinstance(part, TextInput) and part.content)
+    return "\n".join(
+        part.content for part in _evidence_parts(event.result) if isinstance(part, TextInput) and part.content
+    )
 
 
 def _describe(event: BaseEvent) -> str:
