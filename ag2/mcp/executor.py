@@ -350,8 +350,9 @@ class AgentExecutor:
                 ask_kwargs["dependencies"] = ctx.dependencies
             if ctx.tools is not None:
                 ask_kwargs["tools"] = ctx.tools
-            if ctx.prompt is not None:
-                ask_kwargs["prompt"] = ctx.prompt
+            if ctx.prompt:
+                # Agent.ask takes an iterable of fragments, not a bare string.
+                ask_kwargs["prompt"] = [ctx.prompt] if isinstance(ctx.prompt, str) else ctx.prompt
 
         model = self._client_model_config(request_context, suspended)
         if model is not None:

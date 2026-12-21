@@ -10,13 +10,12 @@ from pydantic import BaseModel
 
 from ag2 import Agent, Inject, Variable
 from ag2.events import ModelResponse
-from ag2.mcp import MCPServer, Resource, mcp_tool
-from ag2.mcp.executor import AgentExecutor, AskContext
+from ag2.mcp import AskContext, MCPServer, Resource, mcp_tool
 from ag2.mcp.testing import connect
 from ag2.mcp.tools import MCPRequestContext
-from ag2.testing import TestConfig
+from ag2.testing import TestConfig, TrackingConfig
 
-from ._helpers import text_of
+from ._helpers import greeter, text_of
 
 
 class _Weather(BaseModel):
@@ -25,39 +24,40 @@ class _Weather(BaseModel):
 
 @pytest.mark.asyncio
 class TestContextProvider:
-    async def test_provider_invoked_and_forwarded(self) -> None:
+    @pytest.mark.parametrize(
+        ("prompt", "expected"),
+        [("custom system prompt", ("custom system prompt",)), (["first", "second"], ("first", "second"))],
+    )
+    async def test_provider_invoked_and_forwarded(self, prompt: str | list[str], expected: tuple[str, ...]) -> None:
         seen: dict[str, object] = {}
 
         async def provider(access: object) -> AskContext:
             seen["called"] = True
             seen["access"] = access
-            return AskContext(variables={"x": 1}, prompt="custom system prompt")
+            return AskContext(variables={"x": 1}, prompt=prompt)
 
-        agent = Agent("greeter", config=TestConfig("hi"))
-        executor = AgentExecutor(agent, stream_progress=False, context_provider=provider)
+        config = TrackingConfig(TestConfig("hi"))
+        server = MCPServer(Agent("greeter", config=config), context_provider=provider)
+        async with connect(server) as session:
+            result = await session.call_tool("ask", {"message": "hello"})
 
-        result = await executor.call("ask", message="hello", context=None, request_context=None)
-
-        assert seen["called"] is True
-        # No auth context bound in this unit test, so the provider gets None.
-        assert seen["access"] is None
-        # The reply came back (the injected variables/prompt were accepted by ask()).
+        assert seen == {"called": True, "access": None}
+        [call] = config.calls
+        assert call.prompt == expected
+        assert call.variables["x"] == 1
         assert text_of(result) == "hi"
 
     async def test_no_provider_is_stateless(self) -> None:
-        agent = Agent("greeter", config=TestConfig("hi"))
-        executor = AgentExecutor(agent, stream_progress=False)
-
-        result = await executor.call("ask", message="hello", context=None, request_context=None)
+        async with connect(MCPServer(greeter(), sessions=False)) as session:
+            result = await session.call_tool("ask", {"message": "hello"})
 
         assert text_of(result) == "hi"
 
     async def test_empty_message_is_error(self) -> None:
-        executor = AgentExecutor(Agent("greeter", config=TestConfig("hi")), stream_progress=False)
+        async with connect(MCPServer(greeter())) as session:
+            result = await session.call_tool("ask", {"message": ""})
 
-        result = await executor.call("ask", message="", context=None, request_context=None)
-
-        assert result.is_error is True  # type: ignore[union-attr]
+        assert result.is_error is True
 
     async def test_provider_tools_field_forwarded(self) -> None:
         # AskContext.tools set (variables/prompt left None) exercises the tools
@@ -65,11 +65,8 @@ class TestContextProvider:
         async def provider(access: object) -> AskContext:
             return AskContext(tools=[])
 
-        executor = AgentExecutor(
-            Agent("greeter", config=TestConfig("hi")), stream_progress=False, context_provider=provider
-        )
-
-        result = await executor.call("ask", message="hello", context=None, request_context=None)
+        async with connect(MCPServer(greeter(), context_provider=provider)) as session:
+            result = await session.call_tool("ask", {"message": "hello"})
 
         assert text_of(result) == "hi"
 
@@ -77,11 +74,10 @@ class TestContextProvider:
         # Object response_schema + an empty model reply -> content() is None ->
         # to_structured_dict is None -> the executor returns an isError result.
         agent = Agent("weather", config=TestConfig(ModelResponse(message=None)), response_schema=_Weather)
-        executor = AgentExecutor(agent, stream_progress=False)
+        async with connect(MCPServer(agent)) as session:
+            result = await session.call_tool("ask", {"message": "weather?"})
 
-        result = await executor.call("ask", message="weather?", context=None, request_context=None)
-
-        assert result.is_error is True  # type: ignore[union-attr]
+        assert result.is_error is True
 
 
 @pytest.mark.asyncio
