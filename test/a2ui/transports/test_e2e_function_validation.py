@@ -10,6 +10,7 @@ import pytest
 
 from ag2 import Agent
 from ag2.a2ui import A2UIServer, a2ui_action
+from ag2.a2ui._types import FunctionResponseContent, JsonObject
 from ag2.a2ui.transports import RestTransport
 from ag2.events import ModelRequest, TextInput
 from ag2.testing import TestConfig, TrackingConfig
@@ -231,8 +232,10 @@ async def test_unknown_function_argument_does_not_execute_handler_defaults() -> 
 @pytest.mark.asyncio
 async def test_function_accepting_extra_keywords_receives_them() -> None:
     @a2ui_action
-    def collect(**values: Any) -> str:
-        return values["value"]
+    def collect(**values: object) -> str:
+        value = values["value"]
+        assert isinstance(value, str)
+        return value
 
     app = A2UIServer(
         Agent("ui", config=TestConfig("UNEXPECTED MODEL CALL")),
@@ -339,7 +342,7 @@ async def test_function_calls_resolve_only_in_the_active_catalog(catalog_id: str
 
     if catalog_id is None or catalog_id == "https://example.com/catalog.json":
         assert calls == ["default"]
-        expected = {"functionCallId": "fc-1", "value": "default"}
+        expected: FunctionResponseContent = {"functionCallId": "fc-1", "value": "default"}
     else:
         assert calls == []
         expected = {
@@ -495,7 +498,7 @@ async def test_agent_only_rpc_and_literal_call_objects_are_emitted() -> None:
 async def test_function_schema_and_callers_follow_the_explicit_catalog(kind: str) -> None:
     basic_id = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
     custom_id = "https://example.com/catalog.json"
-    catalog = {
+    catalog: JsonObject = {
         "$id": custom_id,
         "functions": {
             "openUrl": {

@@ -2,49 +2,16 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Sequence
-from typing import Any
-
 import pytest
 
-from ag2 import Agent, Context
+from ag2 import Agent
 from ag2.a2ui import A2UIMessageEvent, A2UIValidationFailedEvent
 from ag2.a2ui._runtime import _A2UIRuntime
 from ag2.a2ui.middleware import _to_prose_message
-from ag2.config import LLMClient, ModelConfig
+from ag2.config import ModelConfig
 from ag2.events import BaseEvent, ModelMessage, ModelResponse, ToolCallEvent, ToolCallsEvent
 from ag2.stream import MemoryStream
-from ag2.testing import TestConfig
-
-
-class _RecordingClient(LLMClient):
-    """Wraps another client, snapshotting the full events list of each call."""
-
-    def __init__(self, inner: LLMClient, calls: list[list[BaseEvent]]) -> None:
-        self._inner = inner
-        self._calls = calls
-
-    async def __call__(self, messages: Sequence[BaseEvent], context: Context, **kwargs: Any) -> ModelResponse:
-        self._calls.append(list(messages))
-        return await self._inner(messages, context=context, **kwargs)
-
-
-class _RecordingConfig(ModelConfig):
-    """A ``ModelConfig`` that records every events list sent to the LLM."""
-
-    def __init__(self, inner: ModelConfig, calls: list[list[BaseEvent]]) -> None:
-        self._inner = inner
-        self._calls = calls
-
-    def copy(self) -> "_RecordingConfig":
-        return self
-
-    def create(self) -> _RecordingClient:
-        return _RecordingClient(self._inner.create(), self._calls)
-
-    def create_files_client(self) -> None:
-        return None
-
+from ag2.testing import TestConfig, TrackingConfig
 
 VALID_RESPONSE = (
     "Here is your UI.\n<a2ui-json>\n"
@@ -89,11 +56,11 @@ def _mixed_tool_and_ui_response() -> ModelResponse:
 
 
 def _build(
-    config: Any,
+    config: ModelConfig,
     *,
     validate_responses: bool = True,
     validation_retries: int = 1,
-) -> "tuple[Agent, _A2UIRuntime]":
+) -> tuple[Agent, _A2UIRuntime]:
     """Build a plain Agent plus its A2UI runtime (the new home of validation)."""
     agent = Agent(name="test_agent", config=config)
     rt = _A2UIRuntime(validate_responses=validate_responses, validation_retries=validation_retries)
@@ -190,26 +157,14 @@ class TestA2UIValidationMiddleware:
         # Regression: the retry must include the prior (invalid) assistant turn as
         # a ModelResponse so the LLM can see what to fix. A bare ModelMessage is
         # silently dropped by provider mappers, defeating the correction.
-        calls: list[list[BaseEvent]] = []
-        agent, rt = _build(
-            _RecordingConfig(TestConfig(INVALID_RESPONSE_MISSING_CATALOG, VALID_RESPONSE), calls),
-            validate_responses=True,
-            validation_retries=1,
-        )
-        events: list[A2UIMessageEvent] = []
-        stream = _make_collecting_stream(events)
+        config = TrackingConfig(TestConfig(INVALID_RESPONSE_MISSING_CATALOG, VALID_RESPONSE))
+        agent, rt = _build(config, validate_responses=True, validation_retries=1)
 
-        reply = await agent.ask(
-            "Show UI", stream=stream, middleware=rt.middleware_factories(), prompt=[rt.system_prompt_section]
-        )
+        reply = await agent.ask("Show UI", middleware=rt.middleware_factories(), prompt=[rt.system_prompt_section])
 
         assert reply.body == "Here is your UI."
-        assert len(calls) == 2  # the turn was retried
-        retry_events = calls[1]
-        assert any(
-            isinstance(e, ModelResponse) and e.message is not None and "createSurface" in (e.message.content or "")
-            for e in retry_events
-        )
+        _, retry = config.calls
+        assert ModelResponse(ModelMessage(INVALID_RESPONSE_MISSING_CATALOG)) in retry.messages
 
     async def test_retry_exhausted_returns_text_only(self) -> None:
         agent, rt = _build(
@@ -351,11 +306,8 @@ class TestA2UIExtractionMiddleware:
         # Validation off: even a schema-invalid block is published as-is and
         # stripped from prose — no schema check, no retry. The client validates
         # and degrades gracefully (per the A2UI spec), not the server.
-        calls: list[list[BaseEvent]] = []
-        agent, rt = _build(
-            _RecordingConfig(TestConfig(INVALID_RESPONSE_MISSING_CATALOG), calls),
-            validate_responses=False,
-        )
+        config = TrackingConfig(TestConfig(INVALID_RESPONSE_MISSING_CATALOG))
+        agent, rt = _build(config, validate_responses=False)
         events: list[A2UIMessageEvent] = []
         stream = _make_collecting_stream(events)
 
@@ -365,7 +317,7 @@ class TestA2UIExtractionMiddleware:
 
         # Block stripped to prose — never leaks raw into the text channel.
         assert reply.body == "Here."
-        assert len(calls) == 1  # no retry when validation is disabled
+        assert len(config.calls) == 1  # no retry when validation is disabled
         assert [e.message for e in events] == [{"version": "v0.9", "createSurface": {"surfaceId": "s1"}}]
 
     async def test_broken_json_when_disabled_degrades_to_prose(self) -> None:

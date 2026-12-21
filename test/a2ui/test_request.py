@@ -5,9 +5,10 @@
 import pytest
 
 from ag2.a2ui import A2UIClientCapabilities
+from ag2.a2ui._types import JsonObject
 from ag2.a2ui.actions import A2UIEventAction
 from ag2.a2ui.request import parse_request
-from ag2.events import ModelRequest, ModelResponse
+from ag2.events import ModelMessage, ModelRequest, ModelResponse, TextInput
 
 
 def _no_actions(name: str) -> None:
@@ -20,7 +21,7 @@ class TestParseRequestCapabilities:
         assert req.client_capabilities is None
 
     def test_capabilities_parsed_for_version(self) -> None:
-        body = {
+        body: JsonObject = {
             "messages": [],
             "a2uiRendererCapabilities": {"1.0": {"supportedCatalogIds": ["https://x.example/c.json"]}},
         }
@@ -30,7 +31,7 @@ class TestParseRequestCapabilities:
         )
 
     def test_capabilities_version_mismatch_is_none(self) -> None:
-        body = {"messages": [], "a2uiClientCapabilities": {"v1.0": {"supportedCatalogIds": ["x"]}}}
+        body: JsonObject = {"messages": [], "a2uiClientCapabilities": {"v1.0": {"supportedCatalogIds": ["x"]}}}
         req = parse_request(body, resolve_action=_no_actions)  # default version_key "v0.9"
         assert req.client_capabilities is None
 
@@ -66,7 +67,7 @@ class TestParseRequestShape:
 
     def test_accepts_bytes_body(self) -> None:
         req = parse_request(b'{"messages": [{"role": "user", "content": "hi"}]}', resolve_action=_no_actions)
-        assert [p.content for p in req.current_inputs] == ["hi"]
+        assert req.current_inputs == [TextInput("hi")]
 
 
 class TestParseRequestMapping:
@@ -76,8 +77,7 @@ class TestParseRequestMapping:
             resolve_action=_no_actions,
         )
         assert req.history == []
-        assert [type(i).__name__ for i in req.current_inputs] == ["TextInput"]
-        assert req.current_inputs[0].content == "show a form"
+        assert req.current_inputs == [TextInput("show a form")]
 
     def test_prior_turns_become_history(self) -> None:
         req = parse_request(
@@ -90,9 +90,8 @@ class TestParseRequestMapping:
             },
             resolve_action=_no_actions,
         )
-        assert isinstance(req.history[0], ModelRequest)
-        assert isinstance(req.history[1], ModelResponse)
-        assert [i.content for i in req.current_inputs] == ["second"]
+        assert req.history == [ModelRequest([TextInput("first")]), ModelResponse(ModelMessage("answer"))]
+        assert req.current_inputs == [TextInput("second")]
 
     def test_system_and_developer_become_prompt(self) -> None:
         req = parse_request(
@@ -155,8 +154,9 @@ class TestParseRequestActions:
             },
             resolve_action=_no_actions,
         )
-        assert len(req.current_inputs) == 1
-        assert "ghost" in req.current_inputs[0].content
+        [prompt] = req.current_inputs
+        assert isinstance(prompt, TextInput)
+        assert "ghost" in prompt.content
 
     def test_error_envelope_becomes_corrective_prompt(self) -> None:
         req = parse_request(
@@ -171,9 +171,10 @@ class TestParseRequestActions:
             },
             resolve_action=_no_actions,
         )
-        assert len(req.current_inputs) == 1
-        assert "error" in req.current_inputs[0].content.lower()
-        assert "VALIDATION_FAILED" in req.current_inputs[0].content
+        [prompt] = req.current_inputs
+        assert isinstance(prompt, TextInput)
+        assert "error" in prompt.content.lower()
+        assert "VALIDATION_FAILED" in prompt.content
 
     def test_unregistered_action_appended_after_trailing_user_text(self) -> None:
         # An unregistered click becomes a generic prompt appended after the
@@ -190,8 +191,10 @@ class TestParseRequestActions:
             },
             resolve_action=_no_actions,
         )
-        assert [i.content for i in req.current_inputs][0] == "and also"
-        assert len(req.current_inputs) == 2
+        user_text, prompt = req.current_inputs
+        assert user_text == TextInput("and also")
+        assert isinstance(prompt, TextInput)
+        assert "go" in prompt.content
 
     def test_function_response_envelope_becomes_continuation_prompt(self) -> None:
         req = parse_request(
@@ -206,10 +209,10 @@ class TestParseRequestActions:
             },
             resolve_action=_no_actions,
         )
-        assert len(req.current_inputs) == 1
-        content = req.current_inputs[0].content
-        assert "[1920, 1080]" in content
-        assert "fc-1" in content
+        [prompt] = req.current_inputs
+        assert isinstance(prompt, TextInput)
+        assert "[1920, 1080]" in prompt.content
+        assert "fc-1" in prompt.content
 
     def test_function_call_envelope_yields_no_prompt_but_is_kept_as_an_interaction(self) -> None:
         req = parse_request(

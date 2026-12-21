@@ -4,7 +4,14 @@
 
 import pytest
 
-from ag2.a2ui._types import JsonObject
+from ag2.a2ui._types import (
+    CallRendererFunctionCall,
+    CreateSurfaceContent,
+    CreateSurfaceMessage,
+    JsonObject,
+    ServerToClientMessage,
+    UpdateComponentsMessage,
+)
 from ag2.a2ui.parser import (
     A2UIParseResult,
     A2UIResponseParser,
@@ -13,10 +20,10 @@ from ag2.a2ui.parser import (
 )
 from ag2.a2ui.schema_manager import A2UISchemaManager
 
-from ._helpers import validating_parser
+from ._helpers import validate_wire_message, validating_parser
 
 
-def _text_with_nested_format_string(depth: int, leaf: JsonObject | str) -> JsonObject:
+def _text_with_nested_format_string(depth: int, leaf: JsonObject | str) -> UpdateComponentsMessage:
     value: JsonObject | str = leaf
     for _ in range(depth):
         value = {"@call": "formatString", "args": {"value": value}}
@@ -30,7 +37,7 @@ def _parser_with_functions(functions: JsonObject) -> A2UIResponseParser:
     return validating_parser("v1.0", {"$id": "https://mycompany.com/cat.json", "functions": functions})
 
 
-def _create_surface_with_extension(key: str) -> JsonObject:
+def _create_surface_with_extension(key: str) -> CreateSurfaceMessage:
     return {
         "version": "1.0",
         "createSurface": {
@@ -188,7 +195,7 @@ class TestA2UIResponseParserValidation:
         )
 
     def test_validate_valid_create_surface(self, parser_with_schema: A2UIResponseParser) -> None:
-        ops = [
+        ops: list[ServerToClientMessage] = [
             {
                 "version": "v0.9",
                 "createSurface": {
@@ -202,28 +209,28 @@ class TestA2UIResponseParserValidation:
         assert result.errors == []
 
     def test_validate_valid_delete_surface(self, parser_with_schema: A2UIResponseParser) -> None:
-        ops = [{"version": "v0.9", "deleteSurface": {"surfaceId": "s1"}}]
+        ops: list[ServerToClientMessage] = [{"version": "v0.9", "deleteSurface": {"surfaceId": "s1"}}]
         result = parser_with_schema.validate(ops)
         assert result.is_valid is True
 
     def test_validate_missing_version(self, parser_with_schema: A2UIResponseParser) -> None:
-        ops = [{"createSurface": {"surfaceId": "s1", "catalogId": "test"}}]
+        ops: list[ServerToClientMessage] = [{"createSurface": {"surfaceId": "s1", "catalogId": "test"}}]
         result = parser_with_schema.validate(ops)
         assert result.is_valid is False
         assert len(result.errors) == 1
 
     def test_validate_missing_required_field(self, parser_with_schema: A2UIResponseParser) -> None:
-        ops = [{"version": "v0.9", "createSurface": {"surfaceId": "s1"}}]
+        ops: list[ServerToClientMessage] = [{"version": "v0.9", "createSurface": {"surfaceId": "s1"}}]
         result = parser_with_schema.validate(ops)
         assert result.is_valid is False
 
     def test_validate_no_schema_always_valid(self) -> None:
         parser = A2UIResponseParser(version_string="v0.9", server_to_client_schema=None)
-        result = parser.validate([{"anything": "goes"}])
+        result = parser.validate([{"anything": "goes"}])  # type: ignore[list-item]  # Deliberately not an A2UI envelope.
         assert result.is_valid is True
 
     def test_validate_multiple_ops_one_invalid(self, parser_with_schema: A2UIResponseParser) -> None:
-        ops = [
+        ops: list[ServerToClientMessage] = [
             {
                 "version": "v0.9",
                 "createSurface": {"surfaceId": "s1", "catalogId": "test"},
@@ -236,11 +243,11 @@ class TestA2UIResponseParserValidation:
     def test_validate_non_dict_operation_does_not_raise(self, parser_with_schema: A2UIResponseParser) -> None:
         # A non-iterable, non-dict operation (e.g. a bare number) must not crash
         # validation with a TypeError — it is reported as invalid instead.
-        ops = [
+        ops: list[ServerToClientMessage] = [
             {"version": "v0.9", "createSurface": {"surfaceId": "s1", "catalogId": "test"}},
-            123,
+            123,  # type: ignore[list-item]  # Deliberately not an object.
         ]
-        result = parser_with_schema.validate(ops)  # type: ignore[arg-type]
+        result = parser_with_schema.validate(ops)
         assert result.is_valid is False
         assert result.errors
         assert len(result.errors) == 1
@@ -250,8 +257,7 @@ class TestA2UIResponseParserValidation:
         # An ``updateComponents`` whose value is not an object (e.g. a bare
         # string) passes the membership check but must not crash the 'root'-node
         # scan with an AttributeError — it is reported as invalid instead.
-        ops = [{"version": "v0.9", "updateComponents": "not-an-object"}]
-        result = parser_with_schema.validate(ops)
+        result = validate_wire_message(parser_with_schema, {"version": "v0.9", "updateComponents": "not-an-object"})
         assert result.is_valid is False
         assert result.errors
 
@@ -267,12 +273,12 @@ class TestA2UIResponseParserV091Validation:
         )
 
     def test_accepts_v0_9_1_version_string(self, parser_v091: A2UIResponseParser) -> None:
-        ops = [{"version": "v0.9.1", "deleteSurface": {"surfaceId": "s1"}}]
+        ops: list[ServerToClientMessage] = [{"version": "v0.9.1", "deleteSurface": {"surfaceId": "s1"}}]
         assert parser_v091.validate(ops).is_valid is True
 
     def test_also_accepts_v0_9_version_string(self, parser_v091: A2UIResponseParser) -> None:
         # v0.9.1's version field is the enum ["v0.9", "v0.9.1"] — both are valid.
-        ops = [{"version": "v0.9", "deleteSurface": {"surfaceId": "s1"}}]
+        ops: list[ServerToClientMessage] = [{"version": "v0.9", "deleteSurface": {"surfaceId": "s1"}}]
         assert parser_v091.validate(ops).is_valid is True
 
 
@@ -307,7 +313,7 @@ class TestA2UIResponseParserV1Validation:
     def test_call_renderer_function_accepts_a_function_the_agent_may_call(
         self, parser_v1_agent_function: A2UIResponseParser
     ) -> None:
-        ops = [
+        ops: list[ServerToClientMessage] = [
             {
                 "version": "1.0",
                 "callRendererFunction": {
@@ -323,10 +329,17 @@ class TestA2UIResponseParserV1Validation:
         self, parser_v1: A2UIResponseParser, message_key: str
     ) -> None:
         # The envelope's ``oneOf`` alone only says "no branch matched"; the LLM needs the property.
-        slider = {"id": "root", "component": "Slider", "min": 1, "max": 3, "step": 1, "value": {"@path": "/n"}}
-        ops = [{"version": "1.0", message_key: {"surfaceId": "s", "components": [slider]}}]
+        slider: JsonObject = {
+            "id": "root",
+            "component": "Slider",
+            "min": 1,
+            "max": 3,
+            "step": 1,
+            "value": {"@path": "/n"},
+        }
+        message: JsonObject = {"version": "1.0", message_key: {"surfaceId": "s", "components": [slider]}}
 
-        result = parser_v1.validate(ops)
+        result = validate_wire_message(parser_v1, message)
 
         assert result.errors == [
             "Operation 0: Component 'root' (Slider): Unevaluated properties are not allowed ('step' was unexpected)"
@@ -335,7 +348,7 @@ class TestA2UIResponseParserV1Validation:
     def test_call_renderer_function_rejects_a_renderer_only_function(self, parser_v1: A2UIResponseParser) -> None:
         # 'openUrl' is in the v1.0 basic catalog, which leaves allowedCallers at its
         # default (rendererOnly): the renderer would reject the agent's call.
-        ops = [
+        ops: list[ServerToClientMessage] = [
             {
                 "version": "1.0",
                 "callRendererFunction": {
@@ -355,7 +368,9 @@ class TestA2UIResponseParserV1Validation:
         assert "openUrl" in error
 
     def test_agent_function_response_is_not_generated_by_the_llm(self, parser_v1: A2UIResponseParser) -> None:
-        ops = [{"version": "1.0", "agentFunctionResponse": {"functionCallId": "fc-1", "value": 42}}]
+        ops: list[ServerToClientMessage] = [
+            {"version": "1.0", "agentFunctionResponse": {"functionCallId": "fc-1", "value": 42}}
+        ]
         result = parser_v1.validate(ops)
         assert result.is_valid is False
         assert any("do not emit it" in error for error in result.errors)
@@ -372,7 +387,7 @@ class TestA2UIResponseParserV1Validation:
 
     def test_function_response_rejects_value_and_error_together(self, parser_v1: A2UIResponseParser) -> None:
         # Spec: a FunctionResponse carries exactly one of value | error (oneOf).
-        ops = [
+        ops: list[ServerToClientMessage] = [
             {
                 "version": "1.0",
                 "agentFunctionResponse": {
@@ -386,7 +401,9 @@ class TestA2UIResponseParserV1Validation:
         assert result.is_valid is False
 
     def test_call_renderer_function_requires_function_call_id(self, parser_v1: A2UIResponseParser) -> None:
-        ops = [{"version": "1.0", "callRendererFunction": {"callFunction": {"@call": "openUrl"}}}]
+        ops: list[ServerToClientMessage] = [
+            {"version": "1.0", "callRendererFunction": {"callFunction": {"@call": "openUrl"}}}
+        ]
         result = parser_v1.validate(ops)
         assert result.is_valid is False
 
@@ -397,12 +414,13 @@ class TestA2UIResponseParserV1Validation:
             {"actionId": "act-1", "actionResponse": {"value": 42}},
         ],
     )
-    def test_pre_rc_function_messages_are_rejected(self, parser_v1: A2UIResponseParser, legacy: dict) -> None:
+    def test_pre_rc_function_messages_are_rejected(self, parser_v1: A2UIResponseParser, legacy: JsonObject) -> None:
         # ``callFunction`` / ``actionResponse`` were replaced by the RC's role-based messages.
-        assert parser_v1.validate([{"version": "1.0", **legacy}]).is_valid is False
+        operation: JsonObject = {"version": "1.0", **legacy}
+        assert parser_v1.validate([operation]).is_valid is False  # type: ignore[list-item]  # Pre-RC envelope.
 
     def test_create_surface_carries_initial_components_and_data_model(self, parser_v1: A2UIResponseParser) -> None:
-        ops = [
+        ops: list[ServerToClientMessage] = [
             {
                 "version": "1.0",
                 "createSurface": {
@@ -416,7 +434,7 @@ class TestA2UIResponseParserV1Validation:
         assert parser_v1.validate(ops).is_valid is True
 
     def test_create_surface_inline_components_need_a_root(self, parser_v1: A2UIResponseParser) -> None:
-        ops = [
+        ops: list[ServerToClientMessage] = [
             {
                 "version": "1.0",
                 "createSurface": {"surfaceId": "s1", "components": [{"id": "a", "component": "Text", "text": "hi"}]},
@@ -427,7 +445,7 @@ class TestA2UIResponseParserV1Validation:
         assert any("root" in error for error in result.errors)
 
     def test_create_surface_inline_component_errors_are_drilled_into(self, parser_v1: A2UIResponseParser) -> None:
-        ops = [
+        ops: list[ServerToClientMessage] = [
             {
                 "version": "1.0",
                 "createSurface": {"surfaceId": "s1", "components": [{"id": "root", "component": "Text", "text": 5}]},
@@ -438,23 +456,31 @@ class TestA2UIResponseParserV1Validation:
         assert any(error.startswith("Operation 0: Component 'root' (Text)") for error in result.errors)
 
     def test_create_surface_rejects_the_removed_theme(self, parser_v1: A2UIResponseParser) -> None:
-        ops = [{"version": "1.0", "createSurface": {"surfaceId": "s1", "theme": {"primaryColor": "#fff"}}}]
+        ops: list[ServerToClientMessage] = [
+            {"version": "1.0", "createSurface": {"surfaceId": "s1", "theme": {"primaryColor": "#fff"}}}
+        ]
         assert parser_v1.validate(ops).is_valid is False
 
     def test_create_surface_rejects_malformed_extension_keys(self, parser_v1: A2UIResponseParser) -> None:
-        ops = [{"version": "1.0", "createSurface": {"surfaceId": "s1", "metadata": {"extensions": {"@x": 1}}}}]
+        ops: list[ServerToClientMessage] = [
+            {"version": "1.0", "createSurface": {"surfaceId": "s1", "metadata": {"extensions": {"@x": 1}}}}
+        ]
         assert parser_v1.validate(ops).is_valid is False
 
     def test_update_data_model_requires_value(self, parser_v1: A2UIResponseParser) -> None:
-        missing = [{"version": "1.0", "updateDataModel": {"surfaceId": "s1", "path": "/a"}}]
-        deleting = [{"version": "1.0", "updateDataModel": {"surfaceId": "s1", "path": "/a", "value": None}}]
+        missing: list[ServerToClientMessage] = [
+            {"version": "1.0", "updateDataModel": {"surfaceId": "s1", "path": "/a"}}
+        ]
+        deleting: list[ServerToClientMessage] = [
+            {"version": "1.0", "updateDataModel": {"surfaceId": "s1", "path": "/a", "value": None}}
+        ]
         assert parser_v1.validate(missing).is_valid is False
         assert parser_v1.validate(deleting).is_valid is True
 
     def test_create_surface_valid_in_v1(self, parser_v1: A2UIResponseParser) -> None:
         # createSurface is shared across versions; the v1.0 parser accepts it
         # with the v1.0 version string and catalog id.
-        ops = [
+        ops: list[ServerToClientMessage] = [
             {
                 "version": "1.0",
                 "createSurface": {
@@ -523,7 +549,7 @@ class TestA2UIResponseParserV1Validation:
         self, parser_v1: A2UIResponseParser
     ) -> None:
         parser = _parser_with_functions({})
-        call = {"@call": "formatString", "args": {"value": "x"}}
+        call: JsonObject = {"@call": "formatString", "args": {"value": "x"}}
         assert parser.validate([_text_with_nested_format_string(1, call)]).is_valid is True
         assert parser_v1.validate([_text_with_nested_format_string(1, call)]).is_valid is True
 
@@ -543,11 +569,13 @@ class TestA2UIResponseParserV1Validation:
     def test_agent_only_function_in_an_action_is_reported_by_name(
         self, parser_v1_agent_function: A2UIResponseParser
     ) -> None:
-        components = [
+        components: list[JsonObject] = [
             {"id": "root", "component": "Button", "child": "label", "action": {"functionCall": {"@call": "lookup"}}},
             {"id": "label", "component": "Text", "text": "Go"},
         ]
-        ops = [{"version": "1.0", "createSurface": {"surfaceId": "s", "components": components}}]
+        ops: list[ServerToClientMessage] = [
+            {"version": "1.0", "createSurface": {"surfaceId": "s", "components": components}}
+        ]
         result = parser_v1_agent_function.validate(ops)
         assert result.errors == ["Operation 0: Component 'root' (Button): unknown @call 'lookup'"]
 
@@ -604,7 +632,8 @@ class TestSurfaceCatalogValidation:
             {"id": "root", "component": "Button", "child": "label", "action": {"functionCall": call}},
             {"id": "label", "component": "Text", "text": "Open"},
         ]
-        create: JsonObject = {"surfaceId": "s", "catalogId": catalogs[surface_catalog]}
+        create: CreateSurfaceContent = {"surfaceId": "s", "catalogId": catalogs[surface_catalog]}
+        operations: list[ServerToClientMessage]
         if message_key == "createSurface":
             create["components"] = components
             operations = [{"version": "1.0", "createSurface": create}]
@@ -633,7 +662,7 @@ class TestSurfaceCatalogValidation:
         call: JsonObject = {"@call": "openUrl", "args": {"url": "https://example.com"}}
         if call_catalog is not None:
             call["catalogId"] = basic_id if call_catalog == "basic" else custom_id
-        operations = [
+        operations: list[ServerToClientMessage] = [
             {
                 "version": "1.0",
                 "updateComponents": {
@@ -653,7 +682,7 @@ class TestSurfaceCatalogValidation:
         assert result.is_valid is (call_catalog != "custom"), result.errors
 
     def test_surface_catalogs_are_kept_separate_within_a_response(self, parser: A2UIResponseParser) -> None:
-        operations = [
+        operations: list[ServerToClientMessage] = [
             {
                 "version": "1.0",
                 "createSurface": {
@@ -800,7 +829,8 @@ class TestComponentCatalogValidation:
         component: JsonObject = {"id": "root", "component": "Text", text_field: "Hello"}
         if component_catalog is not None:
             component["catalogId"] = catalogs[component_catalog]
-        create: JsonObject = {"surfaceId": "s", "catalogId": catalogs[surface_catalog]}
+        create: CreateSurfaceContent = {"surfaceId": "s", "catalogId": catalogs[surface_catalog]}
+        operations: list[ServerToClientMessage]
         if message_key == "createSurface":
             create["components"] = [component]
             operations = [{"version": "1.0", "createSurface": create}]
@@ -877,6 +907,7 @@ class TestCatalogFunctionDefinitions:
             schema_registry=manager.build_schema_registry(),
         )
         call: JsonObject = {"@call": "lookup", "catalogId": manager.catalog_id, "args": {"id": "x"}}
+        operation: JsonObject
         if call_kind == "rpc":
             operation = {"version": "1.0", "callRendererFunction": {"functionCallId": "fc", "callFunction": call}}
         else:
@@ -891,7 +922,7 @@ class TestCatalogFunctionDefinitions:
                 },
             }
 
-        result = parser.validate([operation])
+        result = validate_wire_message(parser, operation)
 
         expected = (
             allowed_callers in ("agentOnly", "rendererOrAgent")
@@ -908,7 +939,7 @@ class TestCatalogFunctionDefinitions:
         ],
     )
     def test_definition_keys_do_not_obscure_function_validation_errors(
-        self, function_schema: JsonObject, call: JsonObject, expected_error: str
+        self, function_schema: JsonObject, call: CallRendererFunctionCall, expected_error: str
     ) -> None:
         function_schema["allowedCallers"] = "agentOnly"
         manager = A2UISchemaManager(
@@ -950,7 +981,7 @@ class TestPerComponentValidation:
         )
 
     def test_button_missing_child_gives_actionable_error(self, parser_with_components: A2UIResponseParser) -> None:
-        ops = [
+        ops: list[ServerToClientMessage] = [
             {
                 "version": "v0.9",
                 "updateComponents": {
@@ -971,7 +1002,7 @@ class TestPerComponentValidation:
         assert any("btn1" in e and "Button" in e for e in result.errors)
 
     def test_valid_button_with_child_passes(self, parser_with_components: A2UIResponseParser) -> None:
-        ops = [
+        ops: list[ServerToClientMessage] = [
             {
                 "version": "v0.9",
                 "updateComponents": {
@@ -993,7 +1024,7 @@ class TestPerComponentValidation:
         assert result.is_valid is True
 
     def test_update_components_without_root_fails(self, parser_with_components: A2UIResponseParser) -> None:
-        ops = [
+        ops: list[ServerToClientMessage] = [
             {
                 "version": "v0.9",
                 "updateComponents": {
@@ -1009,7 +1040,7 @@ class TestPerComponentValidation:
         assert any("'root'" in e for e in result.errors)
 
     def test_multiple_component_errors(self, parser_with_components: A2UIResponseParser) -> None:
-        ops = [
+        ops: list[ServerToClientMessage] = [
             {
                 "version": "v0.9",
                 "updateComponents": {
@@ -1041,7 +1072,7 @@ def test_per_component_validation_works_without_catalog_id() -> None:
         schema_registry=manager.build_schema_registry(),
         # catalog_id intentionally omitted — should still drill into components.
     )
-    ops = [
+    ops: list[ServerToClientMessage] = [
         {
             "version": "v0.9",
             "updateComponents": {

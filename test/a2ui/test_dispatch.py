@@ -4,50 +4,25 @@
 
 import json
 from collections.abc import Sequence
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Literal
 
 import httpx
 import pytest
 from pydantic import BaseModel
 
-from ag2 import Agent, Context, Inject
+from ag2 import Agent, Inject
 from ag2.a2ui import A2UIAction, A2UIClientCapabilities, A2UIServer, a2ui_action
 from ag2.a2ui._runtime import _A2UIRuntime
+from ag2.a2ui._types import JsonObject, JsonValue
 from ag2.a2ui.actions import collect_action_declarations, collect_server_actions
 from ag2.a2ui.dispatch import A2UIMessageFrame, A2UIProseFrame, stream_turn
 from ag2.a2ui.request import parse_request
 from ag2.a2ui.transports import RestTransport
-from ag2.config import LLMClient, ModelConfig
-from ag2.events import BaseEvent, ModelMessage, ModelRequest, ModelResponse, TextInput
+from ag2.config import ModelConfig
+from ag2.events import ModelRequest, TextInput
 from ag2.testing import TestConfig, TrackingConfig
 
 _CATALOG = "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json"
-
-
-class _PromptCaptureConfig(ModelConfig):
-    """Records the resolved ``context.prompt`` the agent sends to the model."""
-
-    def __init__(self) -> None:
-        self.prompts: list[list[str]] = []
-
-    def copy(self) -> Self:
-        return self
-
-    def create(self) -> "_PromptCaptureClient":
-        return _PromptCaptureClient(self.prompts)
-
-    def create_files_client(self) -> None:
-        raise NotImplementedError
-
-
-class _PromptCaptureClient(LLMClient):
-    def __init__(self, sink: list[list[str]]) -> None:
-        self._sink = sink
-
-    async def __call__(self, messages: Sequence[BaseEvent], context: Context, **kwargs: Any) -> ModelResponse:
-        self._sink.append(list(context.prompt))
-        return ModelResponse(ModelMessage("ok"))
-
 
 _A2UI_RESPONSE = (
     "Here is your UI.\n<a2ui-json>\n"
@@ -56,7 +31,7 @@ _A2UI_RESPONSE = (
 )
 
 
-def _agent_and_runtime(config: Any = None, *, validate_responses: bool = True) -> "tuple[Agent, _A2UIRuntime]":
+def _agent_and_runtime(config: ModelConfig | None, *, validate_responses: bool = True) -> tuple[Agent, _A2UIRuntime]:
     """Build a plain Agent plus its A2UI runtime (the dispatch path's two inputs)."""
     agent = Agent(name="t", config=config)
     rt = _A2UIRuntime(validate_responses=validate_responses)
@@ -92,26 +67,27 @@ class TestStreamTurn:
             [f async for f in stream_turn(agent, rt, req)]
 
     async def test_client_capabilities_injected_into_prompt(self) -> None:
-        config = _PromptCaptureConfig()
+        config = TrackingConfig(TestConfig("ok"))
         agent, rt = _agent_and_runtime(config, validate_responses=False)
         req = parse_request({"messages": [{"role": "user", "content": "hi"}]}, resolve_action=rt.get_action)
         req.client_capabilities = A2UIClientCapabilities(supported_catalog_ids=["https://other.example/c.json"])
 
         [_ async for _ in stream_turn(agent, rt, req)]
 
-        joined = "\n".join(config.prompts[0])
+        [call] = config.calls
+        joined = "\n".join(call.prompt)
         assert "## A2UI Client Capabilities" in joined
         assert "did NOT list" in joined
 
     async def test_no_capabilities_no_negotiation_prompt(self) -> None:
-        config = _PromptCaptureConfig()
+        config = TrackingConfig(TestConfig("ok"))
         agent, rt = _agent_and_runtime(config, validate_responses=False)
         req = parse_request({"messages": [{"role": "user", "content": "hi"}]}, resolve_action=rt.get_action)
 
         [_ async for _ in stream_turn(agent, rt, req)]
 
-        joined = "\n".join(config.prompts[0])
-        assert "## A2UI Client Capabilities" not in joined
+        [call] = config.calls
+        assert "## A2UI Client Capabilities" not in "\n".join(call.prompt)
 
     async def test_client_data_model_injected_into_prompt(self) -> None:
         config = TrackingConfig(TestConfig("ok"))
@@ -153,16 +129,14 @@ class TestStreamTurn:
             '<a2ui-json>\n[{"version": "1.0", "callRendererFunction": {"surfaceId": "s1", '
             '"functionCallId": "fc-7", "callFunction": {"@call": "getLocation"}}}]\n</a2ui-json>'
         )
-        agent = Agent(name="t", config=TestConfig(call_block))
+        config = TrackingConfig(TestConfig(call_block, "Recorded.", persistent=True))
         app = A2UIServer(
-            agent,
+            Agent(name="t", config=config),
             protocol_version="v1.0",
             transport=RestTransport(encoding="jsonl"),
             validate_responses=False,
         )
         await _post_turn(app, {"messages": [{"role": "user", "content": "where am I"}]})
-        config = TrackingConfig(TestConfig("Recorded."))
-        agent.config = config
 
         messages = await _post_turn(
             app,
@@ -170,7 +144,8 @@ class TestStreamTurn:
         )
 
         assert messages == [{"text": "Recorded."}]
-        sent = config.mock.call_args.args[0]
+        _, continuation = config.calls
+        sent = continuation.messages[-1]
         assert isinstance(sent, ModelRequest)
         prompt = " ".join(part.content for part in sent.parts if isinstance(part, TextInput))
         assert "fc-7" in prompt
@@ -215,9 +190,7 @@ class TestStreamTurn:
         assert frames == [A2UIProseFrame("ok")]
 
 
-def _server_action_envelope(
-    name: str, context: dict[str, Any], *, version: str = "v0.9", **extra: Any
-) -> dict[str, Any]:
+def _server_action_envelope(name: str, context: JsonObject, *, version: str = "v0.9", **extra: JsonValue) -> JsonObject:
     return {
         "version": version,
         "action": {
@@ -235,7 +208,7 @@ def _server_action_envelope(
 class TestServerActions:
     async def test_server_action_click_runs_handler_and_skips_agent(self) -> None:
         @a2ui_action
-        def add_to_basket(good_id: str) -> dict:
+        def add_to_basket(good_id: str) -> dict[str, object]:
             return {"updateDataModel": {"surfaceId": "cart", "path": "/count", "value": 1}}
 
         # If the agent ran it would emit this prose; asserting it is absent proves
@@ -279,7 +252,7 @@ class TestServerActions:
 
     async def test_server_action_alongside_user_message_also_runs_agent(self) -> None:
         @a2ui_action
-        def add_to_basket(good_id: str) -> dict:
+        def add_to_basket(good_id: str) -> dict[str, object]:
             return {"updateDataModel": {"surfaceId": "cart", "path": "/count", "value": 2}}
 
         agent = Agent(name="t", config=TestConfig("ok"))
@@ -304,7 +277,7 @@ class TestServerActions:
         ]
 
 
-def _call_envelope(name: str, args: dict[str, Any], *, version: str = "1.0", call_id: str = "fc-1") -> dict[str, Any]:
+def _call_envelope(name: str, args: JsonObject, *, version: str = "1.0", call_id: str = "fc-1") -> JsonObject:
     return {
         "version": version,
         "callAgentFunction": {
@@ -316,12 +289,12 @@ def _call_envelope(name: str, args: dict[str, Any], *, version: str = "1.0", cal
 
 
 async def _rpc_messages(
-    envelope: dict[str, Any],
+    envelope: JsonObject,
     actions: Sequence[A2UIAction] = (),
     *,
     version: Literal["v0.9", "v1.0"] = "v1.0",
     user_message: str | None = None,
-) -> tuple[list[dict[str, Any]], TrackingConfig]:
+) -> tuple[list[JsonObject], TrackingConfig]:
     config = TrackingConfig(TestConfig("ok"))
     app = A2UIServer(
         Agent(name="t", config=config),
@@ -329,13 +302,13 @@ async def _rpc_messages(
         protocol_version=version,
         transport=RestTransport(encoding="jsonl"),
     )
-    body: dict[str, Any] = {"a2ui": [envelope]}
+    body: JsonObject = {"a2ui": [envelope]}
     if user_message is not None:
         body["messages"] = [{"role": "user", "content": user_message}]
     return await _post_turn(app, body), config
 
 
-async def _post_turn(app: A2UIServer, body: dict[str, Any]) -> list[dict[str, Any]]:
+async def _post_turn(app: A2UIServer, body: JsonObject) -> list[JsonObject]:
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://a2ui.test") as client:
         response = await client.post("/a2ui", json=body)
     assert response.status_code == 200
@@ -426,7 +399,7 @@ class TestCallAgentFunction:
 
     async def test_framework_owned_arguments_are_invalid_even_with_extras(self) -> None:
         @a2ui_action
-        def caption(label: Annotated[str, Inject(default="sample")], **extras: Any) -> str:
+        def caption(label: Annotated[str, Inject(default="sample")], **extras: object) -> str:
             return label
 
         messages, config = await _rpc_messages(_call_envelope("caption", {"label": "sample"}), [caption])
@@ -465,7 +438,7 @@ class TestCallAgentFunction:
 
     async def test_returned_messages_precede_the_response(self) -> None:
         @a2ui_action
-        def refresh() -> dict:
+        def refresh() -> dict[str, object]:
             return {"updateDataModel": {"surfaceId": "cart", "path": "/count", "value": 3}}
 
         messages, config = await _rpc_messages(_call_envelope("refresh", {}), [refresh])

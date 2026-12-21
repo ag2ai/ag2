@@ -4,6 +4,7 @@
 
 import pytest
 
+from ag2.a2ui._types import JsonObject
 from ag2.a2ui.incoming import (
     A2UIFunctionError,
     A2UIIncomingAction,
@@ -329,6 +330,7 @@ class TestFunctionResponseToPrompt:
         assert "<a2ui-json>" not in function_response_to_prompt(fr)
 
     def test_non_serializable_value_falls_back_to_placeholder(self) -> None:
+        # Deliberately pass a non-JSON value to exercise the serialization fallback.
         fr = A2UIIncomingFunctionResponse(function_call_id="fc-1", value=object())  # type: ignore[arg-type]
         prompt = function_response_to_prompt(fr)
         assert "<non-serializable>" in prompt
@@ -336,7 +338,7 @@ class TestFunctionResponseToPrompt:
 
 class TestIterIncomingPrompts:
     def test_function_call_is_never_a_prompt(self) -> None:
-        envelopes = [
+        envelopes: list[JsonObject] = [
             {"callAgentFunction": {"surfaceId": "s", "functionCallId": "fc", "callFunction": {"@call": "ping"}}},
         ]
         assert list(iter_incoming_prompts(envelopes, lambda name: None)) == []

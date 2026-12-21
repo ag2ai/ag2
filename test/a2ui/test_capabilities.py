@@ -5,6 +5,7 @@
 import logging
 
 from ag2.a2ui import A2UIClientCapabilities
+from ag2.a2ui._types import JsonObject
 from ag2.a2ui.capabilities import (
     A2UI_CLIENT_CAPABILITIES_METADATA_KEY,
     A2UI_RENDERER_CAPABILITIES_METADATA_KEY,
@@ -63,38 +64,38 @@ class TestCapabilitiesToPrompt:
 
 class TestParseClientCapabilitiesVersionKey:
     def test_v0_9_1_reads_the_v0_9_key(self) -> None:
-        metadata = {A2UI_CLIENT_CAPABILITIES_METADATA_KEY: {"v0.9": {"supportedCatalogIds": ["x"]}}}
+        metadata: JsonObject = {A2UI_CLIENT_CAPABILITIES_METADATA_KEY: {"v0.9": {"supportedCatalogIds": ["x"]}}}
         caps = parse_client_capabilities(metadata, version_key="v0.9.1")
         assert caps == A2UIClientCapabilities(supported_catalog_ids=["x"], inline_catalogs=[])
 
     def test_v1_0_reads_the_renderer_named_key(self) -> None:
-        metadata = {A2UI_RENDERER_CAPABILITIES_METADATA_KEY: {"1.0": {"supportedCatalogIds": ["x"]}}}
+        metadata: JsonObject = {A2UI_RENDERER_CAPABILITIES_METADATA_KEY: {"1.0": {"supportedCatalogIds": ["x"]}}}
         caps = parse_client_capabilities(metadata, version_key="v1.0")
         assert caps == A2UIClientCapabilities(supported_catalog_ids=["x"], inline_catalogs=[])
 
     def test_v1_0_ignores_the_pre_release_version_string(self) -> None:
-        metadata = {A2UI_RENDERER_CAPABILITIES_METADATA_KEY: {"v1.0": {"supportedCatalogIds": ["x"]}}}
+        metadata: JsonObject = {A2UI_RENDERER_CAPABILITIES_METADATA_KEY: {"v1.0": {"supportedCatalogIds": ["x"]}}}
         assert parse_client_capabilities(metadata, version_key="v1.0") is None
 
     def test_v1_0_ignores_the_client_named_key(self) -> None:
-        metadata = {A2UI_CLIENT_CAPABILITIES_METADATA_KEY: {"1.0": {"supportedCatalogIds": ["x"]}}}
+        metadata: JsonObject = {A2UI_CLIENT_CAPABILITIES_METADATA_KEY: {"1.0": {"supportedCatalogIds": ["x"]}}}
         assert parse_client_capabilities(metadata, version_key="v1.0") is None
 
     def test_earlier_versions_ignore_the_renderer_key(self) -> None:
-        metadata = {A2UI_RENDERER_CAPABILITIES_METADATA_KEY: {"v0.9": {"supportedCatalogIds": ["x"]}}}
+        metadata: JsonObject = {A2UI_RENDERER_CAPABILITIES_METADATA_KEY: {"v0.9": {"supportedCatalogIds": ["x"]}}}
         assert parse_client_capabilities(metadata) is None
 
     def test_default_version_misses_v1_payload(self) -> None:
-        metadata = {A2UI_CLIENT_CAPABILITIES_METADATA_KEY: {"1.0": {"supportedCatalogIds": ["x"]}}}
+        metadata: JsonObject = {A2UI_CLIENT_CAPABILITIES_METADATA_KEY: {"1.0": {"supportedCatalogIds": ["x"]}}}
         assert parse_client_capabilities(metadata) is None
 
     def test_coerces_ids_to_str(self) -> None:
-        metadata = {A2UI_CLIENT_CAPABILITIES_METADATA_KEY: {"v0.9": {"supportedCatalogIds": [1, 2]}}}
+        metadata: JsonObject = {A2UI_CLIENT_CAPABILITIES_METADATA_KEY: {"v0.9": {"supportedCatalogIds": [1, 2]}}}
         caps = parse_client_capabilities(metadata)
         assert caps == A2UIClientCapabilities(supported_catalog_ids=["1", "2"], inline_catalogs=[])
 
     def test_drops_non_dict_inline_catalogs(self) -> None:
-        metadata = {
+        metadata: JsonObject = {
             A2UI_CLIENT_CAPABILITIES_METADATA_KEY: {
                 "v0.9": {"supportedCatalogIds": ["x"], "inlineCatalogs": [{"catalogId": "ok"}, "nope", 5]}
             }
