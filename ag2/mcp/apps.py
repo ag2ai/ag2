@@ -42,7 +42,8 @@ from typing import Annotated, Any, overload
 
 from mcp.server.apps import APP_MIME_TYPE, EXTENSION_ID, ResourceCsp, ResourcePermissions, Visibility
 from mcp.server.apps import client_supports_apps as client_supports_apps
-from mcp.types import ToolAnnotations
+from mcp.shared.exceptions import MCPError
+from mcp.types import INTERNAL_ERROR, ToolAnnotations
 
 from ag2.annotations import ContextField, Variable
 from ag2.tools.builtin._resolve import resolve_variable
@@ -550,16 +551,21 @@ async def _resolve_content(content: AppContent, context: MCPExecutionContext) ->
     if isinstance(resolved, os.PathLike):
         try:
             return Path(resolved).read_text(encoding="utf-8-sig")
-        except OSError as e:
-            raise ValueError(f"Could not read MCP app document from {resolved!s}: {e.strerror or e}") from e
+        except FileNotFoundError as e:
+            raise MCPError(code=INTERNAL_ERROR, message="Could not read MCP app document: file not found.") from e
         except UnicodeDecodeError as e:
-            raise ValueError(f"Could not read MCP app document from {resolved!s}: not valid UTF-8 ({e})") from e
+            raise MCPError(code=INTERNAL_ERROR, message="Could not read MCP app document: not valid UTF-8.") from e
     if callable(resolved):
         value = await call_with_context(resolved, context)
         if isinstance(value, str):
             return value
-        raise TypeError(f"MCP app content provider returned {type(value).__name__}; expected str.")
-    raise TypeError(f"MCP app content resolved to {type(resolved).__name__}; expected str, path-like, or callable.")
+        raise MCPError(
+            code=INTERNAL_ERROR, message=f"MCP app content provider returned {type(value).__name__}; expected str."
+        )
+    raise MCPError(
+        code=INTERNAL_ERROR,
+        message=f"MCP app content resolved to {type(resolved).__name__}; expected str, path-like, or callable.",
+    )
 
 
 def _document_meta(
