@@ -43,6 +43,7 @@ from .errors import MCPToolNameConflictError
 from .executor import AgentExecutor, ContextProvider
 from .extensions import ExtensionMap, validated_extensions
 from .mappers import input_validation_error, tool_error
+from .middleware import ToolCall, ToolCallMiddleware, ToolCallResult, chain
 from .pause import PausedRuns
 from .prompts import Prompt, PromptProvider
 from .resources import Resource, ResourceProvider, ResourceTemplate
@@ -178,6 +179,9 @@ class MCPServer:
         resource_templates: Resource templates exposed alongside the tool.
         prompts: Prompts exposed alongside the tool.
         tools: Deterministic :func:`mcp_tool` tools served next to the agent's.
+        middleware: Hooks run around every ``tools/call``, the first outermost;
+            see :mod:`ag2.mcp.middleware`. Discovery, resources and prompts do
+            not pass through them.
         path: The HTTP endpoint path.
         stateless: Stop the HTTP transport issuing an ``mcp-session-id``. A
             handshake-era switch; modern-era requests never carry one.
@@ -298,6 +302,7 @@ class MCPServer:
         "_prompt_provider",
         "_tool_provider",
         "_extensions",
+        "_middleware",
         "_ui_tool_names",
         "_told_withheld",
         "_http",
@@ -329,6 +334,7 @@ class MCPServer:
         tools: "Sequence[MCPFunctionTool]" = (),
         apps: "Sequence[MCPApp]" = (),
         extensions: "ExtensionMap | None" = None,
+        middleware: "Sequence[ToolCallMiddleware]" = (),
         path: str = "/mcp",
         stateless: bool = False,
         json_response: bool = False,
@@ -371,6 +377,7 @@ class MCPServer:
                 seen.add(tool.name)
         self._tool_provider = ToolProvider(tools) if tools else None
         self._extensions = validated_extensions(extensions) if extensions else {}
+        self._middleware: tuple[ToolCallMiddleware, ...] = tuple(middleware)
         self._ui_tool_names = tuple(tool.name for tool in tools if tool.meta and UI_META_KEY in tool.meta)
         # The connections already told their UI binding was withheld, so the log
         # says it once per connection rather than on every ``tools/list``.
@@ -508,41 +515,21 @@ class MCPServer:
     async def _on_call_tool(
         self, ctx: "ServerRequestContext[Any, Any]", params: CallToolRequestParams
     ) -> "CallToolResult | InputRequiredResult":
-        arguments = params.arguments or {}
+        call = ToolCall(
+            name=params.name,
+            arguments=params.arguments or {},
+            meta=dict(params.meta) if params.meta else {},
+            request_context=ctx,
+        )
+        dispatch = partial(self._dispatch_call_tool, params)
         # 2.0 surfaces a raising handler as a JSON-RPC error and validates no
         # arguments; 1.x's decorator did both as *tool* errors. Keep that, which
-        # is why validation sits inside the guard rather than ahead of it.
+        # is why validation sits inside the guard rather than ahead of it. The
+        # middleware sits inside it too, so a raising one is answered the same way.
         try:
-            schema = self._advertised_input_schema(params.name)
-            if schema is not None and (invalid := input_validation_error(arguments, schema)) is not None:
-                return tool_error(invalid)
-            # Custom tools run their handler directly; everything else is the
-            # agent's conversational tool (name collisions are rejected at init).
-            if self._tool_provider is not None and self._tool_provider.has(params.name):
-                # Such a tool drives its own round trip through the SDK's
-                # resolvers, so this round's answers and state go to it rather
-                # than to the paused-run registry; the two never share a call.
-                outcome = await self._tool_provider.call(
-                    params.name,
-                    arguments,
-                    await self._request_context(ctx),
-                    input_round=InputResponseRequestParams(
-                        inputResponses=params.input_responses,
-                        requestState=params.request_state,
-                    ),
-                )
-                if isinstance(outcome, InputRequiredResult):
-                    return outcome
-                return outcome
-            return await self._executor.call(
-                params.name,
-                message=arguments.get("message", ""),
-                context=arguments.get("context"),
-                conversation=arguments.get("conversation"),
-                input_responses=params.input_responses,
-                request_state=params.request_state,
-                request_context=ctx,
-            )
+            if not self._middleware:
+                return await dispatch(call)
+            return await chain(self._middleware, dispatch)(call)
         except MCPError:
             # A protocol-level refusal the model cannot reword its way out of, so
             # it must not be flattened into a tool result the way a failure is.
@@ -553,6 +540,44 @@ class MCPServer:
             # ``str`` is empty for a bare ``raise SomeError``; the class name is the
             # least a client can act on.
             return tool_error(str(e) or type(e).__name__)
+
+    async def _dispatch_call_tool(self, params: CallToolRequestParams, call: ToolCall) -> ToolCallResult:
+        """Validate and run the tool ``call`` names: the innermost link of the middleware chain.
+
+        ``name`` and ``arguments`` come from ``call``, which a middleware may
+        have replaced; a resumed round's answers and state come from ``params``.
+        """
+        arguments = call.arguments
+        schema = self._advertised_input_schema(call.name)
+        if schema is not None and (invalid := input_validation_error(arguments, schema)) is not None:
+            return tool_error(invalid)
+        # Custom tools run their handler directly; everything else is the
+        # agent's conversational tool (name collisions are rejected at init).
+        if self._tool_provider is not None and self._tool_provider.has(call.name):
+            # Such a tool drives its own round trip through the SDK's
+            # resolvers, so this round's answers and state go to it rather
+            # than to the paused-run registry; the two never share a call.
+            outcome = await self._tool_provider.call(
+                call.name,
+                arguments,
+                await self._request_context(call.request_context),
+                input_round=InputResponseRequestParams(
+                    inputResponses=params.input_responses,
+                    requestState=params.request_state,
+                ),
+            )
+            if isinstance(outcome, InputRequiredResult):
+                return outcome
+            return outcome
+        return await self._executor.call(
+            call.name,
+            message=arguments.get("message", ""),
+            context=arguments.get("context"),
+            conversation=arguments.get("conversation"),
+            input_responses=params.input_responses,
+            request_state=params.request_state,
+            request_context=call.request_context,
+        )
 
     async def _request_context(self, ctx: "ServerRequestContext[Any, Any]") -> MCPExecutionContext:
         """The request-scoped context a resource read, tool listing or call resolves against.

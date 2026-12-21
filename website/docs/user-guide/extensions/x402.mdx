@@ -1,0 +1,171 @@
+---
+title: x402 Payments for MCP Tools
+sidebarTitle: x402
+---
+
+The `ag2.extensions.x402` module lets an [MCP server](/docs/user-guide/tools/serving_mcp) charge per tool call with [x402](https://www.x402.org){.external-link target="_blank"} stablecoin payments. You give each tool a price; a caller without a valid payment gets a payment challenge instead of the tool's result, and the tool runs only once a facilitator has verified the payment.
+
+It is opt-in: a server that does not add `mcp_x402` behaves exactly as before.
+
+## Installation
+
+The extension uses the `x402` package, which is not part of `pip install ag2`:
+
+```bash
+pip install "ag2[mcp]" "x402[httpx,evm]>=2.31.0,<3"
+```
+
+## Quick Start
+
+Price the `report` tool at five cents on Base Sepolia (testnet) and leave every other tool free:
+
+```python linenums="1" hl_lines="10-14 23"
+import uvicorn
+from mcp.types import TextContent
+
+from ag2 import Agent
+from ag2.config import AnthropicConfig
+from ag2.extensions.x402 import X402Config
+from ag2.extensions.x402.mcp import mcp_x402
+from ag2.mcp import MCPServer, mcp_tool
+
+payment_config = X402Config(
+    pay_to="0xYourWalletAddress",
+    network="eip155:84532",  # Base Sepolia
+    facilitator_url="https://x402.org/facilitator",
+)
+
+def supplier_report(quarter: str) -> TextContent:
+    """The supplier report for one quarter."""
+    return TextContent(type="text", text=f"{quarter}: all deliveries on time.")
+
+server = MCPServer(
+    Agent("supplier", config=AnthropicConfig(model="claude-sonnet-5")),
+    tools=[mcp_tool(supplier_report, name="report")],
+    middleware=[mcp_x402(payment_config, prices={"report": "$0.05"})],
+)
+
+uvicorn.run(server, host="127.0.0.1", port=8000)
+```
+
+`X402Config` says who is paid, on which network and through which facilitator. `mcp_x402` returns a `tools/call` middleware (see `ag2.mcp.middleware`) for `MCPServer(middleware=[...])`; prices are checked when the server is built, so a malformed or zero price fails at startup rather than on a customer's call.
+
+## Prices
+
+| You write | Means |
+|-----------|-------|
+| `prices={"report": "$0.05"}` | `report` costs $0.05 in the network's default USD stablecoin (USDC on Base and Base Sepolia). Money prices work on EVM (`eip155:*`) networks. |
+| `prices={"report": {"asset": "uatom", "amount": "200000"}}` | An explicit amount, in the asset's smallest unit. Works on any network. |
+| a tool not in `prices` | Free. |
+| `default_price="$0.01"` | Every tool not in `prices` costs $0.01, including the agent's own `ask` tool. |
+
+Only `tools/call` is priced. `tools/list`, resources and prompts stay free, whatever `default_price` says.
+
+## What a caller sees
+
+The extension speaks the [x402 MCP transport, version 2](https://github.com/x402-foundation/x402/blob/main/specs/transports-v2/mcp.md){.external-link target="_blank"}. Only `x402Version: 2` payments are accepted, with the `exact` scheme.
+
+| Situation | Result |
+|-----------|--------|
+| No payment, or one that does not pay for this tool | `isError: true`, with the `PaymentRequired` object in `structuredContent` and, JSON-encoded, in `content[0].text`. The tool does not run. |
+| The facilitator rejects the payment | The same challenge, its `error` saying why. The tool does not run. |
+| Valid payment | The tool runs, the payment is settled, and the result carries the receipt in `_meta["x402/payment-response"]`. |
+| Valid payment, but the tool fails (`isError`) | The tool's error, and no charge. The same payment can be used again. |
+| The tool ran, but settlement fails | The challenge, with `error` starting `Settlement failed`. The tool's content is withheld. |
+
+The client sends its payment in the request's `_meta["x402/payment"]`. A payment is refused when it was made for different requirements (another price, asset or payee) or for another tool (its `resource` is `mcp://tool/<name>`).
+
+## Rules to know
+
+!!! warning "Put `mcp_x402` last in `middleware`"
+    Middleware runs in list order and may hand a changed call to the next one. Put `mcp_x402` last, so nothing after it can change which tool runs once the price has been checked.
+
+!!! warning "Replay protection is per process"
+    A payment can run and charge a tool at most once, even when the same payment arrives twice at the same time. The record of used payments is kept in memory, in one process, for 24 hours. Several server processes behind a load balancer do not share it: the same payment could run the tool once in each process, although the chain settles it at most once.
+
+!!! note "Paid tools cannot pause for input yet"
+    If a priced tool asks the caller for more input (for example, the agent's `ask` tool asking the human a question), the call is stopped with an error saying the caller was not charged. Keep tools that ask questions free for now.
+
+## Testing without money
+
+`FakeFacilitator` accepts the signatures you list and never touches a network. With `ag2.mcp.testing.connect` you can test the whole flow in-process:
+
+```python linenums="1" hl_lines="20 24 26 29-31"
+import asyncio
+
+from mcp.types import TextContent
+
+from ag2 import Agent
+from ag2.extensions.x402 import X402Config
+from ag2.extensions.x402.mcp import PAYMENT_META_KEY, mcp_x402
+from ag2.extensions.x402.pricing import requirements_for
+from ag2.extensions.x402.testing import FakeFacilitator, fake_payment
+from ag2.mcp import MCPServer, mcp_tool
+from ag2.mcp.testing import connect
+from ag2.testing import TestConfig
+
+def supplier_report(quarter: str) -> TextContent:
+    """The supplier report for one quarter."""
+    return TextContent(type="text", text=f"{quarter}: all deliveries on time.")
+
+async def main() -> None:
+    config = X402Config(pay_to="0xYourWalletAddress", network="eip155:84532", facilitator_url="unused")
+    facilitator = FakeFacilitator(["fake-payment"])
+    server = MCPServer(
+        Agent("supplier", config=TestConfig("hi")),
+        tools=[mcp_tool(supplier_report, name="report")],
+        middleware=[mcp_x402(config, prices={"report": "$0.05"}, facilitator=facilitator)],
+    )
+    payment = fake_payment(requirements_for(config, "$0.05"))
+    async with connect(server) as session:
+        unpaid = await session.call_tool("report", {"quarter": "Q4"})
+        paid = await session.call_tool(
+            "report", {"quarter": "Q4"}, meta={PAYMENT_META_KEY: payment.model_dump(by_alias=True, exclude_none=True)}
+        )
+    print(unpaid.is_error)  # True: a payment challenge
+    print(paid.content[0].text, paid.meta["x402/payment-response"]["success"])  # the report, True
+
+asyncio.run(main())
+```
+
+`FakeFacilitator(["fake-payment"], settle_fails=True)` makes every settlement fail, and its `verified` and `settled` lists show what it was asked to do.
+
+## Paying from a client on testnet
+
+Any x402 v2 MCP client can pay this server. The `x402` package's own Python client is one; it currently depends on `mcp<2`, while AG2's server needs `mcp>=2`, so run it in a **separate environment**:
+
+```bash
+pip install "x402[mcp,evm]>=2.31.0,<3" "mcp>=1.30,<2"
+```
+
+Give it a Base Sepolia wallet holding testnet USDC (for example from [Circle's USDC testnet faucet](https://faucet.circle.com){.external-link target="_blank"}). It calls the tool, reads the challenge, signs a payment and retries:
+
+```python linenums="1" hl_lines="12-13 21"
+import asyncio
+import os
+
+from eth_account import Account
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
+from x402 import x402Client
+from x402.mcp import x402MCPSession
+from x402.mechanisms.evm import EthAccountSigner
+from x402.mechanisms.evm.exact import ExactEvmClientScheme
+
+account = Account.from_key(os.environ["TESTNET_PRIVATE_KEY"])
+payments = x402Client().register("eip155:84532", ExactEvmClientScheme(EthAccountSigner(account)))
+
+async def main() -> None:
+    async with (
+        streamablehttp_client("http://127.0.0.1:8000/mcp") as (read, write, _),
+        ClientSession(read, write) as session,
+    ):
+        await session.initialize()
+        result = await x402MCPSession(session, payments).call_tool("report", {"quarter": "Q4"})
+        print(result.content[0].text)
+        print(result.payment_response)  # success, transaction hash, payer
+
+asyncio.run(main())
+```
+
+Use a key made for testing only: anyone holding it can spend what it holds.
