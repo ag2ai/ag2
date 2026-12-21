@@ -5,15 +5,18 @@
 import asyncio
 import gc
 import json
+import sys
 import warnings
+from collections.abc import AsyncGenerator
 from pathlib import Path
+from uuid import uuid4
 from weakref import ref
 
 import pytest
+import pytest_asyncio
 from dirty_equals import AnyThing, IsPartialDataclass, IsPartialDict
 
-from ag2 import Agent, Context, KnowledgeConfig, MemoryStream, observer, tool
-from ag2.agent import TaskConfig
+from ag2 import Agent, Context, MemoryStream, observer, tool
 from ag2.aggregate import AggregateTrigger
 from ag2.compact import CompactTrigger, TailWindowCompact
 from ag2.events import (
@@ -28,7 +31,19 @@ from ag2.events import (
     ToolResultsEvent,
 )
 from ag2.exceptions import HumanInputFailedError
-from ag2.knowledge import EventLogWriter, KnowledgePlugin, KnowledgeStore, MemoryKnowledgeStore
+from ag2.knowledge import (
+    ChangeCallback,
+    ChangeSubscription,
+    DiskKnowledgeStore,
+    EventLogWriter,
+    KnowledgeMutationScope,
+    KnowledgePlugin,
+    KnowledgeStore,
+    LockedKnowledgeStore,
+    MemoryKnowledgeStore,
+    RedisKnowledgeStore,
+    SqliteKnowledgeStore,
+)
 from ag2.middleware import BaseMiddleware, Middleware, ToolExecution, ToolResultType, approval_required
 from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools.schemas import ToolSchema
@@ -110,6 +125,274 @@ async def test_plugin_uses_effective_store_for_tool_bootstrap_and_logging(invoca
     assert await default.list("/") == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "path", "error"),
+    [
+        ("write", "/log/{stream}.jsonl", "The /log/ directory is read-only through this tool."),
+        ("write", "log//{stream}.jsonl", "The /log/ directory is read-only through this tool."),
+        ("write", "/LOG/{stream}.jsonl", "The /log/ directory is read-only through this tool."),
+        ("delete", "/log/{stream}.jsonl", "The /log/ directory is read-only through this tool."),
+        ("delete", "/log", "The /log/ directory is read-only through this tool."),
+        ("delete", "//", "The knowledge store root cannot be deleted through this tool."),
+    ],
+)
+async def test_knowledge_tool_cannot_mutate_event_logs(
+    scoped_store: KnowledgeStore, action: str, path: str, error: str
+) -> None:
+    store = scoped_store
+    writer = EventLogWriter(store)
+    archived_id = uuid4()
+    await writer.persist(archived_id, [ModelMessage("archived")])
+    original_log = await store.read(f"/log/{archived_id}.jsonl")
+    call = ToolCallEvent(
+        name="knowledge",
+        arguments=json.dumps({"action": action, "path": path.format(stream=archived_id), "content": "note"}),
+    )
+    config = TrackingConfig(TestConfig(call, "done"))
+    reply = await Agent("logger", config=config, plugins=[KnowledgePlugin(store)]).ask("Manage knowledge")
+
+    [results] = [e for e in config.calls[-1].messages if isinstance(e, ToolResultsEvent)]
+    assert results == ToolResultsEvent([ToolResultEvent.from_call(call, f"Error: {error}")])
+    assert await store.read(f"/log/{archived_id}.jsonl") == original_log
+    assert await writer.load(reply.context.stream.id)
+
+
+def _require_disk_backend() -> None:
+    if sys.platform == "win32":
+        pytest.skip("DiskKnowledgeStore is POSIX-only")
+    pytest.importorskip("watchdog")
+
+
+@pytest_asyncio.fixture(params=["memory", "sqlite", "disk", pytest.param("redis", marks=pytest.mark.redis)])
+async def scoped_store(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncGenerator[KnowledgeStore]:
+    if request.param == "memory":
+        yield MemoryKnowledgeStore()
+    elif request.param == "sqlite":
+        sqlite = SqliteKnowledgeStore(tmp_path / "knowledge.db")
+        try:
+            yield sqlite
+        finally:
+            sqlite.close()
+    elif request.param == "disk":
+        _require_disk_backend()
+        yield DiskKnowledgeStore(tmp_path)
+    else:
+        socket: str = request.getfixturevalue("redis_socket")
+        redis = RedisKnowledgeStore(f"unix://{socket}", key_prefix=f"knowledge-test:{uuid4()}")
+        try:
+            yield redis
+        finally:
+            await redis.close()
+
+
+class NoopBootstrap:
+    async def bootstrap(self, store: KnowledgeStore, actor_name: str) -> None:
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "path", "result"),
+    [
+        ("read", "/log/example.jsonl", "archived"),
+        ("list", "/log/", "example.jsonl"),
+        ("write", "/log-notes/example.md", "Written to /log-notes/example.md"),
+        ("delete", "/log-notes/example.md", "Deleted: /log-notes/example.md"),
+        ("delete", "/log-notes/", "Deleted: /log-notes/"),
+    ],
+)
+async def test_knowledge_tool_still_allows_log_reads_and_other_mutations(
+    scoped_store: KnowledgeStore, action: str, path: str, result: str
+) -> None:
+    store = scoped_store
+    await store.write("/log/example.jsonl", "archived")
+    await store.write("/log-notes/example.md", "original note")
+    call = ToolCallEvent(name="knowledge", arguments=json.dumps({"action": action, "path": path, "content": "note"}))
+    config = TrackingConfig(TestConfig(call, "done"))
+    agent = Agent(
+        "logger", config=config, plugins=[KnowledgePlugin(store, write_event_log=False, bootstrap=NoopBootstrap())]
+    )
+    await agent.ask("Manage knowledge")
+
+    [results] = [e for e in config.calls[-1].messages if isinstance(e, ToolResultsEvent)]
+    assert results == ToolResultsEvent([ToolResultEvent.from_call(call, result)])
+    assert await store.read("/log/example.jsonl") == "archived"
+    expected_note = {"write": "note", "delete": None}.get(action, "original note")
+    assert await store.read("/log-notes/example.md") == expected_note
+
+
+class InProcessLock:
+    def __init__(self) -> None:
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    async def acquire(self, name: str, ttl: float) -> bool:
+        return await self._locks.setdefault(name, asyncio.Lock()).acquire()
+
+    async def release(self, name: str) -> None:
+        self._locks[name].release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locked", [False, True], ids=["disk", "locked-disk"])
+@pytest.mark.parametrize(
+    ("action", "path", "error"),
+    [
+        ("write", "/./log/example.jsonl", "Use a path without '.' or '..' segments."),
+        ("delete", "/log/..", "Use a path without '.' or '..' segments."),
+        ("write", "/archive/example.jsonl", "The /log/ directory is read-only through this tool."),
+        ("delete", "/archive", "The /log/ directory is read-only through this tool."),
+        ("write", "/linked-note", "Files with multiple hard links cannot be written through this tool."),
+    ],
+)
+async def test_knowledge_tool_protects_disk_log_aliases(
+    tmp_path: Path, locked: bool, action: str, path: str, error: str
+) -> None:
+    _require_disk_backend()
+    store: KnowledgeStore = DiskKnowledgeStore(tmp_path)
+    await store.write("/log/example.jsonl", "archived")
+    (tmp_path / "archive").symlink_to(tmp_path / "log", target_is_directory=True)
+    (tmp_path / "linked-note").hardlink_to(tmp_path / "log" / "example.jsonl")
+    if locked:
+        store = LockedKnowledgeStore(store, InProcessLock())
+    call = ToolCallEvent(name="knowledge", arguments=json.dumps({"action": action, "path": path, "content": "note"}))
+    config = TrackingConfig(TestConfig(call, "done"))
+    await Agent("logger", config=config, plugins=[KnowledgePlugin(store, write_event_log=False)]).ask(
+        "Manage knowledge"
+    )
+
+    [results] = [e for e in config.calls[-1].messages if isinstance(e, ToolResultsEvent)]
+    assert results == ToolResultsEvent([ToolResultEvent.from_call(call, f"Error: {error}")])
+    assert await store.read("/log/example.jsonl") == "archived"
+
+
+class UnscopedKnowledgeStore:
+    """An application store that implements only the base KnowledgeStore protocol."""
+
+    def __init__(self) -> None:
+        self._backing = MemoryKnowledgeStore()
+
+    async def read(self, path: str) -> str | None:
+        return await self._backing.read(path)
+
+    async def write(self, path: str, content: str) -> None:
+        await self._backing.write(path, content)
+
+    async def list(self, path: str = "/") -> list[str]:
+        return await self._backing.list(path)
+
+    async def delete(self, path: str) -> None:
+        await self._backing.delete(path)
+
+    async def exists(self, path: str) -> bool:
+        return await self._backing.exists(path)
+
+    async def append(self, path: str, content: str) -> int:
+        return await self._backing.append(path, content)
+
+    async def read_range(self, path: str, start: int, end: int | None = None) -> str:
+        return await self._backing.read_range(path, start, end)
+
+    async def on_change(self, path: str, callback: ChangeCallback) -> ChangeSubscription:
+        return await self._backing.on_change(path, callback)
+
+
+class WriteOnceMemoryStore(MemoryKnowledgeStore):
+    async def write(self, path: str, content: str) -> None:
+        if await self.exists(path):
+            raise PermissionError("Existing notes are read-only.")
+        await super().write(path, content)
+
+
+class NoDeleteDiskStore(DiskKnowledgeStore):
+    async def delete(self, path: str) -> None:
+        raise PermissionError("This application does not delete files.")
+
+
+class PartiallyScopedMemoryStore(WriteOnceMemoryStore):
+    async def delete_scoped(self, path: str, *, scope: KnowledgeMutationScope) -> None:
+        await self.delete(scope.check_path(path, recursive=True))
+
+
+class ScopedWriteOnceMemoryStore(WriteOnceMemoryStore):
+    async def write_scoped(self, path: str, content: str, *, scope: KnowledgeMutationScope) -> None:
+        await self.write(scope.check_path(path), content)
+
+    async def delete(self, path: str) -> None:
+        raise PermissionError("Deletion requires a scope.")
+
+    async def delete_scoped(self, path: str, *, scope: KnowledgeMutationScope) -> None:
+        await super().delete(scope.check_path(path, recursive=True))
+
+
+class NonCallableScopedStore(UnscopedKnowledgeStore):
+    write_scoped = False
+    delete_scoped = False
+
+
+@pytest.fixture(params=["custom", "memory-subclass", "disk-subclass", "partial-opt-in", "non-callable-opt-in"])
+def custom_store(request: pytest.FixtureRequest, tmp_path: Path) -> KnowledgeStore:
+    if request.param == "memory-subclass":
+        return WriteOnceMemoryStore()
+    if request.param == "partial-opt-in":
+        return PartiallyScopedMemoryStore()
+    if request.param == "non-callable-opt-in":
+        return NonCallableScopedStore()
+    if request.param == "disk-subclass":
+        _require_disk_backend()
+        return NoDeleteDiskStore(tmp_path)
+    return UnscopedKnowledgeStore()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locked", [False, True], ids=["unwrapped", "locked"])
+async def test_knowledge_tool_is_read_only_without_explicit_scoped_mutations(
+    custom_store: KnowledgeStore, locked: bool
+) -> None:
+    store: KnowledgeStore = LockedKnowledgeStore(custom_store, InProcessLock()) if locked else custom_store
+    await store.write("/notes/shared.md", "original")
+    read = ToolCallEvent(name="knowledge", arguments='{"action":"read","path":"/notes/shared.md"}')
+    listing = ToolCallEvent(name="knowledge", arguments='{"action":"list","path":"/notes/"}')
+    write = ToolCallEvent(name="knowledge", arguments='{"action":"write","path":"/notes/shared.md","content":"new"}')
+    delete = ToolCallEvent(name="knowledge", arguments='{"action":"delete","path":"/notes/shared.md"}')
+    config = TrackingConfig(TestConfig(read, listing, write, delete, "done"))
+    reply = await Agent("logger", config=config, plugins=[KnowledgePlugin(store)]).ask("Manage knowledge")
+
+    results = [e for e in config.calls[-1].messages if isinstance(e, ToolResultsEvent)]
+    denial = "Error: This knowledge store does not support writes or deletes through this tool."
+    assert results == [
+        ToolResultsEvent([ToolResultEvent.from_call(read, "original")]),
+        ToolResultsEvent([ToolResultEvent.from_call(listing, "shared.md")]),
+        ToolResultsEvent([ToolResultEvent.from_call(write, denial)]),
+        ToolResultsEvent([ToolResultEvent.from_call(delete, denial)]),
+    ]
+    assert await store.read("/notes/shared.md") == "original"
+    assert await EventLogWriter(store).load(reply.context.stream.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locked", [False, True], ids=["unwrapped", "locked"])
+async def test_knowledge_tool_respects_custom_scoped_mutations(locked: bool) -> None:
+    custom = ScopedWriteOnceMemoryStore()
+    store: KnowledgeStore = LockedKnowledgeStore(custom, InProcessLock()) if locked else custom
+    await store.write("/notes/shared.md", "original")
+    await store.write("/drafts/old.md", "stale")
+    replace = ToolCallEvent(name="knowledge", arguments='{"action":"write","path":"/notes/shared.md","content":"new"}')
+    create = ToolCallEvent(name="knowledge", arguments='{"action":"write","path":"/notes/new.md","content":"new"}')
+    delete = ToolCallEvent(name="knowledge", arguments='{"action":"delete","path":"/drafts/"}')
+    config = TrackingConfig(TestConfig(replace, create, delete, "done"))
+    await Agent("logger", config=config, plugins=[KnowledgePlugin(store)]).ask("Manage knowledge")
+
+    assert [e for e in config.calls[-1].messages if isinstance(e, ToolResultsEvent)] == [
+        ToolResultsEvent([ToolResultEvent.from_call(replace, "Error: Existing notes are read-only.")]),
+        ToolResultsEvent([ToolResultEvent.from_call(create, "Written to /notes/new.md")]),
+        ToolResultsEvent([ToolResultEvent.from_call(delete, "Deleted: /drafts/")]),
+    ]
+    assert await store.read("/notes/shared.md") == "original"
+    assert await store.read("/notes/new.md") == "new"
+    assert await store.read("/drafts/old.md") is None
+
+
 class RememberHistory:
     async def aggregate(self, events: list[BaseEvent], context: Context, store: KnowledgeStore) -> None:
         texts = [
@@ -150,41 +433,11 @@ async def test_aggregation_sees_history_before_compaction_and_log_includes_obser
     history = await reply.context.stream.history.get_events()
     assert not any(isinstance(e, ModelRequest) and e.parts == [TextInput("remember this")] for e in history)
     log = await EventLogWriter(store).load(reply.context.stream.id)
-    assert any(isinstance(e, ObserverCompleted) for e in log)
-    assert any(isinstance(e, ModelMessage) and e.content == "observer finished" for e in log)
-
-
-@pytest.mark.asyncio
-async def test_legacy_warning_reports_constructor_callsite_once() -> None:
-    store = MemoryKnowledgeStore()
-    with pytest.warns(DeprecationWarning) as records:
-        agent = Agent("legacy", config=TestConfig("ok", "again"), knowledge=KnowledgeConfig(store))
-    [record] = records
-    assert Path(record.filename) == Path(__file__)
-    assert all(text in str(record.message) for text in ("Agent(knowledge=...)", "KnowledgePlugin", "plugins", "1.4.0"))
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecationWarning)
-        reply = await agent.ask("one")
-        assert (await reply.ask("two")).body == "again"
-    assert await store.exists("/.initialized")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("invocation", [False, True])
-async def test_mixed_legacy_and_plugin_rejected_before_store_io(invocation: bool) -> None:
-    legacy = MemoryKnowledgeStore()
-    new = MemoryKnowledgeStore()
-    plugin = KnowledgePlugin(new)
-    with pytest.warns(DeprecationWarning), pytest.raises(ValueError, match="knowledge.*KnowledgePlugin"):
-        agent = Agent(
-            "mixed",
-            config=TestConfig("ok"),
-            knowledge=KnowledgeConfig(legacy),
-            plugins=[] if invocation else [plugin],
-        )
-        await agent.ask("hello", plugins=[plugin])
-    assert await legacy.list("/") == []
-    assert await new.list("/") == []
+    assert any(record.type_name == "ag2.events.lifecycle.ObserverCompleted" for record in log)
+    assert any(
+        record.type_name == "ag2.events.types.ModelMessage" and record.data["content"] == "observer finished"
+        for record in log
+    )
 
 
 async def write_during_prompt(ctx: Context) -> str:
@@ -194,17 +447,16 @@ async def write_during_prompt(ctx: Context) -> str:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invocation_prompt", [False, True])
-async def test_mixed_configuration_rejected_before_dynamic_prompts(invocation_prompt: bool) -> None:
-    legacy = MemoryKnowledgeStore()
-    new = MemoryKnowledgeStore()
-    plugin = KnowledgePlugin(new)
-    with pytest.warns(DeprecationWarning):
-        agent = Agent("mixed", config=TestConfig("unreachable"), knowledge=KnowledgeConfig(legacy))
+async def test_second_plugin_rejected_before_dynamic_prompts(invocation_prompt: bool) -> None:
+    first = MemoryKnowledgeStore()
+    second = MemoryKnowledgeStore()
+    plugin = KnowledgePlugin(second)
+    agent = Agent("doubled", config=TestConfig("unreachable"), plugins=[KnowledgePlugin(first)])
     (plugin if invocation_prompt else agent).prompt(write_during_prompt)
-    with pytest.raises(ValueError, match="knowledge.*KnowledgePlugin"):
+    with pytest.raises(ValueError, match="Only one KnowledgePlugin"):
         await agent.ask("hello", plugins=[plugin])
-    assert await legacy.list("/") == []
-    assert await new.list("/") == []
+    assert await first.list("/") == []
+    assert await second.list("/") == []
 
 
 @pytest.mark.asyncio
@@ -212,19 +464,6 @@ async def test_mixed_configuration_rejected_before_dynamic_prompts(invocation_pr
 async def test_agent_without_knowledge_gets_no_store_or_tool() -> None:
     config = TrackingConfig(TestConfig("ok"))
     agent = Agent("bare", config=config)
-
-    await agent.ask("hi")
-
-    [call] = config.calls
-    assert call == IsPartialDataclass(tools=())
-    assert KnowledgeStore not in call.dependencies
-
-
-@pytest.mark.asyncio
-@pytest.mark.filterwarnings("error::DeprecationWarning")
-async def test_knowledge_none_does_not_warn_or_add_store() -> None:
-    config = TrackingConfig(TestConfig("ok"))
-    agent = Agent("bare", config=config, knowledge=None)
 
     await agent.ask("hi")
 
@@ -421,51 +660,6 @@ async def test_failed_run_still_writes_event_log() -> None:
             await run.result()
 
     assert await store.read(f"/log/{stream.id}.jsonl") is not None
-
-
-@pytest.mark.asyncio
-@pytest.mark.filterwarnings(r"ignore:Agent\(knowledge=:DeprecationWarning")
-async def test_legacy_knowledge_failed_run_still_writes_event_log() -> None:
-    store = MemoryKnowledgeStore()
-    stream = MemoryStream()
-    agent = Agent("failing", config=TestConfig(RuntimeError("failed")), knowledge=KnowledgeConfig(store))
-
-    with pytest.raises(RuntimeError, match="failed"):
-        async with agent.run("failed attempt", stream=stream) as run:
-            await run.result()
-
-    assert await store.read(f"/log/{stream.id}.jsonl") is not None
-
-
-@pytest.mark.asyncio
-@pytest.mark.filterwarnings("ignore:TaskConfig, Agent:DeprecationWarning")
-async def test_legacy_precedence_and_hidden_tool_are_preserved() -> None:
-    configured = MemoryKnowledgeStore()
-    constructor_override = MemoryKnowledgeStore()
-    invocation_override = MemoryKnowledgeStore()
-    worker_config = TrackingConfig(TestConfig("worker done"))
-    config = TrackingConfig(
-        TestConfig(
-            ToolCallEvent(name="knowledge", arguments='{"action":"write","path":"/note","content":"legacy"}'),
-            ToolCallEvent(name="run_subtask", arguments='{"task":"work"}'),
-            "done",
-        )
-    )
-    with pytest.warns(DeprecationWarning, match=r"Agent\(knowledge="):
-        agent = Agent(
-            "legacy",
-            config=config,
-            knowledge=KnowledgeConfig(configured),
-            dependencies={KnowledgeStore: constructor_override},
-            tasks=TaskConfig(config=worker_config),
-        )
-    assert agent.dependencies == IsPartialDict({KnowledgeStore: configured})
-    await agent.ask("use legacy", dependencies={KnowledgeStore: invocation_override})
-    assert config.calls[0] == IsPartialDataclass(dependencies=IsPartialDict({KnowledgeStore: invocation_override}))
-    assert await configured.read("/note") == "legacy"
-    assert await constructor_override.list("/") == []
-    assert await invocation_override.list("/") == []
-    assert worker_config.calls[0] == IsPartialDataclass(tools=())
 
 
 async def broken_approval(request: object) -> str:

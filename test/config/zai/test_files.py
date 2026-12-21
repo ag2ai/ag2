@@ -2,11 +2,25 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
+from zai.core import (
+    APIAuthenticationError,
+    APIInternalError,
+    APIReachLimitError,
+    APIServerFlowExceedError,
+    APIStatusError,
+    APITimeoutError,
+)
 
+from ag2 import FilesAPI
+from ag2.config import ZAIConfig
 from ag2.config.zai.files import ZAIFilesClient
 from ag2.files.types import FileContent, FileProvider, UploadedFile
 
@@ -170,3 +184,82 @@ class TestZAIFilesClient:
 
         with pytest.raises(ValueError, match="no id"):
             await ZAIFilesClient(zai_config).upload(b"hello", "hello.jsonl")
+
+
+@contextmanager
+def _files_api(handler: Callable[[httpx.Request], httpx.Response]) -> Generator[FilesAPI]:
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        yield FilesAPI(ZAIConfig(model="test", api_key="test-key", max_retries=0, http_client=http_client))
+
+
+def _file_list_error(request: httpx.Request, *, status_code: int) -> httpx.Response:
+    purpose = request.url.params["purpose"]
+    return httpx.Response(status_code, json={"error": {"code": str(status_code), "message": f"Cannot list {purpose}"}})
+
+
+def _file_list_timeout(request: httpx.Request) -> httpx.Response:
+    raise httpx.ReadTimeout("Timed out listing files", request=request)
+
+
+def _file_list_response(
+    request: httpx.Request, *, successful_purposes: tuple[str, ...], has_files: bool
+) -> httpx.Response:
+    purpose = request.url.params["purpose"]
+    if purpose not in successful_purposes:
+        return _file_list_error(request, status_code=503)
+
+    files = [{"id": f"file-{purpose}", "filename": "jobs.jsonl", "bytes": 12, "purpose": purpose, "created_at": 123}]
+    return httpx.Response(200, json={"data": files if has_files else []})
+
+
+@pytest.mark.asyncio
+class TestZAIFileListingErrors:
+    @pytest.mark.parametrize(
+        ("status_code", "error_type"),
+        [
+            (401, APIAuthenticationError),
+            (429, APIReachLimitError),
+            (500, APIInternalError),
+            (503, APIServerFlowExceedError),
+        ],
+    )
+    async def test_all_failed_requests_raise_sdk_error(
+        self, status_code: int, error_type: type[APIStatusError]
+    ) -> None:
+        handler = partial(_file_list_error, status_code=status_code)
+        with _files_api(handler) as files_api, pytest.raises(error_type, match="Cannot list batch") as exc:
+            await files_api.list()
+
+        error = exc.value
+        response = error.response
+        assert error.status_code == status_code
+        assert response.json() == {"error": {"code": str(status_code), "message": "Cannot list batch"}}
+
+    async def test_all_timed_out_requests_raise_sdk_error(self) -> None:
+        with _files_api(_file_list_timeout) as files_api, pytest.raises(APITimeoutError):
+            await files_api.list()
+
+    @pytest.mark.parametrize(
+        "successful_purposes",
+        [("batch",), ("fine-tune",), ("voice-clone-input",), ("batch", "fine-tune", "voice-clone-input")],
+    )
+    @pytest.mark.parametrize("has_files", [False, True])
+    async def test_successful_requests_still_return_files_or_empty_list(
+        self, successful_purposes: tuple[str, ...], has_files: bool
+    ) -> None:
+        handler = partial(_file_list_response, successful_purposes=successful_purposes, has_files=has_files)
+        with _files_api(handler) as files_api:
+            result = await files_api.list()
+
+        assert result == [
+            UploadedFile(
+                file_id=f"file-{purpose}",
+                filename="jobs.jsonl",
+                provider=FileProvider.ZAI,
+                bytes_count=12,
+                purpose=purpose,
+                created_at=123.0,
+            )
+            for purpose in successful_purposes
+            if has_files
+        ]

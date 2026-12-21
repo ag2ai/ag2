@@ -79,6 +79,7 @@ def _build_session_store(sessions: "bool | SessionConfig") -> SessionStore | Non
         max_sessions=cfg.max_sessions,
         ttl=cfg.ttl,
         storage=cfg.storage,
+        decode_history=cfg.decode_history,
     )
 
 
@@ -248,12 +249,12 @@ class MCPServer:
     to, and the handle is then the only credential for the conversation it
     names** — it travels through readable content, so treat it as one.
 
-    ``stateless`` governs the *handshake* era only: it stops the HTTP transport
-    issuing an ``mcp-session-id``, so handshake-era calls have no session to key
-    on and start fresh. Modern-era requests are single exchanges that never carry
-    a session id in the first place, so the flag does not reach them. Pairing
-    ``stateless=True`` with ``sessions=True`` is a valid configuration — no
-    transport session, conversations named explicitly.
+    ``stateless`` governs the *handshake* era only: the HTTP transport issues
+    no ``mcp-session-id`` and AG2 ignores that request header. Without an explicit
+    handle, handshake-era calls start fresh. Modern-era requests are single
+    exchanges that never carry a session id, so the flag does not reach them.
+    Pairing ``stateless=True`` with ``sessions=True`` is a valid configuration —
+    no transport session, conversations named explicitly.
 
     ``resources`` / ``resource_templates`` / ``prompts`` expose MCP resources and
     prompts alongside the conversational tool; the corresponding capability is
@@ -271,11 +272,10 @@ class MCPServer:
     ``extensions`` advertises SEP-2133 extension support: a mapping of
     reverse-DNS identifier to that extension's settings, written to
     ``ServerCapabilities.extensions``. Identifiers are validated here, so a
-    malformed one fails at construction the way a tool-name conflict does. The
-    two directions of SEP-2133 are **not** symmetric, and this one is the weaker:
-    the field does not exist in the 2025-11-25 wire schema, so a handshake-era
-    client never receives what is advertised here — only a 2026-07-28 client
-    does. Reading what a *client* advertised works in both eras; see
+    malformed one fails at construction the way a tool-name conflict does.
+    Modern clients see the map in ``server/discover``. The Python SDK also
+    includes it in handshake-era ``initialize`` responses starting with 2.4.
+    Reading what a *client* advertised works in both eras; see
     :func:`~ag2.mcp.extensions.client_extension`.
     """
 
@@ -379,11 +379,7 @@ class MCPServer:
         self._told_withheld: weakref.WeakValueDictionary[int, ClientCapabilities] = weakref.WeakValueDictionary()
         if binds_ui(tools):
             # Read off the tools rather than off ``apps=``, so registering an app's
-            # pieces by hand yields the same server. Deliberate decoration: the
-            # specification defines only the client direction of SEP-2133 and says
-            # nothing about servers advertising at all, and a handshake-era client
-            # never receives it. Visible in discovery, inert otherwise. An explicit
-            # setting wins.
+            # pieces by hand yields the same server. An explicit setting wins.
             self._extensions.setdefault(EXTENSION_ID, {})
         self._executor = AgentExecutor(
             agent,
@@ -392,6 +388,7 @@ class MCPServer:
             stream_progress=stream_progress,
             context_provider=context_provider,
             session_store=self._session_store,
+            stateless_http=stateless,
             elicitation_policy=elicitation_policy,
             client_model=client_model,
             paused_runs=self._paused_runs,

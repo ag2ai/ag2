@@ -73,7 +73,7 @@ async def run_task(
     Source usage is delivered immediately; no subtask rollup is generated.
     """
     task_id = task_id or uuid4().hex
-    task_stream = stream or MemoryStream(storage=parent_context.stream.history.storage)
+    task_stream = stream or MemoryStream(history_source=parent_context.stream.history)
     prompt = f"{objective}\n\n## Context\n{context}" if context else objective
     forwarder = Forwarder(parent_context, task_id, agent.name, task_stream, objective, emit_events)
     registry = DelegationRegistry.for_context(parent_context)

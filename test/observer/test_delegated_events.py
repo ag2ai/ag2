@@ -18,6 +18,7 @@ from ag2.events import (
     UsageEvent,
 )
 from ag2.observers import LoopDetector, TokenMonitor
+from ag2.policies import AlertPolicy
 from ag2.testing import TestConfig
 from ag2.usage import UsageReport
 
@@ -173,3 +174,27 @@ async def test_loop_detector_observes_descendants_without_combining_sibling_hist
     journal = Journal()
     await root.ask("start", observers=[LoopDetector(), observer(callback=journal.record)])
     assert len([event for event in journal.events if isinstance(event, ObserverAlert)]) == alerts
+
+
+@pytest.mark.asyncio
+async def test_alert_policy_delivers_loop_alerts_from_each_subtask(context: Context) -> None:
+    detector, policy = LoopDetector(), AlertPolicy()
+    alerts: list[BaseEvent] = []
+    for task_id in ("task-a", "task-b"):
+        calls = [ToolCallEvent(name="do_nothing", arguments="{}") for _ in range(3)]
+        children: list[BaseEvent] = [
+            ChildEvent(inner=call, task_id=task_id, path=(task_id,), agent_name="worker", origin_event_id=call.id)
+            for call in calls
+        ]
+        alert = await detector.process(children, context)
+        assert alert is not None
+        alerts.append(alert)
+
+    first_prompts, _ = await policy.apply([], alerts[:1], context)
+    second_prompts, _ = await policy.apply([], alerts, context)
+
+    (first_prompt,) = first_prompts
+    (second_prompt,) = second_prompts
+    assert "in subtask task-a (agent 'worker')" in first_prompt
+    assert "in subtask task-b (agent 'worker')" in second_prompt
+    assert "task-a" not in second_prompt

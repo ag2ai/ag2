@@ -134,7 +134,7 @@ Implement your own `StoreBootstrap` if you need a different layout.
 
 ## EventLogWriter — persist stream history
 
-`EventLogWriter` serializes a Stream's events to a `KnowledgeStore` as JSONL, and can reconstruct them later. Useful for replay, audit, or multi-run aggregation.
+`EventLogWriter` serializes a Stream's events to a `KnowledgeStore` as JSONL for audit or multi-run aggregation. Loading follows the [JSON serialization rules](/docs/user-guide/advanced/stream#serialization-format): `load()` returns raw records as `UnknownEvent`. It logs and skips malformed lines.
 
 ```python linenums="1"
 from ag2 import Agent, MemoryStream
@@ -152,10 +152,16 @@ events = list(await stream.history.get_events())
 await writer.persist(stream.id, events)
 
 # Reload later
-loaded = await writer.load(stream.id)  # -> list[BaseEvent]
+loaded = await writer.load(stream.id)  # -> list[UnknownEvent]
 ```
 
-Persisted events land at `/log/{stream_id}.jsonl`. Events of types that cannot be deserialized (e.g. a removed class) come back as `UnknownEvent` — no data is lost.
+Persisted events land at `/log/{stream_id}.jsonl`. The model's `knowledge` tool can read and list `/log/`, but cannot write to or delete it. The tool also cannot delete the store root. `EventLogWriter` and application code that calls the store directly are unaffected.
+
+Memory, SQLite, Disk, and Redis stores support scoped writes and deletes through the tool. A custom store, including a subclass of a built-in store, is read-only through the tool unless its concrete class declares both callable `ScopedKnowledgeStore` methods. Inheriting the methods is not enough. Its `#!python write_scoped` and `#!python delete_scoped` methods must enforce the supplied `KnowledgeMutationScope` on the same target they mutate, including any aliases introduced by the backend. For a store that uses virtual paths as literal keys, `#!python scope.check_path(path)` returns the checked key. Pass `#!python recursive=True` for a delete that includes descendants. The scope reserves case variants of `/log/` even in case-sensitive stores.
+
+On disk, keep the store's filesystem layout under application control. Do not configure event log entries to refer to tool-writable files outside the log directory. The tool rejects mutations on disk paths with `.` or `..` segments or that cross mounts inside the store. It also rejects writes to files with multiple hard links. On Linux, scoped mutations use `/proc/self/mountinfo` and, when comparing alternate spellings of a filesystem path, `/proc/self/fdinfo`.
+
+Rewriting a raw record retains its original type label and fields. To use the records as a trajectory, [decode them before calling `resume()`](/docs/user-guide/resume#capture-persist-resume).
 
 When an `Agent` is given a `KnowledgePlugin`, it runs this `persist(...)` step for you at the end of every `ask()` — so you only call `EventLogWriter` directly in a custom harness. Set `KnowledgePlugin(store, write_event_log=False)` to turn the automatic write off (e.g. when the store is purely user-facing memory rather than a transcript archive); if the writer raises, the turn still returns its reply and an `EventLogFailed` event is emitted on the stream.
 
@@ -175,4 +181,4 @@ store = LockedKnowledgeStore(inner, lock=your_distributed_lock)
 ```
 
 !!! note
-    Reads are not locked (safe for concurrent access on all backends). Only `write`, `delete`, and `append` acquire the lock. Lock keys are of the form `store:write:{path}`.
+    Reads do not acquire the wrapper's lock. `#!python write`, `#!python delete`, `#!python append`, and scoped mutations acquire a lock named `store:write:{path}` with a 30-second TTL. The wrapper does not renew the lease; if a mutation outlasts it, cross-process exclusion depends on the lock provider. The wrapper only forwards scoped mutations to a wrapped store that explicitly supports them.

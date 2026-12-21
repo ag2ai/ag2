@@ -49,6 +49,8 @@ uploaded = await files.upload(path="report.pdf", purpose="assistants")
 print(uploaded.file_id)
 ```
 
+A leading `~` in `path` expands to your home directory.
+
 ### Upload from bytes
 
 ```python linenums="1"

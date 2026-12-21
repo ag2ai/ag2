@@ -11,7 +11,7 @@ import httpx
 import pytest
 from pydantic import BaseModel
 
-from ag2 import Agent, Context, Depends, Inject, Variable
+from ag2 import Agent, Context, Depends, Inject, Scope, ScopedValue, Variable
 from ag2.a2ui import A2UIServer, a2ui_action
 from ag2.a2ui.transports import RestTransport
 from ag2.testing import TestConfig
@@ -183,7 +183,11 @@ async def test_variable_injects_into_server_action() -> None:
         captured.append(count)
         return {"ok": True}
 
-    agent = Agent(name="ui", config=TestConfig("AGENT SHOULD NOT RUN"), variables={"count": 5})
+    agent = Agent(
+        name="ui",
+        config=TestConfig("AGENT SHOULD NOT RUN"),
+        variables={"count": ScopedValue(5, Scope.LOCAL)},
+    )
     app = _server(agent, show_count)
 
     resp = await _post_click(app, "show_count", {})

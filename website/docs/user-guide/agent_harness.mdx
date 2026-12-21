@@ -26,14 +26,14 @@ Agent(
 )
 ```
 
-The loop-related parameters (`config`, `tools`, `middleware`, `observers`, `prompt`, …) are covered in [Agent Communication](/docs/user-guide/agents) and the parameter-specific guides. Context policies use `middleware=`; persistent knowledge is configured through `plugins=[KnowledgePlugin(...)]`. Legacy `knowledge=` and `tasks=` remain available during their deprecation period. The legacy `assembly=` parameter is deprecated and will be removed in 1.4.0.
+The loop-related parameters (`config`, `tools`, `middleware`, `observers`, `prompt`, …) are covered in [Agent Communication](/docs/user-guide/agents) and the parameter-specific guides. Context policies use `middleware=`; persistent knowledge is configured through `plugins=[KnowledgePlugin(...)]`.
 
 ## Context policies through `middleware=`
 
 Wrap your [`AssemblyPolicy`](/docs/user-guide/advanced/assembly) instances in `Middleware(AssemblerMiddleware, policies=[...])`. Add `Middleware(HaltCheckMiddleware)` immediately after it when using `AlertPolicy`.
 
-!!! warning "`assembly=` is deprecated"
-    `Agent(assembly=...)` keeps its existing behavior and emits a `DeprecationWarning` where the agent is constructed. It will be removed in **1.4.0**. Migrate to `middleware=` as shown below.
+!!! note "`assembly=` was removed in 1.4.0"
+    `Agent(assembly=...)` no longer exists. Register the same policies through `middleware=` as shown below.
 
 ```python linenums="1" hl_lines="13-23"
 from ag2 import Agent
@@ -124,8 +124,7 @@ Provide each strategy together with its trigger. Omit compaction or aggregation 
 
 ### Migrating from `knowledge=`
 
-`Agent(knowledge=...)` emits one `DeprecationWarning` at construction in 1.3
-and will be removed in **1.4.0**. Move the same settings into a plugin:
+`Agent(knowledge=...)` was removed in **1.4.0**. Move the same settings into a plugin:
 
 ```python linenums="1"
 from ag2 import Agent
@@ -141,9 +140,7 @@ agent = Agent(
 
 Move `expose_tool`, `write_event_log`, `bootstrap`, `compact`, `compact_trigger`,
 `aggregate`, and `aggregate_trigger` unchanged into `KnowledgePlugin`.
-`KnowledgeConfig` and its current imports remain available; only the Agent
-parameter is deprecated. Supplying both configurations raises `ValueError`
-before bootstrap. For policy-only memory, use
+`KnowledgeConfig` and its current imports remain available. For policy-only memory, use
 `KnowledgePlugin(store, expose_tool=False)`. Custom `StoreBootstrap`,
 `CompactStrategy`, and `AggregateStrategy` implementations keep their protocols.
 
@@ -159,8 +156,7 @@ and skips logging, as before migration.
 
 The store is a plugin dependency default. Explicit Agent or invocation
 `dependencies={KnowledgeStore: other_store}` overrides it for policies, tools,
-bootstrap, and maintenance together. Legacy `knowledge=` retains its previous
-precedence during the compatibility period. An invocation-only plugin is
+bootstrap, and maintenance together. An invocation-only plugin is
 removed after that invocation, including its tools and dependency default.
 A worker needs its own plugin; delegation does not inherit the parent's tools.
 
@@ -188,12 +184,11 @@ To let the model compose a worker per objective, use
 
 ### Migrating from TaskConfig
 
-!!! warning "Deprecated — removal in 1.4.0"
+!!! note "Removed in 1.4.0"
     `TaskConfig`, `Agent(tasks=...)`, `Agent.tasks`, and the auto-injected
-    `run_subtask` / `run_subtasks` tools remain available during the deprecation
-    period and will be removed in **1.4.0**. Move the worker's config, prompt and
-    tools onto an explicit Agent, then register its `Agent.as_tool()` on the
-    parent. See the [migration guide](/docs/user-guide/subagents#migrating-from-taskconfig)
+    `run_subtask` / `run_subtasks` tools were removed in **1.4.0**. Move the
+    worker's config, prompt and tools onto an explicit Agent, then register its
+    `Agent.as_tool()` on the parent. See the [migration guide](/docs/user-guide/subagents#migrating-from-taskconfig)
     for the field mapping and concurrency changes.
 
 ## Agent.as_tool()
@@ -236,8 +231,7 @@ An Agent reports what it is made of, so you can compare two agents, assert on co
 | `#!python middleware` | agent-level middleware, in registration order |
 | `#!python dependencies` / `#!python variables` | injected values, keyed as supplied |
 | `#!python config` / `#!python response_schema` / `#!python hitl_hook` | model config, schema, human-input hook |
-| `#!python observers` / `#!python assembly` | observers, assembly policies |
-| `#!python tasks` | `#!python TaskConfig` or `#!python None`; deprecated, removed in 1.4.0 |
+| `#!python observers` / `#!python assembly` | observers, assembly policies from plugins and `add_policy()` |
 
 Sequences come back as tuples and mappings as read-only views, so an agent cannot be changed through them.
 

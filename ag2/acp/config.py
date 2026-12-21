@@ -102,7 +102,10 @@ class ACPConfig(ModelConfig):
             conforming agent never asks; one that asks anyway is declined.
             There is no ``"auto"``: see :data:`ElicitationPolicy`.
         fs_root: Root for mediated ``fs/*`` access (defaults to ``cwd``).
-        allow_terminal: Whether to advertise the ACP terminal capability.
+        allow_terminal: Whether the agent may run commands on this host through
+            the ACP ``terminal/*`` methods. ``False`` does not advertise the
+            capability, and an agent that calls a terminal method anyway gets
+            ``Method not found``.
         additional_directories: Extra ACP workspace roots.
         startup_timeout: Seconds to allow for the tool gateway's HTTP server
             to start when tools are exposed.

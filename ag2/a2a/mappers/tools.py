@@ -85,15 +85,16 @@ def payload_to_result_event(entry: Mapping[str, Any]) -> ToolResultEvent:
 
     Accepts both ``id`` (``tool-result+json`` Part) and ``parent_id``
     (``ag2.history+json`` event) — the two wire flavours diverged
-    historically; this helper normalises both. ``error`` flips the
-    return type to ``ToolErrorEvent`` carrying ``RehydratedToolError``.
+    historically; this helper normalises both. Any non-null ``error``,
+    even ``""`` (``str()`` of a bare ``TimeoutError()``), flips the return
+    type to ``ToolErrorEvent`` carrying ``RehydratedToolError``.
     """
     parent_id = str(entry.get("parent_id") or entry.get("id") or "")
     name = entry.get("name")
     content = str(entry.get("content", "") or "")
     result = ToolResult(content)
     error = entry.get("error")
-    if error:
+    if error is not None:
         return ToolErrorEvent(
             parent_id=parent_id,
             name=name,

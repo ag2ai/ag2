@@ -4,6 +4,8 @@
 
 """The inbound middleware surfaces each client→server interaction as an A2UIClientEvent."""
 
+import json
+
 import pytest
 
 from ag2 import Agent
@@ -24,6 +26,13 @@ _ACTION_ENVELOPE = {
         "context": {"id": 1},
     },
 }
+
+
+def test_client_event_action_round_trips_as_json() -> None:
+    [action] = parse_incoming_interactions([_ACTION_ENVELOPE])
+    original = A2UIClientEvent(action)
+    restored = A2UIClientEvent.from_dict(json.loads(json.dumps(original.to_dict())))
+    assert restored == original
 
 
 @pytest.mark.asyncio

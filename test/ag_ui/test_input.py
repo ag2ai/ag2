@@ -36,7 +36,7 @@ from ag_ui.core import Context as ContextEntry
 
 from ag2 import Agent, Context, ToolResult
 from ag2.ag_ui import AGUIStream, read_run_input
-from ag2.config import ModelProvider, OpenAIConfig
+from ag2.config import ModelProvider, OpenAICompletionsConfig, OpenAIConfig
 from ag2.config.gemini.events import GeminiToolCallEvent
 from ag2.events import (
     AudioInput,
@@ -339,13 +339,29 @@ class TestPartsTheProviderCannotTake:
         )
 
         with caplog.at_level(logging.WARNING, logger="ag2.ag_ui"):
-            model = await _model_input(incoming, config=OpenAIConfig(model="gpt-4o", api_key="test"))
+            model = await _model_input(incoming, config=OpenAICompletionsConfig(model="gpt-4o", api_key="test"))
 
         assert model.turn == [TextInput("hello")]
         [record] = caplog.records
         assert "video" in record.getMessage()
         assert "video/mp4" in record.getMessage()
         assert B64_VALUE not in caplog.text
+
+    async def test_openai_responses_skips_audio_tagged_as_a_document(self) -> None:
+        pytest.importorskip("openai")
+        incoming = run_input(
+            UserMessage(
+                id="m1",
+                content=[
+                    TextPart(text="hello"),
+                    DocumentPart(source=DataSource(value=B64_VALUE, mime_type="audio/wav")),
+                ],
+            )
+        )
+
+        model = await _model_input(incoming, config=OpenAIConfig(model="audio-model", api_key="test"))
+
+        assert model.turn == [TextInput("hello")]
 
     async def test_an_unsupported_tool_part_still_answers_with_empty_text(
         self, caplog: pytest.LogCaptureFixture
@@ -362,7 +378,7 @@ class TestPartsTheProviderCannotTake:
         )
 
         with caplog.at_level(logging.WARNING, logger="ag2.ag_ui"):
-            model = await _model_input(incoming, config=OpenAIConfig(model="gpt-4o", api_key="test"))
+            model = await _model_input(incoming, config=OpenAICompletionsConfig(model="gpt-4o", api_key="test"))
 
         [results] = [event for event in model.history if isinstance(event, ToolResultsEvent)]
         assert [r.result.parts for r in results.results] == [[TextInput("")]]

@@ -4,8 +4,11 @@
 
 from .bedrock_client import BedrockClient
 from .config import BedrockConfig
+from .events import BedrockReasoningEvent, BedrockReasoningResponse
 
 __all__ = (
     "BedrockClient",
     "BedrockConfig",
+    "BedrockReasoningEvent",
+    "BedrockReasoningResponse",
 )

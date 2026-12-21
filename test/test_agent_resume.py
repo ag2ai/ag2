@@ -12,7 +12,7 @@ reacts to a tool result mid-loop without the tool being re-executed.
 
 import pytest
 
-from ag2 import Agent
+from ag2 import Agent, Context
 from ag2.events import (
     ModelMessage,
     ModelRequest,
@@ -22,6 +22,7 @@ from ag2.events import (
     ToolCallsEvent,
     ToolResultEvent,
     ToolResultsEvent,
+    UnknownEvent,
 )
 from ag2.stream import MemoryStream
 from ag2.testing import TestConfig, TrackingConfig
@@ -38,6 +39,23 @@ def _seed_through_tool_call(question: str, tool_name: str, args: str, tc_id: str
 
 
 class TestAgentResume:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw_trigger", [False, True])
+    async def test_resume_rejects_raw_records_without_replacing_history(self, raw_trigger: bool) -> None:
+        stream = MemoryStream()
+        original = ModelRequest([TextInput("keep this turn")])
+        await stream.send(original, context=Context(stream))
+        config = TrackingConfig(TestConfig("not called"))
+        agent = Agent("retriever", config=config)
+        raw = UnknownEvent(type_name="ag2.events.input_events.ModelRequest", data={"parts": []})
+        request = ModelRequest([TextInput("another turn")])
+
+        with pytest.raises(ValueError, match="requires typed events"):
+            await agent.resume(*(request, raw) if raw_trigger else (raw, request), stream=stream)
+
+        assert list(await stream.history.get_events()) == [original]
+        assert config.calls == []
+
     @pytest.mark.asyncio
     async def test_resume_from_tool_results_continues_turn(self) -> None:
         """A ToolResultsEvent trigger drives one LLM call → final answer."""

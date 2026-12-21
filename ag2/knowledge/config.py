@@ -13,10 +13,10 @@ from .bootstrap import StoreBootstrap
 
 @dataclass(slots=True)
 class KnowledgeConfig:
-    """Compatibility configuration for the deprecated Agent ``knowledge=`` parameter.
+    """The settings a ``KnowledgePlugin`` is built from.
 
-    New applications use ``ag2.knowledge.KnowledgePlugin`` in ``plugins=``.
-    The Agent parameter is removed in 1.4.0; this class remains available.
+    Applications attach knowledge with ``ag2.knowledge.KnowledgePlugin`` in
+    ``plugins=``, which takes the same settings as keyword arguments.
 
     The ``store`` is registered into ``context.dependencies[KnowledgeStore]``
     so policies (e.g. ``WorkingMemoryPolicy``, ``EpisodicMemoryPolicy``) can
@@ -27,9 +27,10 @@ class KnowledgeConfig:
         store: The backing knowledge store.
         expose_tool: If True (default), the agent gets an auto-injected
             ``knowledge`` action-group tool that lets the LLM call
-            ``read`` / ``write`` / ``list`` / ``delete`` on the store. Set
-            to False when policies are the only consumer of the store and
-            the LLM should not see it.
+            ``read`` and ``list``. ``write`` and ``delete`` require a
+            ``ScopedKnowledgeStore`` and cannot mutate the event log. Set to
+            False when policies are the only consumer of the store and the
+            LLM should not see it.
         write_event_log: If True (default), the agent persists its stream
             history to ``/log/{stream_id}.jsonl`` at normal completion of
             the enclosing execution scope. Set to False to keep the store

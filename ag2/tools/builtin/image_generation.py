@@ -26,7 +26,7 @@ class ImageGenerationToolSchema(ToolSchema):
     quality: Literal["low", "medium", "high", "auto"] | None = None
     size: str | None = None
     background: Literal["transparent", "opaque", "auto"] | None = None
-    output_format: Literal["png", "jpeg", "webp"] | None = None
+    output_format: Literal["png", "jpeg", "webp", "gif", "svg"] | None = None
     output_compression: int | None = None
     partial_images: int | None = None
 
@@ -44,7 +44,8 @@ class ImageGenerationTool(Tool):
         quality: Image quality — ``"low"``, ``"medium"``, ``"high"``, or ``"auto"``.
         size: Image dimensions, e.g. ``"1024x1024"``, ``"1536x1024"``, ``"auto"``.
         background: Background type — ``"transparent"``, ``"opaque"``, or ``"auto"``.
-        output_format: Output format — ``"png"``, ``"jpeg"``, or ``"webp"``.
+        output_format: Output format — ``"png"``, ``"jpeg"``, ``"webp"``, ``"gif"``, or ``"svg"``.
+            GIF and SVG require an image model that supports the format.
         output_compression: Compression level 0–100 (webp/jpeg only).
         partial_images: Number of partial images to stream (1–3).
     """
@@ -60,7 +61,7 @@ class ImageGenerationTool(Tool):
         quality: Literal["low", "medium", "high", "auto"] | Variable | None = None,
         size: str | Variable | None = None,
         background: Literal["transparent", "opaque", "auto"] | Variable | None = None,
-        output_format: Literal["png", "jpeg", "webp"] | Variable | None = None,
+        output_format: Literal["png", "jpeg", "webp", "gif", "svg"] | Variable | None = None,
         output_compression: int | Variable | None = None,
         partial_images: int | Variable | None = None,
     ) -> None:
