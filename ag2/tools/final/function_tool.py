@@ -12,6 +12,7 @@ from typing import Any, TypeAlias, overload
 from fast_depends.core import CallModel
 from fast_depends.pydantic.schema import get_schema
 
+from ag2._invocation import guarded_call
 from ag2.annotations import Context
 from ag2.events import ToolCallEvent, ToolErrorEvent, ToolResultEvent
 from ag2.exceptions import HumanInputError
@@ -22,6 +23,7 @@ from ag2.middleware import (
     ToolMiddleware,
     ToolResultType,
 )
+from ag2.stream import EventHandler
 from ag2.tools.schemas import ToolSchema
 from ag2.tools.tool import Tool
 from ag2.utils import CONTEXT_OPTION_NAME, _validate_timeout, build_model
@@ -141,7 +143,9 @@ class FunctionTool(Tool):
             result = await execution(event.handled_by(self.source), context)
             await context.send(result)
 
-        stack.enter_context(context.stream.where(ToolCallEvent.name == self.schema.function.name).sub_scope(execute))
+        stack.enter_context(
+            context.stream.where(ToolCallEvent.name == self.schema.function.name).sub_scope(EventHandler(execute))
+        )
 
     async def __call__(self, event: "ToolCallEvent", context: "Context") -> "ToolResultEvent":
         # _execute converts the tool's own TimeoutError into a result, so only
@@ -154,13 +158,12 @@ class FunctionTool(Tool):
 
     async def _execute(self, event: "ToolCallEvent", context: "Context") -> "ToolResultEvent":
         try:
-            async with AsyncExitStack() as stack:
-                result = await self.model.asolve(
-                    **(event.serialized_arguments | {CONTEXT_OPTION_NAME: replace(context, tool_call_id=event.id)}),
-                    stack=stack,
-                    cache_dependencies={},
-                    dependency_provider=context.dependency_provider,
-                )
+            result = await guarded_call(
+                self.model,
+                event.serialized_arguments,
+                replace(context, tool_call_id=event.id),
+                provider=context.dependency_provider,
+            )
 
             return ToolResultEvent.from_call(event, result=result)
 
@@ -182,6 +185,7 @@ def tool(
     description: str | None = None,
     schema: FunctionParameters | None = None,
     sync_to_thread: bool = True,
+    validate_output: bool = False,
     timeout: float | None = None,
     middleware: Iterable[ToolMiddleware] = (),
 ) -> FunctionTool: ...
@@ -195,6 +199,7 @@ def tool(
     description: str | None = None,
     schema: FunctionParameters | None = None,
     sync_to_thread: bool = True,
+    validate_output: bool = False,
     timeout: float | None = None,
     middleware: Iterable[ToolMiddleware] = (),
 ) -> Callable[[Callable[..., Any]], FunctionTool]: ...
@@ -207,10 +212,15 @@ def tool(
     description: str | None = None,
     schema: FunctionParameters | None = None,
     sync_to_thread: bool = True,
+    validate_output: bool = False,
     timeout: float | None = None,
     middleware: Iterable[ToolMiddleware] = (),
 ) -> FunctionTool | Callable[[Callable[..., Any]], FunctionTool]:
     """Expose a function as a tool, with an optional per-invocation timeout.
+
+    With ``validate_output=True``, FastDepends validates the result against
+    the return annotation. Its serializer may coerce values or reject them
+    as tool errors. By default the result passes through unchanged.
 
     ``timeout`` is a finite positive number of seconds, or ``None`` to wait
     indefinitely. It covers the function and its dependencies, outside middleware.
@@ -227,7 +237,7 @@ def tool(
         call_model = build_model(
             f,
             sync_to_thread=sync_to_thread,
-            serialize_result=False,
+            serialize_result=validate_output,
         )
 
         return FunctionTool(
@@ -252,6 +262,14 @@ def _normalize_parameters(schema: FunctionParameters | None, call_model: CallMod
     generated = get_schema(call_model, exclude=(CONTEXT_OPTION_NAME,))
     if generated.get("type") != "object":
         return {"type": "object", "properties": {}}
+    # fast-depends models **kwargs as an ordinary field, so the generated schema
+    # gains a bogus property named after it and no additionalProperties. A **kwargs
+    # parameter is not a real argument: drop it and advertise that extra arguments
+    # are accepted, matching what the runtime already does with them.
+    kwargs_name = call_model.kwargs_name
+    if kwargs_name is not None:
+        generated.get("properties", {}).pop(kwargs_name, None)
+        generated["additionalProperties"] = True
     return generated
 
 

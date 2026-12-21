@@ -11,6 +11,7 @@ from ag2.events import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    MultipartModelMessage,
     TextInput,
 )
 from ag2.middleware.base import AgentTurn, BaseMiddleware, LLMCall, MiddlewareFactory
@@ -22,7 +23,7 @@ from .parser import A2UIParseResult, A2UIResponseParser, A2UIValidationResult
 logger = logging.getLogger(__name__)
 
 
-def _to_prose_message(original: ModelMessage | None, text: str) -> ModelMessage:
+def _to_prose_message(original: ModelMessage | MultipartModelMessage | None, text: str) -> ModelMessage:
     """Rebuild a prose-only ``ModelMessage`` (A2UI content out-of-band), preserving metadata."""
     metadata = dict(original.metadata) if original is not None and original.metadata else {}
     return ModelMessage(text, metadata=metadata)

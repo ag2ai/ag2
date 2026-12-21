@@ -2,8 +2,19 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from collections.abc import AsyncGenerator
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from dashscope import AioMultiModalConversation
+from dashscope.api_entities.dashscope_response import DashScopeAPIResponse, MultiModalConversationResponse
+from fast_depends.pydantic import PydanticSerializer
+
 from ag2.config import DashScopeConfig
 from ag2.config.dashscope import DashScopeClient
+from ag2.context import ConversationContext
+from ag2.events import ModelRequest, Usage
+from ag2.stream import MemoryStream
 
 
 def test_copy_without_overrides_returns_new_equal_instance() -> None:
@@ -48,3 +59,54 @@ def test_defaults() -> None:
 def test_base_url_can_be_overridden() -> None:
     config = DashScopeConfig(model="qwen-plus", base_url="https://dashscope.aliyuncs.com/api/v1")
     assert config.base_url == "https://dashscope.aliyuncs.com/api/v1"
+
+
+async def _stream_response(
+    response: MultiModalConversationResponse,
+) -> AsyncGenerator[MultiModalConversationResponse]:
+    yield response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize(
+    ("reported_total", "expected_total"),
+    [
+        pytest.param(None, 1326, id="missing-total"),
+        pytest.param(0, 1326, id="zero-total"),
+        pytest.param(1300, 1326, id="undersized-total"),
+        pytest.param(1500, 1500, id="larger-total"),
+    ],
+)
+async def test_usage_total_is_at_least_input_plus_output(
+    streaming: bool, reported_total: int | None, expected_total: int
+) -> None:
+    usage = {"input_tokens": 1271, "output_tokens": 55, "image_tokens": 1247}
+    if reported_total is not None:
+        usage["total_tokens"] = reported_total
+
+    raw_response = DashScopeAPIResponse(
+        status_code=200,
+        request_id="r",
+        code="",
+        message="",
+        output={
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": [{"text": "A dog."}]}}]
+        },
+        usage=usage,
+    )
+    response = MultiModalConversationResponse.from_api_response(raw_response)
+    client = DashScopeConfig(model="qwen-vl-max", api_key="k", streaming=streaming).create()
+    context = ConversationContext(stream=MemoryStream())
+    sdk_result = _stream_response(response) if streaming else response
+
+    with patch.object(AioMultiModalConversation, "call", AsyncMock(return_value=sdk_result)):
+        result = await client(
+            [ModelRequest.ensure_request(["describe"])],
+            context,
+            tools=(),
+            response_schema=None,
+            serializer=PydanticSerializer(),
+        )
+
+    assert result.usage == Usage(prompt_tokens=1271, completion_tokens=55, total_tokens=expected_total)

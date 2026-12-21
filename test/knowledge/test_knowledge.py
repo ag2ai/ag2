@@ -7,8 +7,13 @@
 import asyncio
 import json
 import sys
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from typing import Self
 from uuid import uuid4
 
 import pytest
@@ -16,11 +21,12 @@ import pytest
 pytest.importorskip("watchdog")
 
 from ag2 import Agent
-from ag2.events import ModelMessage, ModelRequest, ModelResponse, TaskCompleted, TextInput, UnknownEvent
+from ag2.events import BaseEvent, ModelMessage, ModelRequest, ModelResponse, TaskCompleted, TextInput, UnknownEvent
 from ag2.knowledge import (
     DefaultBootstrap,
     DiskKnowledgeStore,
     EventLogWriter,
+    KnowledgeMutationScope,
     KnowledgePlugin,
     LockedKnowledgeStore,
     MemoryKnowledgeStore,
@@ -36,6 +42,17 @@ class TestMemoryKnowledgeStore:
         store = MemoryKnowledgeStore()
         await store.write("/test.txt", "hello")
         assert await store.read("/test.txt") == "hello"
+
+    @pytest.mark.parametrize("path", ["/drafts/./note.md", "/drafts/../note.md"])
+    async def test_scoped_mutations_accept_literal_dot_segments(self, path: str) -> None:
+        store = MemoryKnowledgeStore()
+        scope = KnowledgeMutationScope("/log/")
+
+        await store.write_scoped(path, "draft", scope=scope)
+        assert await store.read(path) == "draft"
+
+        await store.delete_scoped(path, scope=scope)
+        assert await store.read(path) is None
 
     async def test_read_nonexistent(self) -> None:
         store = MemoryKnowledgeStore()
@@ -114,6 +131,11 @@ class TestMemoryKnowledgeStore:
         assert received == ["/watched/file.txt"]
 
 
+def _raw_event(event: BaseEvent) -> UnknownEvent:
+    cls = type(event)
+    return UnknownEvent(type_name=f"{cls.__module__}.{cls.__qualname__}", data=event.to_dict())
+
+
 @pytest.mark.asyncio
 class TestEventLogWriter:
     async def test_persist_and_load(self) -> None:
@@ -133,7 +155,7 @@ class TestEventLogWriter:
         ]
         await writer.persist(stream_id, events)
 
-        assert await writer.load(stream_id) == events
+        assert await writer.load(stream_id) == [_raw_event(event) for event in events]
 
     async def test_persist_dropped_segments(self) -> None:
         store = MemoryKnowledgeStore()
@@ -150,7 +172,7 @@ class TestEventLogWriter:
         await writer.persist(stream_id, final)
 
         # Load should return all in order: dropped-1, dropped-2, final
-        assert await writer.load(stream_id) == [*dropped1, *dropped2, *final]
+        assert await writer.load(stream_id) == [_raw_event(event) for event in [*dropped1, *dropped2, *final]]
 
     async def test_persist_dropped_multiple_writers_no_overwrite(self) -> None:
         """Multiple EventLogWriter instances must not overwrite each other's segments.
@@ -161,49 +183,38 @@ class TestEventLogWriter:
         store = MemoryKnowledgeStore()
         stream_id = uuid4()
 
-        # First compaction — writer 1
-        writer1 = EventLogWriter(store)
-        await writer1.persist_dropped(stream_id, [ModelRequest([TextInput("batch-1")])])
+        first, second, final = [ModelRequest([TextInput(text)]) for text in ("batch-1", "batch-2", "final")]
 
-        # Second compaction — completely new writer (as TailWindowCompact creates)
-        writer2 = EventLogWriter(store)
-        await writer2.persist_dropped(stream_id, [ModelRequest([TextInput("batch-2")])])
+        # Separate compactions and final persist use separate writers.
+        await EventLogWriter(store).persist_dropped(stream_id, [first])
+        await EventLogWriter(store).persist_dropped(stream_id, [second])
+        await EventLogWriter(store).persist(stream_id, [final])
 
-        # Final persist
-        writer3 = EventLogWriter(store)
-        await writer3.persist(stream_id, [ModelRequest([TextInput("final")])])
-
-        # All three segments must be present and loadable
-        assert await EventLogWriter(store).load(stream_id) == [
-            ModelRequest([TextInput("batch-1")]),
-            ModelRequest([TextInput("batch-2")]),
-            ModelRequest([TextInput("final")]),
-        ]
+        assert await EventLogWriter(store).load(stream_id) == [_raw_event(event) for event in (first, second, final)]
 
     async def test_persist_dropped_after_gap_uses_max_plus_one(self) -> None:
         store = MemoryKnowledgeStore()
         writer = EventLogWriter(store)
         stream_id = uuid4()
+        first, second, third, final = [
+            ModelRequest([TextInput(text)]) for text in ("batch-1", "batch-2", "batch-3", "final")
+        ]
 
-        await writer.persist_dropped(stream_id, [ModelRequest([TextInput("batch-1")])])
-        await writer.persist_dropped(stream_id, [ModelRequest([TextInput("batch-2")])])
+        await writer.persist_dropped(stream_id, [first])
+        await writer.persist_dropped(stream_id, [second])
 
         # Simulate cleanup/retention removing the earliest segment.
         await store.delete(f"/log/{stream_id}.dropped-1.jsonl")
 
-        await writer.persist_dropped(stream_id, [ModelRequest([TextInput("batch-3")])])
-        await writer.persist(stream_id, [ModelRequest([TextInput("final")])])
+        await writer.persist_dropped(stream_id, [third])
+        await writer.persist(stream_id, [final])
 
         entries = await store.list("/log/")
         assert f"{stream_id}.dropped-2.jsonl" in entries
         assert f"{stream_id}.dropped-3.jsonl" in entries
         assert f"{stream_id}.dropped-1.jsonl" not in entries
 
-        assert await writer.load(stream_id) == [
-            ModelRequest([TextInput("batch-2")]),
-            ModelRequest([TextInput("batch-3")]),
-            ModelRequest([TextInput("final")]),
-        ]
+        assert await writer.load(stream_id) == [_raw_event(event) for event in (second, third, final)]
 
     @pytest.mark.parametrize("junk", ["abc", "1x", "²"])
     async def test_non_integer_segment_names_are_ignored(self, junk: str) -> None:
@@ -211,35 +222,33 @@ class TestEventLogWriter:
         writer = EventLogWriter(store)
         stream_id = uuid4()
 
-        await writer.persist_dropped(stream_id, [ModelRequest([TextInput("batch-1")])])
+        first, second, final = [ModelRequest([TextInput(text)]) for text in ("batch-1", "batch-2", "final")]
+        await writer.persist_dropped(stream_id, [first])
         await store.write(f"/log/{stream_id}.dropped-{junk}.jsonl", "not an event log")
 
-        await writer.persist_dropped(stream_id, [ModelRequest([TextInput("batch-2")])])
-        await writer.persist(stream_id, [ModelRequest([TextInput("final")])])
+        await writer.persist_dropped(stream_id, [second])
+        await writer.persist(stream_id, [final])
 
-        assert await writer.load(stream_id) == [
-            ModelRequest([TextInput("batch-1")]),
-            ModelRequest([TextInput("batch-2")]),
-            ModelRequest([TextInput("final")]),
-        ]
+        assert await writer.load(stream_id) == [_raw_event(event) for event in (first, second, final)]
 
     async def test_segments_load_in_numeric_order(self) -> None:
         store = MemoryKnowledgeStore()
         writer = EventLogWriter(store)
         stream_id = uuid4()
 
-        for i in range(1, 11):
-            await writer.persist_dropped(stream_id, [ModelRequest([TextInput(f"batch-{i}")])])
+        events = [ModelRequest([TextInput(f"batch-{i}")]) for i in range(1, 11)]
+        for event in events:
+            await writer.persist_dropped(stream_id, [event])
 
         assert f"{stream_id}.dropped-10.jsonl" in await store.list("/log/")
-        assert await writer.load(stream_id) == [ModelRequest([TextInput(f"batch-{i}")]) for i in range(1, 11)]
+        assert await writer.load(stream_id) == [_raw_event(event) for event in events]
 
     async def test_load_empty(self) -> None:
         store = MemoryKnowledgeStore()
         writer = EventLogWriter(store)
         assert await writer.load(uuid4()) == []
 
-    async def test_unknown_event_fallback(self) -> None:
+    async def test_load_preserves_unrecognized_type_label(self) -> None:
         store = MemoryKnowledgeStore()
         # Write a record with a non-existent event type
         stream_id = uuid4()
@@ -250,6 +259,68 @@ class TestEventLogWriter:
         assert await writer.load(stream_id) == [
             UnknownEvent(type_name="nonexistent.module.FakeEvent", data={"key": "val"})
         ]
+
+    @pytest.mark.parametrize("dropped", [False, True], ids=["final", "dropped"])
+    async def test_rearchiving_raw_events_preserves_the_original_envelopes(self, dropped: bool) -> None:
+        store = MemoryKnowledgeStore()
+        writer = EventLogWriter(store)
+        expected = [
+            UnknownEvent(type_name="ag2.events.types.ModelMessage", data={"content": "archived"}),
+            UnknownEvent(type_name="example.events.Note", data={"items": ["original", {"detail": True}]}),
+        ]
+        records = [{"type": event.type_name, "data": event.data} for event in expected]
+        stream_id = uuid4()
+        await store.write(f"/log/{stream_id}.jsonl", "\n".join(json.dumps(record) for record in records))
+        loaded = await writer.load(stream_id)
+        assert loaded == expected
+
+        for _ in range(2):
+            stream_id = uuid4()
+            if dropped:
+                await writer.persist_dropped(stream_id, loaded)
+            else:
+                await writer.persist(stream_id, loaded)
+            suffix = ".dropped-1" if dropped else ""
+            content = await store.read(f"/log/{stream_id}{suffix}.jsonl")
+            assert content is not None
+            assert [json.loads(line) for line in content.splitlines()] == records
+            loaded = await writer.load(stream_id)
+            assert loaded == expected
+
+    async def test_load_skips_malformed_lines_and_invalid_envelopes(self) -> None:
+        store = MemoryKnowledgeStore()
+        writer = EventLogWriter(store)
+        stream_id = uuid4()
+        path = f"/log/{stream_id}.jsonl"
+        event = ModelMessage("after invalid records")
+        await writer.persist(stream_id, [event])
+        line = await store.read(path)
+        assert line is not None
+        await store.write(path, "\n".join(["not JSON", "[]", '{"type":"unknown","data":null}', line]))
+        assert await writer.load(stream_id) == [_raw_event(event)]
+
+    async def test_invalid_nested_marker_preserves_raw_event(self) -> None:
+        store = MemoryKnowledgeStore()
+        stream_id = uuid4()
+        event_type = f"{ModelMessage.__module__}.{ModelMessage.__qualname__}"
+        data = {"content": "ok", "metadata": {"label": {"__uuid__": []}}}
+        await store.write(f"/log/{stream_id}.jsonl", json.dumps({"type": event_type, "data": data}))
+
+        writer = EventLogWriter(store)
+        assert await writer.load(stream_id) == [UnknownEvent(type_name=event_type, data=data)]
+
+    async def test_unmarked_event_is_not_reconstructed_at_either_depth(self) -> None:
+        store = MemoryKnowledgeStore()
+        stream_id = uuid4()
+        event = _CustomLogEvent(content="unmarked")
+        nested = ModelMessage("test", metadata={"event": event})
+        await EventLogWriter(store).persist(stream_id, [event, nested])
+
+        assert await EventLogWriter(store).load(stream_id) == [_raw_event(event), _raw_event(nested)]
+
+
+class _CustomLogEvent(BaseEvent):
+    content: str
 
 
 @pytest.mark.asyncio
@@ -362,6 +433,42 @@ class TestDiskKnowledgeStore:
         await store.write("/test.txt", "hello")
         assert await store.read("/test.txt") == "hello"
         assert (tmp_path / "test.txt").read_text() == "hello"
+
+    async def test_scoped_mutations_stay_on_the_store_mount(self) -> None:
+        if sys.platform != "linux":
+            pytest.skip("requires a Linux /dev/shm mount")
+        mount = Path("/dev/shm")
+        if not mount.is_mount():
+            pytest.skip("/dev/shm is not mounted")
+        root = mount.parent
+        scope = KnowledgeMutationScope(f"/{uuid4()}/")
+        with TemporaryDirectory(dir=mount) as tmp:
+            workspace = Path(tmp)
+            local_store = DiskKnowledgeStore(workspace)
+            await local_store.write_scoped("/notes/draft.md", "draft", scope=scope)
+            mounted_store = DiskKnowledgeStore(root)
+            note = "/" + (workspace / "notes/draft.md").relative_to(root).as_posix()
+            notes = "/" + (workspace / "notes").relative_to(root).as_posix()
+            with pytest.raises(PermissionError, match="cross mounts"):
+                await mounted_store.write_scoped(note, "new", scope=scope)
+            with pytest.raises(PermissionError, match="cross mounts"):
+                await mounted_store.delete_scoped(notes, scope=scope)
+            assert await local_store.read("/notes/draft.md") == "draft"
+
+    async def test_read_preserves_line_endings(self, tmp_path: Path) -> None:
+        store = DiskKnowledgeStore(str(tmp_path))
+        payload = "first\r\nsecond\rthird\n"
+        await store.write("/crlf.txt", payload)
+        assert (tmp_path / "crlf.txt").read_bytes() == payload.encode("utf-8")
+        assert await store.read("/crlf.txt") == payload
+        assert await store.read_range("/crlf.txt", 0) == payload
+
+    async def test_read_preserves_appended_line_endings(self, tmp_path: Path) -> None:
+        store = DiskKnowledgeStore(str(tmp_path))
+        await store.append("/log.txt", "a\r\n")
+        offset = await store.append("/log.txt", "b\r")
+        assert await store.read("/log.txt") == "a\r\nb\r"
+        assert await store.read_range("/log.txt", offset) == "b\r"
 
     async def test_persists_across_reopens(self, tmp_path: Path) -> None:
         store1 = DiskKnowledgeStore(str(tmp_path))
@@ -826,6 +933,82 @@ class _ExplodingStore(MemoryKnowledgeStore):
 
     async def write(self, path: str, content: str) -> None:
         raise ValueError("boom")
+
+
+class _PausedText(str):
+    _started: Callable[[], object]
+    _resume: Event
+
+    def __new__(cls, started: Callable[[], object], resume: Event) -> Self:
+        text = super().__new__(cls, "scoped")
+        text._started = started
+        text._resume = resume
+        return text
+
+    def encode(self, encoding: str = "utf-8", errors: str = "strict") -> bytes:
+        self._started()
+        if not self._resume.wait(timeout=5):
+            raise TimeoutError("Test did not resume the write")
+        return super().encode(encoding, errors)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="DiskKnowledgeStore is POSIX-only")
+@pytest.mark.asyncio
+class TestLockedScopedDiskMutations:
+    async def test_cancellation_discards_a_queued_write(self, tmp_path: Path) -> None:
+        inner = DiskKnowledgeStore(tmp_path)
+        lock = _FakeLock()
+        store = LockedKnowledgeStore(inner, lock)
+        scope = KnowledgeMutationScope("/log/")
+        loop = asyncio.get_running_loop()
+        resume = Event()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            loop.set_default_executor(pool)
+            occupying_worker = loop.run_in_executor(None, resume.wait, 5)
+            writer = asyncio.create_task(store.write_scoped("/note.md", "scoped", scope=scope))
+            try:
+                await asyncio.sleep(0)
+                assert lock.acquired == [("store:write:/note.md", 30.0)]
+                writer.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(writer, timeout=1)
+                assert lock.released == ["store:write:/note.md"]
+            finally:
+                resume.set()
+                await occupying_worker
+
+        assert await store.read("/note.md") is None
+
+    async def test_cancellation_keeps_a_running_write_serialized(self, tmp_path: Path) -> None:
+        inner = DiskKnowledgeStore(tmp_path)
+        lock = _FakeLock()
+        store = LockedKnowledgeStore(inner, lock)
+        scope = KnowledgeMutationScope("/log/")
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        resume = Event()
+        text = _PausedText(partial(loop.call_soon_threadsafe, started.set), resume)
+        writer = asyncio.create_task(store.write_scoped("/note.md", text, scope=scope))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=3)
+            writer.cancel()
+            reader = asyncio.create_task(inner.read("/note.md"))
+            next_writer = asyncio.create_task(inner.write("/note.md", "next"))
+            await asyncio.sleep(0)
+            assert lock.released == []
+            assert not writer.done()
+            assert not reader.done()
+            assert not next_writer.done()
+        finally:
+            resume.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await writer
+        assert await reader == "scoped"
+        await next_writer
+        assert await inner.read("/note.md") == "next"
+        assert lock.released == ["store:write:/note.md"]
 
 
 @pytest.mark.asyncio

@@ -8,7 +8,18 @@ and invisible to equality, like ``model`` and ``provider`` beside it."""
 import pytest
 
 from ag2 import Agent, MemoryStream, testing
-from ag2.events import ModelMessage, ModelResponse
+from ag2.events import ModelMessage, ModelResponse, MultipartModelMessage
+
+
+def test_multipart_response_round_trip_keeps_text_parts() -> None:
+    message = MultipartModelMessage(["First. ", "Second."], metadata={"source": "model"})
+    response = ModelResponse(message)
+
+    restored = ModelResponse.from_dict(response.to_dict())
+
+    assert restored.message == message
+    assert restored.content == "First. Second."
+    assert restored.metadata == {"source": "model"}
 
 
 def test_a_response_has_no_identifier_by_default() -> None:

@@ -5,7 +5,7 @@
 from copy import copy
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
-from typing import Any, Self
+from typing import Any, Self, Union
 from uuid import uuid4
 
 from .base import BaseEvent, Field
@@ -109,6 +109,20 @@ class ModelMessage(ModelEvent):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class MultipartModelMessage(ModelEvent):
+    """One model message whose ordered text parts are retained in ``ModelResponse``."""
+
+    __transient__ = True
+
+    parts: list[str] = Field(kw_only=False)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @property
+    def content(self) -> str:
+        """The complete text without added separators."""
+        return "".join(self.parts)
+
+
 @dataclass(frozen=True, slots=True)
 class BinaryResult:
     """Binary result emitted by the model."""
@@ -128,7 +142,8 @@ class BinaryResult:
 class ModelResponse(ModelEvent):
     """Final model response produced for a given request."""
 
-    message: ModelMessage | None = Field(default=None, kw_only=False)
+    # Event classes overload `|` for the subscription DSL, not type unions.
+    message: Union[ModelMessage, MultipartModelMessage, None] = Field(default=None, kw_only=False)  # noqa: UP007
     tool_calls: ToolCallsEvent = Field(default_factory=ToolCallsEvent)
     usage: Usage = Field(default_factory=Usage)
     response_force: bool = False
@@ -175,6 +190,17 @@ class ModelResponse(ModelEvent):
         if self.tool_calls:
             msg["tool_calls"] = self.tool_calls.to_api()
         return msg
+
+
+class ClientToolHandoff(ModelResponse):
+    """Ends a turn by handing pending tool calls to the application.
+
+    The original model response already records the calls for replay. This
+    event is for dispatch only and is not retained in history by default.
+    """
+
+    __transient__ = True
+    __conversational__ = False
 
 
 class UsageEvent(InertEvent):
@@ -267,15 +293,33 @@ class HumanInputRequest(BaseEvent):
     """
 
 
+@dataclass(frozen=True, slots=True)
+class ApprovalChoice:
+    """One answer a tool approval offers beyond a plain yes or no.
+
+    Attributes:
+        value: The answer to give to pick this choice.
+        label: What to show for it.
+    """
+
+    value: str
+    label: str
+
+
 class ToolApprovalRequest(HumanInputRequest):
     """A human-input request asking whether one tool call may go ahead.
 
     A :class:`HumanInputRequest` carrying the call it is about, so a transport
     rendering the question can name it rather than making the human read it out
     of the prose.
+
+    ``choices`` lists answers the asker accepts besides a plain yes or no, so a
+    transport can offer one button per choice instead of two. Empty means yes
+    or no is the whole of it.
     """
 
     tool_call_id: str = Field(compare=False)
+    choices: list[ApprovalChoice] = Field(default_factory=list)
 
 
 class HumanMessage(BaseEvent):
@@ -291,3 +335,14 @@ class HumanMessage(BaseEvent):
             # Set parent_id after creation to hide this option from public API
             msg.parent_id = parent_id
         return msg
+
+
+class ApprovalChoiceMessage(HumanMessage):
+    """A human's answer to a :class:`ToolApprovalRequest` that picks one of its ``choices``.
+
+    ``content`` is the picked :attr:`ApprovalChoice.value`, exactly as offered.
+    A plain :class:`HumanMessage` is a yes or no in words; this one is a
+    selection, so the asker matches it against its choices and never reads it
+    as a word. A choice whose value happens to be ``"y"`` or ``"n"`` therefore
+    means that choice, not yes or no.
+    """

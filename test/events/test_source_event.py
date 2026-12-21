@@ -2,6 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from functools import partial
+from typing import Any
+
 import pytest
 
 from ag2.events import BaseEvent, ChildEvent, DownEvent, Usage, UsageEvent
@@ -12,6 +15,12 @@ def test_local_event_is_its_own_source() -> None:
     event = UsageEvent(Usage(total_tokens=30))
 
     assert event.source_event is event
+
+
+def _decode_usage_observation(data: dict[str, Any], *, depth: int) -> BaseEvent:
+    if depth == 0:
+        return UsageEvent.from_dict(data)
+    return ChildEvent.from_dict(data, field_decoders={"inner": partial(_decode_usage_observation, depth=depth - 1)})
 
 
 @pytest.mark.parametrize("depth", [1, 2])
@@ -29,7 +38,7 @@ def test_descendant_source_survives_observation_and_replay(depth: int) -> None:
 
     assert observation.source_event is source
     payload = observation.to_dict()
-    replayed = ChildEvent.from_dict(payload)
+    replayed = _decode_usage_observation(payload, depth=depth)
     assert replayed.source_event == source
     assert "source_event" not in payload
 

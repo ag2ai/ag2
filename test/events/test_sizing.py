@@ -6,6 +6,8 @@
 
 from ag2.events import (
     BinaryInput,
+    BuiltinToolCallEvent,
+    BuiltinToolResultEvent,
     ImageInput,
     ModelMessage,
     ModelRequest,
@@ -34,6 +36,22 @@ def test_estimate_is_not_truncated_and_symmetric() -> None:
     assert estimated_tokens(mr) == 2500
     assert estimated_tokens(resp) == 2500
     assert estimated_tokens(tr) == 2500
+
+
+def test_builtin_tool_call_counts_full_arguments() -> None:
+    arguments = '{"query":"' + BIG + '"}'
+    event = BuiltinToolCallEvent(id="c1", name="search", arguments=arguments)
+    content = f"search({arguments})"
+
+    assert estimated_tokens(event) == len(content) // 4
+    assert render_for_prompt(event) == f"Assistant: {content}"
+
+
+def test_builtin_tool_result_counts_full_payload() -> None:
+    event = BuiltinToolResultEvent(parent_id="c1", name="web_fetch", result=ToolResult(BIG))
+
+    assert estimated_tokens(event) == 2500
+    assert render_for_prompt(event) == f"Tool: {BIG}"
 
 
 def test_chars_per_token_scales_estimate() -> None:

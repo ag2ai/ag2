@@ -74,13 +74,13 @@ reply = await agent.ask("Compare these two images.", image1, image2)
 
 Not all providers support all input types. The table below shows what each provider accepts:
 
-| Input Type | OpenAI | OpenAI Responses | Gemini | Anthropic | xAI | Mistral | Bedrock |
+| Input Type | OpenAI Chat Completions | OpenAI Responses | Gemini | Anthropic | xAI | Mistral | Bedrock |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Text** | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | **Image (URL)** | Yes | Yes | Yes | Yes | Yes | Yes | - |
 | **Image (binary)** | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | **Audio (URL)** | - | - | Yes | - | - | - | - |
-| **Audio (binary)** | Yes | - | Yes | - | - | - | - |
+| **Audio (binary)** | WAV, MP3 | WAV, MP3 | Yes | - | - | - | - |
 | **Video (URL)** | - | - | Yes | - | - | - | - |
 | **Video (binary)** | - | - | Yes | - | - | - | Yes |
 | **Document (URL)** | - | Yes | Yes | Yes | Yes | Yes | - |
@@ -193,7 +193,26 @@ doc.vendor_metadata["display_name"] = "Q4 Financial Report"
 
 ### OpenAI
 
-OpenAI supports images via both the Completions and Responses APIs. Audio binary input (WAV, MP3) is supported in the Completions API. The Responses API additionally supports file IDs and document URLs.
+Both Chat Completions (`OpenAICompletionsConfig`) and Responses (`OpenAIConfig`, also available as `OpenAIResponsesConfig`) accept inline WAV and MP3 in user messages when the selected model supports audio input. No upload step is needed.
+
+To run this example, install `ag2[openai]`, set `OPENAI_API_KEY` for a project with access to `gpt-6.3-astra`, and put a recording named `meeting.mp3` in your working directory.
+
+```python linenums="1"
+import asyncio
+
+from ag2 import Agent, AudioInput
+from ag2.config import OpenAIConfig
+
+async def main():
+    agent = Agent("notes", config=OpenAIConfig(model="gpt-6.3-astra"))
+    reply = await agent.ask("Summarize this meeting.", AudioInput(path="meeting.mp3"))
+    print(reply.body)
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+If you already have the bytes, use `#!python AudioInput(data=wav_bytes, media_type="audio/wav")`. Responses does not accept remote audio URLs or audio in tool results. The audio input path only accepts inline data, not file IDs.
 
 #### Vendor Metadata
 
@@ -213,22 +232,21 @@ image.vendor_metadata["detail"] = "low"  # "low", "high", or "auto"
 
 Anthropic supports images (JPEG, PNG, GIF, WebP) and documents (PDF) via URL, base64, or File ID. Audio and video are not supported.
 
-**File ID** — upload files via the Anthropic Files API (beta) and reference by ID:
+**File ID** — upload an image or PDF with the [Files API](/docs/user-guide/advanced/files), then pass the uploaded file to an agent using the same Anthropic config:
 
 ```python linenums="1"
-import anthropic
-from ag2.events import ImageInput, DocumentInput
+from ag2 import Agent, FilesAPI
+from ag2.config import AnthropicConfig
 
-client = anthropic.Anthropic()
+config = AnthropicConfig(model="claude-haiku-4-5")
+agent = Agent(name="image_reader", config=config)
+files = FilesAPI(config)
 
-# Upload an image
-uploaded = client.beta.files.upload(
-    file=("photo.jpg", open("photo.jpg", "rb"), "image/jpeg"),
-)
-
-# Reference by file_id — filename determines block type (image vs document)
-image = ImageInput(file_id=uploaded.id, filename="photo.jpg")
-reply = await agent.ask("Describe this image.", image)
+uploaded = await files.upload(path="photo.jpg")
+try:
+    reply = await agent.ask("Describe this image.", uploaded)
+finally:
+    await files.delete(uploaded.file_id)
 ```
 
 #### Vendor Metadata
