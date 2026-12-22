@@ -10,8 +10,7 @@ from mcp.server import CacheHint
 
 from ag2 import Agent
 from ag2.mcp import MCPServer, build_ask_tool
-from ag2.mcp.executor import AgentExecutor
-from ag2.mcp.testing import serve
+from ag2.mcp.testing import connect, serve
 from ag2.testing import TestConfig
 
 from ._helpers import Weather
@@ -150,12 +149,16 @@ class TestAskTool:
 
         assert tool.output_schema is None
 
-    def test_output_schema_from_response_schema(self) -> None:
+    @pytest.mark.asyncio
+    async def test_output_schema_from_response_schema(self) -> None:
         agent = Agent("weather", config=TestConfig("hi"), response_schema=Weather)
 
         tool = build_ask_tool(agent, response_schema=agent.response_schema)
 
-        assert AgentExecutor(agent).list_tools() == [tool]
+        async with connect(MCPServer(agent, sessions=False)) as session:
+            listed = await session.list_tools()
+
+        assert listed.tools == [tool]
         assert tool.output_schema is not None
         assert tool.output_schema["type"] == "object"
         assert set(tool.output_schema["properties"]) == {"city", "temp_c"}

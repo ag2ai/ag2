@@ -120,7 +120,7 @@ async def _cancel_at_gate(gate: Gate, task: asyncio.Task[CallToolResult | InputR
         await gate.wait_until_running(timeout=NEVER_ON_A_PASSING_RUN)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await task
+            await asyncio.wait_for(asyncio.shield(task), timeout=NEVER_ON_A_PASSING_RUN)
     finally:
         gate.release()
 
