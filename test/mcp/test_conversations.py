@@ -239,8 +239,10 @@ class TestConversationHandle:
         config = RecordingConfig(TestConfig("ok", "ok"))
         server = MCPServer(_agent(config))
 
-        async with connect(server) as session:
+        # Mint outside the handshake session so its implicit history cannot satisfy the assertion.
+        async with connect_modern(server) as session:
             first = await session.call_tool("ask", {"message": "first"})
+        async with connect(server) as session:
             await session.call_tool("ask", {"message": "second", "conversation": _handle(first)})
 
         assert config.prompts == [["first"], ["first", "second"]]

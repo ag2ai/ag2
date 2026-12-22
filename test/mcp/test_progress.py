@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from mcp.types import TextContent
+from mcp.types import LoggingMessageNotificationParams, TextContent
 
 from ag2 import Agent
 from ag2.events import ModelMessageChunk, ToolCallEvent
@@ -69,9 +69,15 @@ class TestProgress:
         def ping() -> str:
             return "pong"
 
-        async with connect(MCPServer(agent)) as session:
+        logs: list[object] = []
+
+        async def record(params: LoggingMessageNotificationParams) -> None:
+            logs.append(params.data)
+
+        async with connect(MCPServer(agent), logging_callback=record) as session:
             result = await session.call_tool("ask", {"message": "go"})
 
+        assert logs == ["tool call: ping", "tool result: ping"]
         assert result.is_error is False
         reply, _trailer = result.content
         assert reply == TextContent(type="text", text="done")

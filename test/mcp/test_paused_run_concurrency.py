@@ -16,14 +16,12 @@ import pytest
 from mcp import ClientSession
 from mcp.types import CallToolResult, InputRequiredResult
 from mcp_types.version import LATEST_MODERN_VERSION
-from starlette.types import Message
 
 from ag2.mcp import MCPServer
 from ag2.mcp.executor import AgentExecutor
-from ag2.mcp.pause import PausedRuns, SuspendedTurn
+from ag2.mcp.pause import PausedRuns
 from ag2.mcp.sessions import SessionStore
-from ag2.mcp.testing import connect_modern
-from ag2.stream import MemoryStream
+from ag2.mcp.testing import connect_modern, serve
 from ag2.testing import Gate
 
 from ._helpers import (
@@ -36,7 +34,6 @@ from ._helpers import (
     declares_elicitation,
     first_text,
     handle_of,
-    held_turn,
     request_context,
     retry_arguments,
 )
@@ -178,35 +175,18 @@ class TestARoundThatDiesLeavesNothingBehind:
         assert asked.answers == ["blue"]
         assert asked.runs == 1
 
-    async def test_shutdown_reclaims_every_held_run(self) -> None:
-        """Nothing else does: retention is swept on the next call, and there is none."""
-        runs = PausedRuns(ttl=1000.0)
-        gate = Gate()
-        turns = [SuspendedTurn(conversation=None, stream=MemoryStream(), created=runs.now()) for _ in range(3)]
-        for turn in turns:
-            turn.start(held_turn(gate))
-            runs.register(turn)
-        await gate.wait_until_running(3)
+    async def test_http_shutdown_cancels_every_paused_run(self) -> None:
+        asked = Asked()
+        server = MCPServer(asking_agent(asked))
 
-        runs.reclaim_all()
+        async with serve(server):
+            async with connect_modern(server, elicitation_callback=declares_elicitation) as session:
+                for _ in range(3):
+                    assert isinstance(await ask(session), InputRequiredResult)
+            assert asked.outcomes == [], "disconnecting the client must leave the runs resumable"
 
-        for turn in turns:
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(turn.advance(), timeout=NEVER_ON_A_PASSING_RUN)
-
-    async def test_the_http_app_reclaims_them_from_its_lifespan(self) -> None:
-        """The wiring, not the registry: a server torn down must take its runs with it."""
-        server = MCPServer(asking_agent())
-        gate = Gate()
-        turn = SuspendedTurn(conversation=None, stream=MemoryStream(), created=server._paused_runs.now())
-        turn.start(held_turn(gate))
-        server._paused_runs.register(turn)
-        await gate.wait_until_running()
-
-        await _drive_asgi_lifespan(server)
-
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(turn.advance(), timeout=NEVER_ON_A_PASSING_RUN)
+        await asked.wait_until_finished(3)
+        assert asked.outcomes == ["CancelledError"] * 3
 
 
 @pytest.mark.asyncio
@@ -243,18 +223,3 @@ async def test_a_paused_turn_is_not_idle_evicted_between_its_own_rounds() -> Non
     assert isinstance(result, CallToolResult)
     assert not result.is_error
     assert handle_of(result) == handle
-
-
-async def _drive_asgi_lifespan(server: MCPServer) -> None:
-    """Start and then shut down ``server``'s ASGI app, as a host would."""
-    events: list[Message] = [{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}]
-    sent: list[Message] = []
-
-    async def receive() -> Message:
-        return events.pop(0) if events else {"type": "lifespan.shutdown"}
-
-    async def send(message: Message) -> None:
-        sent.append(message)
-
-    await server({"type": "lifespan", "asgi": {"version": "3.0"}}, receive, send)
-    assert [m["type"] for m in sent] == ["lifespan.startup.complete", "lifespan.shutdown.complete"], sent

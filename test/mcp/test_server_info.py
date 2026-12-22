@@ -7,10 +7,11 @@ from typing import assert_type
 
 import pytest
 from mcp.server import CacheHint
+from mcp.types import Implementation
 
 from ag2 import Agent
 from ag2.mcp import MCPServer, build_ask_tool
-from ag2.mcp.testing import connect, serve
+from ag2.mcp.testing import connect, connect_modern
 from ag2.testing import TestConfig
 
 from ._helpers import Weather
@@ -31,21 +32,16 @@ def test_server_preserves_structured_response_type() -> None:
     assert server.agent is agent
 
 
+@pytest.mark.asyncio
 class TestServerInfo:
-    def test_defaults_from_agent(self) -> None:
+    async def test_defaults_do_not_expose_the_system_prompt(self) -> None:
         agent = Agent("greeter", "You are a greeter.", config=TestConfig("hi"))
 
-        server = MCPServer(agent).server
+        async with connect(MCPServer(agent)) as session:
+            assert session.server_info == Implementation(name="greeter", version=importlib.metadata.version("ag2"))
+            assert session.instructions is None
 
-        assert server.name == "greeter"
-        assert server.version == importlib.metadata.version("ag2")
-        # instructions is client-facing usage guidance, NOT the agent's system prompt.
-        assert server.instructions is None
-        # title/description are presentation-only and never derived from the agent.
-        assert server.title is None
-        assert server.description is None
-
-    def test_overrides(self) -> None:
+    async def test_overrides(self) -> None:
         agent = Agent("greeter", "You are a greeter.", config=TestConfig("hi"))
 
         server = MCPServer(
@@ -56,22 +52,17 @@ class TestServerInfo:
             description="Answers greetings.",
             instructions="override",
             website_url="https://example.com",
-        ).server
+        )
 
-        assert server.name == "custom"
-        assert server.version == "2.0.0"
-        assert server.title == "Greeter"
-        assert server.description == "Answers greetings."
-        assert server.instructions == "override"
-        assert server.website_url == "https://example.com"
-
-    def test_server_info_carries_presentation_fields(self) -> None:
-        agent = Agent("greeter", config=TestConfig("hi"))
-
-        info = MCPServer(agent, title="Greeter", description="Answers greetings.").server.server_info
-
-        assert info.title == "Greeter"
-        assert info.description == "Answers greetings."
+        async with connect(server) as session:
+            assert session.server_info == Implementation(
+                name="custom",
+                version="2.0.0",
+                title="Greeter",
+                description="Answers greetings.",
+                websiteUrl="https://example.com",
+            )
+            assert session.instructions == "override"
 
 
 class TestCacheHints:
@@ -93,35 +84,12 @@ class TestCacheHints:
             cache_hints={"tools/list": CacheHint(ttl_ms=60_000, scope="public")},
         )
 
-        async with serve(app) as client:
-            resp = await client.post(
-                "/mcp",
-                headers={
-                    "Accept": "application/json, text/event-stream",
-                    "Content-Type": "application/json",
-                    "MCP-Protocol-Version": "2026-07-28",
-                    "MCP-Method": "tools/list",
-                },
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/list",
-                    # The modern era has no initialize handshake; every request
-                    # carries the version/capabilities envelope in params._meta.
-                    "params": {
-                        "_meta": {
-                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                            "io.modelcontextprotocol/clientCapabilities": {},
-                        }
-                    },
-                },
-            )
+        async with connect_modern(app) as session:
+            result = await session.list_tools()
 
-        assert resp.status_code == 200
-        result = resp.json()["result"]
-        assert [t["name"] for t in result["tools"]] == ["ask"]
-        assert result["ttlMs"] == 60_000
-        assert result["cacheScope"] == "public"
+        assert [tool.name for tool in result.tools] == ["ask"]
+        assert result.ttl_ms == 60_000
+        assert result.cache_scope == "public"
 
 
 class TestAskTool:

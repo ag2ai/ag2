@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from dataclasses import dataclass
-from typing import Any
 
 import pytest
 from dirty_equals import IsPartialDict
@@ -42,7 +41,7 @@ async def get_crate() -> Crate:
 
 
 @mcp_tool
-async def get_mapping() -> dict[str, Any]:
+async def get_mapping() -> dict[str, int]:
     """Return a bare mapping."""
     return {"total": 3}
 
@@ -81,19 +80,15 @@ async def get_raw() -> CallToolResult:
 
 @pytest.mark.asyncio
 class TestTypedReturn:
-    async def test_model_annotation_is_advertised_as_output_schema(self) -> None:
+    async def test_model_return_matches_the_advertised_schema_and_its_string_form(self) -> None:
         async with connect(MCPServer(make_agent(), tools=[get_item])) as session:
             tools = await session.list_tools()
+            result = await session.call_tool("get_item", {"item_id": "a"})
 
         assert tool_named(tools, "get_item").output_schema == IsPartialDict({
             "type": "object",
             "required": ["id", "price"],
         })
-
-    async def test_model_return_produces_structured_content_and_its_string_form(self) -> None:
-        async with connect(MCPServer(make_agent(), tools=[get_item])) as session:
-            result = await session.call_tool("get_item", {"item_id": "a"})
-
         assert result.structured_content == {"id": "a", "price": 9.5}
         assert result.content == [TextContent(type="text", text="Item a costs 9.5")]
 
@@ -118,39 +113,26 @@ async def test_a_mapping_is_structured_content_with_no_schema() -> None:
 
 
 @pytest.mark.asyncio
-class TestTextAndDataStatedSeparately:
-    async def test_text_and_data_are_taken_verbatim(self) -> None:
-        async with connect(MCPServer(make_agent(), tools=[get_both])) as session:
-            result = await session.call_tool("get_both", {})
+async def test_manual_result_keeps_the_schema_of_the_annotated_model() -> None:
+    async with connect(MCPServer(make_agent(), tools=[get_both])) as session:
+        tools = await session.list_tools()
+        result = await session.call_tool("get_both", {})
 
-        assert result.content == [TextContent(type="text", text="one item, cheap")]
-        assert result.structured_content == {"id": "a", "price": 1.0}
-
-    async def test_schema_still_comes_from_the_annotation(self) -> None:
-        # The schema follows the *annotation*, decided once at decoration time —
-        # so assembling the result by hand does not withdraw the promise the
-        # listing already made. Annotating ``-> CallToolResult`` is what opts out.
-        async with connect(MCPServer(make_agent(), tools=[get_both])) as session:
-            tools = await session.list_tools()
-
-        assert tool_named(tools, "get_both").output_schema == IsPartialDict({"type": "object"})
+    assert tool_named(tools, "get_both").output_schema == IsPartialDict({"type": "object", "required": ["id", "price"]})
+    assert result.content == [TextContent(type="text", text="one item, cheap")]
+    assert result.structured_content == {"id": "a", "price": 1.0}
 
 
 @pytest.mark.asyncio
-class TestCallToolResultReturn:
-    async def test_it_reaches_the_wire_unchanged(self) -> None:
-        async with connect(MCPServer(make_agent(), tools=[get_raw])) as session:
-            result = await session.call_tool("get_raw", {})
+async def test_raw_result_reaches_the_wire_unchanged_without_a_derived_schema() -> None:
+    async with connect(MCPServer(make_agent(), tools=[get_raw])) as session:
+        tools = await session.list_tools()
+        result = await session.call_tool("get_raw", {})
 
-        assert result.content == [TextContent(type="text", text="verbatim")]
-        assert result.structured_content == {"untouched": True}
-        assert result.is_error is True
-
-    async def test_nothing_is_derived_from_the_annotation(self) -> None:
-        async with connect(MCPServer(make_agent(), tools=[get_raw])) as session:
-            tools = await session.list_tools()
-
-        assert tool_named(tools, "get_raw").output_schema is None
+    assert tool_named(tools, "get_raw").output_schema is None
+    assert result.content == [TextContent(type="text", text="verbatim")]
+    assert result.structured_content == {"untouched": True}
+    assert result.is_error is True
 
 
 @pytest.mark.asyncio

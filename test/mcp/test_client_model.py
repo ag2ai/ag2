@@ -223,6 +223,7 @@ class TestACompletionThisAgentCannotUse:
 
         assert not isinstance(final, InputRequiredResult)
         assert final.is_error is False
+        assert first_text(final) == ""
 
 
 @pytest.mark.asyncio
@@ -238,6 +239,7 @@ class TestItIsADecision:
 
         assert isinstance(result, CallToolResult)
         assert result.is_error is False
+        assert first_text(result) == "my own answer"
         assert sampling_requests == [], "a server that never enabled sampling asked for a completion"
 
     async def test_a_client_that_cannot_sample_is_not_asked_and_the_turn_fails(self) -> None:

@@ -6,8 +6,9 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
-from typing import Any, TypedDict
+from typing import TypedDict
 from unittest.mock import Mock
 
 import httpx
@@ -20,6 +21,7 @@ from mcp.shared.inbound import MCP_PROTOCOL_VERSION_HEADER
 from mcp.types import (
     CallToolResult,
     ClientCapabilities,
+    DiscoverResult,
     ElicitRequestParams,
     ElicitResult,
     ElicitationCapability,
@@ -28,15 +30,15 @@ from mcp.types import (
     InputResponse,
     InputResponses,
     ListToolsResult,
+    ServerCapabilities,
     TextContent,
 )
 from mcp.types import Tool as MCPTool
-from mcp_types.version import LATEST_HANDSHAKE_VERSION
+from mcp_types.version import LATEST_HANDSHAKE_VERSION, LATEST_MODERN_VERSION
 from pydantic import BaseModel
 from starlette.requests import Request
 
 from ag2 import Agent, Context
-from ag2.config.config import ModelConfig
 from ag2.events import BaseEvent, ModelRequest, TextInput, ToolCallEvent
 from ag2.hitl import HumanHook
 from ag2.mcp.elicitation import ANSWER_FIELD, input_request
@@ -45,6 +47,7 @@ from ag2.mcp.sessions import CONVERSATION_META_KEY
 from ag2.mcp.testing import tool_result_text
 from ag2.testing import Gate, TestConfig, TrackingConfig
 
+Connector = Callable[..., AbstractAsyncContextManager[ClientSession]]
 ElicitationCallback = Callable[[ClientRequestContext, ElicitRequestParams], Awaitable[ElicitResult]]
 
 
@@ -58,21 +61,27 @@ class Weather(BaseModel):
 text_of = first_text = tool_result_text
 
 
+async def server_capabilities(session: ClientSession) -> ServerCapabilities:
+    # Modern clients synthesize cached capabilities; only discover asks the server.
+    if session.protocol_version == LATEST_MODERN_VERSION:
+        discovered = await session.send_discover(LATEST_MODERN_VERSION)
+        return DiscoverResult.model_validate(discovered).capabilities
+    capabilities = session.server_capabilities
+    assert capabilities is not None
+    return capabilities
+
+
 def tool_named(result: ListToolsResult, name: str) -> MCPTool:
     """The advertised tool called ``name``."""
     return next(tool for tool in result.tools if tool.name == name)
 
 
-def make_agent(
-    *, name: str = "test-agent", prompt: str = "", config: ModelConfig | None = None, **kwargs: Any
-) -> Agent:
-    """Build a minimally configured agent for server-side tests."""
-    return Agent(name, prompt, config=config if config is not None else TestConfig("hi"), **kwargs)
-
-
-def greeter(reply: str = "hi", *, name: str = "greeter", **agent_kwargs: Any) -> Agent:
+def greeter(reply: str = "hi", *, name: str = "greeter") -> Agent:
     """An agent that answers ``reply`` and does nothing else."""
-    return Agent(name, config=TestConfig(reply), **agent_kwargs)
+    return Agent(name, config=TestConfig(reply))
+
+
+make_agent = greeter
 
 
 @dataclass
@@ -87,6 +96,12 @@ class Asked:
     answers: list[str] = field(default_factory=list)
     outcomes: list[str] = field(default_factory=list)
     runs: int = 0
+    finished: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(0))
+
+    async def wait_until_finished(self, count: int = 1) -> None:
+        async with asyncio.timeout(5):
+            for _ in range(count):
+                await self.finished.acquire()
 
 
 def asking_agent(
@@ -123,6 +138,9 @@ def asking_agent(
             if asked is not None:
                 asked.outcomes.append(type(exc).__name__)
             raise
+        finally:
+            if asked is not None:
+                asked.finished.release()
         return "human said: " + ", ".join(collected)
 
     return Agent(
@@ -181,7 +199,7 @@ async def ask(
     ``allow_input_required=True`` keeps a pause a *result* rather than a raised
     error, and a handshake-era server never returns one, so both eras come here.
     """
-    arguments: dict[str, Any] = {"message": message}
+    arguments = {"message": message}
     if conversation is not None:
         arguments["conversation"] = conversation
     return await session.call_tool(
@@ -247,12 +265,6 @@ def _finished() -> CallToolResult:
     return CallToolResult(content=[TextContent(type="text", text="done")])
 
 
-async def settle() -> None:
-    """Give the loop enough turns for a held run to reach its next await."""
-    for _ in range(10):
-        await asyncio.sleep(0)
-
-
 class Clock:
     """A monotonic clock a test advances by hand."""
 
@@ -272,7 +284,7 @@ JSON_HEADERS = {"Accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}", "Content-T
 """What a client sends on a POST to the streamable-HTTP endpoint."""
 
 
-def initialize_request(*, request_id: int = 1, version: str = LATEST_HANDSHAKE_VERSION) -> dict[str, Any]:
+def initialize_request(*, request_id: int = 1, version: str = LATEST_HANDSHAKE_VERSION) -> dict[str, object]:
     """The ``initialize`` handshake a handshake-era client opens a session with."""
     return {
         "jsonrpc": "2.0",
@@ -331,4 +343,4 @@ class RecordingConfig(TrackingConfig):
     @property
     def prompts(self) -> list[list[str]]:
         """The text inputs replayed on each turn: one list per turn, in order."""
-        return [user_texts(call.messages) for call in self.calls]
+        return [list(call.input_texts) for call in self.calls]

@@ -120,21 +120,20 @@ class TestSessionStore:
 
     async def test_session_serializes_concurrent_turns(self) -> None:
         store = SessionStore()
-        order: list[str] = []
+        attempted = asyncio.Event()
+        entered = asyncio.Event()
 
-        async def hold(tag: str) -> None:
+        async def second_turn() -> None:
+            attempted.set()
             async with store.session("s"):
-                order.append(f"{tag}-enter")
-                await asyncio.sleep(0.01)
-                order.append(f"{tag}-exit")
+                entered.set()
 
-        await asyncio.gather(hold("a"), hold("b"))
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks, store.session("s"):
+            tasks.create_task(second_turn())
+            await attempted.wait()
+            assert not entered.is_set()
 
-        # The per-session turn lock prevents the two turns from interleaving.
-        assert order in (
-            ["a-enter", "a-exit", "b-enter", "b-exit"],
-            ["b-enter", "b-exit", "a-enter", "a-exit"],
-        )
+        assert entered.is_set()
 
     async def test_ttl_kept_within_window(self) -> None:
         clock = Clock()
