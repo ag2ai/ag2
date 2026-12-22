@@ -11,9 +11,11 @@ pytest.importorskip("google.genai")
 pytest.importorskip("websockets")
 
 from google.genai import types as gtypes
+from google.genai.errors import APIError
 
 from ag2 import MemoryStream
 from ag2.events import ModelResponse, SynthesizedAudioEvent
+from ag2.exceptions import HumanInputError
 from ag2.live import LiveAgent, gemini
 from ag2.testing import Gate
 
@@ -106,3 +108,54 @@ class TestGeminiToolCalls:
                 assert lookup.started == ["weather"]
 
             assert lookup.finished.is_set()
+
+    async def test_disconnect_raises_the_sdk_error(self, certificate: Certificate) -> None:
+        async with LiveServer(certificate, _tool_calls("weather")) as server:
+            lookup = GatedTool()
+            agent = LiveAgent(
+                "assistant",
+                config=gemini.RealTimeConfig("gemini-3.8-live", client=server.client()),
+                tools=[lookup.lookup],
+            )
+
+            with pytest.raises(APIError, match="Session closed due to client inactivity.") as raised:
+                async with asyncio.timeout(5), agent.run():
+                    await lookup.gate.wait_until_running()
+                    await server.disconnect(1008, "Session closed due to client inactivity.")
+                    # The session cancels the tool once it has seen the disconnect.
+                    await lookup.finished.wait()
+
+        assert raised.value.code == 1008
+
+    async def test_disconnect_keeps_an_error_from_a_cancelled_tool(self, certificate: Certificate) -> None:
+        lookup = GatedTool()
+
+        async def approve(item: str) -> str:
+            try:
+                return await lookup.lookup(item)
+            except asyncio.CancelledError:
+                raise HumanInputError("nobody answered") from None
+
+        call = gtypes.LiveServerMessage(
+            tool_call=gtypes.LiveServerToolCall(
+                function_calls=[gtypes.FunctionCall(id="1", name="approve", args={"item": "weather"})],
+            ),
+        )
+        async with LiveServer(certificate, call) as server:
+            agent = LiveAgent(
+                "assistant",
+                config=gemini.RealTimeConfig("gemini-3.8-live", client=server.client()),
+                tools=[approve],
+            )
+
+            with pytest.raises(ExceptionGroup) as raised:
+                async with asyncio.timeout(5), agent.run():
+                    await lookup.gate.wait_until_running()
+                    await server.disconnect(1008, "Session closed due to client inactivity.")
+                    await lookup.finished.wait()
+
+        assert [type(error) for error in raised.value.exceptions] == IsList(
+            HumanInputError,
+            APIError,
+            check_order=False,
+        )

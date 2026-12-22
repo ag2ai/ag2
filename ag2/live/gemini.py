@@ -306,8 +306,17 @@ async def _pump_events(
 ) -> None:
     # Keep tool dispatch scoped to the receive task, so shutdown cancels and
     # joins the calls before the session unsubscribes or closes the socket.
-    async with asyncio.TaskGroup() as tool_tasks:
-        await _receive_events(session, context, model, tool_tasks)
+    try:
+        async with asyncio.TaskGroup() as tool_tasks:
+            await _receive_events(session, context, model, tool_tasks)
+    except ExceptionGroup as group:
+        # The task group wraps even a lone error, such as the SDK's `APIError` when
+        # the connection closes. Unwrap it, so callers can catch it by its type.
+        error = group.exceptions[0] if len(group.exceptions) == 1 else group
+    else:
+        return
+    # Raising outside the handler keeps the error's own `__context__`.
+    raise error
 
 
 async def _receive_events(

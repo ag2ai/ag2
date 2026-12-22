@@ -85,6 +85,10 @@ class LiveServer:
         assert self._connection is not None
         return gtypes.LiveClientMessage.model_validate_json(await self._connection.recv())
 
+    async def disconnect(self, code: int, reason: str) -> None:
+        assert self._connection is not None
+        await self._connection.close(code, reason)
+
     async def __aenter__(self) -> "LiveServer":
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(self._certificate.cert_file, self._certificate.key_file)
