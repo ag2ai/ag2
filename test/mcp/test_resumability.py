@@ -24,14 +24,13 @@ from mcp.server.streamable_http import EventCallback, EventId, EventMessage, Eve
 from mcp.types import JSONRPCMessage
 
 from ag2 import Agent
-from ag2.events import ModelMessageChunk, ToolCallEvent
+from ag2.events import ModelMessageChunk
 from ag2.mcp import MCPServer, TransportConfig
-from ag2.testing import TestConfig
+from ag2.testing import Gate, TestConfig
 from test._serving import serving
 
-from ._helpers import JSON_HEADERS, initialize_request
+from ._helpers import open_handshake_session
 
-_HEADERS = {**JSON_HEADERS, "MCP-Protocol-Version": "2025-06-18"}
 _ENDPOINT = "/mcp"
 
 _CALL = {
@@ -67,15 +66,6 @@ class RecordingEventStore(EventStore):
             if onward_stream == stream_id and message is not None:
                 await send_callback(EventMessage(message=message, event_id=event_id))
         return stream_id
-
-
-async def _handshake(client: httpx.AsyncClient) -> dict[str, str]:
-    """Open an MCP session, returning the headers every later request carries."""
-    opened = await client.post(_ENDPOINT, headers=_HEADERS, json=initialize_request(version="2025-06-18"))
-    assert opened.status_code == 200, opened.text
-    headers = {**_HEADERS, "mcp-session-id": opened.headers["mcp-session-id"]}
-    await client.post(_ENDPOINT, headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
-    return headers
 
 
 async def _first_progress(stream: httpx.Response) -> tuple[str, str]:
@@ -123,33 +113,31 @@ async def test_a_dropped_stream_resumes_and_receives_what_it_missed() -> None:
     connection, and the server issues the other two with nobody listening.
     Reconnecting with a ``Last-Event-ID`` is what gets them delivered.
     """
-    dropped = asyncio.Event()
+    gate = Gate()
     agent = Agent(
         "streamer",
         config=TestConfig(
             ModelMessageChunk("one "),
-            ToolCallEvent(name="wait_for_drop"),
+            gate,
             ModelMessageChunk("two "),
             ModelMessageChunk("three "),
             "one two three ",
         ),
     )
 
-    @agent.tool
-    async def wait_for_drop() -> str:
-        await dropped.wait()
-        return "disconnected"
-
     app = MCPServer(agent, transport=TransportConfig(event_store=RecordingEventStore()))
 
     async with serving(app) as base_url, httpx.AsyncClient(base_url=base_url, timeout=15.0) as client:
-        headers = await _handshake(client)
+        headers = await open_handshake_session(client, version="2025-06-18")
         async with asyncio.TaskGroup() as tasks:
-            async with client.stream("GET", _ENDPOINT, headers=headers) as stream:
-                assert stream.status_code == 200
-                call = tasks.create_task(client.post(_ENDPOINT, headers=headers, json=_CALL))
-                before_drop, last_event_id = await _first_progress(stream)
-            dropped.set()
+            try:
+                async with client.stream("GET", _ENDPOINT, headers=headers) as stream:
+                    assert stream.status_code == 200
+                    call = tasks.create_task(client.post(_ENDPOINT, headers=headers, json=_CALL))
+                    before_drop, last_event_id = await _first_progress(stream)
+                    await gate.wait_until_running()
+            finally:
+                gate.release()
         answered = call.result()
         after_resume = await _progress_after(client, {**headers, "Last-Event-ID": last_event_id}, expected=2)
 

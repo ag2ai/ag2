@@ -18,7 +18,7 @@ from mcp.shared.inbound import MCP_METHOD_HEADER, MCP_NAME_HEADER, MCP_PROTOCOL_
 from mcp.types import TextContent
 from mcp.types import Tool as MCPTool
 from mcp_types import CLIENT_CAPABILITIES_META_KEY, PROTOCOL_VERSION_META_KEY
-from mcp_types.version import LATEST_HANDSHAKE_VERSION, LATEST_MODERN_VERSION
+from mcp_types.version import LATEST_MODERN_VERSION
 
 from ag2 import Agent, Context
 from ag2.context import StreamId
@@ -31,7 +31,7 @@ from ag2.mcp.testing import connect, connect_modern, serve
 from ag2.mcp.tools import ToolContext
 from ag2.testing import TestConfig
 
-from ._helpers import JSON_HEADERS, RecordingConfig, Weather, greeter, initialize_request, user_texts
+from ._helpers import JSON_HEADERS, RecordingConfig, Weather, greeter, open_handshake_session, user_texts
 from ._helpers import handle_of as _handle
 
 
@@ -124,19 +124,6 @@ async def _modern_call_with_response(
     return response.json()["result"], response
 
 
-async def _open_handshake_session(
-    client: httpx.AsyncClient, *, request_id: int, token: str | None = None
-) -> dict[str, str]:
-    """Run the ``initialize`` handshake and return the headers its session needs."""
-    opening = JSON_HEADERS if token is None else {**JSON_HEADERS, "Authorization": f"Bearer {token}"}
-    response = await client.post("/mcp", headers=opening, json=initialize_request(request_id=request_id))
-    assert response.status_code == 200
-    session_id = response.headers[MCP_SESSION_ID_HEADER]
-    headers = {**opening, MCP_PROTOCOL_VERSION_HEADER: LATEST_HANDSHAKE_VERSION, MCP_SESSION_ID_HEADER: session_id}
-    await client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
-    return headers
-
-
 async def _handshake_call(
     client: httpx.AsyncClient, headers: dict[str, str], message: str, *, request_id: int
 ) -> dict[str, Any]:
@@ -210,7 +197,7 @@ class TestHandshakeEraContinuity:
         app = MCPServer(_agent(config), json_response=True)
 
         async with serve(app) as client:
-            headers = await _open_handshake_session(client, request_id=1)
+            headers = await open_handshake_session(client)
             await _handshake_call(client, headers, "first", request_id=2)
             await _handshake_call(client, headers, "second", request_id=3)
 
@@ -221,8 +208,8 @@ class TestHandshakeEraContinuity:
         app = MCPServer(_agent(config), json_response=True)
 
         async with serve(app) as client:
-            first = await _open_handshake_session(client, request_id=1)
-            second = await _open_handshake_session(client, request_id=2)
+            first = await open_handshake_session(client, request_id=1)
+            second = await open_handshake_session(client, request_id=2)
             await _handshake_call(client, first, "first", request_id=3)
             await _handshake_call(client, second, "second", request_id=4)
 
@@ -640,7 +627,7 @@ class TestPrincipalBinding:
         config = RecordingConfig(TestConfig("ok", "ok"))
 
         async with serve(_authenticated(config)) as client:
-            headers = await _open_handshake_session(client, request_id=1, token="alice")
+            headers = await open_handshake_session(client, token="alice")
             await _handshake_call(client, headers, "first", request_id=2)
             swapped = await client.post(
                 "/mcp",

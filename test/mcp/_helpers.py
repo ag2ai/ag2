@@ -10,11 +10,13 @@ from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import Mock
 
+import httpx
 from mcp import ClientSession
 from mcp.client.session import ClientRequestContext
 from mcp.server.context import ServerRequestContext
 from mcp.server.session import ServerSession
-from mcp.server.streamable_http import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
+from mcp.server.streamable_http import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE, MCP_SESSION_ID_HEADER
+from mcp.shared.inbound import MCP_PROTOCOL_VERSION_HEADER
 from mcp.types import (
     CallToolResult,
     ClientCapabilities,
@@ -278,6 +280,22 @@ def initialize_request(*, request_id: int = 1, version: str = LATEST_HANDSHAKE_V
             "clientInfo": {"name": "test", "version": "1"},
         },
     }
+
+
+async def open_handshake_session(
+    client: httpx.AsyncClient, *, request_id: int = 1, version: str = LATEST_HANDSHAKE_VERSION, token: str | None = None
+) -> dict[str, str]:
+    """Initialize an HTTP session and return the headers needed to continue it."""
+    headers = {**JSON_HEADERS, MCP_PROTOCOL_VERSION_HEADER: version}
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    response = await client.post(
+        "/mcp", headers=headers, json=initialize_request(request_id=request_id, version=version)
+    )
+    assert response.status_code == 200, response.text
+    headers[MCP_SESSION_ID_HEADER] = response.headers[MCP_SESSION_ID_HEADER]
+    await client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+    return headers
 
 
 def request_context(
