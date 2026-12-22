@@ -452,6 +452,7 @@ files = [
     "test/_peer_variables.py",
     "test/_serving.py",
     "test/a2a",
+    "test/a2ui",
     "test/acp",
     "test/ag_ui",
     "test/conftest.py",

@@ -2,33 +2,28 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Any
-
 import pytest
 
-from ag2.a2ui import _types
-from ag2.a2ui._types import A2UIVersion
+from ag2.a2ui._types import A2UIVersion, JsonObject, JsonSchema, JsonValue
 from ag2.a2ui.diagnostics import A2UIIssue, MessageChecker
 from ag2.a2ui.schema_manager import A2UISchemaManager
 
-from ._helpers import WIRE_VERSION, update_components
-
-VERSIONS: list[A2UIVersion] = ["v0.9", "v0.9.1", "v1.0"]
+from ._helpers import PAYLOAD_KEYS, WIRE_VERSION, update_components
 
 
-def _checker(version: A2UIVersion, custom_catalog: dict[str, Any] | None = None) -> MessageChecker:
+def _checker(version: A2UIVersion, custom_catalog: JsonSchema | None = None) -> MessageChecker:
     manager = A2UISchemaManager(version, custom_catalog=custom_catalog)
     return MessageChecker(manager.server_to_client_schema, manager.build_schema_registry())
 
 
-def _render(checker: MessageChecker, message: object) -> list[str]:
+def _render(checker: MessageChecker, message: JsonValue) -> list[str]:
     return [issue.render(message) for issue in checker.issues(message)]
 
 
-@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("version", WIRE_VERSION)
 class TestComponentIssues:
     def test_unknown_property_is_named_on_its_component(self, version: A2UIVersion) -> None:
-        slider = {"id": "b", "component": "Slider", "min": 1, "max": 2, "step": 1, "value": 0}
+        slider: JsonObject = {"id": "b", "component": "Slider", "min": 1, "max": 2, "step": 1, "value": 0}
 
         assert _render(_checker(version), update_components(version, slider)) == [
             "Component 'b' (Slider): Unevaluated properties are not allowed ('step' was unexpected)"
@@ -51,10 +46,10 @@ class TestComponentIssues:
         assert _checker(version).issues(message) == []
 
 
-@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("version", WIRE_VERSION)
 class TestEnvelopeIssues:
     def test_missing_payload_property_is_located(self, version: A2UIVersion) -> None:
-        message = {"version": WIRE_VERSION[version], "deleteSurface": {}}
+        message: JsonObject = {"version": WIRE_VERSION[version], "deleteSurface": {}}
 
         assert _render(_checker(version), message) == ["'surfaceId' is a required property (at /deleteSurface)"]
 
@@ -69,51 +64,44 @@ class TestEnvelopeIssues:
 
 class TestV1Issues:
     def test_missing_update_data_model_value(self) -> None:
-        message = {"version": "1.0", "updateDataModel": {"surfaceId": "s", "path": "/a"}}
+        message: JsonObject = {"version": "1.0", "updateDataModel": {"surfaceId": "s", "path": "/a"}}
 
         assert _render(_checker("v1.0"), message) == ["'value' is a required property (at /updateDataModel)"]
 
-    def test_unknown_function_names_the_tag(self) -> None:
-        message = {
+    @pytest.mark.parametrize(
+        ("call", "expected"),
+        [
+            ({"@call": "nope"}, "unknown @call 'nope' (at /callRendererFunction/callFunction)"),
+            (
+                {"@call": "openUrl", "args": {}},
+                "'url' is a required property (at /callRendererFunction/callFunction/args)",
+            ),
+        ],
+    )
+    def test_renderer_function_error_is_located(self, call: JsonObject, expected: str) -> None:
+        message: JsonObject = {
             "version": "1.0",
             "callRendererFunction": {
                 "functionCallId": "f",
                 "callFunction": {
-                    "@call": "nope",
+                    **call,
                     "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
                 },
             },
         }
 
-        assert _render(_checker("v1.0"), message) == ["unknown @call 'nope' (at /callRendererFunction/callFunction)"]
-
-    def test_function_argument_error_is_located(self) -> None:
-        message = {
-            "version": "1.0",
-            "callRendererFunction": {
-                "functionCallId": "f",
-                "callFunction": {
-                    "@call": "openUrl",
-                    "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
-                    "args": {},
-                },
-            },
-        }
-
-        assert _render(_checker("v1.0"), message) == [
-            "'url' is a required property (at /callRendererFunction/callFunction/args)"
-        ]
+        assert _render(_checker("v1.0"), message) == [expected]
 
     def test_every_payload_key_has_a_definition(self) -> None:
         checker = _checker("v1.0")
         [issue] = checker.issues({"version": "1.0", "bogus": 1})
 
-        for key in _types.server_to_client_payload_keys():
+        for key in PAYLOAD_KEYS:
             assert f"'{key}'" in issue.message
 
 
 def test_custom_catalog_component_is_checked_against_its_own_schema() -> None:
-    catalog = {
+    catalog: JsonSchema = {
         "$id": "https://example.com/cat.json",
         "components": {
             "MyWidget": {
