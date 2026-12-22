@@ -40,7 +40,7 @@ from ag2.mcp import MCPApp, MCPFunctionTool, MCPServer, mcp_tool
 from ag2.mcp.testing import connect, connect_modern
 from ag2.testing import Gate
 
-from ._helpers import greeter, outstanding
+from ._helpers import greeter, outstanding, retry_arguments
 
 
 class Colour(BaseModel):
@@ -124,8 +124,7 @@ async def _answer(
     session: ClientSession, paused: InputRequiredResult, response: ElicitResult
 ) -> CallToolResult | InputRequiredResult:
     """Retry the paused call, answering the question it came back with."""
-    key, _request = outstanding(paused)
-    return await _call(session, input_responses={key: response}, request_state=paused.request_state)
+    return await _call(session, **retry_arguments(paused, response))
 
 
 @pytest.mark.asyncio

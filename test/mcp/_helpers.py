@@ -7,7 +7,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypedDict
 from unittest.mock import Mock
 
 import httpx
@@ -195,6 +195,17 @@ def outstanding(paused: InputRequiredResult) -> tuple[str, InputRequest]:
     return key, request
 
 
+class RetryArguments(TypedDict):
+    input_responses: InputResponses
+    request_state: str | None
+
+
+def retry_arguments(paused: InputRequiredResult, response: InputResponse) -> RetryArguments:
+    """Pair the reply with the request key and state from the same round."""
+    key, _ = outstanding(paused)
+    return {"input_responses": {key: response}, "request_state": paused.request_state}
+
+
 async def answer(
     session: ClientSession,
     paused: InputRequiredResult,
@@ -208,14 +219,7 @@ async def answer(
     The boundary binds state to its call's arguments, so the retry repeats the
     ``message`` and ``conversation`` the paused call was made with.
     """
-    key, _request = outstanding(paused)
-    return await ask(
-        session,
-        message,
-        conversation=conversation,
-        input_responses={key: response},
-        request_state=paused.request_state,
-    )
+    return await ask(session, message, conversation=conversation, **retry_arguments(paused, response))
 
 
 def handle_of(result: CallToolResult) -> str:

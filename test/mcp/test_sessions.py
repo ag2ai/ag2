@@ -13,9 +13,11 @@ from starlette.requests import Request
 from ag2 import Agent
 from ag2.context import ConversationContext
 from ag2.events import ModelRequest, TextInput
+from ag2.mcp import MCPServer
 from ag2.mcp.errors import UnknownConversationError
 from ag2.mcp.executor import AgentExecutor
-from ag2.mcp.sessions import STDIO_SESSION, SessionConfig, SessionStore
+from ag2.mcp.sessions import SessionConfig, SessionStore
+from ag2.mcp.testing import connect
 from ag2.testing import TestConfig
 
 from ._helpers import Clock, RecordingConfig, greeter, handle_of, request_context
@@ -259,15 +261,14 @@ class TestSessionId:
             assert handle_of(result) == session.handle
 
     @pytest.mark.parametrize("stateless_http", [False, True])
-    async def test_stdio_uses_process_sentinel_regardless_of_http_settings(self, stateless_http: bool) -> None:
-        store = SessionStore()
-        executor = AgentExecutor(greeter(), stream_progress=False, session_store=store, stateless_http=stateless_http)
+    async def test_stdio_reuses_the_process_conversation_across_connections(self, stateless_http: bool) -> None:
+        server = MCPServer(greeter(), stateless=stateless_http)
+        async with connect(server) as session:
+            first = await session.call_tool("ask", {"message": "first"})
+        async with connect(server) as session:
+            second = await session.call_tool("ask", {"message": "second"})
 
-        result = await executor.call("ask", message="hello", request_context=request_context())
-
-        assert isinstance(result, CallToolResult)
-        async with store.session(STDIO_SESSION) as session:
-            assert handle_of(result) == session.handle
+        assert handle_of(first) == handle_of(second)
 
 
 def test_session_config_defaults() -> None:

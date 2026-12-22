@@ -37,8 +37,8 @@ from ._helpers import (
     first_text,
     handle_of,
     held_turn,
-    outstanding,
     request_context,
+    retry_arguments,
 )
 
 # Only ever reached on a regression, and then it is the difference between a
@@ -105,16 +105,24 @@ async def _call_turn(
     if paused is None:
         return await executor.call("ask", message="go", conversation=conversation, request_context=ctx)
 
-    key, _ = outstanding(paused)
     assert paused.request_state is not None
     return await executor.call(
         "ask",
         message="go",
         conversation=conversation,
-        request_state=paused.request_state,
-        input_responses={key: accepting("blue")},
         request_context=ctx,
+        **retry_arguments(paused, accepting("blue")),
     )
+
+
+async def _cancel_at_gate(gate: Gate, task: asyncio.Task[CallToolResult | InputRequiredResult]) -> None:
+    try:
+        await gate.wait_until_running(timeout=NEVER_ON_A_PASSING_RUN)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        gate.release()
 
 
 @pytest.mark.asyncio
@@ -140,13 +148,9 @@ class TestARoundThatDiesLeavesNothingBehind:
         )
 
         round_one = asyncio.create_task(_call_turn(executor, conversation=handle))
-        await gate.wait_until_running(timeout=NEVER_ON_A_PASSING_RUN)
-        round_one.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await round_one
+        await _cancel_at_gate(gate, round_one)
 
         # The cancelled turn must not keep the conversation busy or hold its lock.
-        gate.release()
         async with asyncio.timeout(NEVER_ON_A_PASSING_RUN):
             retry = await _call_turn(executor, conversation=handle)
             assert isinstance(retry, InputRequiredResult)
@@ -166,12 +170,8 @@ class TestARoundThatDiesLeavesNothingBehind:
         assert isinstance(paused, InputRequiredResult)
 
         resume = asyncio.create_task(_call_turn(executor, paused=paused))
-        await gate.wait_until_running(timeout=NEVER_ON_A_PASSING_RUN)
-        resume.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await resume
+        await _cancel_at_gate(gate, resume)
 
-        gate.release()
         result = await asyncio.wait_for(_call_turn(executor, paused=paused), timeout=NEVER_ON_A_PASSING_RUN)
         assert isinstance(result, CallToolResult)
         assert not result.is_error
@@ -236,6 +236,9 @@ async def test_a_paused_turn_is_not_idle_evicted_between_its_own_rounds() -> Non
     # last used. A fresh conversation is what sweeps the registry.
     async with store.fresh():
         pass
+    async with store.by_handle(handle) as continued:
+        assert continued.stream.id == convo.stream.id
+
     result = await _call_turn(executor, conversation=handle, paused=second)
     assert isinstance(result, CallToolResult)
     assert not result.is_error
