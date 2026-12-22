@@ -7,8 +7,11 @@ import pytest
 from ag2.a2ui import A2UIClientCapabilities
 from ag2.a2ui._types import JsonObject
 from ag2.a2ui.actions import A2UIEventAction
+from ag2.a2ui.incoming import A2UIIncomingFunctionCall, A2UIIncomingFunctionCallResult
 from ag2.a2ui.request import parse_request
 from ag2.events import ModelMessage, ModelRequest, ModelResponse, TextInput
+
+from ._helpers import click
 
 
 def _no_actions(name: str) -> None:
@@ -120,21 +123,7 @@ class TestParseRequestActions:
         # turn core), so it is NOT rewritten into a prompt for the agent.
         actions = {"confirm": A2UIEventAction(name="confirm", description="Confirm it")}
         req = parse_request(
-            {
-                "messages": [],
-                "a2ui": [
-                    {
-                        "version": "v0.9",
-                        "action": {
-                            "name": "confirm",
-                            "surfaceId": "s1",
-                            "sourceComponentId": "btn",
-                            "timestamp": "2026-06-15T00:00:00Z",
-                            "context": {"id": 1},
-                        },
-                    }
-                ],
-            },
+            {"messages": [], "a2ui": [click("confirm", {"id": 1})]},
             resolve_action=actions.get,
         )
         assert req.current_inputs == []
@@ -233,7 +222,13 @@ class TestParseRequestActions:
             version_key="v1.0",
         )
         assert req.current_inputs == []
-        assert len(req.client_interactions) == 1
+        assert req.client_interactions == [
+            A2UIIncomingFunctionCallResult(
+                function_call=A2UIIncomingFunctionCall(
+                    function_call_id="fc-1", surface_id="s1", call="verifyProvider", args={"providerId": "PRV-102"}
+                )
+            )
+        ]
 
     def test_function_response_without_call_id_is_dropped(self) -> None:
         req = parse_request(

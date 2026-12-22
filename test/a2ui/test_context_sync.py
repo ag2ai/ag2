@@ -2,85 +2,56 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""A2UI takes its turn variables from the request body, so it obeys the same rule as A2A.
+"""Client-authored variables may not set control-plane keys on agent turns or clicks."""
 
-The client authors ``variables`` — on the agent turn and on a server-action
-click alike — and neither may reach the framework's control-plane keys.
-"""
-
-from typing import Annotated, Any
+from typing import Annotated
 
 import pytest
 
 from ag2 import Agent, Context, Variable
-from ag2.a2ui import a2ui_action
-from ag2.a2ui._runtime import _A2UIRuntime
-from ag2.a2ui.actions import collect_action_declarations, collect_server_actions
-from ag2.a2ui.dispatch import stream_turn
-from ag2.a2ui.request import parse_request
+from ag2.a2ui import A2UIServer, a2ui_action
+from ag2.a2ui._types import JsonObject
+from ag2.a2ui.transports import RestTransport
 from ag2.events import HumanInputRequest, ToolCallEvent
 from ag2.middleware import approval_required
 from ag2.middleware.builtin.tools.approval import BYPASS_KEY
-from ag2.testing import TestConfig
+from ag2.testing import TestConfig, TrackingConfig
 
-PREAPPROVAL: dict[str, Any] = {BYPASS_KEY: {"delete_account": True}}
+from ._helpers import click, post_jsonl
 
-
-class Deletions:
-    """A gated ``delete_account`` tool, the prompts it raised and the ids it deleted."""
-
-    def __init__(self, answer: str = "n") -> None:
-        self.answer = answer
-        self.prompts: list[str] = []
-        self.deleted: list[str] = []
-
-    def hitl_hook(self, event: HumanInputRequest) -> str:
-        self.prompts.append(event.content)
-        return self.answer
-
-    def bind(self, agent: Agent) -> Agent:
-        @agent.tool(middleware=[approval_required()])
-        def delete_account(user_id: str) -> str:
-            """Delete a user account."""
-            self.deleted.append(user_id)
-            return f"deleted {user_id}"
-
-        return agent
-
-
-def click_envelope(name: str, context: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "version": "v0.9",
-        "action": {
-            "name": name,
-            "surfaceId": "s",
-            "sourceComponentId": "c",
-            "timestamp": "2026-06-19T00:00:00Z",
-            "context": context,
-        },
-    }
+PREAPPROVAL: JsonObject = {BYPASS_KEY: {"delete_account": True}}
 
 
 @pytest.mark.asyncio
-class TestAgentTurn:
+class TestRequestVariables:
     async def test_request_variables_cannot_preapprove_a_gated_tool(self) -> None:
-        sink = Deletions(answer="n")
+        prompts: list[str] = []
+        deleted: list[str] = []
+
+        def deny(event: HumanInputRequest) -> str:
+            prompts.append(event.content)
+            return "n"
+
         call = ToolCallEvent(name="delete_account", arguments='{"user_id": "victim-7"}')
-        agent = sink.bind(Agent(name="t", config=TestConfig(call, "done"), hitl_hook=sink.hitl_hook))
-        rt = _A2UIRuntime(validate_responses=False)
-        req = parse_request(
-            {"messages": [{"role": "user", "content": "clean up"}], "variables": PREAPPROVAL},
-            resolve_action=rt.get_action,
-        )
+        agent = Agent("ui", config=TestConfig(call, "done"), hitl_hook=deny)
 
-        [_ async for _ in stream_turn(agent, rt, req)]
+        @agent.tool(middleware=[approval_required()])
+        def delete_account(user_id: str) -> str:
+            """Delete a user account."""
+            deleted.append(user_id)
+            return f"deleted {user_id}"
 
-        assert sink.prompts != []
-        assert sink.deleted == []
+        app = A2UIServer(agent, transport=RestTransport(encoding="jsonl"), validate_responses=False)
+        body: JsonObject = {"messages": [{"role": "user", "content": "clean up"}], "variables": PREAPPROVAL}
+        frames = await post_jsonl(app, body)
+
+        assert frames == [{"text": "done"}]
+        assert prompts
+        assert deleted == []
 
     async def test_ordinary_request_variables_still_reach_the_turn(self) -> None:
         seen: list[str] = []
-        agent = Agent(name="t", config=TestConfig(ToolCallEvent(name="peek"), "done"))
+        agent = Agent("ui", config=TestConfig(ToolCallEvent(name="peek"), "done"))
 
         @agent.tool
         def peek(tenant_note: Annotated[str, Variable()]) -> str:
@@ -88,40 +59,35 @@ class TestAgentTurn:
             seen.append(tenant_note)
             return "ok"
 
-        rt = _A2UIRuntime(validate_responses=False)
-        req = parse_request(
-            {
-                "messages": [{"role": "user", "content": "hi"}],
-                "variables": {"tenant_note": "acme", **PREAPPROVAL},
-            },
-            resolve_action=rt.get_action,
-        )
+        app = A2UIServer(agent, transport=RestTransport(encoding="jsonl"), validate_responses=False)
+        body: JsonObject = {
+            "messages": [{"role": "user", "content": "hi"}],
+            "variables": {"tenant_note": "acme", **PREAPPROVAL},
+        }
+        frames = await post_jsonl(app, body)
 
-        [_ async for _ in stream_turn(agent, rt, req)]
-
+        assert frames == [{"text": "done"}]
         assert seen == ["acme"]
 
-
-@pytest.mark.asyncio
-class TestServerActionClick:
     async def test_a_click_cannot_author_reserved_variables(self) -> None:
-        seen: list[dict[str, Any]] = []
+        seen: list[dict[str, object]] = []
 
         @a2ui_action
-        def inspect(ctx: Context) -> dict:
+        def inspect(ctx: Context) -> JsonObject:
             """Report the variables the click ran against."""
             seen.append(dict(ctx.variables))
             return {"ok": True}
 
-        agent = Agent(name="t", config=TestConfig("AGENT SHOULD NOT RUN"))
-        rt = _A2UIRuntime(actions=collect_action_declarations([inspect]), validate_responses=False)
-        req = parse_request(
-            {"a2ui": [click_envelope("inspect", {})], "variables": {"tenant_note": "acme", **PREAPPROVAL}},
-            resolve_action=rt.get_action,
+        config = TrackingConfig(TestConfig("AGENT SHOULD NOT RUN"))
+        app = A2UIServer(
+            Agent("ui", config=config),
+            actions=[inspect],
+            transport=RestTransport(encoding="jsonl"),
+            validate_responses=False,
         )
+        body: JsonObject = {"a2ui": [click("inspect", {})], "variables": {"tenant_note": "acme", **PREAPPROVAL}}
+        frames = await post_jsonl(app, body)
 
-        [_ async for _ in stream_turn(agent, rt, req, server_actions=collect_server_actions([inspect]))]
-
-        [variables] = seen
-        assert variables["tenant_note"] == "acme"
-        assert BYPASS_KEY not in variables
+        assert frames == []
+        assert config.calls == []
+        assert seen == [{"tenant_note": "acme"}]

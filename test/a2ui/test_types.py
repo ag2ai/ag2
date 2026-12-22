@@ -2,15 +2,22 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from ag2.a2ui._types import server_to_client_payload_keys
+import json
+
+from ag2.a2ui._types import JsonObject
+from ag2.a2ui.parser import A2UIResponseParser
+
+from ._helpers import PAYLOAD_KEYS
 
 
-def test_payload_keys_are_read_off_the_message_types() -> None:
-    assert server_to_client_payload_keys() == {
-        "createSurface",
-        "updateComponents",
-        "updateDataModel",
-        "deleteSurface",
-        "callRendererFunction",
-        "agentFunctionResponse",
-    }
+def test_parser_recognizes_exactly_the_server_to_client_payload_keys() -> None:
+    parser = A2UIResponseParser(version_string="1.0")
+    for key in PAYLOAD_KEYS:
+        message: JsonObject = {key: {}}
+        parsed = parser.parse(f"<a2ui-json>{json.dumps(message)}</a2ui-json>")
+        assert parsed.parse_error is None
+        assert parsed.operations == [message]
+
+    rejected = parser.parse("<a2ui-json>{}</a2ui-json>")
+    assert rejected.parse_error is not None
+    assert rejected.parse_error.endswith(str(sorted(PAYLOAD_KEYS)))

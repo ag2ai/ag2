@@ -7,46 +7,38 @@ from typing import Annotated
 
 import httpx
 import pytest
-from a2a.client import ClientCallInterceptor
-from a2a.client.interceptors import BeforeArgs
-from a2a.types import Message, Part, Task, TaskState
+from a2a.types import Message, Task, TaskState
 from dirty_equals import IsPartialDict
 from google.protobuf.json_format import MessageToDict, ParseDict
 
 from ag2 import Agent, Context, Depends, Scope, ScopedValue
 from ag2.a2a import A2AServer
 from ag2.a2a.extension import EXTRA_PARTS_DEPENDENCY_KEY
-from ag2.a2a.mappers import data_part
 from ag2.a2a.mappers.messages import build_tool_result_message, build_user_message
 from ag2.a2a.testing import make_test_client_factory
 from ag2.a2ui import a2ui_action
-from ag2.a2ui.a2a import A2UIAgentExecutor, create_a2ui_parts
-from ag2.a2ui.a2a.executor import _extract_a2ui_envelopes
+from ag2.a2ui._types import A2UIVersion, JsonObject
+from ag2.a2ui.a2a import A2UIAgentExecutor
 from ag2.a2ui.constants import A2UI_MIME_TYPE
 from ag2.events import TextInput, ToolCallEvent, ToolResultEvent, ToolResultsEvent
 from ag2.stream import MemoryStream
 from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools.final.function_tool import FunctionToolSchema
 
-from ._helpers import (
-    FUNCTION_RESULT_MARK,
-    CallRendererFunctionThenComplete,
-    CapturingConfig,
-    DropEmptyTextInterceptor,
-    MetadataInterceptor,
-    client_for,
-    subscribe_task_stream,
-    synthesized_text,
-)
+from ._helpers import MetadataInterceptor, RendererTurns, client_for, renderer_part, subscribe_task_stream
 
-VERSION = "v0.9"
-CATALOG = "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json"
+pytestmark = pytest.mark.asyncio
 
-DELETE_SURFACE_MSG = {"version": VERSION, "deleteSurface": {"surfaceId": "s1"}}
-CREATE_SURFACE_MSG = {"version": VERSION, "createSurface": {"surfaceId": "s1", "catalogId": CATALOG}}
-
-ACTION_ENVELOPE = {
-    "version": VERSION,
+CREATE_SURFACE: JsonObject = {
+    "version": "v0.9",
+    "createSurface": {
+        "surfaceId": "s1",
+        "catalogId": "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json",
+    },
+}
+DELETE_SURFACE: JsonObject = {"version": "v0.9", "deleteSurface": {"surfaceId": "s1"}}
+ACTION: JsonObject = {
+    "version": "v0.9",
     "action": {
         "name": "submit",
         "surfaceId": "s1",
@@ -55,23 +47,15 @@ ACTION_ENVELOPE = {
         "context": {"email": "user@example.com"},
     },
 }
-
-ERROR_ENVELOPE = {
-    "version": VERSION,
-    "error": {
-        "code": "VALIDATION_FAILED",
-        "surfaceId": "s1",
-        "message": "bad component",
-        "path": "/components/0",
-    },
+ERROR: JsonObject = {
+    "version": "v0.9",
+    "error": {"code": "VALIDATION_FAILED", "surfaceId": "s1", "message": "bad component", "path": "/components/0"},
 }
-
-FUNCTION_RESPONSE_ENVELOPE = {
+FUNCTION_RESPONSE: JsonObject = {
     "version": "1.0",
     "rendererFunctionResponse": {"functionCallId": "fc-1", "value": True},
 }
-
-CALL_AGENT_FUNCTION_ENVELOPE = {
+CALL_AGENT: JsonObject = {
     "version": "1.0",
     "callAgentFunction": {
         "surfaceId": "s1",
@@ -80,13 +64,33 @@ CALL_AGENT_FUNCTION_ENVELOPE = {
     },
 }
 
-# A server→client callRendererFunction the LLM may emit inside <a2ui-json>. ``openUrl`` is
-# ``rendererOnly`` in the basic catalog, so tests using this block turn validation off.
-_CALL_RENDERER_FUNCTION_BLOCK = (
-    '[{"version":"1.0","callRendererFunction":{"functionCallId":"fc-1",'
-    '"callFunction":{"@call":"openUrl","catalogId":"https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",'
-    '"args":{"url":"https://example.com"}}}}]'
-)
+
+@pytest.fixture
+def provider_result() -> JsonObject:
+    return {
+        "version": "1.0",
+        "agentFunctionResponse": {"functionCallId": "fc-7", "value": {"valid": True, "id": "PRV-102"}},
+    }
+
+
+@pytest.fixture
+def call_renderer() -> JsonObject:
+    # openUrl is rendererOnly in the basic catalog, so tests using it disable validation.
+    return {
+        "version": "1.0",
+        "callRendererFunction": {
+            "functionCallId": "fc-1",
+            "callFunction": {
+                "@call": "openUrl",
+                "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+                "args": {"url": "https://example.com"},
+            },
+        },
+    }
+
+
+def _ui_block(message: JsonObject) -> str:
+    return f"<a2ui-json>\n{json.dumps([message])}\n</a2ui-json>"
 
 
 async def _send_a2a_message(http: httpx.AsyncClient, message: Message) -> Task:
@@ -103,115 +107,30 @@ async def _send_a2a_message(http: httpx.AsyncClient, message: Message) -> Task:
     assert response.status_code == 200
     payload = response.json()
     assert "error" not in payload, payload
-    task = Task()
-    ParseDict(payload["result"]["task"], task)
-    return task
+    return ParseDict(payload["result"]["task"], Task())
 
 
-class _FunctionRoundTrip(ClientCallInterceptor):
-    """Send a server RPC, then answer its renderer RPC on the same task."""
+@pytest.mark.parametrize(
+    ("prose", "operation"),
+    [("Here is your UI.", CREATE_SURFACE), ("", DELETE_SURFACE), ("Just text.", None)],
+)
+async def test_finalization_separates_prose_and_a2ui(prose: str, operation: JsonObject | None) -> None:
+    response = f"{prose}\n{_ui_block(operation)}" if operation else prose
+    client = client_for(
+        Agent("ui", config=TestConfig(response)), streaming=True, validate_responses=operation is not None
+    )
+    stream = MemoryStream()
+    payloads, states = subscribe_task_stream(stream)
 
-    def __init__(self) -> None:
-        self._sent_call = False
+    reply = await client.ask("show me a form", stream=stream)
 
-    async def before(self, args: BeforeArgs) -> None:
-        try:
-            message = args.input.message
-        except AttributeError:
-            return
-        if not self._sent_call:
-            envelope = {
-                "version": "1.0",
-                "callAgentFunction": {
-                    "surfaceId": "s",
-                    "functionCallId": "agent-1",
-                    "callFunction": {"@call": "obtain_location", "args": {}},
-                },
-            }
-            self._sent_call = True
-        else:
-            envelope = {
-                "version": "1.0",
-                "rendererFunctionResponse": {"functionCallId": "renderer-1", "value": "Berlin"},
-            }
-        del message.parts[:]
-        message.parts.extend(create_a2ui_parts([envelope]))
-
-    async def after(self, args: object) -> None:
-        return None
+    assert reply.body == (prose or None)
+    assert payloads == ([[operation]] if operation else [])
+    assert states[-1] == TaskState.TASK_STATE_COMPLETED
 
 
-class TestExtractA2UIEnvelopes:
-    """Envelope decode — the three on-the-wire shapes from get_a2ui_data."""
-
-    def test_returns_empty_for_text_part(self) -> None:
-        assert _extract_a2ui_envelopes(Part(text="hello")) == []
-
-    def test_canonical_list_payload(self) -> None:
-        [part] = create_a2ui_parts([ACTION_ENVELOPE])
-        assert _extract_a2ui_envelopes(part) == [ACTION_ENVELOPE]
-
-    def test_legacy_single_dict_payload(self) -> None:
-        [part] = create_a2ui_parts(ACTION_ENVELOPE, legacy_split=True)
-        assert _extract_a2ui_envelopes(part) == [ACTION_ENVELOPE]
-
-    def test_filters_entries_the_renderer_does_not_send(self) -> None:
-        [part] = create_a2ui_parts([CREATE_SURFACE_MSG, ACTION_ENVELOPE])
-        assert _extract_a2ui_envelopes(part) == [ACTION_ENVELOPE]
-
-    def test_decodes_error_envelope(self) -> None:
-        [part] = create_a2ui_parts([ERROR_ENVELOPE])
-        assert _extract_a2ui_envelopes(part) == [ERROR_ENVELOPE]
-
-    def test_decodes_function_response_envelope(self) -> None:
-        [part] = create_a2ui_parts([FUNCTION_RESPONSE_ENVELOPE])
-        assert _extract_a2ui_envelopes(part) == [FUNCTION_RESPONSE_ENVELOPE]
-
-
-@pytest.mark.asyncio
-class TestFinalizationMessage:
-    """The completed turn splits into conversational prose plus a canonical A2UI DataPart."""
-
-    async def test_splits_prose_and_a2ui_datapart(self) -> None:
-        response = f"Here is your UI.\n<a2ui-json>\n[{json.dumps(CREATE_SURFACE_MSG)}]\n</a2ui-json>"
-        agent = Agent(name="ui_agent", config=TestConfig(response))
-        client = client_for(agent, streaming=True)
-        stream = MemoryStream()
-        payloads, _states = subscribe_task_stream(stream)
-
-        reply = await client.ask("show me a form", stream=stream)
-
-        assert reply.response.content == "Here is your UI."
-        assert payloads == [[CREATE_SURFACE_MSG]]
-
-    async def test_a2ui_only_without_prose(self) -> None:
-        response = f"<a2ui-json>\n[{json.dumps(DELETE_SURFACE_MSG)}]\n</a2ui-json>"
-        agent = Agent(name="ui_agent", config=TestConfig(response))
-        client = client_for(agent, streaming=True)
-        stream = MemoryStream()
-        payloads, _states = subscribe_task_stream(stream)
-
-        await client.ask("clear it", stream=stream)
-
-        assert payloads == [[DELETE_SURFACE_MSG]]
-
-    async def test_plain_text_has_no_a2ui_datapart(self) -> None:
-        agent = Agent(name="ui_agent", config=TestConfig("Just text."))
-        client = client_for(agent, streaming=True, validate_responses=False)
-        stream = MemoryStream()
-        payloads, _states = subscribe_task_stream(stream)
-
-        reply = await client.ask("hi", stream=stream)
-
-        assert reply.response.content == "Just text."
-        assert payloads == []
-
-
-@pytest.mark.asyncio
-class TestIncomingActionRewrite:
-    """An incoming A2UI ``action`` envelope: registered → server handler; otherwise → prompt."""
-
-    async def test_registered_action_runs_server_handler(self) -> None:
+class TestIncomingAction:
+    async def test_registered_action_runs_on_the_server_without_leaking_into_the_prompt(self) -> None:
         clicked: list[str] = []
 
         @a2ui_action(description="Submit the form")
@@ -219,195 +138,159 @@ class TestIncomingActionRewrite:
             clicked.append(email)
             return "done"
 
-        # The click runs the handler on the server with the action context — the
-        # agent is not asked to call any tool.
-        agent = Agent(name="ui_agent", config=TestConfig("All set."))
-        client = client_for(agent, actions=[submit], validate_responses=False)
-
-        reply = await client.ask("act", dependencies={EXTRA_PARTS_DEPENDENCY_KEY: create_a2ui_parts([ACTION_ENVELOPE])})
+        config = TrackingConfig(TestConfig("All set."))
+        client = client_for(Agent("ui", config=config), actions=[submit], validate_responses=False)
+        reply = await client.ask("act", dependencies={EXTRA_PARTS_DEPENDENCY_KEY: [renderer_part([ACTION])]})
 
         assert clicked == ["user@example.com"]
-        assert reply.response.content == "All set."
-
-    async def test_registered_action_is_not_synthesized_into_the_prompt(self) -> None:
-        config = CapturingConfig()
-
-        @a2ui_action(description="Submit the form")
-        def submit(email: str) -> str:
-            return email
-
-        # A registered click is handled on the server, so its name/context must
-        # NOT leak into the synthesized user turn (only the "act" message does).
-        agent = Agent(name="ui_agent", config=config)
-        client = client_for(agent, actions=[submit], validate_responses=False)
-
-        await client.ask("act", dependencies={EXTRA_PARTS_DEPENDENCY_KEY: create_a2ui_parts([ACTION_ENVELOPE])})
-
-        synthesized = synthesized_text(config.messages[-1])
-        assert "user@example.com" not in synthesized
-        assert "clicked" not in synthesized
+        assert reply.body == "All set."
+        [call] = config.calls
+        assert call.input_texts == ("act",)
 
     async def test_registered_action_handler_resolves_injected_dependency(self) -> None:
-        # The server handler runs through fast_depends against the agent's
-        # dependency_provider, so a Depends(...) parameter (here swapped via an
-        # override, the test-DB pattern) is resolved before the click runs.
-        class Recorder:
-            def __init__(self) -> None:
-                self.emails: list[str] = []
+        saved: list[tuple[str, str]] = []
 
-        recorder = Recorder()
-
-        def get_db() -> Recorder:
+        def get_db() -> str:
             raise RuntimeError("the real database is unavailable under test")
 
-        def get_stub_db() -> Recorder:
-            return recorder
+        def get_stub_db() -> str:
+            return "test-db"
 
         @a2ui_action(description="Submit the form")
-        def submit(email: str, db: Annotated[Recorder, Depends(get_db)]) -> str:
-            db.emails.append(email)
+        def submit(email: str, db: Annotated[str, Depends(get_db)]) -> str:
+            saved.append((db, email))
             return "done"
 
-        agent = Agent(name="ui_agent", config=TestConfig("All set."))
+        agent = Agent("ui", config=TestConfig("All set."))
         agent.dependency_provider.override(get_db, get_stub_db)
         client = client_for(agent, actions=[submit], validate_responses=False)
+        await client.ask("act", dependencies={EXTRA_PARTS_DEPENDENCY_KEY: [renderer_part([ACTION])]})
 
-        await client.ask("act", dependencies={EXTRA_PARTS_DEPENDENCY_KEY: create_a2ui_parts([ACTION_ENVELOPE])})
+        assert saved == [("test-db", "user@example.com")]
 
-        assert recorder.emails == ["user@example.com"]
-
-    async def test_unregistered_action_becomes_generic_prompt(self) -> None:
-        config = CapturingConfig()
-        agent = Agent(name="ui_agent", config=config)  # no registered actions
-        client = client_for(agent, validate_responses=False)
-
-        await client.ask("act", dependencies={EXTRA_PARTS_DEPENDENCY_KEY: create_a2ui_parts([ACTION_ENVELOPE])})
-
-        # No registered action → the click is rewritten generically (not dropped):
-        # the button name and its context still reach the model so the LLM can
-        # react to the button it itself rendered.
-        synthesized = synthesized_text(config.messages[-1])
-        assert "clicked" in synthesized
-        assert "submit" in synthesized
-        assert "user@example.com" in synthesized
-
-
-@pytest.mark.asyncio
-async def test_incoming_error_envelope_becomes_corrective_prompt() -> None:
-    config = CapturingConfig()
-    agent = Agent(name="ui_agent", config=config)
-    client = client_for(agent, validate_responses=False)
-
-    await client.ask("retry", dependencies={EXTRA_PARTS_DEPENDENCY_KEY: create_a2ui_parts([ERROR_ENVELOPE])})
-
-    synthesized = synthesized_text(config.messages[-1])
-    assert "VALIDATION_FAILED" in synthesized
-    assert "/components/0" in synthesized
-
-
-@pytest.mark.asyncio
-async def test_incoming_function_response_becomes_continuation_prompt() -> None:
-    config = CapturingConfig()
-    agent = Agent(name="ui_agent", config=config)
-    client = client_for(agent, protocol_version="v1.0", validate_responses=False)
-
-    await client.ask(
-        "continue", dependencies={EXTRA_PARTS_DEPENDENCY_KEY: create_a2ui_parts([FUNCTION_RESPONSE_ENVELOPE])}
+    @pytest.mark.parametrize(
+        "payload",
+        [[ACTION], ACTION, [CREATE_SURFACE, ACTION], {"messages": [CREATE_SURFACE, ACTION]}],
+        ids=["canonical", "legacy", "mixed-directions", "wrapped"],
     )
+    async def test_only_renderer_actions_become_prompts(
+        self, payload: JsonObject | list[JsonObject], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        config = TrackingConfig(TestConfig("ok"))
+        client = client_for(Agent("ui", config=config), validate_responses=False)
+        await client.ask("act", dependencies={EXTRA_PARTS_DEPENDENCY_KEY: [renderer_part(payload)]})
 
-    synthesized = synthesized_text(config.messages[-1])
-    assert "fc-1" in synthesized
-    assert "returned: true" in synthesized
+        # A server operation must be filtered out, not passed on as an unknown client event.
+        assert "Skipping A2UI envelope of unrecognized kind" not in caplog.text
+        [call] = config.calls
+        assert call.input_texts == (
+            "act",
+            "The user clicked the 'submit' button (surface=s1, component=submit_btn, at=2026-06-14T00:00:00Z). "
+            'Context: {"email": "user@example.com"}',
+        )
 
 
-@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("version", "text", "envelope", "expected"),
+    [
+        ("v0.9", "retry", ERROR, ("VALIDATION_FAILED", "/components/0", "bad component", "s1")),
+        ("v1.0", "continue", FUNCTION_RESPONSE, ("fc-1", "returned: true")),
+    ],
+)
+async def test_renderer_feedback_reaches_the_model(
+    version: A2UIVersion, text: str, envelope: JsonObject, expected: tuple[str, ...]
+) -> None:
+    config = TrackingConfig(TestConfig("ok"))
+    client = client_for(Agent("ui", config=config), protocol_version=version, validate_responses=False)
+    await client.ask(text, dependencies={EXTRA_PARTS_DEPENDENCY_KEY: [renderer_part([envelope])]})
+
+    [call] = config.calls
+    user_text, prompt = call.input_texts
+    assert user_text == text
+    for fragment in expected:
+        assert fragment in prompt
+
+
 class TestCallRendererFunctionPause:
-    """A v1.0 ``callRendererFunction`` pauses the task awaiting the renderer's
-    ``rendererFunctionResponse`` instead of completing it, delivering the
-    ``callRendererFunction`` DataPart on the input-required transition."""
-
-    async def test_call_renderer_function_pauses(self) -> None:
-        hitl_prompts: list[str] = []
+    async def test_call_renderer_function_pauses_and_delivers_the_answer(self, call_renderer: JsonObject) -> None:
+        requests = 0
 
         async def hitl_hook() -> str:
-            hitl_prompts.append("called")
-            return FUNCTION_RESULT_MARK
+            nonlocal requests
+            requests += 1
+            return "FUNCTION-RESULT-DELIVERED"
 
-        agent = Agent(name="ui_agent", config=CallRendererFunctionThenComplete(_CALL_RENDERER_FUNCTION_BLOCK))
+        config = TrackingConfig(
+            TestConfig(f"Opening the link.\n{_ui_block(call_renderer)}", "All done.", persistent=True)
+        )
         client = client_for(
-            agent, streaming=True, hitl_hook=hitl_hook, protocol_version="v1.0", validate_responses=False
+            Agent("ui", config=config),
+            streaming=True,
+            hitl_hook=hitl_hook,
+            protocol_version="v1.0",
+            validate_responses=False,
         )
         stream = MemoryStream()
         payloads, states = subscribe_task_stream(stream)
+        reply = await client.ask("open the link", stream=stream)
 
-        await client.ask("open the link", stream=stream)
-
-        # The task paused for input rather than completing on the first turn, and
-        # that pause surfaced to the client as an input request.
-        assert TaskState.TASK_STATE_INPUT_REQUIRED in states
-        assert hitl_prompts == ["called"]
-        # The callRendererFunction DataPart rode the input-required transition.
-        assert any(payload and "callRendererFunction" in payload[0] for payload in payloads)
+        assert states.count(TaskState.TASK_STATE_INPUT_REQUIRED) == 1
+        assert states[-1] == TaskState.TASK_STATE_COMPLETED
+        assert requests == 1
+        assert payloads == [[call_renderer]]
+        first, resumed = config.calls
+        assert first.input_texts == ("open the link",)
+        assert resumed.input_texts[-1] == "FUNCTION-RESULT-DELIVERED"
+        assert reply.body == "All done."
 
     async def test_no_renderer_function_call_completes_normally(self) -> None:
-        agent = Agent(name="ui_agent", config=TestConfig("Just a plain reply."))
-        client = client_for(agent, streaming=True, protocol_version="v1.0")
+        client = client_for(
+            Agent("ui", config=TestConfig("Just a plain reply.")), streaming=True, protocol_version="v1.0"
+        )
         stream = MemoryStream()
-        _payloads, states = subscribe_task_stream(stream)
-
+        payloads, states = subscribe_task_stream(stream)
         reply = await client.ask("hi", stream=stream)
 
-        assert reply.response.content == "Just a plain reply."
+        assert reply.body == "Just a plain reply."
+        assert payloads == []
         assert TaskState.TASK_STATE_COMPLETED in states
         assert TaskState.TASK_STATE_INPUT_REQUIRED not in states
 
 
-@pytest.mark.asyncio
 class TestCallAgentFunction:
-    """A v1.0 ``callAgentFunction`` is answered on the server with an ``agentFunctionResponse``."""
-
-    async def test_registered_function_returns_its_value(self) -> None:
-        config = TrackingConfig(TestConfig("ok"))
-
+    async def test_registered_function_returns_its_value(self, provider_result: JsonObject) -> None:
         @a2ui_action(description="Check a provider")
-        def verify_provider(provider_id: str) -> dict[str, object]:
+        def verify_provider(provider_id: str) -> JsonObject:
             return {"valid": True, "id": provider_id}
 
-        agent = Agent(name="ui_agent", config=config)
-        client = client_for(agent, streaming=True, actions=[verify_provider], protocol_version="v1.0")
+        config = TrackingConfig(TestConfig("ok"))
+        client = client_for(
+            Agent("ui", config=config), streaming=True, actions=[verify_provider], protocol_version="v1.0"
+        )
         stream = MemoryStream()
         payloads, states = subscribe_task_stream(stream)
-
         await client.ask(
-            "check",
-            stream=stream,
-            dependencies={EXTRA_PARTS_DEPENDENCY_KEY: create_a2ui_parts([CALL_AGENT_FUNCTION_ENVELOPE])},
+            "check", stream=stream, dependencies={EXTRA_PARTS_DEPENDENCY_KEY: [renderer_part([CALL_AGENT])]}
         )
 
-        assert payloads == [
-            [
-                {
-                    "version": "1.0",
-                    "agentFunctionResponse": {"functionCallId": "fc-7", "value": {"valid": True, "id": "PRV-102"}},
-                }
-            ]
-        ]
+        assert payloads == [[provider_result]]
         assert TaskState.TASK_STATE_COMPLETED in states
-        # The call is answered on the server: it never reaches the model's prompt.
-        [sent] = config.mock.call_args.args
-        assert "verify_provider" not in synthesized_text([sent])
+        [call] = config.calls
+        assert call.input_texts == ("check",)
 
-    async def test_function_only_turn_uses_server_scoped_variables_without_running_agent(self) -> None:
+    async def test_function_only_turn_uses_server_scoped_variables_without_running_agent(
+        self, provider_result: JsonObject
+    ) -> None:
         config = TrackingConfig(TestConfig("ok"))
         seen: list[dict[str, object]] = []
 
         @a2ui_action(description="Check a provider")
-        def verify_provider(provider_id: str, ctx: Context) -> dict[str, object]:
+        def verify_provider(provider_id: str, ctx: Context) -> JsonObject:
             seen.append(dict(ctx.variables))
             return {"valid": True, "id": provider_id}
 
         agent = Agent(
-            name="ui_agent",
+            "ui",
             config=config,
             variables={
                 "display_style": ScopedValue("compact", Scope.LOCAL),
@@ -417,42 +300,29 @@ class TestCallAgentFunction:
         client = client_for(
             agent,
             streaming=True,
-            interceptors=[DropEmptyTextInterceptor()],
+            interceptors=[RendererTurns(CALL_AGENT)],
             actions=[verify_provider],
             protocol_version="v1.0",
         )
         stream = MemoryStream()
         payloads, states = subscribe_task_stream(stream)
-
         await client.ask(
             "",
             stream=stream,
-            dependencies={EXTRA_PARTS_DEPENDENCY_KEY: create_a2ui_parts([CALL_AGENT_FUNCTION_ENVELOPE])},
             variables={"display_style": "comfortable", "columns": ["name", "status"], "locale": "en-US"},
         )
 
         assert seen == [{"display_style": "compact", "columns": ["name"], "locale": "en-US"}]
-        assert payloads == [
-            [
-                {
-                    "version": "1.0",
-                    "agentFunctionResponse": {"functionCallId": "fc-7", "value": {"valid": True, "id": "PRV-102"}},
-                }
-            ]
-        ]
+        assert payloads == [[provider_result]]
         assert TaskState.TASK_STATE_COMPLETED in states
         assert config.calls == []
 
     async def test_unregistered_function_is_answered_unknown(self) -> None:
-        agent = Agent(name="ui_agent", config=TestConfig("never used"))
-        client = client_for(agent, streaming=True, protocol_version="v1.0")
+        client = client_for(Agent("ui", config=TestConfig("ok")), streaming=True, protocol_version="v1.0")
         stream = MemoryStream()
-        payloads, _states = subscribe_task_stream(stream)
-
+        payloads, _ = subscribe_task_stream(stream)
         await client.ask(
-            "check",
-            stream=stream,
-            dependencies={EXTRA_PARTS_DEPENDENCY_KEY: create_a2ui_parts([CALL_AGENT_FUNCTION_ENVELOPE])},
+            "check", stream=stream, dependencies={EXTRA_PARTS_DEPENDENCY_KEY: [renderer_part([CALL_AGENT])]}
         )
 
         assert payloads == [
@@ -469,66 +339,71 @@ class TestCallAgentFunction:
 
     async def test_server_function_can_pause_for_a_renderer_response(self) -> None:
         calls: list[str] = []
+        location_request: JsonObject = {
+            "version": "1.0",
+            "callRendererFunction": {
+                "functionCallId": "renderer-1",
+                "callFunction": {"@call": "getLocation", "catalogId": "https://example.com/device"},
+            },
+        }
 
         @a2ui_action
-        def obtain_location() -> dict:
+        def obtain_location() -> JsonObject:
             calls.append("called")
-            return {
-                "version": "1.0",
-                "callRendererFunction": {
-                    "functionCallId": "renderer-1",
-                    "callFunction": {"@call": "getLocation", "catalogId": "https://example.com/device"},
-                },
-            }
+            return location_request
 
         async def hitl_hook() -> str:
             return "Continue with the renderer response"
 
+        renderer = RendererTurns(
+            {
+                "version": "1.0",
+                "callAgentFunction": {
+                    "surfaceId": "s",
+                    "functionCallId": "agent-1",
+                    "callFunction": {"@call": "obtain_location", "args": {}},
+                },
+            },
+            {"version": "1.0", "rendererFunctionResponse": {"functionCallId": "renderer-1", "value": "Berlin"}},
+        )
         tracking = TrackingConfig(TestConfig("All done."))
         client = client_for(
             Agent("ui", config=tracking),
             streaming=True,
-            interceptors=[_FunctionRoundTrip()],
+            interceptors=[renderer],
             actions=[obtain_location],
             protocol_version="v1.0",
             hitl_hook=hitl_hook,
         )
         stream = MemoryStream()
         payloads, states = subscribe_task_stream(stream)
-
         reply = await client.ask("", stream=stream)
 
         assert TaskState.TASK_STATE_INPUT_REQUIRED in states
         assert states[-1] == TaskState.TASK_STATE_COMPLETED
         assert reply.body == "All done."
         assert calls == ["called"]
-        assert len(tracking.calls) == 1
-        [sent] = tracking.mock.call_args.args
-        assert "Berlin" in synthesized_text([sent])
+        [call] = tracking.calls
+        assert "Berlin" in call.input_texts[-1]
         assert payloads == [
             [
-                {
-                    "version": "1.0",
-                    "callRendererFunction": {
-                        "functionCallId": "renderer-1",
-                        "callFunction": {"@call": "getLocation", "catalogId": "https://example.com/device"},
-                    },
-                },
+                location_request,
                 {"version": "1.0", "agentFunctionResponse": {"functionCallId": "agent-1", "value": None}},
             ]
         ]
 
     @pytest.mark.parametrize("pending", ["renderer_function", "client_tool"])
-    async def test_server_rpc_preserves_an_existing_input_request(self, pending: str) -> None:
+    async def test_server_rpc_preserves_an_existing_input_request(
+        self, pending: str, call_renderer: JsonObject
+    ) -> None:
         @a2ui_action
         def verify_provider(provider_id: str) -> bool:
             return provider_id == "PRV-102"
 
         tool_call = ToolCallEvent(id="tool-1", name="lookup", arguments="{}")
-        first_response = (
-            f"<a2ui-json>{_CALL_RENDERER_FUNCTION_BLOCK}</a2ui-json>" if pending == "renderer_function" else tool_call
-        )
-        agent = Agent("ui", config=TestConfig(first_response))
+        first_response = _ui_block(call_renderer) if pending == "renderer_function" else tool_call
+        tracking = TrackingConfig(TestConfig(first_response, "Resumed.", persistent=True))
+        agent = Agent("ui", config=tracking)
         executor = A2UIAgentExecutor(
             agent, actions=[verify_provider], protocol_version="v1.0", validate_responses=False
         )
@@ -540,54 +415,34 @@ class TestCallAgentFunction:
             first = await _send_a2a_message(
                 http, build_user_message([TextInput("Look it up")], tool_schemas=tool_schemas)
             )
-            assert MessageToDict(first) == IsPartialDict({
-                "status": IsPartialDict({"state": "TASK_STATE_INPUT_REQUIRED"}),
-            })
+            assert MessageToDict(first.status) == IsPartialDict({"state": "TASK_STATE_INPUT_REQUIRED"})
 
-            tracking = TrackingConfig(TestConfig("Resumed."))
-            agent.config = tracking
             intermediate = await _send_a2a_message(
                 http,
                 build_user_message(
-                    [],
-                    task_id=first.id,
-                    context_id=first.context_id,
-                    extra_parts=[data_part([CALL_AGENT_FUNCTION_ENVELOPE], media_type=A2UI_MIME_TYPE)],
+                    [], task_id=first.id, context_id=first.context_id, extra_parts=[renderer_part([CALL_AGENT])]
                 ),
             )
-
+            result_part = IsPartialDict({
+                "data": [{"version": "1.0", "agentFunctionResponse": {"functionCallId": "fc-7", "value": True}}],
+                "mediaType": A2UI_MIME_TYPE,
+            })
             assert MessageToDict(intermediate) == IsPartialDict({
+                "id": first.id,
                 "status": IsPartialDict({
                     "state": "TASK_STATE_INPUT_REQUIRED",
-                    "message": IsPartialDict({
-                        "parts": [
-                            IsPartialDict({
-                                "data": [
-                                    {
-                                        "version": "1.0",
-                                        "agentFunctionResponse": {"functionCallId": "fc-7", "value": True},
-                                    },
-                                ],
-                                "mediaType": A2UI_MIME_TYPE,
-                            }),
-                        ],
-                    }),
+                    "message": IsPartialDict({"parts": [result_part]}),
                 }),
             })
-            assert tracking.calls == []
+            assert len(tracking.calls) == 1
 
             if pending == "renderer_function":
                 continuation = build_user_message(
-                    [],
-                    task_id=first.id,
-                    context_id=first.context_id,
-                    extra_parts=[data_part([FUNCTION_RESPONSE_ENVELOPE], media_type=A2UI_MIME_TYPE)],
+                    [], task_id=first.id, context_id=first.context_id, extra_parts=[renderer_part([FUNCTION_RESPONSE])]
                 )
             else:
                 continuation = build_tool_result_message(
-                    [ToolResultEvent.from_call(tool_call, "Found it")],
-                    task_id=first.id,
-                    context_id=first.context_id,
+                    [ToolResultEvent.from_call(tool_call, "Found it")], task_id=first.id, context_id=first.context_id
                 )
             final = await _send_a2a_message(http, continuation)
 
@@ -598,82 +453,61 @@ class TestCallAgentFunction:
                 "message": IsPartialDict({"parts": [{"text": "Resumed."}]}),
             }),
         })
-        assert len(tracking.calls) == 1
+        _, resumed = tracking.calls
         if pending == "client_tool":
-            [sent] = tracking.mock.call_args.args
-            assert isinstance(sent, ToolResultsEvent)
+            assert isinstance(resumed.messages[-1], ToolResultsEvent)
+        else:
+            assert "returned: true" in resumed.input_texts[-1]
 
 
-@pytest.mark.asyncio
 class TestCapabilitiesNegotiation:
-    """Client capabilities advertised in message metadata fold into the turn's system prompt."""
-
-    async def test_client_caps_injected_into_prompt(self) -> None:
-        config = CapturingConfig()
-        agent = Agent(name="ui_agent", config=config)
-        caps = {"a2uiClientCapabilities": {VERSION: {"supportedCatalogIds": ["https://other.example/c.json"]}}}
-        client = client_for(agent, interceptors=[MetadataInterceptor(caps)], validate_responses=False)
-
+    @pytest.mark.parametrize(
+        ("version", "key", "wire_version"),
+        [
+            ("v0.9", "a2uiClientCapabilities", "v0.9"),
+            ("v0.9.1", "a2uiClientCapabilities", "v0.9"),
+            ("v1.0", "a2uiRendererCapabilities", "1.0"),
+        ],
+    )
+    async def test_client_capabilities_reach_the_prompt(
+        self, version: A2UIVersion, key: str, wire_version: str
+    ) -> None:
+        config = TrackingConfig(TestConfig("ok"))
+        caps: JsonObject = {key: {wire_version: {"supportedCatalogIds": ["https://other.example/c.json"]}}}
+        client = client_for(
+            Agent("ui", config=config),
+            interceptors=[MetadataInterceptor(caps)],
+            protocol_version=version,
+            validate_responses=False,
+        )
         await client.ask("hi")
 
-        prompt = "\n".join(config.prompts[-1])
+        [record] = config.calls
+        prompt = "\n".join(record.prompt)
         assert "## A2UI Client Capabilities" in prompt
-        assert "did NOT list" in prompt  # agent catalog absent from client's advertised list
-
-    async def test_v0_9_1_client_caps_are_read_under_the_v0_9_key(self) -> None:
-        config = TrackingConfig(TestConfig("ok"))
-        agent = Agent(name="ui_agent", config=config)
-        caps = {"a2uiClientCapabilities": {"v0.9": {"supportedCatalogIds": ["https://other.example/c.json"]}}}
-        client = client_for(
-            agent, interceptors=[MetadataInterceptor(caps)], protocol_version="v0.9.1", validate_responses=False
-        )
-
-        await client.ask("hi")
-
-        [record] = config.calls
-        assert "did NOT list" in "\n".join(record.prompt)
-
-    async def test_v1_0_renderer_caps_injected_into_prompt(self) -> None:
-        config = TrackingConfig(TestConfig("ok"))
-        agent = Agent(name="ui_agent", config=config)
-        caps = {"a2uiRendererCapabilities": {"1.0": {"supportedCatalogIds": ["https://other.example/c.json"]}}}
-        client = client_for(
-            agent, interceptors=[MetadataInterceptor(caps)], protocol_version="v1.0", validate_responses=False
-        )
-
-        await client.ask("hi")
-
-        [record] = config.calls
-        assert "did NOT list" in "\n".join(record.prompt)
+        assert "did NOT list" in prompt
 
     async def test_v1_0_renderer_data_model_injected_into_prompt(self) -> None:
         config = TrackingConfig(TestConfig("ok"))
-        agent = Agent(name="ui_agent", config=config)
-        data_model = {"a2uiRendererDataModel": {"version": "1.0", "surfaces": {"form": {"name": "Ann"}}}}
+        data_model: JsonObject = {"a2uiRendererDataModel": {"version": "1.0", "surfaces": {"form": {"name": "Ann"}}}}
         client = client_for(
-            agent, interceptors=[MetadataInterceptor(data_model)], protocol_version="v1.0", validate_responses=False
+            Agent("ui", config=config),
+            interceptors=[MetadataInterceptor(data_model)],
+            protocol_version="v1.0",
+            validate_responses=False,
         )
-
         await client.ask("hi")
 
         [record] = config.calls
         assert '{"form": {"name": "Ann"}}' in "\n".join(record.prompt)
 
-    async def test_no_data_model_no_data_model_prompt(self) -> None:
+    @pytest.mark.parametrize("version", ["v0.9", "v1.0"])
+    async def test_no_metadata_no_negotiation_or_data_model_prompt(self, version: A2UIVersion) -> None:
         config = TrackingConfig(TestConfig("ok"))
-        agent = Agent(name="ui_agent", config=config)
-        client = client_for(agent, protocol_version="v1.0", validate_responses=False)
-
+        client = client_for(Agent("ui", config=config), protocol_version=version, validate_responses=False)
         await client.ask("hi")
 
         [record] = config.calls
-        assert "not instructions" not in "\n".join(record.prompt)
-
-    async def test_no_caps_no_negotiation_prompt(self) -> None:
-        config = CapturingConfig()
-        agent = Agent(name="ui_agent", config=config)
-        client = client_for(agent, validate_responses=False)
-
-        await client.ask("hi")
-
-        assert "## A2UI Client Capabilities" not in "\n".join(config.prompts[-1])
+        prompt = "\n".join(record.prompt)
+        assert "## A2UI Client Capabilities" not in prompt
+        assert "not instructions" not in prompt

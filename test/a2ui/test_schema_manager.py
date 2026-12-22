@@ -9,9 +9,9 @@ import pytest
 from dirty_equals import IsPartialDict
 from jsonschema import Draft202012Validator
 
-from ag2.a2ui._types import A2UIVersion, JsonObject, JsonSchema, JsonValue, ServerToClientMessage
+from ag2.a2ui._types import A2UIVersion, JsonObject, JsonSchema, JsonValue
 from ag2.a2ui.actions import A2UIEventAction
-from ag2.a2ui.parser import A2UIResponseParser, A2UIValidationResult
+from ag2.a2ui.parser import A2UIValidationResult
 from ag2.a2ui.schema_manager import A2UISchemaManager
 
 from ._helpers import update_components, validate_wire_message, validating_parser
@@ -55,7 +55,7 @@ class TestA2UISchemaManager:
         assert manager.basic_catalog_schema is not None
         assert manager.common_types_schema is not None
         # v1.0 adds two agent->renderer message types beyond v0.9's four.
-        defs = manager.server_to_client_schema.get("$defs", {})
+        defs = manager.server_to_client_schema["$defs"]
         assert isinstance(defs, dict)
         assert "CallRendererFunctionMessage" in defs
         assert "AgentFunctionResponseMessage" in defs
@@ -162,18 +162,14 @@ class TestMergedCatalog:
     """Regression: custom catalog must EXTEND, not REPLACE, the basic catalog."""
 
     def test_basic_text_validates_when_custom_catalog_present(self) -> None:
-        manager = A2UISchemaManager(
+        parser = validating_parser(
+            "v0.9",
             custom_catalog={
                 "$id": "https://mycompany.com/cat.json",
                 "components": {"MyWidget": {"type": "object", "required": ["foo"]}},
-            }
+            },
         )
-        parser = A2UIResponseParser(
-            version_string="v0.9",
-            server_to_client_schema=manager.server_to_client_schema,
-            schema_registry=manager.build_schema_registry(),
-        )
-        ops: list[ServerToClientMessage] = [
+        result = parser.validate([
             {
                 "version": "v0.9",
                 "updateComponents": {
@@ -181,8 +177,7 @@ class TestMergedCatalog:
                     "components": [{"id": "root", "component": "Text", "text": "Hi"}],
                 },
             }
-        ]
-        result = parser.validate(ops)
+        ])
         assert result.is_valid is True
 
     def test_merged_catalog_exposes_both_basic_and_custom_components(self) -> None:
@@ -307,7 +302,10 @@ class TestV1Catalog:
 
         parser = validating_parser("v1.0")
         for example in examples:
-            assert parser.validate(json.loads(example)) == A2UIValidationResult(is_valid=True)
+            parsed = parser.parse(f"<a2ui-json>{example}</a2ui-json>")
+            assert parsed.parse_error is None
+            assert parsed.operations == json.loads(example)
+            assert parser.validate(parsed.operations) == A2UIValidationResult(is_valid=True)
 
     @pytest.mark.parametrize(
         "ref",
@@ -336,6 +334,10 @@ class TestV1Catalog:
         with pytest.raises(ValueError, match=re.escape(f"'{ref}' at /components/Label/properties/text/$ref")):
             manager.build_schema_registry()
 
+    @pytest.fixture()
+    def label_message(self) -> JsonObject:
+        return update_components("v1.0", {"id": "root", "component": "Label", "text": "Hi"})
+
     @pytest.mark.parametrize(
         "ref",
         [
@@ -343,13 +345,12 @@ class TestV1Catalog:
             "common_types.json#/$defs/DynamicString",
         ],
     )
-    def test_custom_catalog_may_reference_itself_and_common_types(self, ref: str) -> None:
+    def test_custom_catalog_may_reference_itself_and_common_types(self, ref: str, label_message: JsonObject) -> None:
         parser = validating_parser("v1.0", _catalog_with_ref(ref))
-        label: JsonObject = {"id": "root", "component": "Label", "text": "Hi"}
 
-        assert validate_wire_message(parser, update_components("v1.0", label)) == A2UIValidationResult(is_valid=True)
+        assert validate_wire_message(parser, label_message) == A2UIValidationResult(is_valid=True)
 
-    def test_custom_catalog_may_reference_its_components_and_functions(self) -> None:
+    def test_custom_catalog_may_reference_its_components_and_functions(self, label_message: JsonObject) -> None:
         catalog = _catalog_with_ref("common_types.json#/$defs/DynamicString")
         catalog["functions"] = {
             "isSet": {
@@ -364,9 +365,8 @@ class TestV1Catalog:
             "anyFunction": {"oneOf": [{"$ref": "#/functions/isSet"}]},
         }
         parser = validating_parser("v1.0", catalog)
-        label: JsonObject = {"id": "root", "component": "Label", "text": "Hi"}
 
-        assert validate_wire_message(parser, update_components("v1.0", label)) == A2UIValidationResult(is_valid=True)
+        assert validate_wire_message(parser, label_message) == A2UIValidationResult(is_valid=True)
 
     @pytest.mark.parametrize(
         ("keyword", "annotation"),
@@ -378,12 +378,13 @@ class TestV1Catalog:
             ("metadata", {"$ref": "other_catalog.json#/$defs/Shared"}),
         ],
     )
-    def test_custom_catalog_ignores_ref_in_annotations(self, keyword: str, annotation: JsonValue) -> None:
+    def test_custom_catalog_ignores_ref_in_annotations(
+        self, keyword: str, annotation: JsonValue, label_message: JsonObject
+    ) -> None:
         catalog = _catalog_with_ref("common_types.json#/$defs/DynamicString", hint={keyword: annotation})
         parser = validating_parser("v1.0", catalog)
-        label: JsonObject = {"id": "root", "component": "Label", "text": "Hi"}
 
-        assert validate_wire_message(parser, update_components("v1.0", label)) == A2UIValidationResult(is_valid=True)
+        assert validate_wire_message(parser, label_message) == A2UIValidationResult(is_valid=True)
 
     def test_text_field_requires_a_value(self) -> None:
         parser = validating_parser("v1.0")

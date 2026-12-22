@@ -35,7 +35,7 @@ class TestParseClientDataModel:
             {"a2uiRendererDataModel": {"surfaces": {}}},
         ],
     )
-    def test_missing_or_malformed_is_none(self, metadata: dict | None) -> None:
+    def test_missing_or_malformed_is_none(self, metadata: JsonObject | None) -> None:
         assert parse_client_data_model(metadata, version_key="v1.0") is None
 
 

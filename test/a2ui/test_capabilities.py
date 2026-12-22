@@ -4,6 +4,8 @@
 
 import logging
 
+import pytest
+
 from ag2.a2ui import A2UIClientCapabilities
 from ag2.a2ui._types import JsonObject
 from ag2.a2ui.capabilities import (
@@ -30,7 +32,7 @@ class TestCapabilitiesToPrompt:
         assert _AGENT_CATALOG in prompt
         assert "did NOT list" not in prompt
 
-    def test_mismatch_adds_note_and_warns(self, caplog) -> None:
+    def test_mismatch_adds_note_and_warns(self, caplog: pytest.LogCaptureFixture) -> None:
         caps = A2UIClientCapabilities(supported_catalog_ids=["https://other.example/catalog.json"])
         with caplog.at_level(logging.WARNING):
             prompt = capabilities_to_prompt(caps, catalog_id=_AGENT_CATALOG)
