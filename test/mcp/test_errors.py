@@ -3,12 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
-from collections.abc import Callable
-from contextlib import AbstractAsyncContextManager
-from typing import Any
+from typing import Never
 
 import pytest
-from mcp import ClientSession
 from mcp.shared.exceptions import MCPError
 from mcp.types import INVALID_PARAMS, ErrorData
 
@@ -17,14 +14,14 @@ from ag2.mcp import MCPFunctionTool, MCPServer
 from ag2.mcp.testing import connect, connect_modern
 from ag2.mcp.tools import ToolContext
 
-from ._helpers import first_text, greeter
+from ._helpers import Connector, first_text, greeter
 
 
 class _SilentError(Exception):
     """An exception whose ``str()`` is empty — common for bare ``raise SomeError``."""
 
 
-async def _raises_silently(_args: dict[str, Any], _ctx: ToolContext) -> Any:
+async def _raises_silently(_args: dict[str, object], _ctx: ToolContext) -> Never:
     raise _SilentError
 
 
@@ -39,9 +36,7 @@ class TestErrors:
         assert result.is_error is True
 
     @pytest.mark.parametrize("connect_client", [connect, connect_modern], ids=["handshake", "modern"])
-    async def test_unknown_tool_is_a_protocol_error(
-        self, connect_client: Callable[..., AbstractAsyncContextManager[ClientSession]]
-    ) -> None:
+    async def test_unknown_tool_is_a_protocol_error(self, connect_client: Connector) -> None:
         server = MCPServer(greeter())
 
         async with connect_client(server, raise_exceptions=False) as session:
