@@ -6,18 +6,16 @@ from typing import Annotated
 
 import pytest
 from dirty_equals import IsPartialDict
-from mcp.types import CallToolResult
 from pydantic import BaseModel
 
 from ag2 import Agent, Inject, Variable
 from ag2.events import ModelResponse
 from ag2.mcp import AskContext, MCPServer, Resource, mcp_tool
-from ag2.mcp.executor import AgentExecutor
 from ag2.mcp.testing import connect
 from ag2.mcp.tools import MCPRequestContext
 from ag2.testing import TestConfig, TrackingConfig
 
-from ._helpers import greeter, request_context, text_of
+from ._helpers import greeter, text_of
 
 
 class _Weather(BaseModel):
@@ -76,10 +74,9 @@ class TestContextProvider:
         # Object response_schema + an empty model reply -> content() is None ->
         # to_structured_dict is None -> the executor returns an isError result.
         agent = Agent("weather", config=TestConfig(ModelResponse(message=None)), response_schema=_Weather)
-        executor = AgentExecutor(agent, stream_progress=False)
-        result = await executor.call("ask", message="weather?", request_context=request_context())
+        async with connect(MCPServer(agent)) as session:
+            result = await session.call_tool("ask", {"message": "weather?"})
 
-        assert isinstance(result, CallToolResult)
         assert result.is_error is True
 
 

@@ -3,12 +3,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import importlib.metadata
+from typing import assert_type
 
 import pytest
 from mcp.server import CacheHint
 
 from ag2 import Agent
 from ag2.mcp import MCPServer, build_ask_tool
+from ag2.mcp.executor import AgentExecutor
 from ag2.mcp.testing import serve
 from ag2.testing import TestConfig
 
@@ -18,7 +20,16 @@ from ._helpers import Weather
 def test_server_exposes_agent() -> None:
     agent = Agent("greeter", config=TestConfig("hi"))
 
-    assert MCPServer(agent).agent is agent
+    server = MCPServer(agent)
+    assert_type(server.agent, Agent[str])
+    assert server.agent is agent
+
+
+def test_server_preserves_structured_response_type() -> None:
+    agent = Agent("weather", config=TestConfig("hi"), response_schema=Weather)
+    server = MCPServer(agent)
+    assert_type(server.agent, Agent[Weather])
+    assert server.agent is agent
 
 
 class TestServerInfo:
@@ -144,6 +155,7 @@ class TestAskTool:
 
         tool = build_ask_tool(agent, response_schema=agent.response_schema)
 
+        assert AgentExecutor(agent).list_tools() == [tool]
         assert tool.output_schema is not None
         assert tool.output_schema["type"] == "object"
         assert set(tool.output_schema["properties"]) == {"city", "temp_c"}

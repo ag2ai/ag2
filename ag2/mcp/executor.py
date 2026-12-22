@@ -12,7 +12,7 @@ from contextlib import (
     asynccontextmanager,
 )
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Generic
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
@@ -29,7 +29,7 @@ from mcp.types import Tool as MCPTool
 from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 from pydantic import ValidationError
 
-from ag2.agent import Agent
+from ag2.agent import Agent, TResult
 from ag2.events import (
     BaseEvent,
     HumanInputRequest,
@@ -77,7 +77,7 @@ class AskContext:
 ContextProvider = Callable[[AccessToken | None], Awaitable[AskContext]]
 
 
-class AgentExecutor:
+class AgentExecutor(Generic[TResult]):
     """Bridge an MCP ``tools/call`` to a single :meth:`Agent.ask` turn.
 
     Without a ``session_store`` each call is stateless: a fresh
@@ -101,7 +101,7 @@ class AgentExecutor:
 
     def __init__(
         self,
-        agent: Agent[Any],
+        agent: Agent[TResult],
         *,
         tool_name: str = "ask",
         tool_description: str | None = None,
