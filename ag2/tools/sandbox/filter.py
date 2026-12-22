@@ -417,15 +417,20 @@ def _denied(resolved: PurePath, resolved_workdir: PurePath, patterns: list[str])
     except ValueError:
         return f"Access denied: {resolved}"
 
+    # Case-folded: a case-insensitive filesystem (default macOS, Windows) opens ``OUTSIDE.TXT`` for ``outside.txt``.
+    # Case-sensitive filesystems are over-blocked on purpose; the filter cannot tell which kind it is guarding.
+    name = resolved.name.casefold()
+    rel = rel.casefold()
     for pattern in patterns:
+        pattern = pattern.casefold()
         if any(c in pattern for c in ("*", "?", "[")):
-            if fnmatch.fnmatch(rel, pattern):
+            if fnmatch.fnmatchcase(rel, pattern):
                 return f"Access denied: {resolved}"
-            if pattern.startswith("**/") and fnmatch.fnmatch(resolved.name, pattern[3:]):
+            if pattern.startswith("**/") and fnmatch.fnmatchcase(name, pattern[3:]):
                 return f"Access denied: {resolved}"
-            if fnmatch.fnmatch(resolved.name, pattern):
+            if fnmatch.fnmatchcase(name, pattern):
                 return f"Access denied: {resolved}"
-        elif resolved.name == pattern or rel == pattern or rel.startswith(pattern + "/"):
+        elif name == pattern or rel == pattern or rel.startswith(pattern + "/"):
             return f"Access denied: {resolved}"
 
     return None
