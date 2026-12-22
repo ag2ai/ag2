@@ -9,6 +9,7 @@ import logging
 import os
 import tarfile
 import threading
+from collections.abc import Coroutine
 from contextlib import suppress
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -34,6 +35,10 @@ class DockerSandbox(SandboxBase):
     Lifecycle is explicit: the container is created on ``__aenter__``
     (or lazily on the first call as a safety net) and released on
     ``__aexit__`` / :meth:`aclose`.
+
+    A command that times out or whose :meth:`exec` is cancelled is stopped
+    by restarting the container, because Docker keeps an exec running after
+    its client stops waiting for it.
     """
 
     def __init__(
@@ -130,6 +135,12 @@ class DockerSandbox(SandboxBase):
         except TimeoutError:
             await self._restart_container()
             return ExecResult(output=f"Execution timed out after {exec_timeout}s", exit_code=124)
+        except asyncio.CancelledError:
+            # Cancelling only stops waiting for the exec_run thread; Docker keeps
+            # the command running (moby/moby#9098). Restart the container, as on
+            # timeout, so the command cannot keep changing the cached container.
+            await _complete_despite_cancellation(self._restart_container())
+            raise
         except APIError as e:
             return ExecResult(output=f"Docker API error: {e}", exit_code=1)
 
@@ -245,6 +256,17 @@ class DockerSandbox(SandboxBase):
             asyncio.run(self.aclose())
         except Exception as e:
             logger.debug("Suppressed exception during atexit container cleanup: %s", e)
+
+
+async def _complete_despite_cancellation(coro: Coroutine[Any, Any, None]) -> None:
+    """Await ``coro`` to the end, even if the caller is cancelled again meanwhile."""
+    task = asyncio.ensure_future(coro)
+    while not task.done():
+        with suppress(asyncio.CancelledError):
+            await asyncio.shield(task)
+    with suppress(asyncio.CancelledError):
+        if (error := task.exception()) is not None:
+            logger.debug("Suppressed exception while restarting a cancelled exec's container: %s", error)
 
 
 def _make_single_file_tar(name: str, content: bytes) -> bytes:

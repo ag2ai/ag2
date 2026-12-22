@@ -2,8 +2,10 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import io
 import tarfile
+import threading
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import Any
@@ -36,6 +38,36 @@ def _fake_client(container: Any) -> Any:
         containers=SimpleNamespace(run=MagicMock(return_value=container)),
         close=MagicMock(return_value=None),
     )
+
+
+def _blocking_container(
+    stop_started: threading.Event | None = None, stop_may_finish: threading.Event | None = None
+) -> Any:
+    """A container whose exec_run blocks until the container is stopped, like a long command."""
+    exec_started = threading.Event()
+    stopped = threading.Event()
+
+    def exec_run(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        exec_started.set()
+        stopped.wait(timeout=10)
+        return _exec_result(b"", 137)
+
+    def stop(timeout: int) -> None:
+        if stop_started is not None:
+            stop_started.set()
+        if stop_may_finish is not None:
+            stop_may_finish.wait(timeout=10)
+        stopped.set()
+
+    container = _fake_container()
+    container.exec_run = MagicMock(side_effect=exec_run)
+    container.stop = MagicMock(side_effect=stop)
+    container.exec_started = exec_started
+    return container
+
+
+async def _wait_for(event: threading.Event) -> None:
+    assert await asyncio.to_thread(event.wait, 5)
 
 
 def _patch_docker(container: Any) -> Any:
@@ -111,6 +143,57 @@ class TestExec:
         assert client.containers.run.call_args.kwargs["volumes"] == {
             str(tmp_path.resolve()): {"bind": "/workspace", "mode": "rw"}
         }
+
+
+@pytest.mark.asyncio
+class TestCancellation:
+    async def test_cancelled_exec_restarts_container(self) -> None:
+        first = _blocking_container()
+        second = _fake_container(_exec_result(b"missing\n"))
+        client = _fake_client(first)
+        client.containers.run.side_effect = [first, second]
+        with patch("ag2.extensions.docker.sandbox.docker.from_env", return_value=client):
+            sandbox = DockerSandbox()
+            task = asyncio.create_task(sandbox.exec(["sh", "-c", "sleep 5; echo written > /tmp/m"]))
+            await _wait_for(first.exec_started)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            first.stop.assert_called_once()
+            result = await sandbox.exec(["cat", "/tmp/m"])
+
+        assert result == ExecResult(output="missing", exit_code=0)
+        assert client.containers.run.call_count == 2
+
+    async def test_outer_timeout_restarts_container(self) -> None:
+        container = _blocking_container()
+        with _patch_docker(container):
+            sandbox = DockerSandbox(timeout=60)
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.2):
+                    await sandbox.exec(["sh", "-c", "sleep 5; echo written > /tmp/m"])
+
+        container.stop.assert_called_once()
+
+    async def test_restart_finishes_when_cancelled_again(self) -> None:
+        stop_started = threading.Event()
+        stop_may_finish = threading.Event()
+        container = _blocking_container(stop_started, stop_may_finish)
+        with _patch_docker(container):
+            sandbox = DockerSandbox()
+            task = asyncio.create_task(sandbox.exec(["sleep", "5"]))
+            await _wait_for(container.exec_started)
+            task.cancel()
+            await _wait_for(stop_started)
+            task.cancel()
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            stop_may_finish.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        container.stop.assert_called_once()
 
 
 @pytest.mark.asyncio
