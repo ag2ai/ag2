@@ -476,6 +476,7 @@ files = [
     "test/files",
     "test/knowledge",
     "test/mcp_ui",
+    "test/middleware",
     "test/observer",
     "test/orchestration",
     "test/policies",
