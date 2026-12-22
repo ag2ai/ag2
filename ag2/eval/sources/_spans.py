@@ -134,6 +134,10 @@ _OI_MODEL = "llm.model_name"
 _OI_PROVIDER = "llm.provider"
 _OI_TOKENS_PROMPT = "llm.token_count.prompt"
 _OI_TOKENS_COMPLETION = "llm.token_count.completion"
+_OI_TOKENS_TOTAL = "llm.token_count.total"
+_OI_TOKENS_CACHE_READ = "llm.token_count.prompt_details.cache_read"
+_OI_TOKENS_CACHE_WRITE = "llm.token_count.prompt_details.cache_write"
+_OI_TOKENS_REASONING = "llm.token_count.completion_details.reasoning"
 _OI_TOOL_NAME = "tool.name"
 _OI_TOOL_PARAMS = "tool.parameters"
 _OI_INPUT_VALUE = "input.value"
@@ -610,7 +614,16 @@ def _oi_llm_to_events(span: SpanData) -> list[BaseEvent]:
     """
     a = span.attributes
     content = a.get(_OI_OUTPUT_CONTENT)
-    usage = Usage(prompt_tokens=a.get(_OI_TOKENS_PROMPT), completion_tokens=a.get(_OI_TOKENS_COMPLETION))
+    # Detail counts are parts of prompt and completion (ADR 0036), same as gen_ai.
+    # An absent attribute stays None, including total.
+    usage = Usage(
+        prompt_tokens=a.get(_OI_TOKENS_PROMPT),
+        completion_tokens=a.get(_OI_TOKENS_COMPLETION),
+        total_tokens=a.get(_OI_TOKENS_TOTAL),
+        cache_read_input_tokens=a.get(_OI_TOKENS_CACHE_READ),
+        cache_creation_input_tokens=a.get(_OI_TOKENS_CACHE_WRITE),
+        thinking_tokens=a.get(_OI_TOKENS_REASONING),
+    )
     model = a.get(_OI_MODEL)
     provider = a.get(_OI_PROVIDER)
     events: list[BaseEvent] = [
