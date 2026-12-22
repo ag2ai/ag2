@@ -10,7 +10,7 @@ from typing import Annotated
 
 import pytest
 from dirty_equals import IsPartialDict
-from mcp.types import CallToolResult, TextContent
+from mcp.types import TextContent
 from pydantic import (
     AliasChoices,
     AliasGenerator,
@@ -163,11 +163,12 @@ async def check_output(
     report: MCPFunctionTool,
     data: Mapping[str, object],
     expected: Mapping[str, object],
-) -> JsonSchemaValue:
+) -> tuple[JsonSchemaValue, JsonSchemaValue]:
     """The agent and the annotated tool must advertise and return the same serialized shape."""
-    response = ResponseSchema(model)
-    validation_schema = deepcopy(response.json_schema)
-    agent = Agent("reporter", config=TestConfig(json.dumps(data)), response_schema=response)
+    agent = Agent("reporter", config=TestConfig(json.dumps(data)), response_schema=model)
+    assert agent.response_schema is not None
+    validation_schema = deepcopy(agent.response_schema.json_schema)
+    assert validation_schema is not None
     async with connector(MCPServer(agent, tools=[report], sessions=False)) as session:
         tools = await session.list_tools()
         ask = await session.call_tool("ask", {"message": "report"})
@@ -178,8 +179,8 @@ async def check_output(
     assert tool_named(tools, "report").output_schema == schema
     assert not ask.is_error and not direct.is_error
     assert ask.structured_content == direct.structured_content == expected
-    assert response.json_schema == validation_schema
-    return schema
+    assert agent.response_schema.json_schema == validation_schema
+    return schema, validation_schema
 
 
 @pytest.mark.asyncio
@@ -337,7 +338,7 @@ class TestModelOutputSchema:
             return NullableReport.model_validate(input_data)
 
         output_key = "outputValue" if serialize_by_alias else "value"
-        schema = await check_output(connector, NullableReport, report, input_data, {output_key: None})
+        schema, _ = await check_output(connector, NullableReport, report, input_data, {output_key: None})
         assert schema == IsPartialDict({
             "properties": {output_key: IsPartialDict({"anyOf": [{"type": "integer"}, {"type": "null"}]})},
             "required": [output_key],
@@ -348,13 +349,13 @@ class TestModelOutputSchema:
         def report() -> AliasedItem:
             return AliasedItem(itemId="a")
 
-        schema = await check_output(connector, AliasedItem, report, {"itemId": "a"}, {"item_id": "a"})
+        schema, validation = await check_output(connector, AliasedItem, report, {"itemId": "a"}, {"item_id": "a"})
         assert schema == {
             "type": "object",
             "properties": {"item_id": {"title": "Item Id", "type": "string"}},
             "required": ["item_id"],
         }
-        assert ResponseSchema(AliasedItem).json_schema == IsPartialDict({
+        assert validation == IsPartialDict({
             "properties": {"itemId": {"title": "Itemid", "type": "string"}},
             "required": ["itemId"],
         })
@@ -387,33 +388,6 @@ class TestOutputSchemaCompatibility:
 
         assert listed.output_schema == declared
         assert result.structured_content == {"item_id": "a"}
-
-    async def test_explicit_output_schema_and_manual_result_are_untouched(self, connector: Connector) -> None:
-        declared = {
-            "type": "object",
-            "properties": {"manualId": {"type": "string", "const": "a"}},
-            "required": ["manualId"],
-            "additionalProperties": False,
-        }
-        expected = CallToolResult(
-            content=[TextContent(type="text", text="custom text")],
-            structuredContent={"manualId": "a"},
-            _meta={"custom/key": "kept"},
-        )
-
-        @mcp_tool(output_schema=declared)
-        def report() -> CallToolResult:
-            return expected
-
-        async with connector(MCPServer(greeter(), tools=[report])) as session:
-            listed = tool_named(await session.list_tools(), "report")
-            result = await session.call_tool("report", {})
-
-        assert listed.output_schema == declared
-        assert result.content == expected.content
-        assert result.structured_content == expected.structured_content
-        assert result.meta == IsPartialDict({"custom/key": "kept"})
-        assert result.is_error is False
 
     async def test_custom_response_proto_keeps_its_declared_schema(self, connector: Connector) -> None:
         declared = {

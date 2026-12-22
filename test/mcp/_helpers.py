@@ -8,7 +8,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
-from typing import TypedDict
+from typing import Protocol, TypedDict
 from unittest.mock import Mock
 
 import httpx
@@ -39,16 +39,23 @@ from pydantic import BaseModel
 from starlette.requests import Request
 
 from ag2 import Agent, Context
+from ag2.agent import TResult
 from ag2.events import BaseEvent, ModelRequest, TextInput, ToolCallEvent
 from ag2.hitl import HumanHook
+from ag2.mcp import MCPServer
 from ag2.mcp.elicitation import ANSWER_FIELD, input_request
 from ag2.mcp.pause import SuspendedTurn
 from ag2.mcp.sessions import CONVERSATION_META_KEY
 from ag2.mcp.testing import tool_result_text
 from ag2.testing import Gate, TestConfig, TrackingConfig
 
-Connector = Callable[..., AbstractAsyncContextManager[ClientSession]]
 ElicitationCallback = Callable[[ClientRequestContext, ElicitRequestParams], Awaitable[ElicitResult]]
+
+
+class Connector(Protocol):
+    def __call__(
+        self, server: MCPServer[TResult], /, *, raise_exceptions: bool = True
+    ) -> AbstractAsyncContextManager[ClientSession]: ...
 
 
 class Weather(BaseModel):

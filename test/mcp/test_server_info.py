@@ -6,15 +6,18 @@ import importlib.metadata
 from typing import assert_type
 
 import pytest
+from dirty_equals import IsPartialDict
 from mcp.server import CacheHint
 from mcp.types import Implementation
+from mcp_types import CLIENT_CAPABILITIES_META_KEY, PROTOCOL_VERSION_META_KEY
+from mcp_types.version import LATEST_MODERN_VERSION
 
 from ag2 import Agent
 from ag2.mcp import MCPServer, build_ask_tool
-from ag2.mcp.testing import connect, connect_modern
+from ag2.mcp.testing import connect, serve
 from ag2.testing import TestConfig
 
-from ._helpers import Weather
+from ._helpers import JSON_HEADERS, Weather
 
 
 def test_server_exposes_agent() -> None:
@@ -84,12 +87,18 @@ class TestCacheHints:
             cache_hints={"tools/list": CacheHint(ttl_ms=60_000, scope="public")},
         )
 
-        async with connect_modern(app) as session:
-            result = await session.list_tools()
+        headers = {**JSON_HEADERS, "MCP-Protocol-Version": LATEST_MODERN_VERSION, "MCP-Method": "tools/list"}
+        meta = {PROTOCOL_VERSION_META_KEY: LATEST_MODERN_VERSION, CLIENT_CAPABILITIES_META_KEY: {}}
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": meta}}
+        async with serve(app) as client:
+            response = await client.post("/mcp", headers=headers, json=request)
 
-        assert [tool.name for tool in result.tools] == ["ask"]
-        assert result.ttl_ms == 60_000
-        assert result.cache_scope == "public"
+        assert response.status_code == 200
+        assert response.json()["result"] == IsPartialDict({
+            "tools": [IsPartialDict({"name": "ask"})],
+            "ttlMs": 60_000,
+            "cacheScope": "public",
+        })
 
 
 class TestAskTool:

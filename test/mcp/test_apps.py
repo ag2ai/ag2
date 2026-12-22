@@ -17,7 +17,7 @@ import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated
 
 import pytest
 from dirty_equals import IsPartialDict
@@ -87,9 +87,9 @@ class Item:
         return f"{self.name} costs {self.price}."
 
 
-def _card_app(content: AppContent = CARD, **kwargs: Any) -> MCPApp:
+def _card_app(content: AppContent = CARD, *, inject_runtime: bool = True, listed: bool = False) -> MCPApp:
     """An app with one tool, built fresh so each test owns its own tool list."""
-    app = MCPApp("ui://shop/card", content, **kwargs)
+    app = MCPApp("ui://shop/card", content, inject_runtime=inject_runtime, listed=listed)
 
     @app.tool
     async def show_item(item_id: str) -> Item:
@@ -368,7 +368,9 @@ class TestTheDocument:
         assert caught.value.error == ErrorData(code=INTERNAL_ERROR, message="Internal server error")
 
     async def test_sandbox_policy_reaches_the_documents_meta(self) -> None:
-        app = _card_app(
+        app = MCPApp(
+            "ui://shop/card",
+            CARD,
             csp=ResourceCsp(connect_domains=["https://api.example.com"]),
             permissions=ResourcePermissions(camera={}),
             domain="https://shop.example.com",
@@ -401,7 +403,9 @@ class TestTheDocument:
                 }
             )
 
-        app = _card_app(
+        app = MCPApp(
+            "ui://shop/card",
+            CARD,
             inject_runtime=Variable("inject"),
             title=Variable("title"),
             sandbox=AppSandbox(domain=Variable("domain")),
@@ -431,7 +435,7 @@ class TestTheDocument:
         }
 
     async def test_raw_meta_passes_through_alongside_the_policy(self) -> None:
-        app = _card_app(prefers_border=False, meta={"com.example/rev": 3})
+        app = MCPApp("ui://shop/card", CARD, prefers_border=False, meta={"com.example/rev": 3})
 
         async with connect(MCPServer(make_agent(), apps=[app])) as session:
             read = await session.read_resource("ui://shop/card")
@@ -439,7 +443,7 @@ class TestTheDocument:
         assert read.contents[0].meta == {"com.example/rev": 3, "ui": {"prefersBorder": False}}
 
     async def test_title_and_description_reach_the_listing(self) -> None:
-        app = _card_app(listed=True, title="Product card", description="A product card.")
+        app = MCPApp("ui://shop/card", CARD, listed=True, title="Product card", description="A product card.")
 
         async with connect(MCPServer(make_agent(), apps=[app])) as session:
             listed = await session.list_resources()
