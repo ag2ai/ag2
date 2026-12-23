@@ -6,10 +6,12 @@ import os
 import threading
 from collections.abc import AsyncGenerator, Hashable
 from contextlib import asynccontextmanager
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
 from ag2.annotations import Variable
 from ag2.tools.builtin._resolve import resolve_variable
+from ag2.tools.sandbox.factory import config_digest
 
 from .sandbox import DockerSandbox
 
@@ -70,6 +72,23 @@ class DockerEnvironment:
 
         self._cache: dict[Hashable, DockerSandbox] = {}
         self._cache_lock = threading.Lock()
+
+    @property
+    def workdir(self) -> PurePosixPath:
+        """Container-side working directory commands and relative paths resolve against."""
+        return PurePosixPath(self._workdir)
+
+    def backend_identity(self) -> str:
+        """Stable digest of this container backend's security-relevant settings."""
+        env_vars = self._env_vars if isinstance(self._env_vars, Variable) else (self._env_vars or {})
+        return config_digest({
+            "image": self._image,
+            "network_mode": self._network_mode,
+            "env_vars": env_vars,
+            "user": self._user,
+            "host_path": self._host_path,
+            "workdir": self._workdir,
+        })
 
     @asynccontextmanager
     async def open(

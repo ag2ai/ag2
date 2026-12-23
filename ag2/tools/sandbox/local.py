@@ -20,6 +20,7 @@ from time import monotonic
 from ag2.tools.code.environment.base import CodeLanguage
 
 from .base import ExecResult, SandboxBase
+from .factory import config_digest
 
 
 def _resolve_workdir_path(path: PurePosixPath, host_workdir: Path) -> Path:
@@ -219,6 +220,10 @@ class LocalSandbox(SandboxBase):
     @property
     def supported_languages(self) -> tuple[CodeLanguage, ...]:
         return self._languages
+
+    def backend_identity(self) -> str:
+        """Stable digest of this local sandbox's execution settings."""
+        return config_digest({"env_vars": self._env_vars})
 
     async def exec(
         self,

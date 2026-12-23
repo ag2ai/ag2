@@ -2,10 +2,15 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import AsyncGenerator
+import hashlib
+import json
+import os
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+from ag2.annotations import Variable
 
 from .base import Sandbox
 
@@ -63,6 +68,52 @@ class WorkdirAware(Protocol):
         ...
 
 
+@runtime_checkable
+class IdentityAware(Protocol):
+    """A :class:`SandboxFactory` or :class:`~ag2.tools.sandbox.Sandbox` that
+    exposes a stable fingerprint of its configuration for tool-approval grants.
+
+    :class:`~ag2.tools.SandboxShellTool` folds :meth:`backend_identity` into its
+    tool ``source`` so an ``"always"`` approval stays scoped to one backend
+    configuration (for example, image, network mode, host bind mount, or
+    environment variables) instead of carrying over to a differently configured
+    instance of the same class.
+
+    Like :class:`WorkdirAware`, this protocol is optional so existing factories
+    keep working unchanged.
+    """
+
+    def backend_identity(self) -> str:
+        """Return a stable, opaque string identifying this backend's configuration."""
+        ...
+
+
+def _canonicalize(value: Any) -> Any:
+    if isinstance(value, Variable):
+        has_default = value.default is not Ellipsis
+        return {
+            "__variable__": value.name,
+            "has_default": has_default,
+            "default": _canonicalize(value.default) if has_default else None,
+            "has_factory": value.default_factory is not Ellipsis,
+        }
+    if isinstance(value, os.PathLike):
+        return os.fspath(value)
+    if isinstance(value, Mapping):
+        return {str(k): _canonicalize(v) for k, v in sorted(value.items(), key=lambda item: str(item[0]))}
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize(item) for item in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return repr(value)
+
+
+def config_digest(values: Mapping[str, Any]) -> str:
+    """Return a deterministic SHA-256 hex digest for a backend config mapping."""
+    encoded = json.dumps(_canonicalize(values), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:32]
+
+
 class SingletonFactory:
     """Wrap a single :class:`Sandbox` instance as a :class:`SandboxFactory`.
 
@@ -91,4 +142,4 @@ class SingletonFactory:
         yield self._sandbox
 
 
-__all__ = ("SandboxFactory", "SingletonFactory", "WorkdirAware")
+__all__ = ("IdentityAware", "SandboxFactory", "SingletonFactory", "WorkdirAware", "config_digest")

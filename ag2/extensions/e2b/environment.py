@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from ag2.annotations import Variable
 from ag2.tools.builtin._resolve import resolve_variable
+from ag2.tools.sandbox.factory import config_digest
 
 from .sandbox import E2BSandbox
 
@@ -99,6 +100,17 @@ class E2BEnvironment:
     def workdir(self) -> PurePosixPath:
         """Sandbox-side working directory commands and file writes resolve against."""
         return PurePosixPath(self._workdir)
+
+    def backend_identity(self) -> str:
+        """Stable digest of this E2B backend's configuration."""
+        env_vars = self._env_vars if isinstance(self._env_vars, Variable) else (self._env_vars or {})
+        return config_digest({
+            "api_key": self._api_key,
+            "template": self._template,
+            "env_vars": env_vars,
+            "create_options": self._create_options,
+            "workdir": self._workdir,
+        })
 
     @asynccontextmanager
     async def open(

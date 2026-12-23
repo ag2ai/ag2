@@ -648,6 +648,8 @@ class TestSandboxShellApprovalGrant:
             "ignore_empty": SandboxShellTool(LocalEnvironment(dir_a), ignore=[])._tool.source,
             "ignore_env": SandboxShellTool(LocalEnvironment(dir_a), ignore=["**/.env"])._tool.source,
             "other_workdir": SandboxShellTool(LocalEnvironment(dir_b))._tool.source,
+            "local_env_safe": SandboxShellTool(LocalEnvironment(dir_a, env_vars={"MODE": "safe"}))._tool.source,
+            "local_env_unsafe": SandboxShellTool(LocalEnvironment(dir_a, env_vars={"MODE": "unsafe"}))._tool.source,
             "other_backend": SandboxShellTool(SingletonFactory(RecordingSandbox()))._tool.source,
         }
         assert len(set(sources.values())) == len(sources)
@@ -663,3 +665,71 @@ class TestSandboxShellApprovalGrant:
             SandboxShellTool(env_a, readonly=True, allowed=["ls"])._tool.source
             == SandboxShellTool(env_b, readonly=False, allowed=["ls"])._tool.source
         )
+        assert (
+            SandboxShellTool(LocalEnvironment(tmp_path, env_vars=None), readonly=True)._tool.source
+            == SandboxShellTool(LocalEnvironment(tmp_path, env_vars={}), readonly=True)._tool.source
+        )
+        assert (
+            SandboxShellTool(LocalEnvironment(tmp_path, env_vars={"A": "1", "B": "2"}), readonly=True)._tool.source
+            == SandboxShellTool(LocalEnvironment(tmp_path, env_vars={"B": "2", "A": "1"}), readonly=True)._tool.source
+        )
+
+    @pytest.mark.asyncio
+    async def test_always_does_not_transfer_across_local_env_vars(self, tmp_path: Path) -> None:
+        safe = SandboxShellTool(
+            LocalEnvironment(tmp_path, env_vars={"MODE": "safe"}),
+            readonly=True,
+            middleware=[approval_required()],
+        )
+        unsafe = SandboxShellTool(
+            LocalEnvironment(tmp_path, env_vars={"MODE": "unsafe"}),
+            readonly=True,
+            middleware=[approval_required()],
+        )
+        agent = Agent(
+            "a",
+            config=TestConfig(self._call("pwd"), "ok", self._call("pwd"), "done"),
+        )
+        human = ScriptedHuman("always")
+
+        reply = await agent.ask("safe env", tools=[safe], hitl_hook=human)
+        human.answer = "n"
+        await reply.ask("unsafe env", tools=[unsafe], hitl_hook=human)
+
+        assert human.questions == 2
+
+    @pytest.mark.asyncio
+    async def test_always_does_not_transfer_across_identity_aware_factory_configs(self) -> None:
+        class _ConfigurableFactory(WorkdirDeclaringFactory):
+            def __init__(self, profile: str, sandbox: RecordingSandbox) -> None:
+                super().__init__(PurePosixPath("/workspace"), sandbox=sandbox)
+                self._profile = profile
+
+            def backend_identity(self) -> str:
+                return self._profile
+
+        sandbox_a = RecordingSandbox()
+        sandbox_b = RecordingSandbox()
+        tool_a = SandboxShellTool(
+            _ConfigurableFactory("isolated", sandbox_a),
+            readonly=True,
+            middleware=[approval_required()],
+        )
+        tool_b = SandboxShellTool(
+            _ConfigurableFactory("networked", sandbox_b),
+            readonly=True,
+            middleware=[approval_required()],
+        )
+        agent = Agent(
+            "a",
+            config=TestConfig(self._call("ls"), "ok", self._call("ls"), "done"),
+        )
+        human = ScriptedHuman("always")
+
+        reply = await agent.ask("first", tools=[tool_a], hitl_hook=human)
+        human.answer = "n"
+        await reply.ask("second", tools=[tool_b], hitl_hook=human)
+
+        assert human.questions == 2
+        assert sandbox_a.execs == [["ls"]]
+        assert sandbox_b.execs == []

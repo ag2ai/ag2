@@ -14,7 +14,7 @@ from ag2.tools.final import tool
 from ag2.tools.final.function_tool import FunctionTool
 from ag2.tools.sandbox import LocalEnvironment, SandboxFactory
 from ag2.tools.sandbox.adapter import ShellAdapter
-from ag2.tools.sandbox.factory import SingletonFactory
+from ag2.tools.sandbox.factory import IdentityAware, SingletonFactory
 from ag2.tools.tool import Tool
 
 _DESCRIPTION = "Execute a shell command in the working directory: {workdir}"
@@ -155,12 +155,18 @@ def _normalize_patterns(values: list[str] | None) -> list[str] | None:
     return sorted(set(values))
 
 
-def _backend_identity(backend: SandboxFactory) -> list[str]:
-    parts = [f"{type(backend).__module__}.{type(backend).__qualname__}"]
+def _backend_identity(backend: SandboxFactory) -> dict[str, str]:
+    identity: dict[str, str] = {
+        "type": f"{type(backend).__module__}.{type(backend).__qualname__}",
+    }
+    if isinstance(backend, IdentityAware):
+        identity["config"] = backend.backend_identity()
     if isinstance(backend, SingletonFactory):
         sandbox = backend.sandbox
-        parts.append(f"{type(sandbox).__module__}.{type(sandbox).__qualname__}")
-    return parts
+        identity["sandbox_type"] = f"{type(sandbox).__module__}.{type(sandbox).__qualname__}"
+        if isinstance(sandbox, IdentityAware):
+            identity["sandbox_config"] = sandbox.backend_identity()
+    return identity
 
 
 def _policy_digest(backend: SandboxFactory, adapter: ShellAdapter) -> str:

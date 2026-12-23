@@ -15,6 +15,7 @@ from boxd import AsyncBoxd
 
 from ag2.annotations import Variable
 from ag2.tools.builtin._resolve import resolve_variable
+from ag2.tools.sandbox.factory import config_digest
 
 from .sandbox import BoxdSandbox, check_env_names
 
@@ -133,6 +134,20 @@ class BoxdEnvironment:
     def workdir(self) -> PurePosixPath:
         """Machine-side working directory commands and file writes resolve against."""
         return PurePosixPath(self._workdir)
+
+    def backend_identity(self) -> str:
+        """Stable digest of this boxd backend's configuration."""
+        env_vars = self._env_vars if isinstance(self._env_vars, Variable) else (self._env_vars or {})
+        return config_digest({
+            "api_key": self._api_key,
+            "base_url": self._base_url,
+            "region": self._region,
+            "name": self._name,
+            "image": self._image,
+            "env_vars": env_vars,
+            "isolated": self._isolated,
+            "workdir": self._workdir,
+        })
 
     @asynccontextmanager
     async def open(
