@@ -31,6 +31,7 @@ from ag2.eval.sources._spans import (
     SpanEvent,
     spans_to_trace,
 )
+from ag2.eval.trace import TokenUsage
 from ag2.events import (
     HumanInputRequest,
     HumanMessage,
@@ -139,6 +140,7 @@ def _usage_span(
     cache_create: int = 7,
     cache_read: int = 3,
     cache_create_extended: int | None = None,
+    thinking: int | None = None,
 ) -> SpanData:
     attributes: dict[str, object] = {
         ATTR_SPAN_TYPE: SPAN_TYPE_USAGE,
@@ -155,6 +157,8 @@ def _usage_span(
         attributes["gen_ai.usage.cache_read_input_tokens"] = cache_read
     if cache_create_extended is not None:
         attributes["gen_ai.usage.cache_creation_extended_input_tokens"] = cache_create_extended
+    if thinking is not None:
+        attributes["gen_ai.usage.thinking_tokens"] = thinking
     return SpanData(
         name=f"record_usage {kind}",
         span_id=f"usage-{start_ns}",
@@ -178,22 +182,42 @@ def _oi_agent(start_ns: int = 0, end_ns: int = 500 * _MS) -> SpanData:
 
 
 def _oi_llm(
-    start_ns: int, *, content: str = "hi", model: str = "gpt-4o-mini", in_tok: int = 10, out_tok: int = 5
+    start_ns: int,
+    *,
+    content: str = "hi",
+    model: str = "gpt-4o-mini",
+    in_tok: int | None = 10,
+    out_tok: int | None = 5,
+    total: int | None = None,
+    cache_read: int | None = None,
+    cache_write: int | None = None,
+    reasoning: int | None = None,
 ) -> SpanData:
+    attributes: dict[str, object] = {
+        _OI_KIND: "LLM",
+        "llm.output_messages.0.message.content": content,
+        "llm.model_name": model,
+        "llm.provider": "OpenAI",
+    }
+    if in_tok is not None:
+        attributes["llm.token_count.prompt"] = in_tok
+    if out_tok is not None:
+        attributes["llm.token_count.completion"] = out_tok
+    if total is not None:
+        attributes["llm.token_count.total"] = total
+    if cache_read is not None:
+        attributes["llm.token_count.prompt_details.cache_read"] = cache_read
+    if cache_write is not None:
+        attributes["llm.token_count.prompt_details.cache_write"] = cache_write
+    if reasoning is not None:
+        attributes["llm.token_count.completion_details.reasoning"] = reasoning
     return SpanData(
         name="OpenAIChat.invoke",
         span_id=f"oi-llm-{start_ns}",
         parent_id="root",
         start_ns=start_ns,
         end_ns=start_ns + 50 * _MS,
-        attributes={
-            _OI_KIND: "LLM",
-            "llm.output_messages.0.message.content": content,
-            "llm.model_name": model,
-            "llm.provider": "OpenAI",
-            "llm.token_count.prompt": in_tok,
-            "llm.token_count.completion": out_tok,
-        },
+        attributes=attributes,
     )
 
 
@@ -596,6 +620,165 @@ class TestOpenInferenceConvention:
         assert usage_event.kind == "model_call"
         assert usage_event.model == "gpt-4o-mini"
         assert usage_event.provider == "OpenAI"
+
+    def test_cache_read_matches_the_gen_ai_dialect(self) -> None:
+        """Prompt-cache hits on an OpenInference LLM span reach ``trace.tokens.cache_read``."""
+        genai = spans_to_trace([
+            _agent_span(),
+            _usage_span(
+                10 * _MS,
+                kind="model_call",
+                in_tok=1000,
+                out_tok=50,
+                total=1050,
+                cache_create=0,
+                cache_read=800,
+            ),
+        ])
+        openinference = spans_to_trace([
+            _oi_agent(),
+            _oi_llm(100 * _MS, in_tok=1000, out_tok=50, total=1050, cache_read=800),
+        ])
+
+        assert genai.tokens == TokenUsage(input=1000, output=50, cache_read=800)
+        assert openinference.tokens == genai.tokens
+        [response] = openinference.events_of(ModelResponse)
+        [usage_event] = openinference.events_of(UsageEvent)
+        assert response.usage == usage_event.usage
+        assert usage_event.usage == genai.events_of(UsageEvent)[0].usage
+
+    def test_cache_write_matches_the_gen_ai_dialect(self) -> None:
+        """``llm.token_count.prompt_details.cache_write`` is cache creation, as in gen_ai."""
+        genai = spans_to_trace([
+            _agent_span(),
+            _usage_span(
+                10 * _MS,
+                kind="model_call",
+                in_tok=1000,
+                out_tok=50,
+                total=1050,
+                cache_create=40,
+                cache_read=0,
+            ),
+        ])
+        openinference = spans_to_trace([
+            _oi_agent(),
+            _oi_llm(100 * _MS, in_tok=1000, out_tok=50, total=1050, cache_write=40),
+        ])
+
+        assert genai.tokens == TokenUsage(input=1000, output=50, cache_creation=40)
+        assert openinference.tokens == genai.tokens
+        assert openinference.events_of(UsageEvent)[0].usage == genai.events_of(UsageEvent)[0].usage
+
+    def test_reasoning_matches_the_gen_ai_dialect(self) -> None:
+        """``llm.token_count.completion_details.reasoning`` is ``thinking_tokens``, as in gen_ai."""
+        genai = spans_to_trace([
+            _agent_span(),
+            _usage_span(
+                10 * _MS,
+                kind="model_call",
+                in_tok=100,
+                out_tok=30,
+                total=130,
+                cache_create=0,
+                cache_read=0,
+                thinking=18,
+            ),
+        ])
+        openinference = spans_to_trace([
+            _oi_agent(),
+            _oi_llm(100 * _MS, in_tok=100, out_tok=30, total=130, reasoning=18),
+        ])
+
+        assert openinference.events_of(ModelResponse)[0].usage.thinking_tokens == 18
+        assert openinference.events_of(UsageEvent)[0].usage == genai.events_of(UsageEvent)[0].usage
+
+    def test_reported_total_matches_the_gen_ai_dialect(self) -> None:
+        """``llm.token_count.total`` is copied, including when it is not input + output."""
+        genai = spans_to_trace([
+            _agent_span(),
+            _usage_span(
+                10 * _MS,
+                kind="model_call",
+                in_tok=1000,
+                out_tok=50,
+                total=1300,
+                cache_create=0,
+                cache_read=0,
+            ),
+        ])
+        openinference = spans_to_trace([
+            _oi_agent(),
+            _oi_llm(100 * _MS, in_tok=1000, out_tok=50, total=1300),
+        ])
+
+        assert genai.events_of(UsageEvent)[0].usage.total_tokens == 1300
+        assert openinference.events_of(UsageEvent)[0].usage == genai.events_of(UsageEvent)[0].usage
+        assert openinference.tokens.total == 1050
+
+    def test_token_details_sum_across_llm_spans(self) -> None:
+        """Each LLM span contributes its own cache, reasoning, and total counts."""
+        trace = spans_to_trace([
+            _oi_agent(),
+            _oi_llm(100 * _MS, in_tok=100, out_tok=20, total=140, cache_read=80, cache_write=10, reasoning=5),
+            _oi_llm(200 * _MS, in_tok=200, out_tok=30, total=260, cache_read=50, cache_write=15, reasoning=15),
+        ])
+
+        assert trace.tokens == TokenUsage(input=300, output=50, cache_creation=25, cache_read=130)
+        assert sum((event.usage for event in trace.events_of(UsageEvent)), Usage()) == Usage(
+            prompt_tokens=300,
+            completion_tokens=50,
+            total_tokens=400,
+            cache_read_input_tokens=130,
+            cache_creation_input_tokens=25,
+            thinking_tokens=20,
+        )
+
+    def test_missing_token_details_stay_absent(self) -> None:
+        """Prompt and completion alone do not invent cache, reasoning, or a provider total."""
+        trace = spans_to_trace([_oi_agent(), _oi_llm(100 * _MS, in_tok=62, out_tok=14)])
+
+        [usage_event] = trace.events_of(UsageEvent)
+        assert usage_event.usage == Usage(prompt_tokens=62, completion_tokens=14)
+        assert trace.tokens == TokenUsage(input=62, output=14)
+        assert trace.tokens.total == 76
+
+    def test_zero_token_details_are_kept(self) -> None:
+        """An explicit zero is a reported count, distinct from a missing field."""
+        trace = spans_to_trace([
+            _oi_agent(),
+            _oi_llm(100 * _MS, in_tok=10, out_tok=4, total=0, cache_read=0, cache_write=0, reasoning=0),
+        ])
+
+        [usage_event] = trace.events_of(UsageEvent)
+        assert usage_event.usage == Usage(
+            prompt_tokens=10,
+            completion_tokens=4,
+            total_tokens=0,
+            cache_read_input_tokens=0,
+            cache_creation_input_tokens=0,
+            thinking_tokens=0,
+        )
+        assert trace.tokens == TokenUsage(input=10, output=4)
+
+    def test_detail_counts_stand_in_when_prompt_and_completion_are_absent(self) -> None:
+        """A breakdown with no prompt or completion is still an accounting record."""
+        trace = spans_to_trace([
+            _oi_agent(),
+            _oi_llm(100 * _MS, in_tok=None, out_tok=None, total=1050, cache_read=800, cache_write=40, reasoning=12),
+        ])
+
+        expected = Usage(
+            total_tokens=1050,
+            cache_read_input_tokens=800,
+            cache_creation_input_tokens=40,
+            thinking_tokens=12,
+        )
+        [response] = trace.events_of(ModelResponse)
+        [usage_event] = trace.events_of(UsageEvent)
+        assert response.usage == expected
+        assert usage_event.usage == expected
+        assert trace.tokens == TokenUsage(cache_creation=40, cache_read=800)
 
     def test_llm_without_usage_synthesizes_nothing(self) -> None:
         """No counts declared is not the same as a call that cost nothing."""
