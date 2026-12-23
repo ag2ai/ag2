@@ -13,6 +13,7 @@ from ag2.config import (
     BedrockConfig,
     DashScopeConfig,
     GeminiConfig,
+    LiteLLMConfig,
     MistralConfig,
     ModelConfig,
     OllamaConfig,
@@ -95,6 +96,14 @@ _MEDIA: dict[type[object], set[tuple[str, str, BinaryType | None]]] = {
         ("user", "file", None),
         ("tool", "file", None),
     },
+    # LiteLLM requests are built by the Chat Completions mapper.
+    LiteLLMConfig: {
+        ("user", "data", BinaryType.IMAGE),
+        ("user", "url", BinaryType.IMAGE),
+        ("user", "data", BinaryType.AUDIO),
+        ("user", "data", BinaryType.DOCUMENT),
+        ("user", "file", None),
+    },
     OllamaConfig: {("user", "data", BinaryType.IMAGE)},
     XAIConfig: {
         *(("user", source, kind) for source in ("data", "url") for kind in (BinaryType.IMAGE, BinaryType.DOCUMENT)),
@@ -163,7 +172,7 @@ def accepts_input(config: ModelConfig | None, position: str, part: Input) -> boo
                 },
             }
             return kind is not None and part.media_type in supported_media.get(kind, set())
-        if described is OpenAICompletionsConfig and kind is BinaryType.AUDIO:
+        if described in (OpenAICompletionsConfig, LiteLLMConfig) and kind is BinaryType.AUDIO:
             return part.media_type in ("audio/wav", "audio/mpeg", "audio/mp3")
         if described is OpenAIResponsesConfig:
             if kind is BinaryType.AUDIO:

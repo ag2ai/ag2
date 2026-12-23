@@ -18,6 +18,7 @@ class ModelProvider(str, Enum):
     BEDROCK = "bedrock"
     DASHSCOPE = "dashscope"
     GEMINI = "gemini"
+    LITELLM = "litellm"
     MISTRAL = "mistral"
     OLLAMA = "ollama"
     OPENAI = "openai"

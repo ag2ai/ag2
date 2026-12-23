@@ -49,6 +49,11 @@ except ImportError as e:
     VertexAIConfig = missing_optional_dependency("VertexAIConfig", "gemini", e)  # type: ignore[misc]
 
 try:
+    from .litellm import LiteLLMConfig
+except ImportError as e:
+    LiteLLMConfig = missing_optional_dependency("LiteLLMConfig", "litellm", e)  # type: ignore[misc]
+
+try:
     from .mistral import MistralConfig
 except ImportError as e:
     MistralConfig = missing_optional_dependency("MistralConfig", "mistral", e)  # type: ignore[misc]
@@ -83,6 +88,7 @@ __all__ = (
     "GeminiConfig",
     "GeminiDecisionsConfig",
     "LLMClient",
+    "LiteLLMConfig",
     "MistralConfig",
     "ModelConfig",
     "ModelProvider",
