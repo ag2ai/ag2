@@ -9,10 +9,16 @@ A strategy that summarizes well and one that silently drops the session token lo
 
 This is the TRACE method (Trajectory-Relative Agent Context comprEssion), expressed in AG2's events.
 
+!!! warning "Deprecated import path"
+    These examples use `ag2.extensions.compaction_verifier`, which AG2 1.6.0 will remove. Once [ag2-extensions](https://github.com/ag2ai/ag2-extensions){.external-link target="_blank"} is on PyPI, install it without extras and import from `ag2_extensions.compaction_verifier` instead.
+
 ## Installation
 
-!!! note
-    The extension ships with AG2 and uses only the standard library. No additional package or API key is required beyond what your agent itself needs.
+The bundled verifier needs no additional package or API key beyond what your agent itself needs.
+
+```bash
+pip install "ag2<1.6"
+```
 
 ```python linenums="1"
 from ag2.extensions.compaction_verifier import (

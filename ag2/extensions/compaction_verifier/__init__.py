@@ -14,6 +14,8 @@ in AG2's events.
 Maintained by @wuliang211.
 """
 
+from ag2.extensions._compat import warn_moved_extension
+
 from .actions import Action, actions_from_events, call_signature
 from .boundary import (
     Boundary,
@@ -39,6 +41,8 @@ from .environment import Environment, ReplayEnvironment, ReplayMismatchError
 from .report import BoundaryResult, HorizonSummary, Rollout, StrategyReport, VerificationReport
 from .runner import ActionBudget, CompactionVerifier, Recording, run_rollout
 from .stats import Interval, PermutationTestTooLargeError, bootstrap_mean, exact_permutation_test, exact_sign_test
+
+warn_moved_extension(__name__)
 
 __all__ = (
     "Action",

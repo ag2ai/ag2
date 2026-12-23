@@ -5,12 +5,15 @@ sidebarTitle: boxd
 
 The `ag2.extensions.boxd` module runs AG2 shell and code tools on [boxd](https://boxd.sh/?ref=ag2){.external-link target="_blank"} machines. A boxd machine is a full Linux microVM (KVM) with a persistent disk that starts in about a second. The extension implements AG2's native sandbox factory, so one environment keeps its files across tool calls and deletes its machine when you close it.
 
+!!! warning "Deprecated import path"
+    These examples use `ag2.extensions.boxd`, which AG2 1.6.0 will remove. Once [ag2-extensions](https://github.com/ag2ai/ag2-extensions){.external-link target="_blank"} is on PyPI, install `ag2-extensions[boxd]` and import from `ag2_extensions.boxd` instead.
+
 ## Installation
 
 Install AG2, your model provider, and boxd's Python SDK:
 
 ```bash
-pip install "ag2[anthropic]" "boxd>=0.3.0,<1"
+pip install "ag2[anthropic]<1.6" "boxd>=0.3.0,<1"
 ```
 
 Create an API key in the [boxd console](https://boxd.sh/?ref=ag2){.external-link target="_blank"} and export it:
