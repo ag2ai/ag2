@@ -152,6 +152,17 @@ class TestStreamedToolCalls:
             ToolCallEvent(id="call_a", name="get_time", arguments='{"tz": "UTC"}'),
         ])
 
+    async def test_whole_tool_calls_that_all_use_index_zero_stay_separate(self) -> None:
+        result = await _complete([
+            _tool_delta('{"city": "Paris"}', index=0, call_id="call_1", name="get_weather"),
+            _tool_delta('{"city": "Rome"}', index=0, call_id="call_2", name="get_weather"),
+        ])
+
+        assert result.tool_calls == ToolCallsEvent([
+            ToolCallEvent(id="call_1", name="get_weather", arguments='{"city": "Paris"}'),
+            ToolCallEvent(id="call_2", name="get_weather", arguments='{"city": "Rome"}'),
+        ])
+
 
 def get_weather(city: str) -> str:
     return f"Sunny in {city}"
