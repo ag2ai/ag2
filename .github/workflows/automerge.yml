@@ -29,6 +29,12 @@ jobs:
           if ! jq -e --arg head "$HEAD_SHA" 'flatten | length > 0 and last.sha == $head and
             all(.[]; .author.login == "dependabot[bot]" and .commit.verification.verified == true)' \
             <<< "$commits" > /dev/null; then
+            # A maintainer push can leave auto-merge enabled. Recheck the live head and owner before disabling it.
+            pull=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+            if jq -e --arg head "$HEAD_SHA" '.state == "open" and .head.sha == $head and
+              .auto_merge.enabled_by.login == "github-actions[bot]"' <<< "$pull" > /dev/null; then
+              gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --disable-auto
+            fi
             echo 'Not a verified Dependabot head; leaving this PR for manual review.'
             exit 0
           fi
