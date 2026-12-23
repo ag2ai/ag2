@@ -157,6 +157,34 @@ class TestStreamTurn:
 
 @pytest.mark.asyncio
 class TestServerActions:
+    async def test_undeclared_action_runs_on_click_without_entering_the_model_prompt(self) -> None:
+        @a2ui_action(declare=False)
+        def refresh_inventory(item: str, tenant: Annotated[str, Inject("tenant")]) -> JsonObject:
+            return {"updateDataModel": {"surfaceId": "s", "path": "/item", "value": f"{tenant}:{item}"}}
+
+        @a2ui_action
+        def show_inventory() -> str:
+            return "visible"
+
+        config = TrackingConfig(TestConfig("ok"))
+        app = A2UIServer(
+            Agent(name="t", config=config, dependencies={"tenant": "demo"}),
+            actions=[refresh_inventory, show_inventory],
+            transport=RestTransport(encoding="jsonl"),
+            validate_responses=False,
+        )
+        await post_jsonl(app, {"messages": [{"role": "user", "content": "Hello"}]})
+        [call] = config.calls
+        prompt = "\n".join(call.prompt)
+        assert "show_inventory" in prompt
+        assert "refresh_inventory" not in prompt
+
+        frames = await post_jsonl(app, {"a2ui": [click("refresh_inventory", {"item": "A"})]})
+        assert frames == [
+            {"version": "v0.9", "updateDataModel": {"surfaceId": "s", "path": "/item", "value": "demo:A"}}
+        ]
+        assert config.calls == [call]
+
     async def test_server_action_click_runs_handler_and_skips_agent(self) -> None:
         @a2ui_action
         def add_to_basket(good_id: str) -> JsonObject:
