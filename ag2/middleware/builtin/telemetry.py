@@ -5,6 +5,7 @@
 import contextlib
 import json
 from collections.abc import Sequence
+from contextvars import ContextVar
 from dataclasses import asdict, is_dataclass
 from typing import Any
 from uuid import UUID
@@ -200,6 +201,14 @@ def _build_input_messages(events: Sequence[BaseEvent], max_tool_result_chars: in
 # in ``ag2.agent``.
 _usage_watchers: "WeakKeyDictionary[Any, UUID]" = WeakKeyDictionary()
 
+# Factories whose ``on_turn`` is wrapping an ancestor on this task. The same
+# factory is forwarded to as_tool workers as run-level ``ask(middleware=...)``,
+# and must not open a second agent/LLM span under the parent's name — eval
+# traces would then grow an extra ModelResponse attributed to the parent.
+_active_telemetry_factories: ContextVar[frozenset[int]] = ContextVar(
+    "ag2_active_telemetry_factories", default=frozenset()
+)
+
 
 class _UsageRecorder:
     """Keep a weak run owner while accepting local and forwarded accounting."""
@@ -284,6 +293,10 @@ class TelemetryMiddleware(MiddlewareFactory):
         )
 
     def __call__(self, event: BaseEvent, context: Context) -> BaseMiddleware:
+        # Already wrapping an ancestor turn: a no-op instance keeps the worker
+        # in the run without recording a nested invoke_agent under this name.
+        if id(self) in _active_telemetry_factories.get():
+            return BaseMiddleware(event, context)
         return _TelemetryMiddlewareInstance(
             event,
             context,
@@ -294,6 +307,7 @@ class TelemetryMiddleware(MiddlewareFactory):
             provider_name=self._provider_name,
             model_name=self._model_name,
             span_attributes=self._span_attributes,
+            factory_id=id(self),
         )
 
 
@@ -310,6 +324,7 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
         provider_name: str | None,
         model_name: str | None,
         span_attributes: dict[str, str],
+        factory_id: int,
     ) -> None:
         super().__init__(event, context)
         self._turn_context: Any = None
@@ -320,6 +335,7 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
         self._provider_name = provider_name
         self._model_name = model_name
         self._span_attributes = span_attributes
+        self._factory_id = factory_id
 
     async def on_turn(
         self,
@@ -336,34 +352,38 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
         if traceparent:
             parent_ctx = extract({"traceparent": traceparent})
 
-        with self._tracer.start_as_current_span(
-            f"invoke_agent {self._agent_name}",
-            kind=SpanKind.INTERNAL,
-            context=parent_ctx,
-        ) as span:
-            for k, v in self._span_attributes.items():
-                span.set_attribute(k, v)
-            span.set_attribute(ATTR_SPAN_TYPE, SPAN_TYPE_AGENT)
-            span.set_attribute("gen_ai.operation.name", "invoke_agent")
-            span.set_attribute("gen_ai.agent.name", self._agent_name)
-            if self._provider_name:
-                span.set_attribute("gen_ai.provider.name", self._provider_name)
-            if self._model_name:
-                span.set_attribute("gen_ai.request.model", self._model_name)
+        token = _active_telemetry_factories.set(_active_telemetry_factories.get() | {self._factory_id})
+        try:
+            with self._tracer.start_as_current_span(
+                f"invoke_agent {self._agent_name}",
+                kind=SpanKind.INTERNAL,
+                context=parent_ctx,
+            ) as span:
+                for k, v in self._span_attributes.items():
+                    span.set_attribute(k, v)
+                span.set_attribute(ATTR_SPAN_TYPE, SPAN_TYPE_AGENT)
+                span.set_attribute("gen_ai.operation.name", "invoke_agent")
+                span.set_attribute("gen_ai.agent.name", self._agent_name)
+                if self._provider_name:
+                    span.set_attribute("gen_ai.provider.name", self._provider_name)
+                if self._model_name:
+                    span.set_attribute("gen_ai.request.model", self._model_name)
 
-            # Parent late-arriving usage explicitly at this turn, since the
-            # ambient context is gone once the span below closes.
-            self._turn_context = trace.set_span_in_context(span)
-            self._subscribe_usage(context)
+                # Parent late-arriving usage explicitly at this turn, since the
+                # ambient context is gone once the span below closes.
+                self._turn_context = trace.set_span_in_context(span)
+                self._subscribe_usage(context)
 
-            try:
-                response = await call_next(event, context)
-            except Exception as exc:
-                span.record_exception(exc)
-                span.set_status(StatusCode.ERROR, str(exc))
-                raise
+                try:
+                    response = await call_next(event, context)
+                except Exception as exc:
+                    span.record_exception(exc)
+                    span.set_status(StatusCode.ERROR, str(exc))
+                    raise
 
-            return response
+                return response
+        finally:
+            _active_telemetry_factories.reset(token)
 
     def _subscribe_usage(self, context: Context) -> None:
         """Watch the stream for accounting events, replacing this stream's previous watcher.

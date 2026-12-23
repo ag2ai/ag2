@@ -90,6 +90,63 @@ async def test_turn_span_emitted(otel_setup):
     assert span.attributes["gen_ai.agent.name"] == "assistant"
 
 
+def _agent_spans(exporter: _InMemorySpanExporter) -> list[ReadableSpan]:
+    return [s for s in exporter.get_finished_spans() if s.attributes.get("ag2.span.type") == "agent"]
+
+
+@pytest.mark.asyncio()
+async def test_run_level_telemetry_does_not_reinstrument_as_tool_worker(otel_setup):
+    """The same factory is forwarded to as_tool workers as run extras.
+
+    Re-applying it would record a second invoke_agent span under the parent's
+    name, and eval traces would grow an extra ModelResponse attributed to the
+    parent (see test_run_agent_delegation_is_named_by_subagent_names).
+    """
+    exporter, provider = otel_setup
+    worker = Agent("worker", config=TestConfig(ModelResponse(ModelMessage("researched"))))
+    coordinator = Agent(
+        "coordinator",
+        config=TestConfig(
+            ToolCallEvent(name="task_worker", arguments='{"objective": "research X"}'),
+            ModelResponse(ModelMessage("done")),
+        ),
+        tools=[worker.as_tool(description="Delegate research")],
+    )
+
+    telemetry = TelemetryMiddleware(tracer_provider=provider, agent_name="coordinator")
+    await coordinator.ask("Tell me about X", middleware=[telemetry])
+
+    agent_spans = _agent_spans(exporter)
+    assert [s.attributes["gen_ai.agent.name"] for s in agent_spans] == ["coordinator"]
+    llm_spans = [s for s in exporter.get_finished_spans() if s.attributes.get("ag2.span.type") == "llm"]
+    assert len(llm_spans) == 2
+
+
+@pytest.mark.asyncio()
+async def test_workers_own_telemetry_still_nests_under_run_level_parent(otel_setup):
+    """A worker's constructor factory is a different instance, so it still spans."""
+    exporter, provider = otel_setup
+    worker = Agent(
+        "worker",
+        config=TestConfig(ModelResponse(ModelMessage("researched"))),
+        middleware=[TelemetryMiddleware(tracer_provider=provider, agent_name="worker")],
+    )
+    coordinator = Agent(
+        "coordinator",
+        config=TestConfig(
+            ToolCallEvent(name="task_worker", arguments='{"objective": "research X"}'),
+            ModelResponse(ModelMessage("done")),
+        ),
+        tools=[worker.as_tool(description="Delegate research")],
+    )
+
+    telemetry = TelemetryMiddleware(tracer_provider=provider, agent_name="coordinator")
+    await coordinator.ask("Tell me about X", middleware=[telemetry])
+
+    names = sorted(s.attributes["gen_ai.agent.name"] for s in _agent_spans(exporter))
+    assert names == ["coordinator", "worker"]
+
+
 @pytest.mark.asyncio()
 async def test_llm_span_with_usage(otel_setup):
     exporter, provider = otel_setup
