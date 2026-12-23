@@ -24,6 +24,13 @@ CONFIGURED_DEPENDENCIES_CONTEXT_KEY = "__ag2_configured_dependencies__"
 # LLM call: after the agent's own middleware, before anything supplied for the
 # current invocation only (plugin prompts, invocation middleware).
 CONFIGURED_PROMPT_CONTEXT_KEY = "__ag2_configured_prompt__"
+# Per-run extras from ``ask(middleware=..., plugins=..., hitl_hook=...)``.
+# ``run_task`` reads these off the parent context and forwards them so a
+# sub-agent started through ``as_tool`` is still covered by the same run.
+RUN_MIDDLEWARE_CONTEXT_KEY = "__ag2_run_middleware__"
+RUN_PLUGINS_CONTEXT_KEY = "__ag2_run_plugins__"
+RUN_HITL_CONTEXT_KEY = "__ag2_run_hitl__"
+RUN_INVOCATION_CONTEXT_KEYS = frozenset({RUN_MIDDLEWARE_CONTEXT_KEY, RUN_PLUGINS_CONTEXT_KEY, RUN_HITL_CONTEXT_KEY})
 
 
 def _validate_timeout(timeout: float | None) -> None:

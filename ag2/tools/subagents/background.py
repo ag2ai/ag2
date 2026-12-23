@@ -2,8 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Iterable
-from typing import TYPE_CHECKING
+from collections.abc import Iterable, Mapping
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from ag2.annotations import Context
@@ -12,7 +12,7 @@ from ag2.middleware.base import ToolMiddleware
 from ag2.stream import MemoryStream, Stream
 from ag2.tools.final import FunctionTool, tool
 
-from .run_task import run_task
+from .run_task import run_task, snapshot_run_invocation
 from .subagent_tool import StreamFactory, StreamOrFactory, _resolve_stream_argument
 
 if TYPE_CHECKING:
@@ -56,6 +56,7 @@ def background_agent_tool(
     ) -> str:
         task_id = uuid4().hex
         task_stream = stream_factory(agent, ctx) if stream_factory else MemoryStream(history_source=ctx.stream.history)
+        invocation = snapshot_run_invocation(ctx.dependencies)
 
         ctx.spawn_background(
             _run_and_deliver(
@@ -65,6 +66,7 @@ def background_agent_tool(
                 parent_context=ctx,
                 stream=task_stream,
                 task_id=task_id,
+                invocation=invocation,
             )
         )
 
@@ -81,6 +83,7 @@ async def _run_and_deliver(
     parent_context: Context,
     stream: Stream,
     task_id: str,
+    invocation: Mapping[Any, Any],
 ) -> None:
     try:
         result = await run_task(
@@ -90,6 +93,7 @@ async def _run_and_deliver(
             parent_context=parent_context,
             stream=stream,
             task_id=task_id,
+            invocation=invocation,
         )
     except HumanInputError:
         # Unlike a foreground delegation, there's no caller to catch the error.

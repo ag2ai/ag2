@@ -100,6 +100,9 @@ from .utils import (
     CONFIGURED_DEPENDENCIES_CONTEXT_KEY,
     CONFIGURED_PROMPT_CONTEXT_KEY,
     MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY,
+    RUN_HITL_CONTEXT_KEY,
+    RUN_MIDDLEWARE_CONTEXT_KEY,
+    RUN_PLUGINS_CONTEXT_KEY,
 )
 
 logger = logging.getLogger(__name__)
@@ -1506,6 +1509,7 @@ class Agent(PluginTarget, Generic[TResult]):
     ) -> AsyncGenerator[tuple[Callable[[], Awaitable[AgentReply[Any, Any]]], RunLifecycle | None]]:
         """Resolve invocation plugins and bracket their context contributions."""
         context.stream.history._require_replayable()
+        additional_plugins = tuple(additional_plugins)
         plugins = _TurnPlugins(additional_plugins)
         additional_middleware = tuple(additional_middleware)
         validate_knowledge_middleware(chain(self._middleware, plugins.middleware, additional_middleware))
@@ -1517,6 +1521,10 @@ class Agent(PluginTarget, Generic[TResult]):
             # Served entry points (A2A, A2UI, NLIP) build their own context; the
             # running agent is always this one for the duration of the turn.
             _set_for_turn(stack, context.dependencies, AGENT_CONTEXT_DEPENDENCY_KEY, self)
+            # So ``run_task`` can apply the same run extras to a delegated worker.
+            _set_for_turn(stack, context.dependencies, RUN_MIDDLEWARE_CONTEXT_KEY, additional_middleware)
+            _set_for_turn(stack, context.dependencies, RUN_PLUGINS_CONTEXT_KEY, additional_plugins)
+            _set_for_turn(stack, context.dependencies, RUN_HITL_CONTEXT_KEY, hitl_hook)
             # What this agent is configured with, so a delegation can tell it
             # apart from values the caller supplied for this request.
             configured = context.dependencies.get(CONFIGURED_DEPENDENCIES_CONTEXT_KEY, {}) | self._agent_dependencies

@@ -13,7 +13,13 @@ from ag2.events import Usage
 from ag2.exceptions import HumanInputError
 from ag2.scopes import derive_child_variables
 from ag2.stream import MemoryStream, Stream
-from ag2.utils import CONFIGURED_DEPENDENCIES_CONTEXT_KEY
+from ag2.utils import (
+    CONFIGURED_DEPENDENCIES_CONTEXT_KEY,
+    RUN_HITL_CONTEXT_KEY,
+    RUN_INVOCATION_CONTEXT_KEYS,
+    RUN_MIDDLEWARE_CONTEXT_KEY,
+    RUN_PLUGINS_CONTEXT_KEY,
+)
 
 from ._forwarding import PARENT_CANCELLED, DelegationRegistry, Forwarder
 
@@ -46,7 +52,7 @@ def _inherited_dependencies(parent: Mapping[Any, Any], worker_keys: Collection[A
     inherited: dict[Any, Any] = {}
     inherited_configuration: dict[Any, Any] = {}
     for key, value in parent.items():
-        if key == CONFIGURED_DEPENDENCIES_CONTEXT_KEY:
+        if key == CONFIGURED_DEPENDENCIES_CONTEXT_KEY or key in RUN_INVOCATION_CONTEXT_KEYS:
             continue
         if key in configured and configured[key] is value:
             if key in worker_keys:
@@ -55,6 +61,31 @@ def _inherited_dependencies(parent: Mapping[Any, Any], worker_keys: Collection[A
         inherited[key] = value
     inherited[CONFIGURED_DEPENDENCIES_CONTEXT_KEY] = inherited_configuration
     return inherited
+
+
+def snapshot_run_invocation(parent: Mapping[Any, Any]) -> dict[Any, Any]:
+    """Copy run-level ``ask(...)`` extras off a live parent context.
+
+    Background delegations may start after the parent turn restores these keys,
+    so callers that spawn later must snapshot while the parent turn is open.
+    """
+    return {
+        RUN_MIDDLEWARE_CONTEXT_KEY: parent.get(RUN_MIDDLEWARE_CONTEXT_KEY, ()),
+        RUN_PLUGINS_CONTEXT_KEY: parent.get(RUN_PLUGINS_CONTEXT_KEY, ()),
+        RUN_HITL_CONTEXT_KEY: parent.get(RUN_HITL_CONTEXT_KEY),
+    }
+
+
+def _run_ask_kwargs(agent: "Agent[Any]", source: Mapping[Any, Any]) -> dict[str, Any]:
+    """Kwargs that apply the parent's run extras to ``agent.ask``."""
+    hitl_hook = source.get(RUN_HITL_CONTEXT_KEY)
+    if agent._hitl_hook is not None:
+        hitl_hook = None
+    return {
+        "middleware": source.get(RUN_MIDDLEWARE_CONTEXT_KEY) or (),
+        "plugins": source.get(RUN_PLUGINS_CONTEXT_KEY) or (),
+        "hitl_hook": hitl_hook,
+    }
 
 
 async def run_task(
@@ -66,11 +97,14 @@ async def run_task(
     stream: Stream | None = None,
     emit_events: bool = True,
     task_id: str | None = None,
+    invocation: Mapping[Any, Any] | None = None,
 ) -> TaskResult:
     """Run a delegation on its own stream, forwarding all source events upward.
 
     ``emit_events`` suppresses only this delegation's lifecycle, never its usage.
     Source usage is delivered immediately; no subtask rollup is generated.
+    ``invocation`` is a snapshot of the parent's run extras; when omitted they
+    are read from ``parent_context`` (the parent turn must still be open).
     """
     task_id = task_id or uuid4().hex
     task_stream = stream or MemoryStream(history_source=parent_context.stream.history)
@@ -80,12 +114,16 @@ async def run_task(
     registry.register(forwarder)
     dependencies = _inherited_dependencies(parent_context.dependencies, agent.dependencies.keys())
     dependencies[Forwarder] = forwarder
+    extras = _run_ask_kwargs(agent, invocation if invocation is not None else parent_context.dependencies)
     try:
         reply = await agent.ask(
             prompt,
             stream=task_stream,
             dependencies=dependencies,
             variables=derive_child_variables(parent_context.variables),
+            middleware=extras["middleware"],
+            plugins=extras["plugins"],
+            hitl_hook=extras["hitl_hook"],
         )
     except asyncio.CancelledError as exc:
         await forwarder.reject(exc)
