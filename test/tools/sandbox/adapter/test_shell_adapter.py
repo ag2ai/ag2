@@ -48,6 +48,23 @@ class TestShellAdapterFiltering:
         assert "Access denied" in result
         assert sandbox.execs == []  # blocked before reaching the backend
 
+    @pytest.mark.parametrize(
+        ("ignore", "command"),
+        [
+            pytest.param([".env"], "cat .ENV", id="name"),
+            pytest.param(["OUTSIDE_1.txt"], "cat outside_1.TXT", id="name-mixed-case"),
+            pytest.param(["**/.env"], "cat .Env", id="recursive-glob"),
+            pytest.param(["secret*.txt"], "cat SECRET_1.TXT", id="wildcard"),
+            pytest.param(["private"], "cat Private/key.pem", id="directory"),
+        ],
+    )
+    async def test_ignore_ignores_letter_case(self, ignore: list[str], command: str) -> None:
+        # A case-insensitive filesystem opens the ignored file under any spelling of its name.
+        sandbox = RecordingSandbox()
+        adapter = ShellAdapter(sandbox, ignore=ignore)
+        assert "Access denied" in await adapter.run(command)
+        assert sandbox.execs == []
+
     async def test_ignore_allows_non_matching_on_remote_backend(self) -> None:
         sandbox = RecordingSandbox()
         adapter = ShellAdapter(sandbox, ignore=["**/.env"])
