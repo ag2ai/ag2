@@ -486,7 +486,7 @@ agent = Agent(
 
 ## Image Generation
 
-`ImageGenerationTool` instructs the model to generate images inline during a conversation. Generated images are returned via `#!python reply.files`.
+`ImageGenerationTool` instructs OpenAI or Mistral to generate images inline during a conversation. Generated images are returned via `#!python reply.files`.
 
 ```python linenums="1"
 from ag2 import Agent
@@ -508,11 +508,10 @@ agent = Agent(
 
 reply = await agent.ask("Generate a logo for a coffee shop.")
 for image in reply.files:
-    print(image.metadata.get("media_type"), len(image.data))
+    print(image.metadata.get("output_format"), len(image.data))
 ```
 
-!!! note
-    `ImageGenerationTool` is only supported by OpenAI (Responses API). Gemini generates images through a response modality rather than a tool. See [Image Generation](/docs/user-guide/multimodal/image_generation/) for the full guide covering both providers.
+See [Image Generation](/docs/user-guide/multimodal/image_generation/) for OpenAI output formats, Mistral setup, and Gemini's separate image response modality.
 
 ## X Search
 

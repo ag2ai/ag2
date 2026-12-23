@@ -22,6 +22,7 @@ from ag2.mcp.pause import PausedRuns, SuspendedTurn
 from ag2.mcp.sessions import SessionConfig
 from ag2.mcp.testing import connect_modern
 from ag2.stream import MemoryStream
+from ag2.testing import Gate
 
 from ._helpers import (
     Asked,
@@ -32,8 +33,7 @@ from ._helpers import (
     asking_agent,
     declares_elicitation,
     first_text,
-    parks_until_cancelled,
-    settle,
+    held_turn,
 )
 
 # Short enough that a test can outlast it without a meaningful pause, long enough
@@ -62,17 +62,17 @@ class TestTheStatesLifetimeBoundsTheRun:
         """The clock is injected rather than waited on: this is the registry's own bound."""
         clock = Clock()
         runs = PausedRuns(ttl=10.0, clock=clock)
-        closed: list[str] = []
+        gate = Gate()
         abandoned = SuspendedTurn(conversation=None, stream=MemoryStream(), created=runs.now())
-        abandoned.start(parks_until_cancelled(closed))
+        abandoned.start(held_turn(gate))
         runs.register(abandoned)
-        await settle()
+        await gate.wait_until_running()
 
         clock.advance(11.0)
         runs.register(SuspendedTurn(conversation=None, stream=MemoryStream(), created=runs.now()))
-        await settle()
 
-        assert closed == ["closed"], "the expired run's turn scope was left open"
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(abandoned.advance(), timeout=5)
         assert runs.take(abandoned.id) is None
 
     async def test_a_run_that_pauses_again_is_held_for_its_newest_state(self) -> None:
@@ -83,11 +83,11 @@ class TestTheStatesLifetimeBoundsTheRun:
         """
         clock = Clock()
         runs = PausedRuns(ttl=10.0, clock=clock)
-        closed: list[str] = []
+        gate = Gate()
         turn = SuspendedTurn(conversation=None, stream=MemoryStream(), created=runs.now())
-        turn.start(parks_until_cancelled(closed))
+        turn.start(held_turn(gate))
         runs.register(turn)
-        await settle()
+        await gate.wait_until_running()
 
         clock.advance(8.0)
         # A round arrives, does not finish the turn, and the run pauses again
@@ -98,10 +98,11 @@ class TestTheStatesLifetimeBoundsTheRun:
         # Sixteen seconds since the first pause, eight since the last one.
         clock.advance(8.0)
         runs.register(SuspendedTurn(conversation=None, stream=MemoryStream(), created=runs.now()))
-        await settle()
 
-        assert closed == [], "a run resumable by the state its client holds was reclaimed"
         assert runs.take(turn.id) is turn
+        gate.release()
+        await asyncio.wait_for(turn.advance(), timeout=5)
+        assert not gate.cancelled, "a run resumable by the state its client holds was reclaimed"
 
     async def test_a_run_is_reclaimed_when_its_conversation_is_evicted(self) -> None:
         """Neither bound elapsed — the registry that names the conversation dropped it."""
@@ -114,7 +115,7 @@ class TestTheStatesLifetimeBoundsTheRun:
             # A second call names no conversation, so it mints one — and the
             # registry holds one, so the abandoned run's conversation goes.
             await ask(session)
-            await settle()
+            await asked.wait_until_finished()
 
             assert asked.outcomes == ["CancelledError"], "the abandoned run outlived its conversation"
 
@@ -127,33 +128,21 @@ class TestTheTwoBoundsDoNotFight:
     async def test_the_input_timeout_spans_the_clients_side_of_the_round_trip(self) -> None:
         """``context.input(timeout=)`` keeps its meaning, now measured across the wire."""
         asked = Asked()
-        server = MCPServer(asking_agent(asked, timeout=BRIEF))
-
-        async with connect_modern(server, raise_exceptions=False, elicitation_callback=declares_elicitation) as session:
-            first = await ask(session)
-            assert isinstance(first, InputRequiredResult)
-            await asyncio.sleep(PAST_BRIEF)
-            late = await answer(session, first, accepting("blue"))
-
-        assert asked.outcomes == ["HumanInputTimeoutError"]
-        assert not isinstance(late, InputRequiredResult)
-        assert late.is_error is True
-        assert "Nobody answered the human-input request" in first_text(late)
-
-    async def test_a_timed_out_turn_reports_the_timeout_and_not_an_expired_state(self) -> None:
-        """The state is still valid, so the answer arrives — and finds the turn already over."""
         server = MCPServer(
-            asking_agent(timeout=BRIEF),
+            asking_agent(asked, timeout=BRIEF),
             request_state_security=RequestStateSecurity.ephemeral(ttl=30.0),
         )
 
         async with connect_modern(server, raise_exceptions=False, elicitation_callback=declares_elicitation) as session:
             first = await ask(session)
             assert isinstance(first, InputRequiredResult)
-            await asyncio.sleep(PAST_BRIEF)
+            await asked.wait_until_finished()
             late = await answer(session, first, accepting("blue"))
 
+        assert asked.outcomes == ["HumanInputTimeoutError"]
+        assert not isinstance(late, InputRequiredResult)
         assert late.is_error is True
+        assert "Nobody answered the human-input request" in first_text(late)
         assert "requestState" not in first_text(late)
 
     async def test_an_expired_state_reclaims_the_turn_without_a_second_failure(self) -> None:
@@ -168,9 +157,7 @@ class TestTheTwoBoundsDoNotFight:
             first = await ask(session)
             assert isinstance(first, InputRequiredResult)
             await asyncio.sleep(PAST_BRIEF)
-            # A fresh call sweeps the registry, which is where the unreachable
-            # run is reclaimed.
+            # A fresh call sweeps the registry, reclaiming the unreachable run.
             await ask(session)
-            await settle()
-
-        assert asked.outcomes == ["CancelledError"], "the reclaimed run reported a timeout as well"
+            await asked.wait_until_finished()
+            assert asked.outcomes == ["CancelledError"], "the reclaimed run reported a timeout as well"

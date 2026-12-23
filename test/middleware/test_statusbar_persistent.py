@@ -5,7 +5,6 @@
 import asyncio
 import json
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass, field
 from typing import Annotated, Any
 
 import pytest
@@ -44,7 +43,7 @@ from ag2.middleware import (
 )
 from ag2.plugin import Plugin
 from ag2.policies import ConversationPolicy, SlidingWindowPolicy
-from ag2.testing import TestConfig, TrackingConfig
+from ag2.testing import Gate, TestConfig, TrackingConfig
 from test._helpers import DurableReasoning, ProviderTurnState
 
 
@@ -380,17 +379,10 @@ async def test_provider_failure_keeps_already_committed_observation() -> None:
     assert len(config.calls) == 1
 
 
-@dataclass
-class Gate:
-    started: asyncio.Event = field(default_factory=asyncio.Event)
-    release: asyncio.Event = field(default_factory=asyncio.Event)
-
-
 class WaitForModel(BaseMiddleware):
     async def on_llm_call(self, call_next: LLMCall, events: Sequence[BaseEvent], context: Context) -> ModelResponse:
-        gate = context.dependencies["gate"]
-        gate.started.set()
-        await gate.release.wait()
+        gate: Gate = context.dependencies["gate"]
+        await gate.pause()
         return await call_next(events, context)
 
 
@@ -401,7 +393,7 @@ async def test_cancellation_keeps_prepared_observation() -> None:
     stream = MemoryStream()
     gate = Gate()
     task = asyncio.create_task(agent.ask("start", stream=stream, dependencies={"gate": gate}))
-    await gate.started.wait()
+    await gate.wait_until_running()
 
     task.cancel()
     with pytest.raises(asyncio.CancelledError):

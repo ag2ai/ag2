@@ -100,10 +100,10 @@ from autogen import ConversableAgent, GroupChat  # classic agent classes
 from autogen import AssistantAgent, UserProxyAgent
 ```
 
-Classic remains maintained and installable. **Your existing code keeps working** — pin the classic distribution instead of `ag2>=1.0`:
+To keep using AG2 Classic, install the [`autogen` package on PyPI](https://pypi.org/project/autogen/) instead of `ag2>=1.0`:
 
 ```bash
-pip install ag2-classic
+pip install autogen
 ```
 
 > [!NOTE]

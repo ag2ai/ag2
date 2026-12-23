@@ -13,29 +13,28 @@ shared code, and what is tested here is that this transport reaches them.
 
 import asyncio
 from base64 import b64encode
-from typing import Any
 
-import httpx
 import pytest
 from dirty_equals import IsPartialDict, IsStr
 
 pytest.importorskip("ag_ui")
 pytest.importorskip("starlette")
 
-from ag_ui.core import PROTOCOL_VERSION  # noqa: E402
+from ag_ui.core import PROTOCOL_VERSION
 
-from ag2 import Agent, Context  # noqa: E402
-from ag2.a2ui import A2UIServer  # noqa: E402
-from ag2.a2ui.transports import AgUiTransport  # noqa: E402
-from ag2.ag_ui import NOT_PROVEN, TOOL_CALL_REASON, UNSUPPORTED_PROTOCOL_VERSION, Retention  # noqa: E402
+from ag2 import Agent, Context
+from ag2.a2ui import A2UIServer
+from ag2.a2ui.transports import AgUiTransport
+from ag2.ag_ui import NOT_PROVEN, TOOL_CALL_REASON, UNSUPPORTED_PROTOCOL_VERSION, Retention
 from ag2.ag_ui.interrupts import AG2_METADATA_KEY, PROOF_KEY
-from ag2.config.gemini.events import GeminiToolCallEvent  # noqa: E402
-from ag2.events import HumanInputRequest, ToolCallEvent  # noqa: E402
-from ag2.exceptions import HumanInputError  # noqa: E402
-from ag2.middleware import approval_required  # noqa: E402
-from ag2.testing import TestConfig  # noqa: E402
-from test.ag_ui.harness import only, outcome_of, sole_interrupt, types_of  # noqa: E402
-from test.ag_ui.serving import (  # noqa: E402
+from ag2.config.gemini.events import GeminiToolCallEvent
+from ag2.events import HumanInputRequest, ToolCallEvent
+from ag2.exceptions import HumanInputError
+from ag2.hitl import HumanHook
+from ag2.middleware import approval_required
+from ag2.testing import TestConfig
+from test.ag_ui.harness import only, outcome_of, sole_interrupt, types_of
+from test.ag_ui.serving import (
     QUESTION,
     Asked,
     Clock,
@@ -48,32 +47,28 @@ from test.ag_ui.serving import (  # noqa: E402
     shut_down,
 )
 
+from .._helpers import A2UI_RESPONSE, rest_client
+
 pytestmark = pytest.mark.asyncio
 
 TTL = 60.0
-_CATALOG = "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json"
-_A2UI_RESPONSE = (
-    "Here is your UI.\n<a2ui-json>\n"
-    f'[{{"version": "v0.9", "createSurface": {{"surfaceId": "s1", "catalogId": "{_CATALOG}"}}}}]\n'
-    "</a2ui-json>"
-)
 
 
-def asking_server(*, timeout: float | None = None, **server_kwargs: Any) -> tuple[A2UIServer, Asked]:
+def asking_server(*, transport: AgUiTransport, hitl_hook: HumanHook | None = None) -> tuple[A2UIServer, Asked]:
     """An A2UI server whose agent puts a question to the human mid-turn."""
     asked = Asked()
 
     agent = Agent(
         "test_agent",
-        config=TestConfig(ToolCallEvent(name="ask_human", arguments="{}"), _A2UI_RESPONSE),
-        **server_kwargs.pop("agent_kwargs", {}),
+        config=TestConfig(ToolCallEvent(name="ask_human", arguments="{}"), A2UI_RESPONSE),
+        hitl_hook=hitl_hook,
     )
 
     @agent.tool
     async def ask_human(context: Context) -> str:
         """Put the question to the human and report the answer."""
         try:
-            asked.answers.append(await context.input(QUESTION, timeout=timeout))
+            asked.answers.append(await context.input(QUESTION))
         except asyncio.CancelledError:
             asked.ended("cancelled")
             raise
@@ -82,8 +77,7 @@ def asking_server(*, timeout: float | None = None, **server_kwargs: Any) -> tupl
             raise
         return asked.answers[-1]
 
-    server = A2UIServer(agent, **server_kwargs)
-    return server, asked
+    return A2UIServer(agent, transport=transport), asked
 
 
 class TestAQuestionIsAskedAndAnswered:
@@ -123,7 +117,7 @@ class TestAQuestionIsAskedAndAnswered:
         async def hook(event: HumanInputRequest) -> str:
             return "green"
 
-        app, asked = asking_server(transport=AgUiTransport(), agent_kwargs={"hitl_hook": hook})
+        app, asked = asking_server(transport=AgUiTransport(), hitl_hook=hook)
 
         events = await post_run(app, run_body(thread_id="t1", run_id="r1"))
 
@@ -132,7 +126,7 @@ class TestAQuestionIsAskedAndAnswered:
         assert "RUN_ERROR" not in types_of(events)
 
     async def test_a_run_that_asks_nothing_states_a_success_outcome(self) -> None:
-        agent = Agent("test_agent", config=TestConfig(_A2UI_RESPONSE))
+        agent = Agent("test_agent", config=TestConfig(A2UI_RESPONSE))
         app = A2UIServer(agent, transport=AgUiTransport())
 
         events = await post_run(app, run_body(thread_id="t1", run_id="r1"))
@@ -187,8 +181,7 @@ class TestParityWithTheOtherTransport:
     async def test_it_declares_the_interrupt_capability(self) -> None:
         app, _ = asking_server(transport=AgUiTransport())
 
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://a2ui.test") as client:
+        async with rest_client(app) as client:
             response = await client.get("/")
 
         assert response.status_code == 200
@@ -223,7 +216,7 @@ class TestAToolCallAsksForApproval:
         ran: list[str] = []
         agent = Agent(
             "test_agent",
-            config=TestConfig(ToolCallEvent(name="delete_everything", arguments='{"path": "/"}'), _A2UI_RESPONSE),
+            config=TestConfig(ToolCallEvent(name="delete_everything", arguments='{"path": "/"}'), A2UI_RESPONSE),
         )
 
         @agent.tool(middleware=[approval_required()])
@@ -288,7 +281,7 @@ def _delegating_server(worker: Agent) -> A2UIServer:
     """An A2UI server whose agent delegates once to `worker`, then answers with a surface."""
     parent = Agent(
         "parent",
-        config=TestConfig(ToolCallEvent(name="task_worker", arguments='{"objective": "find out"}'), _A2UI_RESPONSE),
+        config=TestConfig(ToolCallEvent(name="task_worker", arguments='{"objective": "find out"}'), A2UI_RESPONSE),
         tools=[worker.as_tool(description="Delegate to the worker.")],
     )
     return A2UIServer(parent, transport=AgUiTransport())
@@ -303,9 +296,13 @@ class TestDelegations:
         events = await post_run(app, run_body(thread_id="t1", run_id="r1"))
 
         started = only(events, "SUBAGENT_STARTED")
-        assert started == IsPartialDict({"subagentRunId": IsStr(), "name": "worker", "description": "find out"})
-        assert started["parentToolCallId"] == IsStr()
-        assert only(events, "TOOL_CALL_START")["toolCallId"] == started["parentToolCallId"]
+        assert started == IsPartialDict({
+            "subagentRunId": IsStr(),
+            "name": "worker",
+            "description": "find out",
+            "parentToolCallId": IsStr(),
+        })
+        assert only(events, "TOOL_CALL_START") == IsPartialDict({"toolCallId": started["parentToolCallId"]})
         assert only(events, "SUBAGENT_FINISHED") == IsPartialDict({
             "subagentRunId": started["subagentRunId"],
             "result": "researched",
@@ -360,12 +357,10 @@ class TestDelegations:
         app = _delegating_server(worker)
 
         first = await post_run(app, run_body(thread_id="t1", run_id="r1"))
-        second = await post_run(
-            app, run_body(thread_id="t1", run_id="r2", text=None, resume=answer(sole_interrupt(first), "blue"))
-        )
+        interrupt = sole_interrupt(first)
+        second = await post_run(app, run_body(thread_id="t1", run_id="r2", text=None, resume=answer(interrupt, "blue")))
 
         invocation = only(first, "SUBAGENT_STARTED")["subagentRunId"]
-        interrupt = sole_interrupt(first)
         assert interrupt == IsPartialDict({"subagentRunId": invocation})
         assert only(first, "SUBAGENT_FINISHED") == IsPartialDict({
             "subagentRunId": invocation,

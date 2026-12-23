@@ -39,7 +39,7 @@ from ._run_lifecycle import RunLifecycle
 from .annotations import Context
 from .assembly import AssemblerMiddleware, AssemblyPolicy
 from .config import LLMClient, ModelConfig
-from .context import StreamId
+from .context import StreamId, _TurnState
 from .events import (
     BaseEvent,
     DrainedModelRequest,
@@ -1510,6 +1510,10 @@ class Agent(PluginTarget, Generic[TResult]):
         additional_middleware = tuple(additional_middleware)
         validate_knowledge_middleware(chain(self._middleware, plugins.middleware, additional_middleware))
         async with _get_stream_turn_lock(context.stream), AsyncExitStack() as stack:
+            # Clear even references held by tool contexts on cancellation or failure.
+            stack.callback(setattr, context, "_turn_state", context._turn_state)
+            context._turn_state = _TurnState()
+            stack.callback(context._turn_state.close)
             # Served entry points (A2A, A2UI, NLIP) build their own context; the
             # running agent is always this one for the duration of the turn.
             _set_for_turn(stack, context.dependencies, AGENT_CONTEXT_DEPENDENCY_KEY, self)
@@ -1871,7 +1875,7 @@ async def _execute_turn(event: BaseEvent, context: Context) -> ModelResponse:
     if isinstance(event, ModelRequest):
         leftover = _drain_pending(context)
         if leftover is not None:
-            event = ModelRequest([*leftover.parts, *event.parts], origin=event.origin)
+            event = ModelRequest([*leftover.parts, *event.parts], origin=event.origin, starts_turn=event.starts_turn)
 
     # Sending the event triggers _call_client via the stream subscriber,
     # which drains any pending enqueued input before the LLM call.
@@ -1918,7 +1922,7 @@ def _drain_pending(context: Context) -> ModelRequest | None:
     Returns ``None`` if the queue was empty (so callers can short-circuit).
     Multiple enqueues are merged because the wire form only cares about the
     flat list of parts — one merged request keeps history compact. The merged
-    request is user input if any queued message was.
+    request continues the current turn; it is user input if any queued message was.
     """
     queue = context.pending_messages
     if not queue:
@@ -1926,7 +1930,7 @@ def _drain_pending(context: Context) -> ModelRequest | None:
     parts: list[Input] = [part for request in queue for part in request.parts]
     origin: RequestOrigin = "user" if any(request.origin == "user" for request in queue) else "service"
     queue.clear()
-    return ModelRequest(parts, origin=origin)
+    return ModelRequest(parts, origin=origin, starts_turn=False)
 
 
 @asynccontextmanager

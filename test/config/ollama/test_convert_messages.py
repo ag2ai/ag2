@@ -41,11 +41,9 @@ def _model_response_with_tool_call(arguments: str | None) -> ModelResponse:
     )
 
 
-class TestConvertMessagesEmptyArguments:
-    """json.loads must not crash on empty or None tool call arguments."""
-
-    @pytest.mark.parametrize("arguments", ["", None])
-    def test_empty_arguments_produce_empty_dict(self, arguments: str | None) -> None:
+class TestReplayToolArguments:
+    @pytest.mark.parametrize("arguments", ["", None, '{"category": ', "[]"])
+    def test_missing_or_invalid_arguments_replay_as_empty_dict(self, arguments: str | None) -> None:
         result = convert_messages([], [_model_response_with_tool_call(arguments)], SerializerCls)
 
         assert result[0] == IsPartialDict({

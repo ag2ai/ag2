@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
-import json
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Literal, TypeVar, cast
 
@@ -36,6 +35,7 @@ from openai.types.responses import (
     ResponseFunctionShellToolCall,
     ResponseFunctionToolCallParam,
     ResponseIncludable,
+    ResponseInputAudioURLParam,
     ResponseInputContentParam,
     ResponseInputFileContentParam,
     ResponseInputFileParam,
@@ -44,6 +44,7 @@ from openai.types.responses import (
     ResponseInputItemParam,
     ResponseInputTextContentParam,
     ResponseInputTextParam,
+    ResponseMediaUserMessageParam,
     ResponseTextConfigParam,
     ResponseUsage,
     SkillReferenceParam,
@@ -227,7 +228,7 @@ def events_to_responses_input(
                                 "image_url": f"data:{part.media_type};base64,{b64}",
                             }
                             blocks.append(output_image)
-                        elif part.kind in (BinaryType.DOCUMENT, BinaryType.BINARY):
+                        elif _is_responses_file_data(part):
                             # input_file with file_data *requires* filename.
                             output_file: ResponseInputFileContentParam = {
                                 "type": "input_file",
@@ -324,7 +325,21 @@ def events_to_responses_input(
                         detail = _image_detail(inp, _RESPONSES_IMAGE_DETAILS, "openai-responses")
                         result.append(_user_message(_input_image(f"data:{inp.media_type};base64,{b64}", detail)))
 
-                    elif inp.kind in (BinaryType.DOCUMENT, BinaryType.BINARY):
+                    elif inp.kind == BinaryType.AUDIO:
+                        if inp.media_type not in ("audio/wav", "audio/mpeg"):
+                            raise UnsupportedInputError(f"BinaryInput({inp.media_type})", "openai-responses")
+                        audio: ResponseInputAudioURLParam = {
+                            "type": "input_audio",
+                            "audio_url": f"data:{inp.media_type};base64,{b64}",
+                        }
+                        audio_message: ResponseMediaUserMessageParam = {
+                            "type": "message",
+                            "role": "user",
+                            "content": [audio],
+                        }
+                        result.append(audio_message)
+
+                    elif _is_responses_file_data(inp):
                         # input_file with file_data *requires* filename.
                         file_data_input: ResponseInputFileParam = {
                             "type": "input_file",
@@ -356,6 +371,11 @@ def events_to_responses_input(
             result.append(_user_message(_input_text(text)))
 
     return result
+
+
+def _is_responses_file_data(part: BinaryInput) -> bool:
+    # Generic binary input must not route audio bytes through input_file.
+    return part.kind in (BinaryType.DOCUMENT, BinaryType.BINARY) and not part.media_type.lower().startswith("audio/")
 
 
 def _easy_message(
@@ -520,7 +540,7 @@ def _assistant_message(message: ModelResponse) -> ChatCompletionAssistantMessage
             {
                 "id": call.id,
                 "type": "function",
-                "function": {"arguments": json.dumps(call.serialized_arguments), "name": call.name},
+                "function": {"arguments": call.replay_arguments(), "name": call.name},
             }
             for call in message.tool_calls.calls
         ]

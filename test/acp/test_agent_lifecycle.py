@@ -3,56 +3,21 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-from collections.abc import Sequence
-from typing import Any, Self
+from typing import Any
 
 import acp
 import pytest
 from acp import schema
+from acp.client.router import build_client_router
 from acp.core import ClientSideConnection
 
 from ag2 import Agent, Context
 from ag2.acp import ACPAgent, SessionConfig
 from ag2.acp.guard import serve
 from ag2.acp.testing import RecordingClient, connect, duplex
-from ag2.config import LLMClient, ModelConfig
-from ag2.events import BaseEvent, ModelResponse, ToolCallEvent
+from ag2.events import ToolCallEvent
 from ag2.history import MemoryStorage
-from ag2.testing import TestConfig
-
-
-class _HeldClient(LLMClient):
-    """Parks inside the LLM call and records whether the turn was cancelled there."""
-
-    def __init__(self, entered: asyncio.Event, cancelled: asyncio.Event) -> None:
-        self.entered = entered
-        self.cancelled = cancelled
-
-    async def __call__(self, messages: Sequence[BaseEvent], context: Context, **kwargs: Any) -> ModelResponse:
-        self.entered.set()
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            self.cancelled.set()
-            raise
-        raise AssertionError("the held turn was never meant to finish")  # pragma: no cover
-
-
-class _HeldConfig(ModelConfig):
-    """A config whose turns hang until something cancels them."""
-
-    def __init__(self) -> None:
-        self.entered = asyncio.Event()
-        self.cancelled = asyncio.Event()
-
-    def copy(self) -> Self:
-        return self
-
-    def create(self) -> _HeldClient:
-        return _HeldClient(self.entered, self.cancelled)
-
-    def create_files_client(self) -> None:
-        raise NotImplementedError
+from ag2.testing import Gate, TestConfig
 
 
 class _StaticAgent:
@@ -127,32 +92,33 @@ class TestSessionsDoNotOutliveTheirConnection:
 @pytest.mark.asyncio
 class TestTeardownStopsLiveWork:
     async def test_a_turn_still_running_at_disconnect_is_cancelled(self) -> None:
-        config = _HeldConfig()
-        server = ACPAgent(Agent("workie", config=config))
+        gate = Gate()
+        server = ACPAgent(Agent("workie", config=TestConfig(gate, "never delivered")))
 
         async with connect(server) as (conn, _):
             session = await conn.new_session(cwd="/tmp")
             turn = asyncio.create_task(
                 conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="slow")])
             )
-            await asyncio.wait_for(config.entered.wait(), timeout=5)
+            await gate.wait_until_running()
 
-        assert config.cancelled.is_set()
+        assert gate.cancelled
+        assert gate.running == 0
         # The request dies with the connection instead of being answered.
         with pytest.raises(ConnectionError):
             await asyncio.wait_for(turn, timeout=5)
 
     async def test_a_busy_session_is_still_dropped_from_the_registry(self) -> None:
         """A turn in flight must not be able to hold its connection's scope open."""
-        config = _HeldConfig()
-        server = ACPAgent(Agent("workie", config=config))
+        gate = Gate()
+        server = ACPAgent(Agent("workie", config=TestConfig(gate, "never delivered")))
 
         async with connect(server) as (conn, _):
             session = await conn.new_session(cwd="/tmp")
             turn = asyncio.create_task(
                 conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="slow")])
             )
-            await asyncio.wait_for(config.entered.wait(), timeout=5)
+            await gate.wait_until_running()
 
         assert len(server.sessions) == 0
         with pytest.raises(ConnectionError):
@@ -213,6 +179,42 @@ class TestDurableHistoryIsDropped:
         assert await store.stream(session).history.get_events() != []
 
 
+class _FileClient(RecordingClient):
+    async def read_text_file(self, **kwargs: Any) -> schema.ReadTextFileResponse:
+        return schema.ReadTextFileResponse(content=kwargs["path"])
+
+
+@pytest.mark.asyncio
+async def test_recording_client_forwards_sdk_calls_to_keyword_only_overrides() -> None:
+    client = _FileClient().as_client()
+    response = await client.read_text_file("session", "/notes.txt")
+    assert response == schema.ReadTextFileResponse(content="/notes.txt")
+
+
+class _TerminalClient(RecordingClient):
+    async def terminal_output(
+        self, *, session_id: str, terminal_id: str, **kwargs: Any
+    ) -> schema.TerminalOutputResponse:
+        return schema.TerminalOutputResponse(output=f"{session_id}:{terminal_id}", truncated=False)
+
+
+@pytest.mark.asyncio
+class TestRecordingClientTerminals:
+    async def test_sdk_dispatches_to_the_recorders_keyword_only_handler(self) -> None:
+        router = build_client_router(_TerminalClient().as_client())
+        response = await router("terminal/output", {"sessionId": "s", "terminalId": "t"}, is_notification=False)
+        assert response == schema.TerminalOutputResponse(output="s:t", truncated=False)
+
+    @pytest.mark.parametrize(
+        ("method", "expected"),
+        [("terminal/output", None), ("terminal/wait_for_exit", None), ("terminal/release", {}), ("terminal/kill", {})],
+    )
+    async def test_absent_handlers_keep_the_sdk_defaults(self, method: str, expected: object) -> None:
+        router = build_client_router(RecordingClient().as_client())
+        response = await router(method, {"sessionId": "s", "terminalId": "t"}, is_notification=False)
+        assert response == expected
+
+
 @pytest.mark.asyncio
 class TestServeOverStreams:
     """``run_stdio``'s own path: the Client goes away, nothing cancels the server."""
@@ -221,7 +223,7 @@ class TestServeOverStreams:
         server = ACPAgent(Agent("workie", config=TestConfig("ok")))
         (agent_r, agent_w), (client_r, client_w) = await duplex()
         served = asyncio.create_task(serve(server.bind, agent_r, agent_w))
-        conn = ClientSideConnection(lambda _agent: RecordingClient(), client_w, client_r)
+        conn = ClientSideConnection(RecordingClient().as_client(), client_w, client_r)
 
         try:
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
@@ -241,7 +243,7 @@ class TestServeOverStreams:
         agent = _StaticAgent()
         (agent_r, agent_w), (client_r, client_w) = await duplex()
         served = asyncio.create_task(serve(agent, agent_r, agent_w))
-        conn = ClientSideConnection(lambda _agent: RecordingClient(), client_w, client_r)
+        conn = ClientSideConnection(RecordingClient().as_client(), client_w, client_r)
 
         try:
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
@@ -264,7 +266,7 @@ class TestBackgroundWorkBelongsToTheSession:
     """
 
     @staticmethod
-    def _spawning_agent(ran: list[str]) -> Agent:
+    def _spawning_agent(gate: Gate) -> Agent:
         agent = Agent(
             "workie",
             config=TestConfig(ToolCallEvent(name="spawn", arguments="{}"), "ok", "ok"),
@@ -273,12 +275,7 @@ class TestBackgroundWorkBelongsToTheSession:
         @agent.tool
         async def spawn(ctx: Context) -> str:
             """Start work that deliberately outlives this turn."""
-
-            async def later() -> None:
-                await asyncio.sleep(0.05)
-                ran.append("done")
-
-            ctx.spawn_background(later())
+            ctx.spawn_background(gate.pause())
             return "spawned"
 
         return agent
@@ -297,16 +294,16 @@ class TestBackgroundWorkBelongsToTheSession:
 
     async def test_closing_a_session_stops_its_background_work(self) -> None:
         """Otherwise a closed conversation keeps reaching the outside world."""
-        ran: list[str] = []
-        server = ACPAgent(self._spawning_agent(ran))
+        gate = Gate()
+        server = ACPAgent(self._spawning_agent(gate))
 
         async with connect(server) as (conn, _):
             created = await conn.new_session(cwd="/tmp")
             await conn.prompt(session_id=created.session_id, prompt=[schema.TextContentBlock(type="text", text="go")])
+            await gate.wait_until_running()
             await server.sessions.close(created.session_id)
-            await asyncio.sleep(0.2)
-
-        assert ran == []
+            assert gate.cancelled
+            assert gate.running == 0
 
     async def test_a_turn_does_not_leave_its_forwarder_behind(self) -> None:
         """The stream outlives the turn now, so the subscriber must be released.

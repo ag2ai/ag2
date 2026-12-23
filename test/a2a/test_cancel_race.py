@@ -40,11 +40,11 @@ from ag2.a2a.extension import MIME_TOOL_CALL
 from ag2.a2a.mappers.events import chunk_to_text_artifact
 from ag2.a2a.mappers.messages import build_user_message
 from ag2.a2a.mappers.parts import is_data_part_with_mime
-from ag2.a2a.testing import ObservedAgentExecutor, TaskStatusRecorder, TurnGate
+from ag2.a2a.testing import ObservedAgentExecutor, TaskStatusRecorder
 from ag2.context import ConversationContext
-from ag2.events import ClientToolCallEvent, ModelMessageChunk, TextInput, ToolCallEvent
+from ag2.events import BaseEvent, ClientToolCallEvent, ModelMessageChunk, TextInput, ToolCallEvent
 from ag2.observers import observer
-from ag2.testing import TestConfig
+from ag2.testing import Gate, TestConfig
 from ag2.tools.final.function_tool import FunctionDefinition, FunctionToolSchema
 
 _TASK_ID = "task-1"
@@ -153,28 +153,21 @@ class _PauseOnStatus:
 
     def __init__(self, state: TaskState) -> None:
         self.state = state
-        self.paused = asyncio.Event()
-        self._resumed = asyncio.Event()
+        self.gate = Gate()
 
     async def on_status(self, event: A2ATaskStatusUpdate) -> None:
         if event.state == self.state:
-            self.paused.set()
-            await self._resumed.wait()
-
-    def resume(self) -> None:
-        self._resumed.set()
+            await self.gate.pause()
 
 
 class _PausingArtifactQueue(_RecordingQueue):
     def __init__(self) -> None:
         super().__init__()
-        self.started = asyncio.Event()
-        self.release = asyncio.Event()
+        self.gate = Gate()
 
     async def enqueue_event(self, event: Event) -> None:
-        if isinstance(event, TaskArtifactUpdateEvent) and not self.started.is_set():
-            self.started.set()
-            await self.release.wait()
+        if isinstance(event, TaskArtifactUpdateEvent) and not self.gate.entered:
+            await self.gate.pause()
         await super().enqueue_event(event)
 
 
@@ -197,14 +190,12 @@ class _DropAndCancel:
 
 class _SendClientCall:
     def __init__(self) -> None:
-        self.started = asyncio.Event()
-        self.release = asyncio.Event()
+        self.gate = Gate()
         self.sender: asyncio.Task[None] | None = None
         self.recovered = False
 
     async def ask_remote(self, context: Context) -> str:
-        self.started.set()
-        await self.release.wait()
+        await self.gate.pause()
         self.sender = asyncio.create_task(context.send(ClientToolCallEvent(name="lookup", arguments="{}")))
         try:
             await self.sender
@@ -231,10 +222,10 @@ class TestCancelRacingTheTurn:
         draining: asyncio.Task[None] | None = None
         events: list[Event] = []
         try:
-            await asyncio.wait_for(tool.started.wait(), timeout=1.0)
+            await tool.gate.wait_until_running(timeout=1.0)
             child = await queue.tap(max_queue_size=1)
             await child.enqueue_event(Message(message_id="prefill"))
-            tool.release.set()
+            tool.gate.release()
             while True:
                 event = await asyncio.wait_for(queue.dequeue_event(), timeout=1.0)
                 queue.task_done()
@@ -251,7 +242,7 @@ class TestCancelRacingTheTurn:
                 events.append(await queue.dequeue_event())
                 queue.task_done()
         finally:
-            tool.release.set()
+            tool.gate.release()
             await queue.close(immediate=True)
             tasks = [task for task in (running, draining, tool.sender) if task is not None]
             for task in tasks:
@@ -269,17 +260,17 @@ class TestCancelRacingTheTurn:
     @pytest.mark.parametrize("kind", ["text", "status"])
     @pytest.mark.parametrize("cancel_count", [1, 2])
     async def test_cancel_after_partial_enqueue_finishes_wire_commit(self, kind: str, cancel_count: int) -> None:
-        gate = TurnGate()
+        gate = Gate()
         statuses = TaskStatusRecorder()
-        config = TestConfig(ToolCallEvent(name="hold", arguments="{}"), ModelMessageChunk("thinking"), "thinking")
-        executor = ObservedAgentExecutor(Agent("server", config=config, tools=[gate.hold]), statuses)
+        config = TestConfig(ToolCallEvent(name="pause"), ModelMessageChunk("thinking"), "thinking")
+        executor = ObservedAgentExecutor(Agent("server", config=config, tools=[gate.pause]), statuses)
         queue = EventQueueLegacy()
         running = asyncio.create_task(executor.execute(_request(), queue))
         canceling: asyncio.Task[None] | None = None
         draining: asyncio.Task[None] | None = None
         events: list[Event] = []
         try:
-            await asyncio.wait_for(gate.entered.wait(), timeout=1.0)
+            await gate.wait_until_running(timeout=1.0)
             child = await queue.tap(max_queue_size=1)
             if kind == "text":
                 await child.enqueue_event(Message(message_id="prefill"))
@@ -397,14 +388,14 @@ class TestCancelRacingTheTurn:
         )
         running = asyncio.create_task(executor.execute(_client_tool_request(), queue))
         try:
-            await asyncio.wait_for(pause.paused.wait(), timeout=1.0)
+            await pause.gate.wait_until_running(timeout=1.0)
             await asyncio.wait_for(executor.cancel(_cancel_request(), queue), timeout=1.0)
             running.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await running
             assert not statuses.closed.is_set()
         finally:
-            pause.resume()
+            pause.gate.release()
             if not running.done():
                 running.cancel()
                 await asyncio.gather(running, return_exceptions=True)
@@ -446,6 +437,7 @@ class TestCancelRacingTheTurn:
 
     @pytest.mark.parametrize("kind", ["text", "tool-call", "custom-artifact"])
     async def test_cancel_waits_for_an_inflight_artifact(self, kind: str) -> None:
+        event: BaseEvent
         if kind == "text":
             event = ModelMessageChunk("thinking")
         elif kind == "tool-call":
@@ -463,13 +455,13 @@ class TestCancelRacingTheTurn:
         running = asyncio.create_task(executor.execute(_client_tool_request(), queue))
         canceling: asyncio.Task[None] | None = None
         try:
-            await asyncio.wait_for(queue.started.wait(), timeout=1.0)
+            await queue.gate.wait_until_running(timeout=1.0)
             canceling = asyncio.create_task(executor.cancel(_cancel_request(), queue))
             await asyncio.sleep(0)
-            queue.release.set()
+            queue.gate.release()
             await asyncio.wait_for(asyncio.gather(running, canceling), timeout=1.0)
         finally:
-            queue.release.set()
+            queue.gate.release()
             pending = [task for task in (running, canceling) if task is not None and not task.done()]
             for task in pending:
                 task.cancel()
@@ -507,14 +499,14 @@ class TestCancelRacingTheTurn:
         assert len(queue.events) == finished
 
     async def test_turn_finishing_after_a_cancel_ends_quietly(self) -> None:
-        gate = TurnGate()
+        gate = Gate()
         statuses = TaskStatusRecorder()
-        config = TestConfig(ToolCallEvent(name="hold", arguments="{}"), "done")
-        executor = ObservedAgentExecutor(Agent("server", config=config, tools=[gate.hold]), statuses)
+        config = TestConfig(ToolCallEvent(name="pause"), "done")
+        executor = ObservedAgentExecutor(Agent("server", config=config, tools=[gate.pause]), statuses)
         queue = _RecordingQueue()
 
         running = asyncio.create_task(executor.execute(_request(), queue))
-        await gate.entered.wait()
+        await gate.wait_until_running()
         await executor.cancel(_cancel_request(), queue)
         gate.release()
         await running
@@ -602,13 +594,13 @@ async def test_cancelled_startup_keeps_observers_until_working_is_delivered() ->
     )
     running = asyncio.create_task(executor.execute(_request(), _RecordingQueue()))
     try:
-        await asyncio.wait_for(pause.paused.wait(), timeout=1.0)
+        await pause.gate.wait_until_running(timeout=1.0)
         running.cancel()
         with pytest.raises(asyncio.CancelledError):
             await running
         assert not statuses.closed.is_set()
     finally:
-        pause.resume()
+        pause.gate.release()
         if not running.done():
             running.cancel()
             await asyncio.gather(running, return_exceptions=True)
@@ -698,24 +690,24 @@ async def test_wire_order_is_the_order_the_turn_produced_its_output() -> None:
 
 @pytest.mark.asyncio
 async def test_transitions_do_not_wait_for_a_slow_observer() -> None:
-    gate = TurnGate()
+    gate = Gate()
     pause = _PauseOnStatus(TaskState.TASK_STATE_WORKING)
     statuses = TaskStatusRecorder()
-    config = TestConfig(ModelMessageChunk("thinking"), ToolCallEvent(name="hold", arguments="{}"), "done")
+    config = TestConfig(ModelMessageChunk("thinking"), ToolCallEvent(name="pause"), "done")
     executor = ObservedAgentExecutor(
-        Agent("server", config=config, tools=[gate.hold]), observer(A2ATaskStatusUpdate, pause.on_status), statuses
+        Agent("server", config=config, tools=[gate.pause]), observer(A2ATaskStatusUpdate, pause.on_status), statuses
     )
     queue = _RecordingQueue()
     running = asyncio.create_task(executor.execute(_request(), queue))
     try:
         # The observer is still holding ``working`` while the turn streams and reaches its tool.
-        await asyncio.wait_for(gate.entered.wait(), timeout=1.0)
+        await gate.wait_until_running(timeout=1.0)
         assert [_describe(event) for event in queue.events] == ["task", "TASK_STATE_WORKING", "text:thinking"]
 
         await asyncio.wait_for(executor.cancel(_cancel_request(), queue), timeout=1.0)
         assert queue.states() == [TaskState.TASK_STATE_WORKING, TaskState.TASK_STATE_CANCELED]
     finally:
-        pause.resume()
+        pause.gate.release()
         gate.release()
         await asyncio.wait_for(running, timeout=1.0)
 
@@ -730,7 +722,7 @@ async def _close_the_loop_while_an_observer_holds_working() -> None:
         Agent("server", config=TestConfig("done")), observer(A2ATaskStatusUpdate, pause.on_status)
     )
     running = asyncio.create_task(executor.execute(_request(), _RecordingQueue()))
-    await pause.paused.wait()
+    await pause.gate.wait_until_running()
     running.cancel()
     with pytest.raises(asyncio.CancelledError):
         await running
@@ -741,7 +733,7 @@ async def _close_the_loop_while_a_cancel_waits_behind_a_blocked_write() -> None:
     queue = _PausingArtifactQueue()
     executor = AgentExecutor(Agent("server", config=TestConfig(ModelMessageChunk("a"), "done")))
     running = asyncio.create_task(executor.execute(_request(), queue))
-    await queue.started.wait()
+    await queue.gate.wait_until_running()
     cancelling = asyncio.create_task(executor.cancel(_cancel_request(), queue))
     # One step queues the cancel behind the blocked chunk; returning then stops the writer under it.
     await asyncio.sleep(0)

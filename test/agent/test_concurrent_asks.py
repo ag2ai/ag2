@@ -18,11 +18,12 @@ from uuid import uuid4
 
 import pytest
 
-from ag2 import Agent, tool
-from ag2.events import ModelMessage, ModelResponse, ToolCallEvent
+from ag2 import Agent
+from ag2.events import ToolCallEvent
 from ag2.history import MemoryStorage
 from ag2.stream import MemoryStream
-from ag2.testing import TestConfig
+from ag2.testing import Gate, TestConfig, TrackingConfig
+from test._helpers import release_and_check_serialized_turns
 
 
 def _one_object() -> tuple[MemoryStream, MemoryStream]:
@@ -55,62 +56,25 @@ class TestSharedStreamSerialization:
     async def test_turns_on_one_stream_do_not_overlap(
         self, handles: Callable[[], tuple[MemoryStream, MemoryStream]]
     ) -> None:
-        active = 0
-        peak = 0
-
-        @tool
-        async def slow_step() -> str:
-            """Tool that holds long enough for a racing turn to arrive."""
-            nonlocal active, peak
-            active += 1
-            peak = max(peak, active)
-            try:
-                await asyncio.sleep(0.05)
-            finally:
-                active -= 1
-            return "ok"
-
-        config = TestConfig(
-            ToolCallEvent(name="slow_step", arguments="{}"),
-            ModelResponse(ModelMessage("done-1")),
-            ToolCallEvent(name="slow_step", arguments="{}"),
-            ModelResponse(ModelMessage("done-2")),
-        )
-        agent = Agent("shared", config=config, tools=[slow_step])
+        gate = Gate()
+        config = TrackingConfig(TestConfig(ToolCallEvent(name="pause"), "done"))
+        agent = Agent("shared", config=config, tools=[gate.pause])
         first, second = handles()
 
-        await asyncio.gather(
-            agent.ask("first", stream=first),
-            agent.ask("second", stream=second),
-        )
-
-        assert peak == 1, "turns on one stream must not overlap, whichever object holds it"
+        async with asyncio.TaskGroup() as tasks:
+            owner = tasks.create_task(agent.ask("first", stream=first))
+            await gate.wait_until_running(timeout=1)
+            contender = tasks.create_task(agent.ask("second", stream=second))
+            await release_and_check_serialized_turns(gate, config, owner, contender)
 
     async def test_distinct_streams_may_overlap(self) -> None:
-        gate = asyncio.Event()
-        arrivals = 0
+        gate = Gate()
+        agent = Agent("fresh", config=TestConfig(ToolCallEvent(name="pause"), "done"), tools=[gate.pause])
 
-        @tool
-        async def gated_step() -> str:
-            """First arrival opens the gate; both must reach this point."""
-            nonlocal arrivals
-            arrivals += 1
-            if arrivals == 2:
-                gate.set()
-            await asyncio.wait_for(gate.wait(), timeout=1.0)
-            return "ok"
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(agent.ask("first", stream=MemoryStream()))
+            tasks.create_task(agent.ask("second", stream=MemoryStream()))
+            await gate.wait_until_running(2, timeout=1)
+            gate.release()
 
-        config = TestConfig(
-            ToolCallEvent(name="gated_step", arguments="{}"),
-            ModelResponse(ModelMessage("a")),
-            ToolCallEvent(name="gated_step", arguments="{}"),
-            ModelResponse(ModelMessage("b")),
-        )
-        agent = Agent("fresh", config=config, tools=[gated_step])
-
-        await asyncio.gather(
-            agent.ask("first", stream=MemoryStream()),
-            agent.ask("second", stream=MemoryStream()),
-        )
-
-        assert arrivals == 2
+        assert gate.peak == 2
