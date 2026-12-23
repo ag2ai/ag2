@@ -7,6 +7,7 @@ No external dependencies beyond AG2 and stdlib.
 Uses mock Context/events to test governance logic without a running agent.
 """
 
+import asyncio
 import json
 from unittest.mock import AsyncMock, MagicMock
 
@@ -381,6 +382,47 @@ class TestCostTracking:
         assert isinstance(result, ToolErrorEvent)
         assert "BUDGET_EXCEEDED" in str(result.error)
         call_next_deny.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_cost_not_incremented_on_rate_limit_deny(self):
+        mw = TealTigerMiddleware(
+            policies=[GovernancePolicy.rate_limit(1, window_seconds=60, on_exceeded="deny")],
+            mode=GovernanceMode.ENFORCE,
+            cost_per_call=0.01,
+        )
+        ctx = _make_context()
+        per_turn = mw(MagicMock(), ctx)
+        call_next = AsyncMock(return_value=MagicMock())
+
+        await per_turn.on_tool_execution(call_next, _make_tool_event(), ctx)
+        result = await per_turn.on_tool_execution(call_next, _make_tool_event(), ctx)
+
+        assert isinstance(result, ToolErrorEvent)
+        assert "RATE_LIMIT_EXCEEDED" in str(result.error)
+        assert mw.total_cost == pytest.approx(0.01)
+
+    @pytest.mark.asyncio
+    async def test_cost_not_incremented_for_call_cancelled_while_waiting(self):
+        mw = TealTigerMiddleware(
+            policies=[GovernancePolicy.rate_limit(1, window_seconds=60)],
+            mode=GovernanceMode.ENFORCE,
+            cost_per_call=0.01,
+        )
+        ctx = _make_context()
+        per_turn = mw(MagicMock(), ctx)
+        call_next = AsyncMock(return_value=MagicMock())
+
+        await per_turn.on_tool_execution(call_next, _make_tool_event(), ctx)
+        # The second call is charged and waits for the window; cancel it before it gets a slot.
+        waiting = asyncio.ensure_future(per_turn.on_tool_execution(call_next, _make_tool_event(), ctx))
+        await asyncio.sleep(0)
+        assert mw.total_cost == pytest.approx(0.02)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+
+        call_next.assert_awaited_once()
+        assert mw.total_cost == pytest.approx(0.01)
 
 
 # ─── Audit trail tests ───────────────────────────────────────────────────────

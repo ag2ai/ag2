@@ -374,6 +374,56 @@ class TestRateLimitWaits:
         # Exactly two calls reached the tool; the denied three never ran.
         assert len(ran) == 2
 
+    @pytest.mark.parametrize(
+        ("budget_policies", "budget_limit"),
+        [
+            pytest.param([GovernancePolicy.cost_limit(2.0)], float("inf"), id="cost_limit"),
+            pytest.param([], 2.0, id="budget_limit"),
+        ],
+    )
+    async def test_parallel_calls_waiting_on_the_limit_do_not_overshoot_the_budget(
+        self, budget_policies: list[GovernancePolicy], budget_limit: float
+    ):
+        """A call that waits for a rate-limit slot is already charged against the budget.
+
+        Every call of the turn passes the cost check before the first wait. If the
+        cost were only added after the wait, none of them would see the others.
+        """
+        ran: list[str] = []
+
+        def search(query: str = "") -> str:
+            ran.append(query)
+            return "results"
+
+        governance = TealTigerMiddleware(
+            policies=[*budget_policies, GovernancePolicy.rate_limit(1, window_seconds=0.05)],
+            mode=GovernanceMode.ENFORCE,
+            budget_limit=budget_limit,
+            cost_per_call=1.0,
+        )
+        agent = Agent(
+            "assistant",
+            config=TestConfig(
+                [ToolCallEvent(name="search", arguments="{}") for _ in range(4)],
+                "Done.",
+                raise_tool_errors=False,
+            ),
+            tools=[search],
+            middleware=[governance],
+        )
+
+        await agent.ask("search four times at once")
+
+        assert governance.decisions == IsList(
+            IsPartialDataclass(action="ALLOW"),
+            IsPartialDataclass(action="ALLOW"),
+            IsPartialDataclass(action="DENY", reason_codes=["BUDGET_EXCEEDED"]),
+            IsPartialDataclass(action="DENY", reason_codes=["BUDGET_EXCEEDED"]),
+            check_order=False,
+        )
+        assert len(ran) == 2
+        assert governance.total_cost == 2.0
+
 
 @pytest.mark.asyncio
 class TestRateLimitRespectsMode:

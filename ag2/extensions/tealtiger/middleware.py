@@ -398,7 +398,18 @@ class _TealTigerPerTurn(BaseMiddleware):
         # a refusal goes back to the model as a tool error and a looping agent
         # simply calls again, spending a model round-trip per refusal.
         if decision.action != "DENY":
-            await self._apply_rate_limits(decision, tool_name)
+            enforce = self._factory.mode == GovernanceMode.ENFORCE
+            # Charge before waiting, so the other calls of this turn see this one's cost.
+            if enforce:
+                self._factory._cumulative_cost += self._factory.cost_per_call
+            try:
+                await self._apply_rate_limits(decision, tool_name)
+            except BaseException:
+                if enforce:
+                    self._factory._cumulative_cost -= self._factory.cost_per_call
+                raise
+            if enforce and decision.action == "DENY":
+                self._factory._cumulative_cost -= self._factory.cost_per_call
 
         decision.evaluation_time_ms = round((time.perf_counter() - start_time) * 1000, 3)
 
@@ -419,16 +430,14 @@ class _TealTigerPerTurn(BaseMiddleware):
                 ),
             )
 
-        # Track cost for allowed calls
-        self._factory._cumulative_cost += self._factory.cost_per_call
-        decision.cost_tracked = self._factory.cost_per_call
-        decision.cumulative_cost = self._factory._cumulative_cost
-
-        # In ENFORCE the slot was already reserved while the limits were applied.
+        # In ENFORCE the cost was charged before the wait and the slot reserved at its end.
         # Everything that reaches here in MONITOR really runs — including a call
         # whose would-be denial was only recorded — so it counts too.
         if self._factory.mode != GovernanceMode.ENFORCE:
+            self._factory._cumulative_cost += self._factory.cost_per_call
             self._record_rate_limit_calls(tool_name)
+        decision.cost_tracked = self._factory.cost_per_call
+        decision.cumulative_cost = self._factory._cumulative_cost
 
         # Execute the tool
         result = await call_next(event, context)
