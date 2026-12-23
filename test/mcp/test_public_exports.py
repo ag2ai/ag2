@@ -149,11 +149,11 @@ class TestTheServerConfigsAreKeywordOnly:
 
     def test_the_remote_config_rejects_positional_construction(self) -> None:
         with pytest.raises(TypeError):
-            MCPServerConfig("https://example.com/mcp")  # type: ignore[misc]
+            MCPServerConfig("https://example.com/mcp")  # type: ignore[call-arg]  # Deliberately positional.
 
     def test_the_stdio_config_rejects_positional_construction(self) -> None:
         with pytest.raises(TypeError):
-            MCPStdioServerConfig("some-mcp-binary")  # type: ignore[misc]
+            MCPStdioServerConfig("some-mcp-binary")  # type: ignore[call-arg]  # Deliberately positional.
 
     def test_by_keyword_they_work_as_before(self) -> None:
         remote = MCPServerConfig(server_url="https://example.com/mcp")

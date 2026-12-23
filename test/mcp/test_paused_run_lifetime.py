@@ -34,7 +34,6 @@ from ._helpers import (
     declares_elicitation,
     first_text,
     held_turn,
-    settle,
 )
 
 # Short enough that a test can outlast it without a meaningful pause, long enough
@@ -116,7 +115,7 @@ class TestTheStatesLifetimeBoundsTheRun:
             # A second call names no conversation, so it mints one — and the
             # registry holds one, so the abandoned run's conversation goes.
             await ask(session)
-            await settle()
+            await asked.wait_until_finished()
 
             assert asked.outcomes == ["CancelledError"], "the abandoned run outlived its conversation"
 
@@ -129,33 +128,21 @@ class TestTheTwoBoundsDoNotFight:
     async def test_the_input_timeout_spans_the_clients_side_of_the_round_trip(self) -> None:
         """``context.input(timeout=)`` keeps its meaning, now measured across the wire."""
         asked = Asked()
-        server = MCPServer(asking_agent(asked, timeout=BRIEF))
-
-        async with connect_modern(server, raise_exceptions=False, elicitation_callback=declares_elicitation) as session:
-            first = await ask(session)
-            assert isinstance(first, InputRequiredResult)
-            await asyncio.sleep(PAST_BRIEF)
-            late = await answer(session, first, accepting("blue"))
-
-        assert asked.outcomes == ["HumanInputTimeoutError"]
-        assert not isinstance(late, InputRequiredResult)
-        assert late.is_error is True
-        assert "Nobody answered the human-input request" in first_text(late)
-
-    async def test_a_timed_out_turn_reports_the_timeout_and_not_an_expired_state(self) -> None:
-        """The state is still valid, so the answer arrives — and finds the turn already over."""
         server = MCPServer(
-            asking_agent(timeout=BRIEF),
+            asking_agent(asked, timeout=BRIEF),
             request_state_security=RequestStateSecurity.ephemeral(ttl=30.0),
         )
 
         async with connect_modern(server, raise_exceptions=False, elicitation_callback=declares_elicitation) as session:
             first = await ask(session)
             assert isinstance(first, InputRequiredResult)
-            await asyncio.sleep(PAST_BRIEF)
+            await asked.wait_until_finished()
             late = await answer(session, first, accepting("blue"))
 
+        assert asked.outcomes == ["HumanInputTimeoutError"]
+        assert not isinstance(late, InputRequiredResult)
         assert late.is_error is True
+        assert "Nobody answered the human-input request" in first_text(late)
         assert "requestState" not in first_text(late)
 
     async def test_an_expired_state_reclaims_the_turn_without_a_second_failure(self) -> None:
@@ -170,9 +157,7 @@ class TestTheTwoBoundsDoNotFight:
             first = await ask(session)
             assert isinstance(first, InputRequiredResult)
             await asyncio.sleep(PAST_BRIEF)
-            # A fresh call sweeps the registry, which is where the unreachable
-            # run is reclaimed.
+            # A fresh call sweeps the registry, reclaiming the unreachable run.
             await ask(session)
-            await settle()
-
-        assert asked.outcomes == ["CancelledError"], "the reclaimed run reported a timeout as well"
+            await asked.wait_until_finished()
+            assert asked.outcomes == ["CancelledError"], "the reclaimed run reported a timeout as well"
