@@ -9,6 +9,7 @@ import logging
 import os
 import tarfile
 import threading
+from collections.abc import Callable, Coroutine
 from contextlib import suppress
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -34,6 +35,10 @@ class DockerSandbox(SandboxBase):
     Lifecycle is explicit: the container is created on ``__aenter__``
     (or lazily on the first call as a safety net) and released on
     ``__aexit__`` / :meth:`aclose`.
+
+    A command that times out or whose :meth:`exec` is cancelled is stopped
+    by restarting the container, because Docker keeps an exec running after
+    its client stops waiting for it.
     """
 
     def __init__(
@@ -130,6 +135,12 @@ class DockerSandbox(SandboxBase):
         except TimeoutError:
             await self._restart_container()
             return ExecResult(output=f"Execution timed out after {exec_timeout}s", exit_code=124)
+        except asyncio.CancelledError:
+            # Cancelling only stops waiting for the exec_run thread; Docker keeps
+            # the command running (moby/moby#9098). Restart the container, as on
+            # timeout, so the command cannot keep changing the cached container.
+            await _complete_despite_cancellation(self._restart_container())
+            raise
         except APIError as e:
             return ExecResult(output=f"Docker API error: {e}", exit_code=1)
 
@@ -192,7 +203,10 @@ class DockerSandbox(SandboxBase):
             return container
 
     async def _restart_container(self) -> None:
-        await asyncio.to_thread(self._restart_container_sync)
+        # Not asyncio.to_thread: every running exec holds a worker of the loop's
+        # default executor until its command ends, so with that pool full a
+        # restart queued there would wait for the very commands it should stop.
+        await _run_in_own_thread(self._restart_container_sync)
 
     def _restart_container_sync(self) -> None:
         with self._create_lock:
@@ -245,6 +259,45 @@ class DockerSandbox(SandboxBase):
             asyncio.run(self.aclose())
         except Exception as e:
             logger.debug("Suppressed exception during atexit container cleanup: %s", e)
+
+
+async def _run_in_own_thread(func: Callable[[], None]) -> None:
+    """Run ``func`` in a new thread, independent of the loop's default executor."""
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[None] = loop.create_future()
+    threading.Thread(target=_run_and_resolve, args=(func, loop, future), name="ag2-docker-restart", daemon=True).start()
+    await future
+
+
+def _run_and_resolve(func: Callable[[], None], loop: asyncio.AbstractEventLoop, future: asyncio.Future[None]) -> None:
+    error: BaseException | None = None
+    try:
+        func()
+    except BaseException as e:
+        error = e
+    # The loop may have closed while the thread ran; nobody is waiting then.
+    with suppress(RuntimeError):
+        loop.call_soon_threadsafe(_resolve, future, error)
+
+
+def _resolve(future: asyncio.Future[None], error: BaseException | None) -> None:
+    if future.done():
+        return
+    if error is None:
+        future.set_result(None)
+    else:
+        future.set_exception(error)
+
+
+async def _complete_despite_cancellation(coro: Coroutine[Any, Any, None]) -> None:
+    """Await ``coro`` to the end, even if the caller is cancelled again meanwhile."""
+    task = asyncio.ensure_future(coro)
+    while not task.done():
+        with suppress(asyncio.CancelledError):
+            await asyncio.shield(task)
+    with suppress(asyncio.CancelledError):
+        if (error := task.exception()) is not None:
+            logger.debug("Suppressed exception while restarting a cancelled exec's container: %s", error)
 
 
 def _make_single_file_tar(name: str, content: bytes) -> bytes:
