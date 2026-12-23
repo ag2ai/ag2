@@ -6,6 +6,8 @@ import asyncio
 import io
 import tarfile
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import Any
@@ -14,6 +16,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ag2.annotations import Variable
+from ag2.extensions.docker import sandbox as sandbox_module
 from ag2.extensions.docker.sandbox import DockerSandbox
 from ag2.tools.sandbox import ExecResult
 
@@ -194,6 +197,78 @@ class TestCancellation:
                 await task
 
         container.stop.assert_called_once()
+
+
+@pytest.mark.asyncio
+class TestRestartWithBusyExecutor:
+    """Every running exec holds a worker of the default executor until its command ends."""
+
+    async def _fill_executor(self, sandbox: DockerSandbox, workers: int) -> "list[asyncio.Task[ExecResult]]":
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=workers))
+        await sandbox._ensure_container()
+        running = [asyncio.create_task(sandbox.exec(["sleep", "3600"], timeout=60)) for _ in range(workers - 1)]
+        await asyncio.sleep(0.1)
+        return running
+
+    async def test_outer_timeout_is_not_held_by_running_execs(self) -> None:
+        container = _blocking_container()
+        with _patch_docker(container):
+            sandbox = DockerSandbox()
+            running = await self._fill_executor(sandbox, workers=3)
+            started = time.monotonic()
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.2):
+                    await sandbox.exec(["sleep", "3600"])
+            elapsed = time.monotonic() - started
+            await asyncio.gather(*running)
+
+        assert elapsed < 3
+        container.stop.assert_called_once()
+
+    async def test_own_timeout_is_not_held_by_running_execs(self) -> None:
+        container = _blocking_container()
+        with _patch_docker(container):
+            sandbox = DockerSandbox(timeout=1)
+            running = await self._fill_executor(sandbox, workers=3)
+            started = time.monotonic()
+            result = await sandbox.exec(["sleep", "3600"])
+            elapsed = time.monotonic() - started
+            await asyncio.gather(*running)
+
+        assert result.exit_code == 124
+        assert elapsed < 4
+        container.stop.assert_called_once()
+
+
+class TestRunInOwnThread:
+    def test_finish_after_the_loop_closed_is_ignored(self) -> None:
+        loop = asyncio.new_event_loop()
+        future = loop.create_future()
+        loop.close()
+
+        sandbox_module._run_and_resolve(lambda: None, loop, future)
+
+        assert not future.done()
+
+    @pytest.mark.asyncio
+    async def test_finish_after_the_future_was_cancelled_is_ignored(self) -> None:
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        future.cancel()
+
+        sandbox_module._run_and_resolve(lambda: None, loop, future)
+        await asyncio.sleep(0)
+
+        assert future.cancelled()
+
+    @pytest.mark.asyncio
+    async def test_error_reaches_the_caller(self) -> None:
+        with pytest.raises(OSError, match="stop failed"):
+            await sandbox_module._run_in_own_thread(_raise_os_error)
+
+
+def _raise_os_error() -> None:
+    raise OSError("stop failed")
 
 
 @pytest.mark.asyncio

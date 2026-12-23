@@ -9,7 +9,7 @@ import logging
 import os
 import tarfile
 import threading
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from contextlib import suppress
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -203,7 +203,10 @@ class DockerSandbox(SandboxBase):
             return container
 
     async def _restart_container(self) -> None:
-        await asyncio.to_thread(self._restart_container_sync)
+        # Not asyncio.to_thread: every running exec holds a worker of the loop's
+        # default executor until its command ends, so with that pool full a
+        # restart queued there would wait for the very commands it should stop.
+        await _run_in_own_thread(self._restart_container_sync)
 
     def _restart_container_sync(self) -> None:
         with self._create_lock:
@@ -256,6 +259,34 @@ class DockerSandbox(SandboxBase):
             asyncio.run(self.aclose())
         except Exception as e:
             logger.debug("Suppressed exception during atexit container cleanup: %s", e)
+
+
+async def _run_in_own_thread(func: Callable[[], None]) -> None:
+    """Run ``func`` in a new thread, independent of the loop's default executor."""
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[None] = loop.create_future()
+    threading.Thread(target=_run_and_resolve, args=(func, loop, future), name="ag2-docker-restart", daemon=True).start()
+    await future
+
+
+def _run_and_resolve(func: Callable[[], None], loop: asyncio.AbstractEventLoop, future: asyncio.Future[None]) -> None:
+    error: BaseException | None = None
+    try:
+        func()
+    except BaseException as e:
+        error = e
+    # The loop may have closed while the thread ran; nobody is waiting then.
+    with suppress(RuntimeError):
+        loop.call_soon_threadsafe(_resolve, future, error)
+
+
+def _resolve(future: asyncio.Future[None], error: BaseException | None) -> None:
+    if future.done():
+        return
+    if error is None:
+        future.set_result(None)
+    else:
+        future.set_exception(error)
 
 
 async def _complete_despite_cancellation(coro: Coroutine[Any, Any, None]) -> None:
