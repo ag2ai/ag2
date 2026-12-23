@@ -17,6 +17,7 @@ from ag2.annotations import Variable
 from ag2.tools.builtin._resolve import resolve_variable
 from ag2.tools.code import CodeLanguage
 from ag2.tools.sandbox import CodeAdapter, LanguageRunner
+from ag2.tools.sandbox.factory import config_digest
 
 from .sandbox import TenkiSandbox
 
@@ -117,6 +118,19 @@ class TenkiEnvironment:
     def workdir(self) -> PurePosixPath:
         """Sandbox-side working directory commands and file writes resolve against."""
         return PurePosixPath(self._workdir)
+
+    def backend_identity(self) -> str:
+        """Stable digest of this Tenki backend's configuration."""
+        env_vars = self._env_vars if isinstance(self._env_vars, Variable) else (self._env_vars or {})
+        return config_digest({
+            "api_key": self._api_key,
+            "api_url": self._api_url,
+            "workspace_id": self._workspace_id,
+            "name": self._name,
+            "image": self._image,
+            "env_vars": env_vars,
+            "workdir": self._workdir,
+        })
 
     def code_environment(self, *, languages: tuple[CodeLanguage, ...] = ("python", "bash")) -> CodeAdapter:
         """A :class:`~ag2.tools.sandbox.CodeAdapter` wired for Tenki's guest image.

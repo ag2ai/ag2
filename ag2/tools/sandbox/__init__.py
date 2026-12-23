@@ -15,7 +15,7 @@ from .base import (
     SandboxLifecycle,
 )
 from .environment import LocalEnvironment
-from .factory import SandboxFactory, WorkdirAware
+from .factory import IdentityAware, SandboxFactory, WorkdirAware
 
 __all__ = (
     "CallbackSandbox",
@@ -25,6 +25,7 @@ __all__ = (
     "ExecResult",
     "FileSandbox",
     "HostCallback",
+    "IdentityAware",
     "InterpreterAdapter",
     "InterpreterFactory",
     "LanguageRunner",

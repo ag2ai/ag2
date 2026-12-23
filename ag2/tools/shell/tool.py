@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import hashlib
+import json
 from collections.abc import Iterable
 from contextlib import AsyncExitStack, ExitStack
 from pathlib import Path, PurePosixPath
@@ -12,6 +14,7 @@ from ag2.tools.final import tool
 from ag2.tools.final.function_tool import FunctionTool
 from ag2.tools.sandbox import LocalEnvironment, SandboxFactory
 from ag2.tools.sandbox.adapter import ShellAdapter
+from ag2.tools.sandbox.factory import IdentityAware, SingletonFactory
 from ag2.tools.tool import Tool
 
 _DESCRIPTION = "Execute a shell command in the working directory: {workdir}"
@@ -107,6 +110,11 @@ class SandboxShellTool(Tool):
             # the first loop (e.g. Daytona's httpx keep-alive pool).
             return await adapter.run(command, context=ctx)
 
+        # Scope FunctionTool.source (used by approval_required "always" grants)
+        # to this shell's backend, working directory, and command policy so an
+        # approval for a restricted shell cannot carry over to a broader one.
+        run_shell_command.__qualname__ = f"{run_shell_command.__qualname__}[{_policy_digest(backend, adapter)}]"
+
         self._adapter = adapter
         self._workdir = adapter.workdir
         self._tool: FunctionTool = tool(
@@ -139,3 +147,35 @@ def _description(description: str | None, restricted: bool) -> str:
     if description is not None:
         return description
     return _RESTRICTED_DESCRIPTION if restricted else _DESCRIPTION
+
+
+def _normalize_patterns(values: list[str] | None) -> list[str] | None:
+    if values is None:
+        return None
+    return sorted(set(values))
+
+
+def _backend_identity(backend: SandboxFactory) -> dict[str, str]:
+    identity: dict[str, str] = {
+        "type": f"{type(backend).__module__}.{type(backend).__qualname__}",
+    }
+    if isinstance(backend, IdentityAware):
+        identity["config"] = backend.backend_identity()
+    if isinstance(backend, SingletonFactory):
+        sandbox = backend.sandbox
+        identity["sandbox_type"] = f"{type(sandbox).__module__}.{type(sandbox).__qualname__}"
+        if isinstance(sandbox, IdentityAware):
+            identity["sandbox_config"] = sandbox.backend_identity()
+    return identity
+
+
+def _policy_digest(backend: SandboxFactory, adapter: ShellAdapter) -> str:
+    payload = {
+        "backend": _backend_identity(backend),
+        "workdir": str(adapter.workdir),
+        "allowed": _normalize_patterns(adapter._allowed),
+        "blocked": _normalize_patterns(adapter._blocked),
+        "ignore": _normalize_patterns(adapter._ignore),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:32]

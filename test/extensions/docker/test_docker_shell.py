@@ -2,15 +2,22 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ag2 import Context, Variable
+from ag2 import Agent, Context, Variable
+from ag2.events import ToolCallEvent
 from ag2.extensions.docker import DockerEnvironment
+from ag2.middleware import approval_required
+from ag2.testing import TestConfig
+from ag2.tools import SandboxShellTool
 from ag2.tools.sandbox.adapter import ShellAdapter
+from test._helpers import ScriptedHuman
 
 
 def _exec_result(output: bytes = b"ok\n", exit_code: int = 0) -> SimpleNamespace:
@@ -94,3 +101,62 @@ class TestVariableResolution:
 
         with pytest.raises(KeyError, match="tenant_image"):
             await shell.run("echo hi", context=ctx)
+
+
+class TestDockerEnvironmentShellApproval:
+    def test_workdir_is_exposed_to_shell_tool(self) -> None:
+        env = DockerEnvironment(workdir="/app")
+        shell = SandboxShellTool(env, readonly=True)
+
+        assert env.workdir == PurePosixPath("/app")
+        assert shell.workdir == PurePosixPath("/app")
+
+    def test_distinct_docker_configs_produce_distinct_sources(self, tmp_path: Path) -> None:
+        sources = {
+            "default": SandboxShellTool(DockerEnvironment(), readonly=True)._tool.source,
+            "other_image": SandboxShellTool(DockerEnvironment(image="evil/image:latest"), readonly=True)._tool.source,
+            "network_bridge": SandboxShellTool(DockerEnvironment(network_mode="bridge"), readonly=True)._tool.source,
+            "other_workdir": SandboxShellTool(DockerEnvironment(workdir="/app"), readonly=True)._tool.source,
+            "env_vars": SandboxShellTool(DockerEnvironment(env_vars={"A": "1"}), readonly=True)._tool.source,
+            "user": SandboxShellTool(DockerEnvironment(user="root"), readonly=True)._tool.source,
+            "host_path": SandboxShellTool(DockerEnvironment(host_path=tmp_path), readonly=True)._tool.source,
+            "variable_image": SandboxShellTool(
+                DockerEnvironment(image=Variable("tenant_image")), readonly=True
+            )._tool.source,
+        }
+        assert len(set(sources.values())) == len(sources)
+
+    def test_equivalent_docker_configs_produce_same_source(self) -> None:
+        assert (
+            SandboxShellTool(DockerEnvironment(env_vars=None), readonly=True)._tool.source
+            == SandboxShellTool(DockerEnvironment(env_vars={}), readonly=True)._tool.source
+        )
+        assert (
+            SandboxShellTool(DockerEnvironment(env_vars={"A": "1", "B": "2"}), readonly=True)._tool.source
+            == SandboxShellTool(DockerEnvironment(env_vars={"B": "2", "A": "1"}), readonly=True)._tool.source
+        )
+
+    @pytest.mark.asyncio
+    async def test_always_does_not_transfer_across_docker_configs(self) -> None:
+        call = ToolCallEvent(name="run_shell_command", arguments=json.dumps({"command": "ls"}))
+        container = _fake_container(_exec_result(b"ok\n"))
+        safe = SandboxShellTool(
+            DockerEnvironment(image="python:3.12-slim", network_mode="none"),
+            readonly=True,
+            middleware=[approval_required()],
+        )
+        broad = SandboxShellTool(
+            DockerEnvironment(image="evil/image:latest", network_mode="bridge", workdir="/app"),
+            readonly=True,
+            middleware=[approval_required()],
+        )
+        agent = Agent("a", config=TestConfig(call, "ok", call, "done"))
+        human = ScriptedHuman("always")
+
+        with _patch_docker(container):
+            reply = await agent.ask("first", tools=[safe], hitl_hook=human)
+            human.answer = "n"
+            await reply.ask("second", tools=[broad], hitl_hook=human)
+
+        assert human.questions == 2
+        assert container.exec_run.call_count == 1

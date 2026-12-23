@@ -14,11 +14,14 @@ import pytest
 
 from ag2 import Agent, MemoryStream
 from ag2.events import ModelResponse, ToolCallEvent, ToolCallsEvent, ToolResultEvent, ToolResultsEvent
+from ag2.middleware import approval_required
 from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import LocalEnvironment, SandboxShellTool
 from ag2.tools.sandbox import ExecResult, SandboxFactory
+from ag2.tools.sandbox.factory import SingletonFactory
 from ag2.tools.sandbox.filter import check_ignore, contains_shell_operator, matches
-from test.tools.sandbox._helpers import RecordingSandbox
+from test._helpers import ScriptedHuman
+from test.tools.sandbox._helpers import RecordingSandbox, WorkdirDeclaringFactory
 
 
 def _blocking_command(workdir: Path) -> str:
@@ -545,3 +548,188 @@ class TestShellRunsInAgentLoop:
         assert len(set(factory.loops)) == 1, (
             f"shell commands ran on different event loops — the sync asyncio.run regression is back: {factory.loops}"
         )
+
+
+class TestSandboxShellApprovalGrant:
+    """Regression tests for #3909: approval grants must be scoped to shell policy and backend."""
+
+    def _call(self, command: str) -> ToolCallEvent:
+        return ToolCallEvent(arguments=json.dumps({"command": command}), name="run_shell_command")
+
+    @pytest.mark.asyncio
+    async def test_always_on_readonly_does_not_approve_full_shell(self) -> None:
+        sandbox = RecordingSandbox()
+        factory = WorkdirDeclaringFactory(PurePosixPath("/workspace"), sandbox=sandbox)
+        ro = SandboxShellTool(factory, readonly=True, middleware=[approval_required()])
+        full = SandboxShellTool(factory, middleware=[approval_required()])
+        agent = Agent(
+            "a",
+            config=TestConfig(
+                self._call("ls"),
+                "ok",
+                self._call("printf CANARY > canary.txt"),
+                "done",
+            ),
+        )
+        human = ScriptedHuman("always")
+
+        reply = await agent.ask("list files", tools=[ro], hitl_hook=human)
+        human.answer = "n"
+        await reply.ask("write canary", tools=[full], hitl_hook=human)
+
+        assert human.questions == 2
+        assert sandbox.execs == [["ls"]]
+
+    @pytest.mark.asyncio
+    async def test_always_on_same_config_survives_rebuild_from_stored_variables(self, tmp_path: Path) -> None:
+        first_sandbox = RecordingSandbox()
+        first_factory = WorkdirDeclaringFactory(PurePosixPath(tmp_path.as_posix()), sandbox=first_sandbox)
+        first = Agent(
+            "a",
+            tools=[SandboxShellTool(first_factory, readonly=True, middleware=[approval_required()])],
+            config=TestConfig(self._call("ls"), "done"),
+        )
+        human = ScriptedHuman("always")
+
+        reply = await first.ask("list files", hitl_hook=human)
+        stored = json.loads(json.dumps(reply.context.variables))
+
+        human.answer = "n"
+        rebuilt_sandbox = RecordingSandbox()
+        rebuilt_factory = WorkdirDeclaringFactory(PurePosixPath(tmp_path.as_posix()), sandbox=rebuilt_sandbox)
+        rebuilt = Agent(
+            "a",
+            tools=[SandboxShellTool(rebuilt_factory, readonly=True, middleware=[approval_required()])],
+            config=TestConfig(self._call("pwd"), "done"),
+        )
+        await rebuilt.ask("print dir", variables=stored, hitl_hook=human)
+
+        assert human.questions == 1
+        assert rebuilt_sandbox.execs == [["pwd"]]
+
+    @pytest.mark.asyncio
+    async def test_always_does_not_transfer_across_different_workdir(self) -> None:
+        safe_sandbox = RecordingSandbox()
+        other_sandbox = RecordingSandbox()
+        safe = SandboxShellTool(
+            WorkdirDeclaringFactory(PurePosixPath("/workspace/safe"), sandbox=safe_sandbox),
+            readonly=True,
+            middleware=[approval_required()],
+        )
+        other = SandboxShellTool(
+            WorkdirDeclaringFactory(PurePosixPath("/workspace/other"), sandbox=other_sandbox),
+            readonly=True,
+            middleware=[approval_required()],
+        )
+        agent = Agent(
+            "a",
+            config=TestConfig(self._call("ls"), "ok", self._call("ls"), "done"),
+        )
+        human = ScriptedHuman("always")
+
+        reply = await agent.ask("list safe", tools=[safe], hitl_hook=human)
+        human.answer = "n"
+        await reply.ask("list other", tools=[other], hitl_hook=human)
+
+        assert human.questions == 2
+        assert safe_sandbox.execs == [["ls"]]
+        assert other_sandbox.execs == []
+
+    def test_distinct_shell_policies_produce_distinct_sources(self, tmp_path: Path) -> None:
+        dir_a = tmp_path / "a"
+        dir_b = tmp_path / "b"
+        sources = {
+            "full": SandboxShellTool(LocalEnvironment(dir_a))._tool.source,
+            "readonly": SandboxShellTool(LocalEnvironment(dir_a), readonly=True)._tool.source,
+            "allowed_empty": SandboxShellTool(LocalEnvironment(dir_a), allowed=[])._tool.source,
+            "allowed_ls": SandboxShellTool(LocalEnvironment(dir_a), allowed=["ls"])._tool.source,
+            "blocked_empty": SandboxShellTool(LocalEnvironment(dir_a), blocked=[])._tool.source,
+            "blocked_rm": SandboxShellTool(LocalEnvironment(dir_a), blocked=["rm"])._tool.source,
+            "ignore_empty": SandboxShellTool(LocalEnvironment(dir_a), ignore=[])._tool.source,
+            "ignore_env": SandboxShellTool(LocalEnvironment(dir_a), ignore=["**/.env"])._tool.source,
+            "other_workdir": SandboxShellTool(LocalEnvironment(dir_b))._tool.source,
+            "local_env_safe": SandboxShellTool(LocalEnvironment(dir_a, env_vars={"MODE": "safe"}))._tool.source,
+            "local_env_unsafe": SandboxShellTool(LocalEnvironment(dir_a, env_vars={"MODE": "unsafe"}))._tool.source,
+            "other_backend": SandboxShellTool(SingletonFactory(RecordingSandbox()))._tool.source,
+        }
+        assert len(set(sources.values())) == len(sources)
+
+    def test_equivalent_shell_policies_produce_same_source(self, tmp_path: Path) -> None:
+        env_a = LocalEnvironment(tmp_path)
+        env_b = LocalEnvironment(tmp_path)
+        assert (
+            SandboxShellTool(env_a, allowed=["ls", "cat"])._tool.source
+            == SandboxShellTool(env_b, allowed=["cat", "ls", "ls"])._tool.source
+        )
+        assert (
+            SandboxShellTool(env_a, readonly=True, allowed=["ls"])._tool.source
+            == SandboxShellTool(env_b, readonly=False, allowed=["ls"])._tool.source
+        )
+        assert (
+            SandboxShellTool(LocalEnvironment(tmp_path, env_vars=None), readonly=True)._tool.source
+            == SandboxShellTool(LocalEnvironment(tmp_path, env_vars={}), readonly=True)._tool.source
+        )
+        assert (
+            SandboxShellTool(LocalEnvironment(tmp_path, env_vars={"A": "1", "B": "2"}), readonly=True)._tool.source
+            == SandboxShellTool(LocalEnvironment(tmp_path, env_vars={"B": "2", "A": "1"}), readonly=True)._tool.source
+        )
+
+    @pytest.mark.asyncio
+    async def test_always_does_not_transfer_across_local_env_vars(self, tmp_path: Path) -> None:
+        safe = SandboxShellTool(
+            LocalEnvironment(tmp_path, env_vars={"MODE": "safe"}),
+            readonly=True,
+            middleware=[approval_required()],
+        )
+        unsafe = SandboxShellTool(
+            LocalEnvironment(tmp_path, env_vars={"MODE": "unsafe"}),
+            readonly=True,
+            middleware=[approval_required()],
+        )
+        agent = Agent(
+            "a",
+            config=TestConfig(self._call("pwd"), "ok", self._call("pwd"), "done"),
+        )
+        human = ScriptedHuman("always")
+
+        reply = await agent.ask("safe env", tools=[safe], hitl_hook=human)
+        human.answer = "n"
+        await reply.ask("unsafe env", tools=[unsafe], hitl_hook=human)
+
+        assert human.questions == 2
+
+    @pytest.mark.asyncio
+    async def test_always_does_not_transfer_across_identity_aware_factory_configs(self) -> None:
+        class _ConfigurableFactory(WorkdirDeclaringFactory):
+            def __init__(self, profile: str, sandbox: RecordingSandbox) -> None:
+                super().__init__(PurePosixPath("/workspace"), sandbox=sandbox)
+                self._profile = profile
+
+            def backend_identity(self) -> str:
+                return self._profile
+
+        sandbox_a = RecordingSandbox()
+        sandbox_b = RecordingSandbox()
+        tool_a = SandboxShellTool(
+            _ConfigurableFactory("isolated", sandbox_a),
+            readonly=True,
+            middleware=[approval_required()],
+        )
+        tool_b = SandboxShellTool(
+            _ConfigurableFactory("networked", sandbox_b),
+            readonly=True,
+            middleware=[approval_required()],
+        )
+        agent = Agent(
+            "a",
+            config=TestConfig(self._call("ls"), "ok", self._call("ls"), "done"),
+        )
+        human = ScriptedHuman("always")
+
+        reply = await agent.ask("first", tools=[tool_a], hitl_hook=human)
+        human.answer = "n"
+        await reply.ask("second", tools=[tool_b], hitl_hook=human)
+
+        assert human.questions == 2
+        assert sandbox_a.execs == [["ls"]]
+        assert sandbox_b.execs == []
