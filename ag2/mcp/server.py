@@ -8,7 +8,7 @@ import weakref
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Generic
 from urllib.parse import urlparse
 
 from mcp.server.apps import APP_MIME_TYPE
@@ -35,7 +35,7 @@ from starlette.applications import Starlette
 from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.routing import BaseRoute, Route
 
-from ag2.agent import Agent
+from ag2.agent import Agent, TResult
 from ag2.hitl import ElicitationPolicy
 
 from .apps import EXTENSION_ID, UI_META_KEY, MCPApp, binds_ui, client_supports_apps, collect_apps, visible_meta
@@ -129,7 +129,7 @@ class _StreamableEndpoint:
         await self._manager.handle_request(scope, receive, send)
 
 
-class MCPServer:
+class MCPServer(Generic[TResult]):
     """Wrap an AG2 :class:`Agent` as an MCP server.
 
     The agent is exposed as a single conversational tool (``ask`` by default) that
@@ -305,7 +305,7 @@ class MCPServer:
 
     def __init__(
         self,
-        agent: Agent,
+        agent: Agent[TResult],
         *,
         name: str | None = None,
         version: str | None = None,
@@ -412,7 +412,7 @@ class MCPServer:
         self._http: Starlette = Starlette(routes=routes, lifespan=_session_manager_lifespan(manager, self._paused_runs))
 
     @property
-    def agent(self) -> Agent:
+    def agent(self) -> Agent[TResult]:
         """The agent this server serves."""
         return self._agent
 

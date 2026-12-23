@@ -11,7 +11,7 @@ and nothing sent after it.
 
 import asyncio
 from collections.abc import Sequence
-from typing import Any, Self
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -20,11 +20,10 @@ from acp.exceptions import RequestError
 
 from ag2 import Agent, Context
 from ag2.acp import ACPAgent, SessionConfig, StaticTokenAuth
-from ag2.acp.executor import CANCELLED_TOOL_RESULT
-from ag2.acp.testing import RecordingClient, connect
-from ag2.config import LLMClient, ModelConfig
+from ag2.acp.testing import RecordingClient, connect, tool_call_text
+from ag2.acp.types import SessionUpdate
+from ag2.config import ModelConfig
 from ag2.events import (
-    BaseEvent,
     ModelRequest,
     ModelResponse,
     TextInput,
@@ -35,19 +34,19 @@ from ag2.events import (
 )
 from ag2.events.tool_events import ToolResult
 from ag2.events.types import ModelMessage
-from ag2.history import MemoryStorage, unanswered_tool_calls
+from ag2.history import CANCELLED_TOOL_RESULT, MemoryStorage, unanswered_tool_calls
 from ag2.stream import MemoryStream
-from ag2.testing import TestConfig
+from ag2.testing import Gate, TestConfig, Turn
 
 NOT_FOUND = RequestError.resource_not_found().code
 INVALID_REQUEST = RequestError.invalid_request().code
 
 
-def _agent(*turns: Any) -> Agent:
+def _agent(*turns: Turn) -> Agent:
     return Agent("workie", config=TestConfig(*(turns or ("ok",))))
 
 
-def _adder(*turns: Any) -> Agent:
+def _adder(*turns: Turn) -> Agent:
     """An agent whose first turn calls ``add`` and then answers."""
     agent = Agent("workie", config=TestConfig(ToolCallEvent(name="add", arguments='{"a": 2, "b": 2}'), *turns))
 
@@ -63,34 +62,8 @@ def _retaining(storage: MemoryStorage | None = None, **overrides: Any) -> Sessio
     return SessionConfig(storage=storage or MemoryStorage(), retain_history=True, **overrides)
 
 
-def _kinds(updates: Sequence[Any]) -> list[type]:
+def _kinds(updates: Sequence[SessionUpdate]) -> list[type]:
     return [type(u) for u in updates]
-
-
-class _HeldClient(LLMClient):
-    def __init__(self, entered: asyncio.Event) -> None:
-        self.entered = entered
-
-    async def __call__(self, messages: Sequence[BaseEvent], context: Context, **kwargs: Any) -> ModelResponse:
-        self.entered.set()
-        await asyncio.Event().wait()
-        raise AssertionError("never finishes")  # pragma: no cover
-
-
-class _HeldConfig(ModelConfig):
-    """A config whose turn parks inside the LLM call until cancelled."""
-
-    def __init__(self) -> None:
-        self.entered = asyncio.Event()
-
-    def copy(self) -> Self:
-        return self
-
-    def create(self) -> _HeldClient:
-        return _HeldClient(self.entered)
-
-    def create_files_client(self) -> None:
-        raise NotImplementedError
 
 
 @pytest.mark.asyncio
@@ -106,19 +79,16 @@ class TestReplay:
             await conn.load_session(session_id=sid, cwd="/tmp")
             await asyncio.sleep(0.05)
 
-        replay = recorder.updates_for(sid)[live:]
-        assert _kinds(replay) == [
-            schema.UserMessageChunk,
-            schema.ToolCallStart,
-            schema.ToolCallProgress,
-            schema.AgentMessageChunk,
-        ]
-        user, start, progress, answer = replay
-        assert user.content.text == "what is 2 + 2"
+        user, start, progress, answer = recorder.updates_for(sid)[live:]
+        assert isinstance(user, schema.UserMessageChunk)
+        assert user.content == schema.TextContentBlock(type="text", text="what is 2 + 2")
         assert user.message_id
+        assert isinstance(start, schema.ToolCallStart)
         assert start.title == "add"
-        assert (progress.status, progress.content[0].content.text) == ("completed", "4")
-        assert answer.content.text == "4"
+        assert isinstance(progress, schema.ToolCallProgress)
+        assert (progress.status, tool_call_text(progress)) == ("completed", "4")
+        assert isinstance(answer, schema.AgentMessageChunk)
+        assert answer.content == schema.TextContentBlock(type="text", text="4")
 
     async def test_nothing_is_sent_after_load_returns(self) -> None:
         """The response is the line between history and whatever comes next."""
@@ -183,8 +153,11 @@ class TestAcrossConnections:
                 session_id=sid, prompt=[schema.TextContentBlock(type="text", text="still there?")]
             )
 
-        assert _kinds(replay) == [schema.UserMessageChunk, schema.AgentMessageChunk]
-        assert [u.content.text for u in replay] == ["hello", "one"]
+        user, answer = replay
+        assert isinstance(user, schema.UserMessageChunk)
+        assert isinstance(answer, schema.AgentMessageChunk)
+        assert user.content == schema.TextContentBlock(type="text", text="hello")
+        assert answer.content == schema.TextContentBlock(type="text", text="one")
         assert response.stop_reason == "end_turn"
 
     async def test_without_retention_a_disconnected_session_is_not_found(self) -> None:
@@ -296,7 +269,8 @@ class TestSessionState:
         server = ACPAgent(_agent())
 
         async with connect(server) as (conn, _):
-            sid = (await conn.new_session(cwd="/a", **{"ag2.space": {"room": "!r"}})).session_id
+            meta: dict[str, Any] = {"ag2.space": {"room": "!r"}}
+            sid = (await conn.new_session(cwd="/a", **meta)).session_id
 
             await conn.load_session(session_id=sid, cwd="/b", additional_directories=["/extra"])
             session = await server.sessions.get(sid)
@@ -309,7 +283,8 @@ class TestSessionState:
 
         async with connect(server) as (conn, _):
             sid = (await conn.new_session(cwd="/tmp")).session_id
-            await conn.load_session(session_id=sid, cwd="/tmp", **{"ag2.space": {"room": "!r"}})
+            meta: dict[str, Any] = {"ag2.space": {"room": "!r"}}
+            await conn.load_session(session_id=sid, cwd="/tmp", **meta)
             session = await server.sessions.get(sid)
 
         assert session.meta == {"ag2.space": {"room": "!r"}}
@@ -317,31 +292,19 @@ class TestSessionState:
 
 @pytest.mark.asyncio
 class TestRepair:
-    @staticmethod
-    def _agent_with_a_hanging_tool(entered: asyncio.Event) -> Agent:
-        agent = Agent("workie", config=TestConfig(ToolCallEvent(name="slow", arguments="{}"), "done"))
-
-        @agent.tool
-        async def slow() -> str:
-            """Never finishes on its own."""
-            entered.set()
-            await asyncio.Event().wait()
-            return "unreachable"  # pragma: no cover
-
-        return agent
-
     async def test_a_turn_cut_short_by_disconnect_is_healed_on_load(self) -> None:
         """The process died mid-tool; the next one must not send a dangling call to the provider."""
-        entered = asyncio.Event()
+        gate = Gate()
+        agent = Agent("workie", config=TestConfig(ToolCallEvent(name="pause"), "done"), tools=[gate.pause])
         storage = MemoryStorage()
-        server = ACPAgent(self._agent_with_a_hanging_tool(entered), sessions=_retaining(storage))
+        server = ACPAgent(agent, sessions=_retaining(storage))
 
         async with connect(server) as (first, _):
             sid = (await first.new_session(cwd="/tmp")).session_id
             turn = asyncio.create_task(
                 first.prompt(session_id=sid, prompt=[schema.TextContentBlock(type="text", text="go")])
             )
-            await asyncio.wait_for(entered.wait(), timeout=5)
+            await gate.wait_until_running()
         with pytest.raises(ConnectionError):
             await asyncio.wait_for(turn, timeout=5)
 
@@ -353,8 +316,10 @@ class TestRepair:
 
         replay = recorder.updates_for(sid)
         assert _kinds(replay) == [schema.UserMessageChunk, schema.ToolCallStart, schema.ToolCallProgress]
-        assert replay[2].status == "completed"
-        assert replay[2].content[0].content.text == CANCELLED_TOOL_RESULT
+        progress = replay[2]
+        assert isinstance(progress, schema.ToolCallProgress)
+        assert progress.status == "completed"
+        assert tool_call_text(progress) == CANCELLED_TOOL_RESULT
         assert len([e for e in events if isinstance(e, ToolResultsEvent)]) == 1
         assert unanswered_tool_calls(events) == set()
 
@@ -407,15 +372,15 @@ class TestHealGate:
 @pytest.mark.asyncio
 class TestRefusals:
     async def test_a_session_mid_turn_is_not_loaded_underneath_it(self) -> None:
-        config = _HeldConfig()
-        server = ACPAgent(Agent("workie", config=config))
+        gate = Gate()
+        server = ACPAgent(_agent(gate, "never delivered"))
 
         async with connect(server) as (conn, _):
             sid = (await conn.new_session(cwd="/tmp")).session_id
             turn = asyncio.create_task(
                 conn.prompt(session_id=sid, prompt=[schema.TextContentBlock(type="text", text="slow")])
             )
-            await asyncio.wait_for(config.entered.wait(), timeout=5)
+            await gate.wait_until_running()
 
             with pytest.raises(RequestError) as caught:
                 await conn.load_session(session_id=sid, cwd="/tmp")
@@ -472,24 +437,19 @@ class TestOnSession:
         assert seen == [(sid, sid, "created"), (sid, sid, "loaded")]
 
     async def test_the_hook_is_told_before_the_replay(self) -> None:
-        order: list[str] = []
+        recorder = RecordingClient()
+        hooks: list[tuple[str, int]] = []
+        server = ACPAgent(_agent("ok"), on_session=lambda s, origin: hooks.append((origin, len(recorder.updates))))
 
-        class _OrderingRecorder(RecordingClient):
-            async def session_update(self, *, session_id: str, update: Any, **kwargs: Any) -> None:
-                order.append("update")
-                await super().session_update(session_id=session_id, update=update, **kwargs)
-
-        server = ACPAgent(_agent("ok"), on_session=lambda s, origin: order.append(origin))
-
-        async with connect(server, client=_OrderingRecorder()) as (conn, _):
+        async with connect(server, client=recorder) as (conn, _):
             sid = (await conn.new_session(cwd="/tmp")).session_id
             await conn.prompt(session_id=sid, prompt=[schema.TextContentBlock(type="text", text="hello")])
-            order.clear()
+            live = len(recorder.updates)
             await conn.load_session(session_id=sid, cwd="/tmp")
             await asyncio.sleep(0.05)
 
-        assert order[0] == "loaded"
-        assert "update" in order[1:]
+        assert hooks == [("created", 0), ("loaded", live)]
+        assert len(recorder.updates) > live
 
     async def test_a_failing_hook_fails_the_request(self) -> None:
         def refuse(session: Any, origin: str) -> None:

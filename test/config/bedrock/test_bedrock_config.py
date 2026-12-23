@@ -11,6 +11,7 @@ from dirty_equals import IsPartialDict, IsStr
 
 from ag2.config import BedrockConfig
 from ag2.config.bedrock import BedrockClient
+from ag2.testing import Gate
 from test.config.bedrock._helpers import FakeBedrock, ask
 
 
@@ -130,7 +131,7 @@ class TestConnection:
         assert len(bedrock.requests) == 1
 
     async def test_timeout_bounds_the_read(self, bedrock: FakeBedrock) -> None:
-        bedrock.hang = True
+        bedrock.gate = Gate()
 
         with pytest.raises(ReadTimeoutError):
             # The outer bound keeps a regressed timeout from costing botocore's 60s default

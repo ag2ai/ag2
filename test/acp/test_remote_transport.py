@@ -18,11 +18,12 @@ pytest.importorskip("h2")
 import asyncio
 import contextlib
 from collections.abc import AsyncGenerator, Callable
-from typing import Any
+from typing import Any, Never
 
 import acp
 import uvicorn
 from acp import schema
+from acp.core import AgentSideConnection
 from acp.http.asgi import create_asgi_app
 
 from ag2 import Agent
@@ -34,24 +35,37 @@ REPLY = "hi from the wire"
 class _EchoAgent:
     """A minimal ACP Agent: enough of one to carry a single turn."""
 
-    def __init__(self, conn: acp.Client) -> None:
+    def __init__(self, conn: AgentSideConnection) -> None:
         self.conn = conn
 
-    async def initialize(self, **kwargs: Any) -> schema.InitializeResponse:
+    def on_connect(self, conn: acp.Client) -> None:
+        pass
+
+    async def initialize(self, *args: object, **kwargs: object) -> schema.InitializeResponse:
         return schema.InitializeResponse(
             protocol_version=acp.PROTOCOL_VERSION,
             agent_info=schema.Implementation(name="echo", version="test"),
         )
 
-    async def new_session(self, **kwargs: Any) -> schema.NewSessionResponse:
+    async def new_session(self, *args: object, **kwargs: object) -> schema.NewSessionResponse:
         return schema.NewSessionResponse(session_id="remote-session-1")
 
-    async def prompt(self, *, session_id: str, **kwargs: Any) -> schema.PromptResponse:
+    async def prompt(self, session_id: str, *args: object, **kwargs: object) -> schema.PromptResponse:
         await self.conn.session_update(
             session_id=session_id,
             update=schema.AgentMessageChunk(content=schema.TextContentBlock(type="text", text=REPLY)),
         )
         return schema.PromptResponse(stop_reason="end_turn")
+
+    async def _unsupported(self, *args: object, **kwargs: object) -> Never:
+        raise AssertionError("Unexpected request outside the single echo turn")
+
+    authenticate = auth_status = logout = _unsupported
+    list_providers = set_provider = disable_provider = _unsupported
+    list_sessions = load_session = resume_session = fork_session = _unsupported
+    delete_session = archive_session = unarchive_session = close_session = _unsupported
+    session_status = session_options = set_session_title = set_session_mode = set_config_option = _unsupported
+    cancel = notify_mcp = ext_method = ext_notification = _unsupported
 
 
 @contextlib.asynccontextmanager
@@ -62,7 +76,7 @@ async def _served_agent() -> AsyncGenerator[tuple[int, list[dict[str, str]]], No
     answers whichever URL scheme a test points at it.
     """
     requests: list[dict[str, str]] = []
-    app = create_asgi_app(_EchoAgent)  # type: ignore[arg-type]
+    app = create_asgi_app(_EchoAgent)
 
     async def recording(scope: dict[str, Any], receive: Callable, send: Callable) -> None:
         if scope["type"] in ("http", "websocket"):

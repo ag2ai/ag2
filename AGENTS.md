@@ -141,6 +141,13 @@ All implementations must be re-exported from their public module's `__init__.py`
 
 Either way, add the third-party package to the `optionals` **dependency group** in `pyproject.toml` (PEP 735 — CI-only, never part of `pip install ag2`) so the test workflow installs it. Tests guarded by `pytest.importorskip("<package>")` are silently skipped otherwise, and CI still passes.
 
+### Deprecated: bundled extension imports (removed in 1.6.0)
+
+`ag2.extensions.{boxd,compaction_verifier,e2b,mi4afa,monty,tealtiger,tenki}` move to `ag2_extensions` in [ag2-extensions](https://github.com/ag2ai/ag2-extensions). Only the import paths are deprecated. These seven packages call `warn_moved_extension` at module level so the warning points to the user's import. This is an exception to the top-level side-effect rule.
+
+- Once the package is on PyPI, switch the installation commands and examples in `website/docs/user-guide/{extensions,tools}` to the published package. Check its extras before updating the commands.
+- In 1.6.0, remove the seven bundled packages, their tests, `ag2/extensions/_compat.py`, `test/extensions/test_deprecation.py`, and the deprecation notes. Drop dependencies and CI settings used only by those packages. Keep `ag2.extensions` and its other packages.
+
 ### Design principles
 
 - **Protocols over inheritance**: `LLMClient`, `ModelConfig`, `Stream`, `Storage` are all `Protocol` classes — implementations satisfy them structurally. `Tool` is the exception: it is an `ABC` that tool kinds subclass (see [ADR 0002](docs/adr/0002-tool-composite-hierarchy.md)).

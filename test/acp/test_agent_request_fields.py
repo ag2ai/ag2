@@ -23,9 +23,10 @@ from acp.exceptions import RequestError
 from ag2 import Agent
 from ag2.acp import ACPAgent, SessionConfig
 from ag2.acp.testing import connect
+from ag2.acp.types import InitialConfigOption
 from ag2.events import ToolCallEvent
 from ag2.history import MemoryStorage
-from ag2.testing import TestConfig, TrackingConfig
+from ag2.testing import Gate, TestConfig, TrackingConfig
 
 INVALID_PARAMS = RequestError.invalid_params().code
 AGENT_PROMPT = "You are workie."
@@ -54,6 +55,7 @@ class TestSystemPromptByDefault:
         async with connect(ACPAgent(_tracked()[0]), initialize=False) as (conn, _):
             response = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
 
+        assert response.agent_capabilities is not None
         assert response.agent_capabilities.session_capabilities == schema.SessionCapabilities()
 
     async def test_fails_new_session_without_creating_one(self) -> None:
@@ -85,6 +87,7 @@ class TestSystemPromptAccepted:
         async with connect(server, initialize=False) as (conn, _):
             response = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
 
+        assert response.agent_capabilities is not None
         assert response.agent_capabilities.session_capabilities == schema.SessionCapabilities(
             system_prompt=schema.SessionSystemPromptCapabilities()
         )
@@ -190,32 +193,26 @@ class TestSystemPromptOnLoad:
         assert config.calls[-1].prompt == (AGENT_PROMPT, "A")
 
     async def test_a_load_refused_mid_turn_keeps_the_prompt_it_had(self) -> None:
-        entered, release = asyncio.Event(), asyncio.Event()
-        config = TrackingConfig(TestConfig(ToolCallEvent(name="slow", arguments="{}"), "one", "two"))
-        agent = Agent("workie", AGENT_PROMPT, config=config)
-
-        @agent.tool
-        async def slow() -> str:
-            """Holds the turn in progress until released."""
-            entered.set()
-            await release.wait()
-            return "done"
+        gate = Gate()
+        config = TrackingConfig(TestConfig(ToolCallEvent(name="pause"), "one", "two", persistent=True))
+        agent = Agent("workie", AGENT_PROMPT, config=config, tools=[gate.pause])
 
         server = ACPAgent(agent, accept_system_prompt=True)
 
         async with connect(server) as (conn, _):
             session = await conn.new_session(cwd="/tmp", system_prompt=_system_prompt("A"))
             turn = asyncio.create_task(_ask(conn, session.session_id))
-            await asyncio.wait_for(entered.wait(), timeout=5)
+            await gate.wait_until_running()
 
             with pytest.raises(RequestError):
                 await conn.load_session(cwd="/tmp", session_id=session.session_id, system_prompt=_system_prompt("B"))
 
-            release.set()
+            gate.release()
             await turn
             await _ask(conn, session.session_id)
 
-        assert {call.prompt for call in config.calls} == {(AGENT_PROMPT, "A")}
+        # The initial call, post-tool continuation and next turn all retain A.
+        assert [call.prompt for call in config.calls] == [(AGENT_PROMPT, "A")] * 3
 
     async def test_a_session_restored_from_storage_starts_without_one(self) -> None:
         agent, config = _tracked("one", "two")
@@ -246,7 +243,7 @@ class TestSystemPromptOnLoad:
         assert config.calls[-1].prompt == (AGENT_PROMPT, "B")
 
 
-DUPLICATE_OPTIONS = [
+DUPLICATE_OPTIONS: list[InitialConfigOption] = [
     schema.InitialSessionConfigOption2(config_id="unknown", value="a"),
     schema.InitialSessionConfigOption2(config_id="unknown", value="b"),
 ]
@@ -256,13 +253,14 @@ DUPLICATE_OPTIONS = [
 class TestConfigOptions:
     async def test_are_ignored_and_stay_out_of_meta(self) -> None:
         server = ACPAgent(_tracked()[0])
-        options = [
+        options: list[InitialConfigOption] = [
             schema.InitialSessionConfigOption1(config_id="thinking", value=True),
             schema.InitialSessionConfigOption2(config_id="model", value="fast"),
         ]
 
         async with connect(server) as (conn, _):
-            created = await conn.new_session(cwd="/tmp", config_options=options, **{"ag2.space": {"room": "!r"}})
+            meta: dict[str, Any] = {"ag2.space": {"room": "!r"}}
+            created = await conn.new_session(cwd="/tmp", config_options=options, **meta)
             session = await server.sessions.get(created.session_id)
 
         assert session.meta == {"ag2.space": {"room": "!r"}}

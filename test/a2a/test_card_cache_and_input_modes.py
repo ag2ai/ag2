@@ -4,20 +4,24 @@
 
 import json
 from collections.abc import Mapping
-from typing import Any
 
 import httpx
 import pytest
 from a2a.types import AgentCard
 from dirty_equals import IsPartialDict, IsStr
+from pydantic import JsonValue
+from starlette.types import ASGIApp
 
 from ag2 import Agent, AudioInput, DocumentInput, ImageInput
 from ag2.a2a import A2AConfig, A2AServer, build_card
 from ag2.a2a.extension import MIME_HISTORY, MIME_TOOL_CALL, MIME_TOOL_RESULT, MIME_TOOL_SCHEMAS
 from ag2.a2a.testing import ToolRoundsConfig, make_test_client_factory, make_test_rest_client_factory, pick_free_port
+from ag2.a2a.transports import TransportName
 from ag2.config import OpenAIResponsesConfig
 from ag2.events import BinaryInput, BinaryType, ModelRequest, ToolCallEvent
 from ag2.testing import TestConfig, TrackingConfig
+
+from ._helpers import HttpTransport
 
 CARD_PATHS = ("/.well-known/agent-card.json", "/.well-known/agent.json")
 
@@ -30,25 +34,33 @@ def _server() -> A2AServer:
     return A2AServer(Agent("srv", config=TestConfig("ok")))
 
 
-@pytest.mark.asyncio
-class TestCardCacheControl:
-    @pytest.mark.parametrize("build", ["build_jsonrpc", "build_rest"])
-    @pytest.mark.parametrize("path", CARD_PATHS)
-    async def test_header_set_on_card_and_legacy_alias(self, build: str, path: str) -> None:
-        app = getattr(_server(), build)(url="http://test", card_cache_control="public, max-age=300")
+def _build_http_app(
+    server: A2AServer, transport: HttpTransport, *, card: AgentCard | None = None, cache_control: str | None = None
+) -> ASGIApp:
+    build = server.build_jsonrpc if transport == "jsonrpc" else server.build_rest
+    if cache_control is None:
+        return build(url="http://test", card=card)
+    return build(url="http://test", card=card, card_cache_control=cache_control)
 
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
-            response = await http.get(path)
+
+async def _get_card(transport: HttpTransport, path: str, *, cache_control: str | None = None) -> httpx.Response:
+    app = _build_http_app(_server(), transport, cache_control=cache_control)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        return await http.get(path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["jsonrpc", "rest"])
+class TestCardCacheControl:
+    @pytest.mark.parametrize("path", CARD_PATHS)
+    async def test_header_set_on_card_and_legacy_alias(self, transport: HttpTransport, path: str) -> None:
+        response = await _get_card(transport, path, cache_control="public, max-age=300")
 
         assert response.status_code == 200
         assert response.headers["cache-control"] == "public, max-age=300"
 
-    @pytest.mark.parametrize("build", ["build_jsonrpc", "build_rest"])
-    async def test_header_absent_by_default(self, build: str) -> None:
-        app = getattr(_server(), build)(url="http://test")
-
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
-            response = await http.get(CARD_PATHS[0])
+    async def test_header_absent_by_default(self, transport: HttpTransport) -> None:
+        response = await _get_card(transport, CARD_PATHS[0])
 
         assert "cache-control" not in response.headers
 
@@ -77,16 +89,18 @@ class TestCardInputModes:
 
         assert list(card.default_input_modes) == ["image/png"]
 
-    @pytest.mark.parametrize("build", ["build_jsonrpc", "build_rest", "build_grpc"])
-    def test_custom_card_without_ag2_types_rejected_when_validating(self, build: str) -> None:
+    @pytest.mark.parametrize("transport", ["jsonrpc", "rest", "grpc"])
+    def test_custom_card_without_ag2_types_rejected_when_validating(self, transport: TransportName) -> None:
         card = build_card(Agent("srv", config=TestConfig("ok")), url="http://test")
         del card.default_input_modes[:]
         card.default_input_modes.append("text/plain")
         server = A2AServer(Agent("srv", config=TestConfig("ok")), validate_input_modes=True)
-        kwargs = {"bind": "127.0.0.1:0", "grpc_url": "localhost:1"} if build == "build_grpc" else {"url": "http://test"}
 
         with pytest.raises(ValueError, match="vnd.ag2"):
-            getattr(server, build)(card=card, **kwargs)
+            if transport == "grpc":
+                server.build_grpc(bind="127.0.0.1:0", grpc_url="localhost:1", card=card)
+            else:
+                _build_http_app(server, transport, card=card)
 
     def test_custom_card_without_ag2_types_fine_when_not_validating(self) -> None:
         card = build_card(Agent("srv", config=TestConfig("ok")), url="http://test")
@@ -160,7 +174,7 @@ class TestValidateInputModesMedia:
     @pytest.mark.parametrize("transport", ["jsonrpc", "rest"])
     @pytest.mark.parametrize("streaming", [False, True])
     @pytest.mark.parametrize("kind", MEDIA_KINDS)
-    async def test_declared_media_passes_http(self, transport: str, streaming: bool, kind: str) -> None:
+    async def test_declared_media_passes_http(self, transport: HttpTransport, streaming: bool, kind: str) -> None:
         server = A2AServer(Agent("srv", config=TestConfig("ok")), validate_input_modes=True)
         factory = (make_test_rest_client_factory if transport == "rest" else make_test_client_factory)(
             server, url="http://test"
@@ -212,22 +226,26 @@ class TestStandardMediaPart:
         response = await _send_raw_part(tracking, {"raw": "AAAA", "mediaType": media_type})
 
         assert "error" not in response
-        assert tracking.mock.call_args.args[0] == ModelRequest([
-            BinaryInput(b"\x00\x00\x00", media_type=media_type, kind=kind)
-        ])
+        [call] = tracking.calls
+        assert call.messages[-1] == ModelRequest([BinaryInput(b"\x00\x00\x00", media_type=media_type, kind=kind)])
 
     async def test_explicit_binary_kind_metadata_wins_over_the_media_type(self) -> None:
         tracking = TrackingConfig(TestConfig("ok"))
-        part = {"raw": "AAAA", "mediaType": "image/png", "metadata": {"ag2.binary_kind": "document"}}
+        part: dict[str, JsonValue] = {
+            "raw": "AAAA",
+            "mediaType": "image/png",
+            "metadata": {"ag2.binary_kind": "document"},
+        }
 
         await _send_raw_part(tracking, part)
 
-        assert tracking.mock.call_args.args[0] == ModelRequest([
+        [call] = tracking.calls
+        assert call.messages[-1] == ModelRequest([
             BinaryInput(b"\x00\x00\x00", media_type="image/png", kind=BinaryType.DOCUMENT)
         ])
 
 
-async def _send_raw_part(tracking: TrackingConfig, part: Mapping[str, Any]) -> dict[str, Any]:
+async def _send_raw_part(tracking: TrackingConfig, part: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     app = A2AServer(Agent("srv", config=tracking), validate_input_modes=True).build_jsonrpc(url="http://test")
     body = {
         "jsonrpc": "2.0",
@@ -237,7 +255,8 @@ async def _send_raw_part(tracking: TrackingConfig, part: Mapping[str, Any]) -> d
     }
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
         response = await http.post("/", content=json.dumps(body), headers={"A2A-Version": "1.0"})
-    result: dict[str, Any] = response.json()
+    result = response.json()
+    assert isinstance(result, dict)
     return result
 
 

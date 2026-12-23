@@ -2,7 +2,6 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-import asyncio
 import binascii
 import json
 import struct
@@ -18,6 +17,7 @@ from ag2 import Context, MemoryStream
 from ag2.config import BedrockConfig
 from ag2.events import BaseEvent, ModelRequest, ModelResponse, TextInput
 from ag2.response import ResponseProto
+from ag2.testing import Gate
 from ag2.tools.schemas import ToolSchema
 
 
@@ -50,8 +50,7 @@ class FakeBedrock:
     """Local Bedrock Runtime endpoint: records requests, answers with scripted payloads.
 
     ``stream_events`` are ``(event_type, payload)`` pairs, sent as AWS eventstream frames.
-    ``status`` other than 200 answers every call with an error; ``hang`` holds every answer
-    until ``release()``.
+    ``status`` other than 200 answers every call with an error; ``gate`` holds replies until released.
     """
 
     def __init__(self) -> None:
@@ -65,11 +64,7 @@ class FakeBedrock:
             ("messageStop", {"stopReason": "end_turn"}),
         ]
         self.status = 200
-        self.hang = False
-        self._released = asyncio.Event()
-
-    def release(self) -> None:
-        self._released.set()
+        self.gate: Gate | None = None
 
     def config(self, **overrides: Any) -> BedrockConfig:
         options: dict[str, Any] = {
@@ -95,8 +90,8 @@ class FakeBedrock:
 
     async def _record(self, request: web.Request) -> web.StreamResponse | None:
         self.requests.append(BedrockRequest(request.path, request.headers, await request.json()))
-        if self.hang:
-            await self._released.wait()
+        if self.gate is not None:
+            await self.gate.pause()
         if self.status != 200:
             return web.json_response({"message": "boom"}, status=self.status)
         return None

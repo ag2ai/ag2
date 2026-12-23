@@ -26,6 +26,7 @@ from ag2 import MemoryStream, events
 from ag2.context import ConversationContext
 from ag2.live import MistralRealtimeTTSConfig, TTSObserver
 from ag2.live.protocols import StreamingTTSConfig, TextStreamingTTSConfig
+from ag2.testing import Gate
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.mistral]
 
@@ -243,20 +244,19 @@ class TestRealtimeTTSConfig:
     async def test_cancelling_closes_the_connection(self, client: FakeClient) -> None:
         """The SDK swallows `CancelledError`; the cancellation must still reach the caller."""
 
-        sent = asyncio.Event()
+        gate = Gate()
 
         async def endless() -> AsyncIterator[str]:
             yield "Hello"
             # Asked for the next piece: "Hello" has reached the connection.
-            sent.set()
-            await asyncio.Event().wait()
+            await gate.pause()
 
         async def consume() -> None:
             async for _ in config(client).stream_text(endless()):
                 pass
 
         task = asyncio.create_task(consume())
-        await asyncio.wait_for(sent.wait(), timeout=1)
+        await gate.wait_until_running(timeout=1)
         task.cancel()
 
         with pytest.raises(asyncio.CancelledError):

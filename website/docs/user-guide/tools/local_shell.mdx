@@ -36,6 +36,9 @@ With no arguments, `SandboxShellTool` uses a `LocalEnvironment` with a temporary
 
 ## Choosing an Environment
 
+!!! warning "Deprecated import paths"
+    The example below uses the bundled [Tenki](/docs/user-guide/extensions/tenki) and [E2B](/docs/user-guide/extensions/e2b) extensions. AG2 1.6.0 will remove `ag2.extensions.tenki` and `ag2.extensions.e2b`. See each extension's guide for migration instructions. Docker and Daytona imports stay the same.
+
 The first argument is the environment. Pass a `LocalEnvironment`, `DockerEnvironment`, `DaytonaEnvironment`, `TenkiEnvironment`, or `E2BEnvironment`:
 
 ```python linenums="1"

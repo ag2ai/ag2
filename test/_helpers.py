@@ -2,8 +2,10 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
+
 from ag2.events import BaseEvent, ModelReasoning, ModelRequest, ProviderReplay, TextInput
-from ag2.testing import ModelCall
+from ag2.testing import Gate, ModelCall, TrackingConfig
 from ag2.tools import tool
 
 
@@ -14,6 +16,20 @@ def single_text_input(call: ModelCall) -> TextInput:
     [part] = request.parts
     assert isinstance(part, TextInput)
     return part
+
+
+async def release_and_check_serialized_turns(
+    gate: Gate, config: TrackingConfig, first: asyncio.Task[object], second: asyncio.Task[object]
+) -> None:
+    """Let the second turn contend while the first is paused inside its tool."""
+    await asyncio.sleep(0)
+    assert not second.done()
+    gate.release()
+    await asyncio.gather(first, second)
+
+    # The second request must not appear in the first tool's follow-up call.
+    assert [call.input_texts for call in config.calls] == [("first",)] * 2 + [("first", "second")] * 2
+    assert gate.peak == 1
 
 
 class DurableReasoning(ModelReasoning, ProviderReplay):

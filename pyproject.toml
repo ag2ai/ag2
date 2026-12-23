@@ -1,5 +1,5 @@
 [build-system]
-requires = ["uv_build>=0.9.2,<0.13"]
+requires = ["uv_build>=0.13.0,<0.15"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
@@ -90,7 +90,7 @@ ag-ui = ["ag-ui-protocol>=1.0,<2"]
 openai = ["openai>=3.67.0,<4"]
 anthropic = ["anthropic>=2.17.0,<3"]
 gemini = [
-    "google-genai>=3.2,<4",
+    "google-genai>=3.11,<4",
     "httpx2>=2.0.0,<3",
     # `google.auth.credentials` / `google.oauth2.service_account` in gemini_client.py.
     # Vertex AI is reached through google-genai's own `vertexai=True`, so
@@ -271,6 +271,8 @@ types = [
     # types are Any and trip `disallow_any_unimported`
     "types-grpcio",
     "types-protobuf",
+    # test/a2a/test_multi_replica.py uses SQLAlchemy's async engine directly.
+    "a2a-sdk[sqlite]",
     { include-group = "test" },
     "ag2[openai, anthropic, gemini, mistral, xai, zai, ollama, dashscope, typesafe, elevenlabs, a2a, ag-ui, acp]",
     # search tools in `ag2/tools/search`, checked under `disallow_any_unimported`
@@ -447,9 +449,12 @@ files = [
     "ag2",
     "test/__init__.py",
     "test/_helpers.py",
+    "test/_peer_variables.py",
     "test/_serving.py",
+    "test/a2a",
+    "test/a2ui",
+    "test/acp",
     "test/ag_ui",
-    "test/beta",
     "test/conftest.py",
     "test/dynamic",
     "test/eval/__init__.py",
@@ -468,8 +473,10 @@ files = [
     "test/eval/test_scorer_decorator.py",
     "test/eval/test_trace.py",
     "test/events",
+    "test/extensions/nlip",
     "test/files",
     "test/knowledge",
+    "test/mcp",
     "test/mcp_ui",
     "test/observer",
     "test/orchestration",

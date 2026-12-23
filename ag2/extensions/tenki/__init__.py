@@ -8,6 +8,9 @@ Maintained by @camcalaquian and Tenki.
 """
 
 from ag2.exceptions import missing_additional_dependency
+from ag2.extensions._compat import warn_moved_extension
+
+warn_moved_extension(__name__, has_extra=True)
 
 try:
     from .environment import TenkiEnvironment, TenkiResources
