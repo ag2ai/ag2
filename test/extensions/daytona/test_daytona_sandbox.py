@@ -81,6 +81,28 @@ class TestExec:
         result = await sandbox.exec(["sleep", "5"])
         assert result.exit_code == 124
 
+    async def test_env_is_prefixed_onto_the_command(self) -> None:
+        remote = _fake_sandbox(result="bar\n")
+        sandbox = DaytonaSandbox(client=_fake_client(remote), params={})
+        result = await sandbox.exec(["printenv", "FOO"], env={"FOO": "bar"})
+
+        assert result == ExecResult(output="bar\n", exit_code=0)
+        cmd = remote.process.exec.await_args.args[0]
+        assert cmd == "env FOO=bar printenv FOO"
+
+    async def test_env_values_with_spaces_are_quoted(self) -> None:
+        remote = _fake_sandbox()
+        sandbox = DaytonaSandbox(client=_fake_client(remote), params={})
+        await sandbox.exec(["true"], env={"GREETING": "hello world", "EVIL": "$(rm -rf /)"})
+
+        cmd = remote.process.exec.await_args.args[0]
+        assert cmd == "env GREETING='hello world' EVIL='$(rm -rf /)' true"
+
+    async def test_invalid_env_name_raises(self) -> None:
+        sandbox = DaytonaSandbox(client=_fake_client(_fake_sandbox()), params={})
+        with pytest.raises(ValueError, match="Invalid environment variable name"):
+            await sandbox.exec(["true"], env={"FOO BAR": "x"})
+
 
 @pytest.mark.asyncio
 class TestFileIO:
