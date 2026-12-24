@@ -482,6 +482,20 @@ class TestLoopDetector:
             await ctx.send(ToolCallEvent(name="search", arguments="q"))
         assert len(signals) == 2
 
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"window_size": 0},
+            {"window_size": -1},
+            {"repeat_threshold": 0},
+            {"repeat_threshold": -1},
+            {"window_size": 2, "repeat_threshold": 3},
+        ],
+    )
+    async def test_rejects_unusable_window_and_threshold(self, kwargs: dict) -> None:
+        with pytest.raises(ValueError):
+            LoopDetector(**kwargs)
+
 
 class _SelfAwareObserver(BaseObserver):
     """Observer that watches ``ObserverStarted``/``ObserverCompleted`` on itself."""
