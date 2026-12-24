@@ -85,7 +85,10 @@ class ToolExecutor:
             # guarantee that every side effect was stopped; it guarantees that
             # none of them is still owed a result.
             for task in tasks:
-                task.cancel()
+                # Cancelling the driver already cancelled gather's children.
+                # A second cancel would interrupt a slower sibling's cleanup.
+                if not task.cancelling():
+                    task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
 
@@ -123,6 +126,7 @@ class ToolExecutor:
                                     metadata=result.metadata,
                                 ),
                                 response_force=True,
+                                final_tool_call_id=ev.parent_id,
                             )
                         )
                         return

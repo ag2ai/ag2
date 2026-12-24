@@ -28,13 +28,12 @@ from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-from ag2.events import ModelResponse
-
 from .._types import Side, Winner, other_side
 from ..dataset import Suite, Task
 from ..pairwise import PairwiseComparator, PairwiseOutcome
 from ..sources import TraceRef, TraceSource
 from ..trace import Trace
+from .judge import _render_answer
 
 __all__ = (
     "export_pairwise_cases",
@@ -77,8 +76,8 @@ async def export_pairwise_cases(
     for ref_a in refs_a:
         if ref_a.task_id is None or ref_a.task_id not in b_by_task:
             continue
-        answer_a = _final_text(await source_a.load(ref_a))
-        answer_b = _final_text(await source_b.load(b_by_task[ref_a.task_id]))
+        answer_a = _render_answer(await source_a.load(ref_a))
+        answer_b = _render_answer(await source_b.load(b_by_task[ref_a.task_id]))
         task = tasks_by_id.get(ref_a.task_id) or Task(task_id=ref_a.task_id, inputs={})
         first_variant = rng.choice(["a", "b"])
         response_1, response_2 = (answer_a, answer_b) if first_variant == "a" else (answer_b, answer_a)
@@ -156,7 +155,7 @@ class _HumanInline:
     async def compare(
         self, *, task: Task, trace_a: Trace, trace_b: Trace, reference_outputs: dict[str, Any] | None
     ) -> PairwiseOutcome:
-        answer_a, answer_b = _final_text(trace_a), _final_text(trace_b)
+        answer_a, answer_b = _render_answer(trace_a), _render_answer(trace_b)
         first_variant = self._rng.choice(["a", "b"])
         response_1, response_2 = (answer_a, answer_b) if first_variant == "a" else (answer_b, answer_a)
         preferred = self._ask(task, response_1, response_2)
@@ -184,13 +183,6 @@ def _as_side(value: str) -> Side:
     if value == "b":
         return "b"
     raise ValueError(f"first_variant must be 'a' or 'b', got {value!r}")
-
-
-def _final_text(trace: Trace) -> str:
-    responses = trace.events_of(ModelResponse)
-    if responses and responses[-1].content is not None:
-        return responses[-1].content
-    return "(no answer)"
 
 
 def _terminal_ask(task: Task, response_1: str, response_2: str) -> str:

@@ -8,9 +8,11 @@ The event log is the source of truth. Delegation preserves the original record,
 including its identity, kind, provider and model; it generates no usage rollup.
 """
 
+import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 
+from .context import ConversationContext
 from .events import BaseEvent, Usage, UsageEvent
 
 __all__ = (
@@ -19,6 +21,45 @@ __all__ = (
     "collect_usage_events",
     "usage_event_from",
 )
+
+
+class _TurnUsage:
+    """One accounting tap per run, installed before forwarding or user observers.
+
+    Forwarding awaits the parent stream. Either stream can be interrupted
+    there, so exporters must see the source record on entry, not on return.
+    """
+
+    def __init__(self) -> None:
+        self._records: dict[str, UsageEvent] = {}
+        self._exporters: list[Callable[[UsageEvent], None]] = []
+
+    def subscribe(self, export: Callable[[UsageEvent], None]) -> None:
+        # Setup and outer middleware can spend before the exporter opens its
+        # span. Backfill that exporter only, never replay the stream callbacks.
+        for record in self._records.values():
+            self._export(export, record)
+        self._exporters.append(export)
+
+    async def record(self, event: UsageEvent, context: ConversationContext) -> UsageEvent:
+        if event.event_id not in self._records:
+            self._records[event.event_id] = event
+            for export in self._exporters:
+                self._export(export, event)
+        return event
+
+    def close(self) -> None:
+        # Tool contexts can retain a shallow copy of the run's dependencies.
+        self._exporters.clear()
+        self._records.clear()
+
+    @staticmethod
+    def _export(export: Callable[[UsageEvent], None], event: UsageEvent) -> None:
+        try:
+            export(event)
+        except Exception:
+            # Instrumentation must not block other exporters, storage or forwarding.
+            logging.getLogger(__name__).exception("Failed to export usage event %s", event.event_id)
 
 
 class _UsageCollector:

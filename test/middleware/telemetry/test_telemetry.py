@@ -559,6 +559,88 @@ class TestToolSpans:
         status = trace.one("tool").status
         assert status.status_code == StatusCode.ERROR
 
+    async def test_tool_span_carries_only_subagent_outcome_metadata(self, trace: _Trace) -> None:
+        attrs = await _record_result(
+            trace,
+            ToolResult(
+                "ok",
+                metadata={
+                    "ag2.subagent.name": "worker",
+                    "ag2.subagent.status": "completed",
+                    "secret_token": "do-not-export",
+                    "nested": {"a": 1},
+                },
+            ),
+        )
+
+        assert attrs == IsPartialDict({"ag2.subagent.name": "worker", "ag2.subagent.status": "completed"})
+        assert "secret_token" not in attrs
+        assert "nested" not in attrs
+        assert all("do-not-export" not in span.to_json() for span in trace.exporter.get_finished_spans())
+
+    @pytest.mark.parametrize(
+        ("capture_content", "max_chars"),
+        [(False, MAX_TOOL_RESULT_CHARS), (True, 24)],
+        ids=["capture_content_false", "truncated_result"],
+    )
+    async def test_subagent_outcome_survives_disabled_content_capture_and_truncation(
+        self, trace: _Trace, capture_content: bool, max_chars: int
+    ) -> None:
+        """Sub-agent outcome attributes remain on the tool span even without content capture or when truncated."""
+        worker = Agent("analyst", config=TestConfig(RuntimeError("rate limit " + ("x" * 200))))
+        parent = Agent(
+            "coordinator",
+            config=TestConfig(
+                ToolCallEvent(name="delegate_research", arguments='{"objective": "check"}'),
+                "fallback",
+            ),
+            tools=[worker.as_tool(description="Research", name="delegate_research")],
+            middleware=[
+                TelemetryMiddleware(
+                    tracer_provider=trace.provider,
+                    agent_name="coordinator",
+                    capture_content=capture_content,
+                    max_tool_result_chars=max_chars,
+                )
+            ],
+        )
+
+        await parent.ask("Go")
+
+        span = trace.one("tool")
+        assert span.status.status_code != StatusCode.ERROR
+        attrs = _attrs(span)
+        assert attrs == IsPartialDict({"ag2.subagent.name": "analyst", "ag2.subagent.status": "failed"})
+        if not capture_content:
+            assert "gen_ai.tool.call.result" not in attrs
+        else:
+            assert attrs["ag2.tool.call.result.truncated"] is True
+            recorded = attrs["gen_ai.tool.call.result"]
+            assert isinstance(recorded, str)
+            assert recorded.endswith("...[truncated]")
+
+    async def test_rejected_delegation_arguments_stay_tool_error_without_subagent_attrs(self, trace: _Trace) -> None:
+        """Validation failure on a delegation tool records an ERROR span with no sub-agent outcome."""
+        worker = Agent("analyst", config=TestConfig("never called"))
+        parent = Agent(
+            "coordinator",
+            config=TestConfig(
+                ToolCallEvent(name="task_analyst", arguments="{}"),
+                "recovered",
+                raise_tool_errors=False,
+            ),
+            tools=[worker.as_tool(description="Research")],
+            middleware=[TelemetryMiddleware(tracer_provider=trace.provider, agent_name="coordinator")],
+        )
+
+        await parent.ask("Go")
+
+        span = trace.one("tool")
+        assert span.status.status_code == StatusCode.ERROR
+        attrs = _attrs(span)
+        assert "ag2.subagent.name" not in attrs
+        assert "ag2.subagent.status" not in attrs
+
 
 def get_weather(city: str) -> str:
     return f"15°C and partly cloudy in {city}"

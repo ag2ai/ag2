@@ -11,6 +11,7 @@ import pytest
 from ag2.eval import Feedback, Scorer, Task, Trace
 from ag2.eval.scorers import (
     final_answer_matches,
+    no_subagent_failures,
     no_tool_errors,
     token_budget,
     tool_called,
@@ -19,6 +20,8 @@ from ag2.events import (
     BaseEvent,
     ToolCallEvent,
     ToolErrorEvent,
+    ToolResult,
+    ToolResultEvent,
     Usage,
     UsageEvent,
 )
@@ -117,6 +120,47 @@ class TestNoToolErrors:
         feedback = await _run(no_tool_errors(), trace=trace)
 
         assert feedback[0].score is False
+
+
+@pytest.mark.asyncio
+class TestNoSubagentFailures:
+    @pytest.mark.parametrize(("status", "passes"), [("completed", True), ("cancelled", True), ("failed", False)])
+    async def test_status_alone_is_sufficient(self, status: str, passes: bool) -> None:
+        call = ToolCallEvent("custom_delegate")
+        result = ToolResultEvent.from_call(call, ToolResult("", metadata={"ag2.subagent.status": status}))
+
+        feedback = await _run(no_subagent_failures(), trace=_trace(call, result))
+
+        assert feedback == [Feedback(key="no_subagent_failures", score=passes)]
+
+    async def test_ignores_plain_tool_error_and_failure_looking_text(self) -> None:
+        err_call = ToolCallEvent(name="bad_tool", arguments="{}")
+        err = ToolErrorEvent.from_call(err_call, RuntimeError("kaboom"))
+        fake_call = ToolCallEvent(name="echo", arguments="{}")
+        fake = ToolResultEvent.from_call(fake_call, "Sub-task 'worker' failed: 429 rate limit")
+
+        feedback = await _run(
+            no_subagent_failures(),
+            trace=_trace(err_call, err, fake_call, fake),
+        )
+
+        assert feedback == [Feedback(key="no_subagent_failures", score=True)]
+
+    async def test_ignores_tool_error_event_even_with_subagent_metadata(self) -> None:
+        call = ToolCallEvent(name="task_worker", arguments="{}")
+        err = ToolErrorEvent(
+            parent_id=call.id,
+            name=call.name,
+            error=RuntimeError("bad args"),
+            result=ToolResult(
+                "bad args",
+                metadata={"ag2.subagent.name": "worker", "ag2.subagent.status": "failed"},
+            ),
+        )
+
+        feedback = await _run(no_subagent_failures(), trace=_trace(call, err))
+
+        assert feedback == [Feedback(key="no_subagent_failures", score=True)]
 
 
 class TestFinalAnswerMatches:

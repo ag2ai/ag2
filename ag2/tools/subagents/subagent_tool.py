@@ -7,6 +7,8 @@ from copy import copy, deepcopy
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from ag2.annotations import Context
+from ag2.events import TextInput, ToolResult
+from ag2.events.delegation import _LATE_REPLY, _DelegationOutcome
 from ag2.middleware.base import ToolMiddleware
 from ag2.stream import Stream
 from ag2.tools.final import FunctionTool, tool
@@ -83,7 +85,7 @@ def subagent_tool(
         ctx: Context,
         objective: str,
         context: str = "",
-    ) -> str:
+    ) -> ToolResult:
         task_stream = stream_factory(agent, ctx) if stream_factory else None
 
         result = await run_task(
@@ -94,11 +96,21 @@ def subagent_tool(
             stream=task_stream,
         )
 
-        if result.cancelled:
-            return f"Sub-task '{agent.name}' cancelled: {result.error}"
+        # The model still receives the actual reply. Evaluation follows the immutable
+        # task terminal, even when an external terminal preceded that reply (ADR 0035).
+        text = result.result or ""
         if not result.completed:
-            return f"Sub-task '{agent.name}' failed: {result.error}"
-        return result.result or ""
+            action = "cancelled" if result.cancelled else "failed"
+            text = f"Sub-task '{agent.name}' {action}: {result.error}"
+        state = result.terminal_state
+        # Expiry is an observation deadline, not a failure or cancellation.
+        outcome = _DelegationOutcome.from_status(agent.name, state.value if state is not None else None)
+        # Even two failures can have different causes. A late reply is not
+        # evidence for a terminal the task adopted from an external publisher.
+        part = TextInput(text)
+        if result.terminal_adopted:
+            part.metadata[_LATE_REPLY] = True
+        return ToolResult(part, metadata=outcome.as_metadata() if outcome else None)
 
     return SubagentTool(agent, delegate)
 

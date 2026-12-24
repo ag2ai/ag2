@@ -32,7 +32,6 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from ag2.context import ConversationContext
-from ag2.events import ModelResponse
 from ag2.stream import Stream
 
 from .._types import Feedback, MissingTraceError
@@ -323,10 +322,9 @@ def _outputs_from_trace(trace: Trace) -> dict[str, Any]:
     itself. A ``response_schema`` agent emits its answer as JSON, so a scorer reads its
     structured fields via ``outputs["content"]["answer"]``.
     """
-    responses = trace.events_of(ModelResponse)
-    if not responses or responses[-1].content is None:
+    text = trace._final_text
+    if text is None:
         return {}
-    text = responses[-1].content
     try:
         content = json.loads(text)
     except (ValueError, TypeError):

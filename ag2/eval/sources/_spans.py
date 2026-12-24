@@ -57,8 +57,12 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
 from ag2._telemetry_consts import (
+    ATTR_AGENT_TURN_PATH,
     ATTR_HUMAN_INPUT_PROMPT,
     ATTR_HUMAN_INPUT_RESPONSE,
+    ATTR_RESPONSE_FORCE,
+    ATTR_RESPONSE_HAS_CONTENT,
+    ATTR_RESPONSE_TEXT,
     ATTR_SPAN_TYPE,
     ATTR_TOOL_RESULT_TRUNCATED,
     ATTR_USAGE_KIND,
@@ -72,17 +76,22 @@ from ag2._telemetry_consts import (
 )
 from ag2.events import (
     BaseEvent,
+    ChildEvent,
     HumanInputRequest,
     HumanMessage,
+    InertEvent,
     ModelMessage,
     ModelResponse,
     TextInput,
     ToolCallEvent,
+    ToolCallsEvent,
     ToolErrorEvent,
+    ToolResult,
     ToolResultEvent,
     Usage,
     UsageEvent,
 )
+from ag2.events.delegation import _DelegationOutcome
 
 from ..trace import Trace
 
@@ -293,16 +302,47 @@ def _adapt_convention(convention: SpanConvention, spans: Sequence[SpanData]) -> 
     return convention
 
 
-class _SpanTree:
-    """Parent/child structure of one trace's spans, for ancestry questions.
+@dataclass(slots=True)
+class _Turn:
+    """Only a recognized outer turn can supply an answer or a crash."""
 
-    Exists so the walk below has a home and its two lookup tables stop being
-    passed around together as a pair.
-    """
+    events: list[BaseEvent] | None = None
+    error: Exception | None = None
+    has_answer: bool | None = None
+    text: str | None = None
+
+
+class _SpanTree:
+    """Parent/child structure of one trace's spans, for ancestry questions."""
 
     def __init__(self, spans: Sequence[SpanData]) -> None:
         self._by_id = {s.span_id: s for s in spans}
-        self._agent_ids = {s.span_id for s in spans if s.attributes.get(ATTR_SPAN_TYPE) == SPAN_TYPE_AGENT}
+        self._agent_ids = {s.span_id for s in spans if _is_agent_span(s)}
+        # A stacked exporter has its own agent span, but the worker's OTel parent
+        # may be a tool span recorded only by the primary exporter.
+        self._turns = {span_id: span_id for span_id in self._agent_ids}
+        self._ancestors: dict[str, Sequence[str]] = {}
+        for span in spans:
+            path = span.attributes.get(ATTR_AGENT_TURN_PATH)
+            if not isinstance(path, (tuple, list)) or not path or not all(isinstance(t, str) for t in path):
+                continue
+            if span.span_id in self._agent_ids:
+                self._turns.setdefault(path[-1], span.span_id)
+                path = path[:-1]
+            self._ancestors[span.span_id] = path
+
+        # Earlier tool-only exports have no turn path. A recorded delegation
+        # enclosing an agent is still a boundary, even without its caller's span.
+        for agent_id in self._agent_ids:
+            parent_id = self._by_id[agent_id].parent_id
+            parent = self._by_id.get(parent_id) if parent_id is not None else None
+            if (
+                parent is not None
+                and parent.attributes.get(ATTR_SPAN_TYPE) == SPAN_TYPE_TOOL
+                and _DelegationOutcome.from_metadata(parent.attributes) is not None
+                and not self.is_nested_agent(agent_id)
+            ):
+                self._ancestors[agent_id] = (parent.span_id,)
 
     @property
     def agent_count(self) -> int:
@@ -318,12 +358,83 @@ class _SpanTree:
             seen.add(current)
             parent = self._by_id.get(current)
             current = parent.parent_id if parent is not None else None
+        for turn_id in reversed(self._ancestors.get(span.span_id, ())):
+            if turn_id in self._turns:
+                return self._turns[turn_id]
         return None
 
     def is_nested_agent(self, span_id: str) -> bool:
         """True when this agent span itself runs under another agent span."""
+        # A recorded parent turn is still a parent even if its span was dropped.
+        if self._ancestors.get(span_id):
+            return True
         span = self._by_id.get(span_id)
         return span is not None and self.nearest_agent_ancestor(span) is not None
+
+    def map_events(
+        self, spans: Sequence[SpanData], conventions: Sequence[SpanConvention]
+    ) -> tuple[list[BaseEvent], _Turn]:
+        """Keep the trajectory, but grade only the last recognized outer turn."""
+        events: list[BaseEvent] = []
+        by_agent: dict[str, list[BaseEvent]] = {}
+        turn = _Turn()
+        for span in spans:
+            for convention in conventions:
+                mapped = convention.to_events(span)
+                if mapped is None:
+                    continue
+                if _is_agent_span(span) and not self.is_nested_agent(span.span_id):
+                    turn = _Turn(by_agent.setdefault(span.span_id, []), _root_exception(span))
+                    if isinstance(convention, AG2GenAIConvention):
+                        flag = span.attributes.get(ATTR_RESPONSE_HAS_CONTENT)
+                        text = span.attributes.get(ATTR_RESPONSE_TEXT)
+                        turn.has_answer = flag if isinstance(flag, bool) else None
+                        turn.text = text if isinstance(text, str) else None
+                if mapped:
+                    path = self.operation_path(span)
+                    if len(path) == 1:
+                        local = by_agent.setdefault(path[0], [])
+                        # Conditional instrumentation identifies a turn by its
+                        # first operation when there is no invoke_agent span.
+                        if not local and path[0] not in self._agent_ids:
+                            turn = _Turn(local)
+                        local.extend(mapped)
+                    events.extend(self.scoped_events(span, mapped, path[1:]) if len(path) > 1 else mapped)
+                break
+        return events, turn
+
+    def operation_path(self, span: SpanData) -> tuple[str, ...]:
+        # Preserve missing intermediate turns: the nearest *exported* agent may
+        # be the worker's parent, not the owner of this operation.
+        path = self._ancestors.get(span.span_id, ())
+        if path:
+            return tuple(self._turns.get(turn_id, turn_id) for turn_id in path)
+        # Older AG2 and OpenInference operations may have only OTel parent links.
+        ancestors: list[str] = []
+        owner = self.nearest_agent_ancestor(span)
+        while owner is not None and owner not in ancestors:
+            ancestors.append(owner)
+            if parent_path := self._ancestors.get(owner):
+                ancestors.extend(self._turns.get(t, t) for t in reversed(parent_path))
+                break
+            owner = self.nearest_agent_ancestor(self._by_id[owner])
+        return tuple(reversed(ancestors))
+
+    def scoped_events(self, span: SpanData, events: list[BaseEvent], path: tuple[str, ...]) -> list[BaseEvent]:
+        """Keep worker operations observable without treating them as the parent's own."""
+        worker = path[-1]
+        return [
+            event
+            if isinstance(event, (InertEvent, ChildEvent))
+            else ChildEvent(
+                inner=event,
+                task_id=worker,
+                path=path,
+                agent_name=self.agent_name(worker) or _AGENT_NAME_UNSET,
+                origin_event_id=f"{span.span_id}:{index}",
+            )
+            for index, event in enumerate(events)
+        ]
 
     def agent_name(self, span_id: str) -> str | None:
         """Name on an agent span, or ``None`` when the producer named nobody.
@@ -363,7 +474,7 @@ def _matching_spend(candidates: Sequence[_NestedSpend], rollup: UsageEvent) -> _
     return None
 
 
-def _nested_agent_spend(spans: Sequence[SpanData]) -> list["_NestedSpend"]:
+def _nested_agent_spend(spans: Sequence[SpanData], tree: _SpanTree) -> list["_NestedSpend"]:
     """What each sub-agent that ran instrumented in this trace spent, and who it was.
 
     Carries the agent's name alongside the total because value alone does not
@@ -380,7 +491,6 @@ def _nested_agent_spend(spans: Sequence[SpanData]) -> list["_NestedSpend"]:
     so a grandchild's spend cancels the grandchild's rollup rather than the
     child's.
     """
-    tree = _SpanTree(spans)
     if tree.agent_count < 2:
         return []
 
@@ -456,13 +566,11 @@ def spans_to_trace(
         else tuple(_adapt_convention(c, ordered) for c in conventions)
     )
 
-    events: list[BaseEvent] = []
-    for span in ordered:
-        for convention in active:
-            mapped = convention.to_events(span)
-            if mapped is not None:
-                events.extend(mapped)
-                break
+    tree = _SpanTree(ordered)
+    events, turn = tree.map_events(ordered, active)
+    if turn.error is not None and turn.has_answer is None:
+        # A turn can crash before its first chat span. Never reuse a previous turn's answer.
+        turn.has_answer = False
 
     # Settled here rather than inside a convention: whether a rollup duplicates
     # a nested agent's own accounting is a fact about the whole span tree, and
@@ -474,7 +582,7 @@ def spans_to_trace(
     # ``conventions is None`` meant ``conventions=DEFAULT_CONVENTIONS`` — which
     # reads as a no-op — double-counted every instrumented sub-agent. It is a
     # no-op for a trace with no rollups, which is every foreign dialect.
-    events = _drop_duplicated_rollups(events, _nested_agent_spend(ordered))
+    events = _drop_duplicated_rollups(events, _nested_agent_spend(ordered, tree))
     seen_usage: set[str] = set()
     unique: list[BaseEvent] = []
     for event in events:
@@ -493,8 +601,20 @@ def spans_to_trace(
             "/".join(type(c).__name__ for c in active) or "(no conventions)",
         )
 
-    resolved_duration = duration_ms if duration_ms is not None else _root_duration_ms(ordered)
-    return Trace(events=events, exception=_root_exception(ordered), duration_ms=resolved_duration)
+    root = _root_span(ordered)
+    resolved_duration = duration_ms if duration_ms is not None else _root_duration_ms(root)
+    # A partial export can start at a worker or a handled tool error. Only
+    # an enclosing request can add a crash to the selected turn's outcome.
+    if root is not None and not (_is_agent_span(root) or _is_tool_span(root) or tree.operation_path(root)):
+        turn.error = turn.error or _root_exception(root)
+    return Trace(
+        events=events,
+        exception=turn.error,
+        duration_ms=resolved_duration,
+        has_final_answer=turn.has_answer,
+        _turn_text=turn.text,
+        _turn_events=turn.events,
+    )
 
 
 # ── GenAI dialect readers (ag2.span.type + gen_ai.*) ────────────────────────
@@ -508,8 +628,11 @@ def _llm_span_to_response(span: SpanData) -> ModelResponse:
         cache_read_input_tokens=a.get(_ATTR_USAGE_CACHE_READ),
         thinking_tokens=a.get(_ATTR_USAGE_THINKING),
     )
+    message, calls = _message_and_calls_from_output(a.get(_ATTR_OUTPUT_MESSAGES))
     return ModelResponse(
-        message=_message_from_output(a.get(_ATTR_OUTPUT_MESSAGES)),
+        message=message,
+        tool_calls=ToolCallsEvent(calls),
+        response_force=a.get(ATTR_RESPONSE_FORCE) is True,
         usage=usage,
         model=a.get(_ATTR_RESPONSE_MODEL) or a.get(_ATTR_REQUEST_MODEL),
         provider=a.get(_ATTR_PROVIDER),
@@ -545,17 +668,28 @@ def _usage_span_to_event(span: SpanData) -> UsageEvent:
     )
 
 
-def _message_from_output(raw: Any) -> ModelMessage | None:
+def _message_and_calls_from_output(raw: Any) -> tuple[ModelMessage | None, list[ToolCallEvent]]:
     if not raw or not isinstance(raw, str):
-        return None
+        return None, []
     try:
         messages = json.loads(raw)
     except ValueError:
-        return None
-    if not messages or not isinstance(messages[0], dict):
-        return None
+        return None, []
+    if not isinstance(messages, list) or not messages or not isinstance(messages[0], dict):
+        return None, []
     content = messages[0].get("content")
-    return ModelMessage(content) if isinstance(content, str) else None
+    # Text accompanying a tool request is a plan, not an answer, even when
+    # the exporter omitted the corresponding execute_tool span.
+    calls: list[ToolCallEvent] = []
+    raw_calls = messages[0].get("tool_calls")
+    if isinstance(raw_calls, list):
+        for call in raw_calls:
+            if not isinstance(call, dict) or not isinstance(function := call.get("function"), dict):
+                continue
+            name, arguments, call_id = function.get("name"), function.get("arguments", "{}"), call.get("id")
+            if isinstance(name, str) and isinstance(arguments, str) and isinstance(call_id, str):
+                calls.append(ToolCallEvent(name, id=call_id, arguments=arguments))
+    return ModelMessage(content) if isinstance(content, str) else None, calls
 
 
 def _first_finish_reason(value: Any) -> str | None:
@@ -581,9 +715,10 @@ def _tool_span_to_events(span: SpanData) -> list[BaseEvent]:
         return [call, ToolErrorEvent.from_call(call, _exception_from_span(span))]
 
     text = a.get(_ATTR_TOOL_RESULT) or ""
-    if a.get(ATTR_TOOL_RESULT_TRUNCATED):
-        return [call, ToolResultEvent.from_call(call, TextInput(text, metadata={"truncated": True}))]
-    return [call, ToolResultEvent.from_call(call, text)]
+    part: str | TextInput = TextInput(text, metadata={"truncated": True}) if a.get(ATTR_TOOL_RESULT_TRUNCATED) else text
+    outcome = _DelegationOutcome.from_metadata(a)
+    result = ToolResult(part, metadata=outcome.as_metadata() if outcome else None)
+    return [call, ToolResultEvent.from_call(call, result)]
 
 
 def _human_span_to_events(span: SpanData) -> list[BaseEvent]:
@@ -659,6 +794,10 @@ def _is_agent_span(span: SpanData) -> bool:
     )
 
 
+def _is_tool_span(span: SpanData) -> bool:
+    return span.attributes.get(ATTR_SPAN_TYPE) == SPAN_TYPE_TOOL or span.attributes.get(_OI_SPAN_KIND) == _OI_KIND_TOOL
+
+
 def _root_span(spans: Sequence[SpanData]) -> SpanData | None:
     if not spans:
         return None
@@ -668,20 +807,18 @@ def _root_span(spans: Sequence[SpanData]) -> SpanData | None:
     return min(roots, key=lambda s: s.start_ns)
 
 
-def _root_duration_ms(spans: Sequence[SpanData]) -> int:
-    root = _root_span(spans)
+def _root_duration_ms(root: SpanData | None) -> int:
     return max(0, (root.end_ns - root.start_ns) // _NS_PER_MS) if root is not None else 0
 
 
-def _root_exception(spans: Sequence[SpanData]) -> Exception | None:
-    """Reconstruct a top-level ``trace.exception`` from the root agent span if it errored.
+def _root_exception(root: SpanData | None) -> Exception | None:
+    """Reconstruct a top-level ``trace.exception`` from the agent or enclosing root span.
 
     The producer records the exception on the root span (``record_exception`` + ``ERROR``
     status) when a turn raises. A *handled* tool error leaves the root ``OK`` (surfaced
     only as a ``ToolErrorEvent``), so this fires only when the run actually crashed —
     matching live ``trace.exception`` semantics.
     """
-    root = _root_span(spans)
     if root is None:
         return None
     if root.status == "ERROR" or any(e.name == _EXCEPTION_EVENT for e in root.events):

@@ -34,6 +34,7 @@ from pydantic import BaseModel, Field
 from ag2.agent import Agent
 from ag2.config import ModelConfig
 from ag2.events import ToolCallEvent, ToolErrorEvent, ToolResultEvent
+from ag2.events.delegation import _evidence_parts
 from ag2.middleware.base import MiddlewareFactory
 
 from .._types import Feedback
@@ -167,13 +168,19 @@ def _render_prompt(
     task_input = inputs.get("input")
     if task_input is not None:
         sections.append(f"## Task input\n{task_input}")
-    answer = outputs.get("body")
-    sections.append(f"## Agent answer\n{answer if answer is not None else '(no answer)'}")
+    sections.append(f"## Agent answer\n{_render_answer(trace, outputs.get('body'))}")
     if include_reference and reference_outputs:
         sections.append(f"## Reference\n{json.dumps(reference_outputs)}")
     if include_trace:
         sections.append(f"## Trajectory\n{_render_trajectory(trace)}")
     return "\n\n".join(sections)
+
+
+def _render_answer(trace: Trace, body: str | None = None) -> str:
+    text = trace._final_text if body is None else body
+    if text:
+        return text
+    return "(not captured)" if trace.has_final_answer else "(no answer)"
 
 
 def _render_trajectory(trace: Trace) -> str:
@@ -189,7 +196,7 @@ def _render_trajectory(trace: Trace) -> str:
 
 
 def _first_text(event: ToolResultEvent) -> str:
-    parts = event.result.parts
+    parts = _evidence_parts(event.result)
     if parts and hasattr(parts[0], "content"):
         return str(parts[0].content)
     return "(result)"

@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, MutableMapping
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, TypeVar, cast, overload, runtime_checkable
 from uuid import UUID
@@ -15,7 +16,16 @@ from fast_depends import Provider
 
 from ag2.types import ClassInfo, RequestOrigin, SendableMessage
 
-from .events import BaseEvent, HumanInputRequest, HumanMessage, InertEvent, Input, MessageEnqueued, ModelRequest
+from .events import (
+    BaseEvent,
+    HumanInputRequest,
+    HumanMessage,
+    InertEvent,
+    Input,
+    MessageEnqueued,
+    ModelRequest,
+    UsageEvent,
+)
 from .events.conditions import Condition
 from .exceptions import HumanInputError, HumanInputFailedError, HumanInputTimeoutError
 
@@ -135,6 +145,50 @@ class Stream(Protocol):
         self,
         condition: ClassInfo | Condition,
     ) -> AbstractAsyncContextManager[asyncio.Future[BaseEvent]]: ...
+
+
+class _UsageDelivery:
+    """Scope an addressed halt to the publication that caused it, not to the sender task."""
+
+    def __init__(self, stream_id: StreamId) -> None:
+        self.stream_id = stream_id
+        self._publication: ContextVar[object | None] = ContextVar("usage_publication", default=None)
+        self._active: dict[object, asyncio.Task[Any] | None] = {}
+
+    def defer_halt(self, driver: asyncio.Task[Any]) -> bool:
+        # gather and timed observers inherit the publication. A saved handle
+        # used after delivery (even in a copied context) must still interrupt.
+        publication = self._publication.get()
+        if publication not in self._active:
+            return False
+        self._active[publication] = driver
+        return True
+
+    async def publish(self, event: UsageEvent, context: "ConversationContext") -> None:
+        if self._publication.get() in self._active:
+            # Recursive usage shares the outermost delivery boundary.
+            await context.stream.send(event, context)
+            return
+        publication = object()
+        token = self._publication.set(publication)
+        self._active[publication] = None
+        try:
+            await context.stream.send(event, context)
+        except Exception:
+            # A subscriber error must not turn an accepted halt into a
+            # recoverable tool error. External cancellation still propagates.
+            if self._active[publication] is None:
+                raise
+        finally:
+            self._publication.reset(token)
+            driver = self._active.pop(publication)
+        if driver is not None:
+            if driver is not asyncio.current_task() and not driver.done() and not driver.cancelling():
+                # Cancelling the driver also cancels its gather of tools. Take
+                # that cancellation here rather than in the tool's cleanup.
+                driver.cancel()
+                await asyncio.sleep(0)
+            raise asyncio.CancelledError
 
 
 @dataclass(slots=True)
@@ -277,6 +331,11 @@ class ConversationContext:
     async def send(self, event: BaseEvent) -> None:
         if isinstance(event, InertEvent):
             event = event.as_local()
+        if isinstance(event, UsageEvent):
+            delivery: _UsageDelivery | None = self.dependencies.get(_UsageDelivery)
+            if delivery is not None and delivery.stream_id == self.stream.id:
+                await delivery.publish(event, self)
+                return
         await self.stream.send(event, self)
 
 
