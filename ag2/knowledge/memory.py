@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 
 from ._mutation import KnowledgeMutationScope
-from .base import ChangeCallback, ChangeSubscription, _normalize
+from .base import ChangeCallback, ChangeSubscription, _normalize, _validate_read_range
 
 
 class _MemoryChangeSubscription:
@@ -103,6 +103,7 @@ class MemoryKnowledgeStore:
         return offset
 
     async def read_range(self, path: str, start: int, end: int | None = None) -> str:
+        _validate_read_range(start, end)
         normalized = _normalize(path)
         existing = self._data.get(normalized)
         if existing is None:
