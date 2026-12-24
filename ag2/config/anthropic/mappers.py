@@ -1021,7 +1021,7 @@ def _count_or_absent(value: Any) -> float | None:
     return None if value is None else float(value)
 
 
-def normalize_usage(raw: dict[str, Any]) -> Usage:
+def normalize_usage(raw: dict[str, Any] | None) -> Usage:
     """Normalize Anthropic's native usage keys to standard format.
 
     ``server_tool_use`` (a count of tool *requests*) and the ``service_tier`` and
@@ -1035,6 +1035,9 @@ def normalize_usage(raw: dict[str, Any]) -> Usage:
     counts the whole input in ``prompt_tokens`` (ADR 0036), so both cache counts are
     added to it here, and ``input_tokens`` is ``prompt_tokens`` minus them.
     """
+    if raw is None:
+        return Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
+
     details = raw.get("output_tokens_details") or {}
     cache_creation = raw.get("cache_creation") or {}
     cache_read = _count_or_absent(raw.get("cache_read_input_tokens"))
