@@ -433,12 +433,13 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
                 span.set_attribute("gen_ai.usage.output_tokens", int(usage.completion_tokens))
             if usage.cache_creation_input_tokens:
                 v = int(usage.cache_creation_input_tokens)
+                span.set_attribute("gen_ai.usage.cache_write.input_tokens", v)
                 span.set_attribute("gen_ai.usage.cache_creation.input_tokens", v)
                 span.set_attribute("gen_ai.usage.cache_creation_input_tokens", v)
             if usage.cache_creation_extended_input_tokens is not None:
-                span.set_attribute(
-                    "ag2.usage.cache_creation_extended_input_tokens", int(usage.cache_creation_extended_input_tokens)
-                )
+                v = int(usage.cache_creation_extended_input_tokens)
+                span.set_attribute("ag2.usage.cache_creation_extended_input_tokens", v)
+                span.set_attribute("gen_ai.usage.cache_creation_extended_input_tokens", v)
             if usage.cache_read_input_tokens:
                 v = int(usage.cache_read_input_tokens)
                 span.set_attribute("gen_ai.usage.cache_read.input_tokens", v)
@@ -507,12 +508,13 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
                 span.set_attribute("gen_ai.usage.output_tokens", int(usage.completion_tokens))
             if usage.cache_creation_input_tokens:
                 v = int(usage.cache_creation_input_tokens)
+                span.set_attribute("gen_ai.usage.cache_write.input_tokens", v)
                 span.set_attribute("gen_ai.usage.cache_creation.input_tokens", v)
                 span.set_attribute("gen_ai.usage.cache_creation_input_tokens", v)
             if usage.cache_creation_extended_input_tokens is not None:
-                span.set_attribute(
-                    "ag2.usage.cache_creation_extended_input_tokens", int(usage.cache_creation_extended_input_tokens)
-                )
+                v = int(usage.cache_creation_extended_input_tokens)
+                span.set_attribute("ag2.usage.cache_creation_extended_input_tokens", v)
+                span.set_attribute("gen_ai.usage.cache_creation_extended_input_tokens", v)
             if usage.cache_read_input_tokens:
                 v = int(usage.cache_read_input_tokens)
                 span.set_attribute("gen_ai.usage.cache_read.input_tokens", v)
