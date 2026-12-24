@@ -1,0 +1,101 @@
+---
+title: PC Place Integration
+sidebarTitle: PC Place
+---
+
+The `ag2.extensions.pcplace` module runs AG2 shell and code tools on [PC Place](https://pc.place/?ref=ag2){.external-link target="_blank"} PCs. A PC Place PC is a full Linux VM (Ubuntu 24.04) with a persistent disk, usually ready in about two seconds. The extension implements AG2's native sandbox factory, so one environment keeps its files across tool calls and deletes its PC when you close it. It talks to PC Place's REST API with `httpx`, so it needs no extra package.
+
+## Installation
+
+Install AG2 and your model provider:
+
+```bash
+pip install "ag2[anthropic]"
+```
+
+Create an API key at [pc.place](https://pc.place/?ref=ag2){.external-link target="_blank"} and export it:
+
+```bash
+export PCPLACE_API_KEY="pcp_..."
+```
+
+To try it without an account, `curl -X POST https://api.pc.place/v1/start` returns a free key (`api_token`) with a 1 GB PC for 30 minutes. That key can make one more 1 GB PC, so pass `size="1gb"` while you use it.
+
+## Use PC Place with an agent
+
+Use the environment as an async context manager. The PC is reused for every shell or code call inside the scope and deleted when the scope exits.
+
+```python linenums="1"
+import asyncio
+
+from ag2 import Agent
+from ag2.config import AnthropicConfig
+from ag2.extensions.pcplace import PCPlaceEnvironment
+from ag2.tools import SandboxCodeTool, SandboxShellTool
+
+async def main() -> None:
+    env = PCPlaceEnvironment()
+    async with env:
+        agent = Agent(
+            "developer",
+            config=AnthropicConfig(model="claude-sonnet-5"),
+            tools=[SandboxShellTool(env), SandboxCodeTool(env)],
+        )
+        reply = await agent.ask("Write hello.txt, then read it with Python.")
+        print(await reply.content())
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+## Configure the PC
+
+Commands run through `bash` as the user `pc` (with passwordless `sudo`) in `/home/pc`, and the default image ships `python`, `bash`, `git`, `curl` and Docker. `PCPlaceEnvironment` satisfies [`WorkdirAware`](https://github.com/ag2ai/ag2/blob/main/ag2/tools/sandbox/factory.py){.external-link target="_blank"}, so `SandboxShellTool(env)` reports the real working directory to the model on its own, and `SandboxCodeTool(env)` runs `python` and `bash` without a custom `CodeAdapter`.
+
+A new PC reaches the whole internet. Set `internet="off"` to block outbound connections, or pass a list of host names or IPv4 networks to allow only those.
+
+```python linenums="1"
+from ag2.extensions.pcplace import PCPlaceEnvironment
+
+env = PCPlaceEnvironment(
+    size="4gb",
+    name="my-agent-sandbox",
+    env_vars={"APP_ENV": "sandbox"},
+    internet=["pypi.org", "files.pythonhosted.org", "github.com"],
+    timeout=120,
+)
+```
+
+| Parameter | Default | Purpose |
+| :--- | :--- | :--- |
+| `api_key` | `PCPLACE_API_KEY` | API authentication |
+| `base_url` | `PCPLACE_BASE_URL` or `https://api.pc.place` | API endpoint |
+| `size` | `"2gb"` | RAM: `1gb`, `2gb`, `4gb`, `8gb`, `16gb` or `32gb` |
+| `name` | `ag2-` plus a random suffix | PC name, unique within the account |
+| `image` | Ubuntu 24.04 | One of your saved PC Place images |
+| `env_vars` | `{}` | Environment variables exported for every command the sandbox runs |
+| `internet` | Whole internet | `"off"`, or a list of hosts and networks to allow |
+| `timeout` | `60` seconds | Default command timeout (at most 600 seconds per command) |
+| `create_timeout` | `300` seconds | How long to wait for a new PC to run commands |
+| `workdir` | `/home/pc` | Working directory for commands and files, created if missing |
+
+`api_key`, `base_url`, `size`, `name`, `image` and `env_vars` accept [`Variable`](/docs/user-guide/context/variables) values for per-request resolution. Always close the environment with `async with` or `await env.aclose()`; a PC whose delete failed is retried by the next `aclose()`, and an exit handler deletes any PC still left when the interpreter exits.
+
+A command that runs past its timeout is stopped on the PC and returns exit code `124`, with the output it printed before. A command killed by a signal returns `128` plus the signal number, so an out-of-memory kill shows as `137`.
+
+## Pause and resume
+
+A PC that waits between tasks can be paused: its memory and disk are kept, and only storage is billed. The next command resumes it, usually in under a second, with files and running programs where they were.
+
+```python linenums="1"
+async with env.open() as sandbox:
+    await sandbox.exec(["python", "-c", "open('state.txt', 'w').write('kept')"])
+    await sandbox.pause()
+    result = await sandbox.exec(["cat", "state.txt"])  # resumes the PC first
+```
+
+## Testing
+
+The bundled unit tests mock the PC Place API and run offline, so no PC Place account is needed for the AG2 test suite. Exercising the integration against real PCs requires a `PCPLACE_API_KEY`.
+
+Maintainer: [PC Place](https://pc.place/?ref=ag2){.external-link target="_blank"} ([@kay-pcplace](https://github.com/kay-pcplace){.external-link target="_blank"}).
