@@ -432,15 +432,22 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
             if usage.completion_tokens:
                 span.set_attribute("gen_ai.usage.output_tokens", int(usage.completion_tokens))
             if usage.cache_creation_input_tokens:
-                span.set_attribute("gen_ai.usage.cache_creation_input_tokens", int(usage.cache_creation_input_tokens))
+                v = int(usage.cache_creation_input_tokens)
+                span.set_attribute("gen_ai.usage.cache_write.input_tokens", v)
+                span.set_attribute("gen_ai.usage.cache_creation.input_tokens", v)
+                span.set_attribute("gen_ai.usage.cache_creation_input_tokens", v)
             if usage.cache_creation_extended_input_tokens is not None:
-                span.set_attribute(
-                    "gen_ai.usage.cache_creation_extended_input_tokens", int(usage.cache_creation_extended_input_tokens)
-                )
+                v = int(usage.cache_creation_extended_input_tokens)
+                span.set_attribute("ag2.usage.cache_creation_extended_input_tokens", v)
+                span.set_attribute("gen_ai.usage.cache_creation_extended_input_tokens", v)
             if usage.cache_read_input_tokens:
-                span.set_attribute("gen_ai.usage.cache_read_input_tokens", int(usage.cache_read_input_tokens))
+                v = int(usage.cache_read_input_tokens)
+                span.set_attribute("gen_ai.usage.cache_read.input_tokens", v)
+                span.set_attribute("gen_ai.usage.cache_read_input_tokens", v)
             if usage.thinking_tokens:
-                span.set_attribute("gen_ai.usage.thinking_tokens", int(usage.thinking_tokens))
+                v = int(usage.thinking_tokens)
+                span.set_attribute("gen_ai.usage.reasoning.output_tokens", v)
+                span.set_attribute("gen_ai.usage.thinking_tokens", v)
             if usage.total_tokens:
                 span.set_attribute(ATTR_USAGE_TOTAL, int(usage.total_tokens))
         finally:
@@ -500,15 +507,22 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
             if usage.completion_tokens:
                 span.set_attribute("gen_ai.usage.output_tokens", int(usage.completion_tokens))
             if usage.cache_creation_input_tokens:
-                span.set_attribute("gen_ai.usage.cache_creation_input_tokens", int(usage.cache_creation_input_tokens))
+                v = int(usage.cache_creation_input_tokens)
+                span.set_attribute("gen_ai.usage.cache_write.input_tokens", v)
+                span.set_attribute("gen_ai.usage.cache_creation.input_tokens", v)
+                span.set_attribute("gen_ai.usage.cache_creation_input_tokens", v)
             if usage.cache_creation_extended_input_tokens is not None:
-                span.set_attribute(
-                    "gen_ai.usage.cache_creation_extended_input_tokens", int(usage.cache_creation_extended_input_tokens)
-                )
+                v = int(usage.cache_creation_extended_input_tokens)
+                span.set_attribute("ag2.usage.cache_creation_extended_input_tokens", v)
+                span.set_attribute("gen_ai.usage.cache_creation_extended_input_tokens", v)
             if usage.cache_read_input_tokens:
-                span.set_attribute("gen_ai.usage.cache_read_input_tokens", int(usage.cache_read_input_tokens))
+                v = int(usage.cache_read_input_tokens)
+                span.set_attribute("gen_ai.usage.cache_read.input_tokens", v)
+                span.set_attribute("gen_ai.usage.cache_read_input_tokens", v)
             if usage.thinking_tokens:
-                span.set_attribute("gen_ai.usage.thinking_tokens", int(usage.thinking_tokens))
+                v = int(usage.thinking_tokens)
+                span.set_attribute("gen_ai.usage.reasoning.output_tokens", v)
+                span.set_attribute("gen_ai.usage.thinking_tokens", v)
 
             # ``message`` is None on a tool-call-only reply, which still has the calls.
             if self._capture_content and (response.message or response.tool_calls):

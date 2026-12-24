@@ -100,15 +100,19 @@ __all__ = (
 
 logger = logging.getLogger(__name__)
 
-# gen_ai semantic-convention attribute keys. ``TelemetryMiddleware`` emits these
-# inline (single producer site), so they are not in ``_telemetry_consts``; the
-# adapter mirrors them here. Stable OTel GenAI semconv names.
+# gen_ai semantic-convention attribute keys. ``TelemetryMiddleware`` now emits
+# both the registry key and the legacy key for one release of backward compat.
 _ATTR_USAGE_INPUT = "gen_ai.usage.input_tokens"
 _ATTR_USAGE_OUTPUT = "gen_ai.usage.output_tokens"
-_ATTR_USAGE_CACHE_CREATE = "gen_ai.usage.cache_creation_input_tokens"
-_ATTR_USAGE_CACHE_CREATE_EXTENDED = "gen_ai.usage.cache_creation_extended_input_tokens"
-_ATTR_USAGE_CACHE_READ = "gen_ai.usage.cache_read_input_tokens"
-_ATTR_USAGE_THINKING = "gen_ai.usage.thinking_tokens"
+_ATTR_USAGE_CACHE_CREATE = "gen_ai.usage.cache_write.input_tokens"
+_ATTR_USAGE_CACHE_CREATE_LEGACY1 = "gen_ai.usage.cache_creation.input_tokens"
+_ATTR_USAGE_CACHE_CREATE_LEGACY2 = "gen_ai.usage.cache_creation_input_tokens"
+_ATTR_USAGE_CACHE_CREATE_EXTENDED = "ag2.usage.cache_creation_extended_input_tokens"
+_ATTR_USAGE_CACHE_CREATE_EXTENDED_LEGACY = "gen_ai.usage.cache_creation_extended_input_tokens"
+_ATTR_USAGE_CACHE_READ = "gen_ai.usage.cache_read.input_tokens"
+_ATTR_USAGE_CACHE_READ_LEGACY = "gen_ai.usage.cache_read_input_tokens"
+_ATTR_USAGE_THINKING = "gen_ai.usage.reasoning.output_tokens"
+_ATTR_USAGE_THINKING_LEGACY = "gen_ai.usage.thinking_tokens"
 _ATTR_OUTPUT_MESSAGES = "gen_ai.output.messages"
 _ATTR_RESPONSE_MODEL = "gen_ai.response.model"
 _ATTR_REQUEST_MODEL = "gen_ai.request.model"
@@ -503,10 +507,10 @@ def _llm_span_to_response(span: SpanData) -> ModelResponse:
     usage = Usage(
         prompt_tokens=a.get(_ATTR_USAGE_INPUT),
         completion_tokens=a.get(_ATTR_USAGE_OUTPUT),
-        cache_creation_input_tokens=a.get(_ATTR_USAGE_CACHE_CREATE),
-        cache_creation_extended_input_tokens=a.get(_ATTR_USAGE_CACHE_CREATE_EXTENDED),
-        cache_read_input_tokens=a.get(_ATTR_USAGE_CACHE_READ),
-        thinking_tokens=a.get(_ATTR_USAGE_THINKING),
+        cache_creation_input_tokens=a.get(_ATTR_USAGE_CACHE_CREATE) or a.get(_ATTR_USAGE_CACHE_CREATE_LEGACY1) or a.get(_ATTR_USAGE_CACHE_CREATE_LEGACY2),
+        cache_creation_extended_input_tokens=a.get(_ATTR_USAGE_CACHE_CREATE_EXTENDED) or a.get(_ATTR_USAGE_CACHE_CREATE_EXTENDED_LEGACY),
+        cache_read_input_tokens=a.get(_ATTR_USAGE_CACHE_READ) or a.get(_ATTR_USAGE_CACHE_READ_LEGACY),
+        thinking_tokens=a.get(_ATTR_USAGE_THINKING) or a.get(_ATTR_USAGE_THINKING_LEGACY),
     )
     return ModelResponse(
         message=_message_from_output(a.get(_ATTR_OUTPUT_MESSAGES)),
@@ -528,10 +532,10 @@ def _usage_span_to_event(span: SpanData) -> UsageEvent:
         prompt_tokens=a.get(_ATTR_USAGE_INPUT),
         completion_tokens=a.get(_ATTR_USAGE_OUTPUT),
         total_tokens=a.get(ATTR_USAGE_TOTAL),
-        cache_creation_input_tokens=a.get(_ATTR_USAGE_CACHE_CREATE),
-        cache_creation_extended_input_tokens=a.get(_ATTR_USAGE_CACHE_CREATE_EXTENDED),
-        cache_read_input_tokens=a.get(_ATTR_USAGE_CACHE_READ),
-        thinking_tokens=a.get(_ATTR_USAGE_THINKING),
+        cache_creation_input_tokens=a.get(_ATTR_USAGE_CACHE_CREATE) or a.get(_ATTR_USAGE_CACHE_CREATE_LEGACY1) or a.get(_ATTR_USAGE_CACHE_CREATE_LEGACY2),
+        cache_creation_extended_input_tokens=a.get(_ATTR_USAGE_CACHE_CREATE_EXTENDED) or a.get(_ATTR_USAGE_CACHE_CREATE_EXTENDED_LEGACY),
+        cache_read_input_tokens=a.get(_ATTR_USAGE_CACHE_READ) or a.get(_ATTR_USAGE_CACHE_READ_LEGACY),
+        thinking_tokens=a.get(_ATTR_USAGE_THINKING) or a.get(_ATTR_USAGE_THINKING_LEGACY),
     )
     return UsageEvent(
         usage,
