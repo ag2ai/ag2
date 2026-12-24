@@ -28,6 +28,7 @@ per-task token/time *resource* gate, see :class:`~ag2.eval.BudgetThresholds` —
 different axis.
 """
 
+import math
 from dataclasses import replace
 from typing import Any
 
@@ -61,9 +62,18 @@ def threshold(
     At least one of ``at_least`` / ``at_most`` must be set. A numeric feedback becomes
     ``Feedback(score=<pass bool>, detail={"score": <n>, ...})`` (the raw number is kept in
     ``detail``); a ``None`` score (ungradeable) becomes ``False`` (fail).
+
+    Raises:
+        ValueError: If no bound is set, a bound is NaN, or ``at_least > at_most`` —
+            bounds no numeric score could satisfy would otherwise fail every run
+            silently instead of surfacing the misconfiguration.
     """
     if at_least is None and at_most is None:
         raise ValueError("threshold(): set at_least and/or at_most")
+    if (at_least is not None and math.isnan(at_least)) or (at_most is not None and math.isnan(at_most)):
+        raise ValueError(f"threshold(): bounds must not be NaN, got at_least={at_least}, at_most={at_most}")
+    if at_least is not None and at_most is not None and at_least > at_most:
+        raise ValueError(f"threshold(): at_least ({at_least}) must not exceed at_most ({at_most})")
 
     async def _threshold(
         inputs: dict[str, Any],
