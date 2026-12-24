@@ -72,3 +72,16 @@ async def test_callable_instance_tool(
     assert reply.body == "done"
     results = await reply.context.stream.history.where(ToolResultEvent).all()
     assert [result.result.parts for result in results] == [[TextInput("21")]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blank_name", ["", "   "])
+async def test_callable_instance_blank_dunder_name_falls_back_to_class_name(
+    blank_name: str,
+    context: Context,
+) -> None:
+    multiply = Multiplier(3)
+    multiply.__name__ = blank_name
+    named = tool(multiply)
+    [schema] = await named.schemas(context)
+    assert schema.function.name == "Multiplier"

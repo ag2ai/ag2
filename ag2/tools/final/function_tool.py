@@ -227,8 +227,8 @@ def tool(
     Expiry returns a ``ToolErrorEvent``; cancelling a synchronous tool's await
     does not stop the worker thread.
 
-    When ``name`` is omitted, use the callable's ``__name__`` or, for a
-    callable instance without one, its class name.
+    When ``name`` is omitted, use the callable's ``__name__`` if it is a
+    non-blank string; otherwise use its class name.
     """
 
     def make_tool(f: Callable[..., Any]) -> FunctionTool:
@@ -244,7 +244,7 @@ def tool(
         )
 
         inferred_name = getattr(f, "__name__", None)
-        if not isinstance(inferred_name, str):
+        if not isinstance(inferred_name, str) or not inferred_name.strip():
             inferred_name = type(f).__name__
 
         return FunctionTool(
