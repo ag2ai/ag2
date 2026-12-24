@@ -7,12 +7,15 @@ from collections.abc import Callable
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
+from ag2._replay import is_tool_round_boundary
 from ag2.annotations import Context
 from ag2.events import (
+    AggregationCheckpoint,
     AggregationCompleted,
     AggregationFailed,
     AggregationStarted,
     BaseEvent,
+    ClientToolHandoff,
     CompactionCompleted,
     CompactionFailed,
     CompactionStarted,
@@ -20,15 +23,18 @@ from ag2.events import (
     ModelResponse,
     ToolCallsEvent,
     ToolResultsEvent,
+    UnknownEvent,
     UsageEvent,
     estimated_tokens,
     is_conversational,
 )
+from ag2.events._serialization import event_record
 from ag2.middleware.base import BaseMiddleware
 from ag2.usage import collect_usage_events, usage_event_from
 from ag2.utils import AGENT_CONTEXT_DEPENDENCY_KEY
 
 from .base import KnowledgeStore
+from .log import EventLogWriter
 
 if TYPE_CHECKING:
     from ag2.aggregate import AggregateStrategy, AggregateTrigger
@@ -62,6 +68,10 @@ class _CompactionMiddleware(BaseMiddleware):
         context: Context,
     ) -> Any:
         result = await call_next(event, context)
+
+        # Keep the original calls and local results until the client can resume the batch.
+        if isinstance(result, ClientToolHandoff):
+            return result
 
         events = list(await context.stream.history.get_events())
         # Count only conversational events — transient artifacts and persisted
@@ -100,7 +110,7 @@ class _CompactionMiddleware(BaseMiddleware):
             spent_during: list[UsageEvent] = []
             try:
                 with context.stream.where(UsageEvent).sub_scope(collect_usage_events(spent_during)):
-                    compacted = await self._strategy.compact(events, context, self._store)
+                    compacted = await self._compact_and_archive(events, context)
             except Exception as exc:
                 logging.getLogger(__name__).exception("Compaction failed for %s", self._actor_name)
                 with suppress(Exception):
@@ -132,6 +142,18 @@ class _CompactionMiddleware(BaseMiddleware):
             )
 
         return result
+
+    async def _compact_and_archive(self, events: list[BaseEvent], context: Context) -> list[BaseEvent]:
+        raw = [event for event in events if isinstance(event, UnknownEvent)]
+        if self._store is None or not raw:
+            return await self._strategy.compact(events, context, self._store)
+
+        writer = EventLogWriter(self._store)
+        stream_id = context.stream.id
+        last_segment = await writer._last_dropped_segment(stream_id)
+        compacted = await self._strategy.compact(events, context, self._store)
+        await writer._archive_missing_raw_records(stream_id, raw, compacted, after=last_segment)
+        return compacted
 
 
 def _with_usage_events(
@@ -192,11 +214,9 @@ class _CompactionMiddlewareFactory:
         self,
         strategy: "CompactStrategy",
         trigger: "CompactTrigger",
-        legacy_store: KnowledgeStore | None = None,
     ) -> None:
         self._strategy = strategy
         self._trigger = trigger
-        self._legacy_store = legacy_store
 
     def __call__(self, event: BaseEvent, context: Context) -> _CompactionMiddleware:
         return _CompactionMiddleware(
@@ -204,25 +224,68 @@ class _CompactionMiddlewareFactory:
             context,
             actor_name=context.dependencies[AGENT_CONTEXT_DEPENDENCY_KEY].name,
             strategy=self._strategy,
-            store=_effective_store(self._legacy_store, context),
+            store=_effective_store(context),
             trigger=self._trigger,
         )
+
+
+def _starts_turn(event: BaseEvent) -> bool:
+    return isinstance(event, ModelRequest) and event.starts_turn and is_conversational(event)
+
+
+def _work_event_count(history: list[BaseEvent]) -> int:
+    countable = (ModelRequest, ModelResponse, ToolCallsEvent, ToolResultsEvent)
+    return sum(1 for event in history if isinstance(event, countable) and is_conversational(event))
+
+
+def _deferred_aggregation(history: list[BaseEvent], trigger: BaseEvent) -> AggregationCheckpoint | None:
+    if not isinstance(trigger, ToolResultsEvent) or not is_conversational(trigger):
+        return None
+
+    # Only the incoming results can resume a checkpoint in the current round.
+    unanswered = {result.parent_id for result in trigger.results}
+    for event in reversed(history):
+        if isinstance(event, AggregationCheckpoint):
+            if not unanswered.isdisjoint(event.pending_call_ids):
+                return event
+        elif is_tool_round_boundary(event):
+            break
+        elif isinstance(event, ToolResultsEvent) and is_conversational(event):
+            unanswered.difference_update(result.parent_id for result in event.results)
+    return None
+
+
+async def _advance_deferred_aggregation(
+    context: Context, checkpoint: AggregationCheckpoint, work_event_count: int
+) -> None:
+    # Update the record before the client result so it survives a retry from
+    # that result. Preserve the raw archives of every other history record.
+    history = list(await context.stream.history._get_archive_events())
+    previous_record = event_record(checkpoint)
+    for index in range(len(history) - 1, -1, -1):
+        event = history[index]
+        if isinstance(event, (AggregationCheckpoint, UnknownEvent)) and event_record(event) == previous_record:
+            history[index] = AggregationCheckpoint(
+                pending_call_ids=checkpoint.pending_call_ids,
+                work_events_before=work_event_count,
+                created_at=checkpoint.created_at,
+            )
+            await context.stream.history.replace(history)
+            return
 
 
 class _AggregationMiddleware(BaseMiddleware):
     """Triggers aggregation after agent turns when thresholds are exceeded.
 
-    Counts are derived from stream history — this middleware holds no
-    state of its own. That matters because ``_execute`` builds a fresh
-    middleware instance on every ``ask()``; any per-instance counter
-    would reset between turns and make ``every_n_turns=N`` for ``N>1``
-    effectively dead.
+    Counts and deferred baselines live in stream history. Each ``ask()`` and
+    ``resume()`` builds a fresh middleware instance.
 
-    ``every_n_turns`` counts :class:`ModelRequest` events in history
-    (one per user ask). ``every_n_events`` fires when the total history
+    ``every_n_turns`` counts the requests that open logical turns, not inbox
+    drains within those turns. ``every_n_events`` fires when the work event
     count crosses a multiple of the threshold during the current turn,
     which handles non-uniform growth (e.g. tool-heavy turns). ``on_end``
-    fires unconditionally once the turn completes.
+    fires unconditionally once the turn completes. A client handoff suspends
+    the turn; thresholds crossed before the handoff are processed when it completes.
     """
 
     def __init__(
@@ -247,68 +310,88 @@ class _AggregationMiddleware(BaseMiddleware):
         event: BaseEvent,
         context: Context,
     ) -> Any:
-        events_before = list(await context.stream.history.get_events())
+        threshold = self._trigger.every_n_events
+        checkpoint = None
+        work_event_baseline = 0
+        if threshold > 0:
+            history = list(await context.stream.history.get_events())
+            checkpoint = _deferred_aggregation(history, event)
+            work_event_baseline = _work_event_count(history) if checkpoint is None else checkpoint.work_events_before
 
+        result: Any = None
         try:
             result = await call_next(event, context)
         finally:
-            events_after = list(await context.stream.history.get_events())
-            count_after = len(events_after)
-
-            should_aggregate = False
-
-            if self._trigger.on_end:
-                should_aggregate = True
-
-            if self._trigger.every_n_turns > 0:
-                turn_count = sum(1 for e in events_after if isinstance(e, ModelRequest))
-                if turn_count > 0 and turn_count % self._trigger.every_n_turns == 0:
-                    should_aggregate = True
-
-            if self._trigger.every_n_events > 0:
-                threshold = self._trigger.every_n_events
-                # Count conversational/work events only, not telemetry (e.g. UsageEvent).
-                _countable = (ModelRequest, ModelResponse, ToolCallsEvent, ToolResultsEvent)
-                n_before = sum(1 for e in events_before if isinstance(e, _countable))
-                n_after = sum(1 for e in events_after if isinstance(e, _countable))
-                if n_after // threshold > n_before // threshold:
-                    should_aggregate = True
-
-            if should_aggregate:
-                strategy_name = type(self._strategy).__name__
-                with suppress(Exception):
-                    await context.send(
-                        AggregationStarted(
-                            agent=self._actor_name,
-                            strategy=strategy_name,
-                            event_count=count_after,
-                        )
+            if isinstance(result, ClientToolHandoff):
+                if threshold > 0:
+                    # Save the actual baseline, not the logical turn start: a retry
+                    # may already have aggregated part of that turn on failure.
+                    await context.stream.history.append(
+                        AggregationCheckpoint(
+                            pending_call_ids=[call.id for call in result.tool_calls.calls],
+                            work_events_before=work_event_baseline,
+                        ),
+                        context,
                     )
-                try:
-                    await self._strategy.aggregate(events_after, context, self._store)
-                    usage = getattr(self._strategy, "last_usage", {})
-                    await context.send(
-                        AggregationCompleted(
-                            agent=self._actor_name,
-                            strategy=strategy_name,
-                            event_count=count_after,
-                            llm_calls=1 if usage else 0,
-                            usage=usage,
-                        )
-                    )
-                except Exception as exc:
-                    logging.getLogger(__name__).exception("Aggregation failed for %s", self._actor_name)
-                    with suppress(Exception):
-                        await context.send(
-                            AggregationFailed(
-                                agent=self._actor_name,
-                                strategy=strategy_name,
-                                error_type=type(exc).__name__,
-                                error=str(exc),
-                            )
-                        )
+            else:
+                await self._aggregate_if_due(context, work_event_baseline, checkpoint)
 
         return result
+
+    async def _aggregate_if_due(
+        self, context: Context, work_event_baseline: int, checkpoint: AggregationCheckpoint | None
+    ) -> None:
+        events = [e for e in await context.stream.history.get_events() if not isinstance(e, AggregationCheckpoint)]
+        should_aggregate = self._trigger.on_end
+
+        if self._trigger.every_n_turns > 0:
+            turn_count = sum(1 for e in events if _starts_turn(e))
+            if turn_count > 0 and turn_count % self._trigger.every_n_turns == 0:
+                should_aggregate = True
+
+        threshold = self._trigger.every_n_events
+        if threshold > 0:
+            work_events_after = _work_event_count(events)
+            if work_events_after // threshold > work_event_baseline // threshold:
+                should_aggregate = True
+                if checkpoint is not None:
+                    await _advance_deferred_aggregation(context, checkpoint, work_events_after)
+
+        if not should_aggregate:
+            return
+
+        strategy_name = type(self._strategy).__name__
+        with suppress(Exception):
+            await context.send(
+                AggregationStarted(
+                    agent=self._actor_name,
+                    strategy=strategy_name,
+                    event_count=len(events),
+                )
+            )
+        try:
+            await self._strategy.aggregate(events, context, self._store)
+            usage = getattr(self._strategy, "last_usage", {})
+            await context.send(
+                AggregationCompleted(
+                    agent=self._actor_name,
+                    strategy=strategy_name,
+                    event_count=len(events),
+                    llm_calls=1 if usage else 0,
+                    usage=usage,
+                )
+            )
+        except Exception as exc:
+            logging.getLogger(__name__).exception("Aggregation failed for %s", self._actor_name)
+            with suppress(Exception):
+                await context.send(
+                    AggregationFailed(
+                        agent=self._actor_name,
+                        strategy=strategy_name,
+                        error_type=type(exc).__name__,
+                        error=str(exc),
+                    )
+                )
 
 
 class _AggregationMiddlewareFactory:
@@ -318,11 +401,9 @@ class _AggregationMiddlewareFactory:
         self,
         strategy: "AggregateStrategy",
         trigger: "AggregateTrigger",
-        legacy_store: KnowledgeStore | None = None,
     ) -> None:
         self._strategy = strategy
         self._trigger = trigger
-        self._legacy_store = legacy_store
 
     def __call__(self, event: BaseEvent, context: Context) -> _AggregationMiddleware:
         return _AggregationMiddleware(
@@ -330,14 +411,12 @@ class _AggregationMiddlewareFactory:
             context,
             actor_name=context.dependencies[AGENT_CONTEXT_DEPENDENCY_KEY].name,
             strategy=self._strategy,
-            store=_effective_store(self._legacy_store, context),
+            store=_effective_store(context),
             trigger=self._trigger,
         )
 
 
-def _effective_store(bound: KnowledgeStore | None, context: Context) -> KnowledgeStore:
-    """The legacy-bound store, or the invocation's effective ``KnowledgeStore`` dependency."""
-    if bound is not None:
-        return bound
+def _effective_store(context: Context) -> KnowledgeStore:
+    """The invocation's effective ``KnowledgeStore`` dependency."""
     store: KnowledgeStore = context.dependencies[KnowledgeStore]
     return store

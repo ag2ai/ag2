@@ -2,10 +2,13 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from uuid import uuid4
+
 import pytest
 
-from ag2 import Agent
-from ag2.events import ModelRequest, ModelResponse, TextInput
+from ag2 import Agent, Context, MemoryStream
+from ag2.events import ModelMessage, ModelRequest, ModelResponse, TextInput
+from ag2.history import MemoryStorage
 from ag2.testing import TestConfig
 
 
@@ -74,3 +77,38 @@ async def test_history_preserves_user_assistant_alternation() -> None:
 
     roles = [type(e).__name__ for e in events if isinstance(e, (ModelRequest, ModelResponse))]
     assert roles == ["ModelRequest", "ModelResponse"] * 3
+
+
+@pytest.mark.asyncio
+async def test_memory_storage_get_history_returns_copy() -> None:
+    # Regression (#3847): MemoryStorage.get_history() returned the live
+    # internal list, so a caller holding the result saw later events
+    # appended to it (and could rewrite stored history by mutating it).
+    storage = MemoryStorage()
+    stream = MemoryStream(storage=storage)
+    context = Context(stream)
+
+    first = ModelRequest([TextInput("first")])
+    await context.send(first)
+    # Deliberately not copied into a list: the read result itself must be
+    # a snapshot that later publications cannot grow.
+    first_read = await stream.history.get_events()
+    assert list(first_read) == [first]
+
+    second = ModelResponse(ModelMessage("second"))
+    await context.send(second)
+
+    # The earlier read still holds only the first event, while a fresh
+    # read sees both.
+    assert list(first_read) == [first]
+    assert list(await stream.history.get_events()) == [first, second]
+
+    # An unknown stream reads as empty, and the read leaves no entry
+    # behind: a stream created later under that id starts clean and its
+    # history is exactly what it publishes.
+    unknown_id = uuid4()
+    assert list(await storage.get_history(unknown_id)) == []
+    unknown_stream = MemoryStream(storage=storage, id=unknown_id)
+    later = ModelRequest([TextInput("later")])
+    await Context(unknown_stream).send(later)
+    assert list(await unknown_stream.history.get_events()) == [later]

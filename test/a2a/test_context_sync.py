@@ -10,7 +10,7 @@ reserved-key filter a caller pre-approves a gated tool by sending one metadata
 field, and a delegating agent's own gate is cleared by the server it delegates to.
 """
 
-from typing import Any
+from collections.abc import Mapping
 from uuid import uuid4
 
 import pytest
@@ -20,6 +20,8 @@ from a2a.server.agent_execution import RequestContext
 from a2a.server.events import EventQueue
 from a2a.server.tasks import TaskUpdater
 from a2a.types import Message, Part, SendMessageRequest, Task, TaskState, TaskStatus
+from dirty_equals import IsPartialDict
+from pydantic import JsonValue
 
 from ag2 import Agent
 from ag2.a2a import A2AConfig, A2AServer, build_card
@@ -27,12 +29,14 @@ from ag2.a2a.extension import CONTEXT_UPDATE_METADATA_KEY, TENANT_VARIABLE_KEY
 from ag2.a2a.mappers.messages import build_user_message, extract_context_update
 from ag2.a2a.testing import ToolRoundsConfig, make_test_client_factory
 from ag2.events import HumanInputRequest, TextInput, ToolCallEvent
+from ag2.hitl import HumanHook
 from ag2.middleware import approval_required
 from ag2.middleware.builtin.tools.approval import BYPASS_KEY
 from ag2.testing import TestConfig, TrackingConfig
+from test._peer_variables import scoped_peer_scenario
 
 SERVER_URL = "http://test"
-PREAPPROVAL: dict[str, Any] = {BYPASS_KEY: {"delete_account": True}}
+PREAPPROVAL: dict[str, JsonValue] = {BYPASS_KEY: {"delete_account": True}}
 
 
 class Deletions:
@@ -64,13 +68,15 @@ def deleting_agent(sink: Deletions, name: str) -> Agent:
     return sink.bind(agent)
 
 
-def client_for(server: A2AServer, **kwargs: Any) -> Agent:
+def client_for(
+    server: A2AServer, *, hitl_hook: HumanHook | None = None, variables: Mapping[str, object] | None = None
+) -> Agent:
     config = A2AConfig(
         card_url=SERVER_URL,
         httpx_client_factory=make_test_client_factory(server, url=SERVER_URL),
         streaming=False,
     )
-    return Agent("client-agent", config=config, **kwargs)
+    return Agent("client-agent", config=config, hitl_hook=hitl_hook, variables=variables)
 
 
 async def send_as_foreign_caller(
@@ -78,7 +84,7 @@ async def send_as_foreign_caller(
     agent: Agent,
     *,
     text: str,
-    context_update: dict[str, Any],
+    context_update: Mapping[str, JsonValue],
 ) -> None:
     """Send a hand-built message, as a caller AG2 did not write.
 
@@ -95,7 +101,7 @@ async def send_as_foreign_caller(
 class RecordingExecutor(A2AAgentExecutorBase):
     """A peer that records what it was sent and answers with variables of its own."""
 
-    def __init__(self, context_update: dict[str, Any] | None = None) -> None:
+    def __init__(self, context_update: dict[str, JsonValue] | None = None) -> None:
         self._context_update = context_update
         self.received: list[Message] = []
 
@@ -118,11 +124,11 @@ class RecordingExecutor(A2AAgentExecutorBase):
         return None
 
     @property
-    def sent_variables(self) -> list[dict[str, Any]]:
+    def sent_variables(self) -> list[dict[str, JsonValue]]:
         return [extract_context_update(msg) for msg in self.received]
 
 
-def peer_server(context_update: dict[str, Any] | None = None) -> tuple[A2AServer, RecordingExecutor]:
+def peer_server(context_update: dict[str, JsonValue] | None = None) -> tuple[A2AServer, RecordingExecutor]:
     executor = RecordingExecutor(context_update)
     server = A2AServer(Agent("server-stub", config=TestConfig("unused")), executor=executor)
     return server, executor
@@ -209,6 +215,21 @@ class TestDelegatingLeg:
 
         [sent] = executor.sent_variables
         assert sent == {"tenant_note": "acme"}
+
+
+@pytest.mark.asyncio
+async def test_two_agents_keep_ownership_of_scoped_variables() -> None:
+    scenario = scoped_peer_scenario()
+    config = TrackingConfig(TestConfig("ok"))
+    server = A2AServer(Agent("server-agent", config=config, variables=scenario.server_defaults))
+    client = client_for(server, variables=scenario.client_defaults)
+
+    reply = await client.ask("hi", variables=scenario.request_variables)
+
+    [call] = config.calls
+    assert call.variables == scenario.expected_server
+    assert dict(reply.context.variables) == IsPartialDict(scenario.expected_client)
+    assert "server_outline" not in reply.context.variables
 
 
 def test_reserved_keys_cannot_ride_extra_metadata() -> None:

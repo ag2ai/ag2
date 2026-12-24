@@ -14,18 +14,20 @@ keep it out of the extra-free :mod:`ag2.testing`.
 
 import asyncio
 import socket
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterator, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from functools import cache
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, cast
 
 import acp
 from acp import schema
 
+from ag2.exceptions import missing_additional_dependency
+
 from .config import ACPConfig
-from .types import SessionUpdate
+from .session import _model_values
+from .types import ContentBlock, SessionUpdate
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -36,7 +38,6 @@ if TYPE_CHECKING:
 
     from .agent import ACPAgent
     from .config import ConnectHook
-    from .remote import ACPRemoteConfig
     from .session import ACPSession
 
 FAKE_SESSION_ID = "fake-session-1"
@@ -45,6 +46,8 @@ __all__ = (
     "FAKE_SESSION_ID",
     "ACPTurn",
     "FakeACPConfig",
+    "FakeACPConnection",
+    "FakeACPRemoteConfig",
     "RecordingClient",
     "ScriptedElicitation",
     "connect",
@@ -52,6 +55,7 @@ __all__ = (
     "duplex_acp_config",
     "fake_acp_config",
     "fake_remote_acp_config",
+    "tool_call_text",
 )
 
 
@@ -102,7 +106,7 @@ class ACPTurn:
     elicitations: Sequence[ScriptedElicitation] = field(default_factory=tuple)
 
 
-class _FakeConnection:
+class FakeACPConnection:
     """Minimal ``ClientSideConnection`` stand-in that drives the bridge in-process.
 
     ``prompt`` replays one :class:`ACPTurn`'s updates back through the bound client
@@ -141,6 +145,18 @@ class _FakeConnection:
             elicitation_responses if elicitation_responses is not None else []
         )
 
+    @property
+    def mcp_servers(self) -> list[schema.HttpMcpServer] | None:
+        """The HTTP MCP servers advertised in ``session/new``, if any."""
+        if self.new_session_kwargs is None:
+            raise AssertionError("No ACP session was requested")
+        servers = self.new_session_kwargs.get("mcp_servers")
+        if servers is None:
+            return None
+        if not isinstance(servers, list) or not all(isinstance(s, schema.HttpMcpServer) for s in servers):
+            raise AssertionError("Expected HTTP MCP servers in session/new")
+        return servers
+
     async def initialize(self, **kwargs: Any) -> schema.InitializeResponse:
         self.initialize_calls.append(kwargs.get("client_capabilities"))
         await self._elicit(self._initialize_elicitations)
@@ -156,10 +172,23 @@ class _FakeConnection:
             if not PurePath(path).is_absolute():
                 raise acp.RequestError.invalid_params({"path": f"must be an absolute path, but received: {path}"})
         self.new_session_kwargs = kwargs
+        # Initial values apply in list order; per ACP one the agent will not
+        # apply is ignored, and the response carries what the session really has.
+        for entry in kwargs.get("config_options") or []:
+            self._config_options = [
+                option.model_copy(update={"current_value": entry.value})
+                if option.id == entry.config_id and entry.value in _model_values(option)
+                else option
+                for option in self._config_options
+            ]
         return schema.NewSessionResponse(
             session_id=FAKE_SESSION_ID,
             config_options=self._config_options or None,
         )
+
+    async def session_options(self, **kwargs: Any) -> schema.SessionOptionsResponse:
+        """What a new session would start with: the advertised config options."""
+        return schema.SessionOptionsResponse(config_options=list(self._config_options) or None)
 
     async def _elicit(self, elicitations: "Sequence[ScriptedElicitation]") -> None:
         """Put each scripted question to the client, recording what it answered."""
@@ -173,7 +202,7 @@ class _FakeConnection:
                 await self._client.complete_elicitation(elicitation_id=elicitation.mode.elicitation_id)
 
     async def set_config_option(
-        self, *, session_id: str, config_id: str, value: Any, **kwargs: Any
+        self, *, session_id: str, config_id: str, value: str | bool, **kwargs: Any
     ) -> schema.SetSessionConfigOptionResponse:
         """Record the call and echo back the option set with ``value`` applied.
 
@@ -192,7 +221,9 @@ class _FakeConnection:
     async def cancel(self, **kwargs: Any) -> None:
         self._cancelled.set()
 
-    async def prompt(self, *, session_id: str, prompt: Sequence[Any] = (), **kwargs: Any) -> schema.PromptResponse:
+    async def prompt(
+        self, *, session_id: str, prompt: Sequence[ContentBlock] = (), **kwargs: Any
+    ) -> schema.PromptResponse:
         self.prompt_calls.append("".join(block.text for block in prompt if isinstance(block, schema.TextContentBlock)))
         turn = next(self._turns)
         if turn.on_prompt is not None:
@@ -227,6 +258,17 @@ class _FakeConfigViews:
         return self._sessions
 
     @property
+    def scripted_connections(self) -> tuple[FakeACPConnection, ...]:
+        """Snapshot of open scripted connections, for checking setup and teardown."""
+        connections: list[FakeACPConnection] = []
+        for session in self.sessions.values():
+            conn: object = session.conn
+            if not isinstance(conn, FakeACPConnection):
+                raise AssertionError("Expected an open scripted ACP connection")
+            connections.append(conn)
+        return tuple(connections)
+
+    @property
     def connect(self) -> "ConnectHook":
         """The in-process connection opener, for driving ``ACPSession.ensure`` directly."""
         connect = self._connect
@@ -239,21 +281,16 @@ class FakeACPConfig(_FakeConfigViews, ACPConfig):
     """:class:`ACPConfig` bound to the scripted in-process agent."""
 
 
-@cache
-def _fake_remote_config_type() -> "type[ACPRemoteConfig]":
-    """The remote fake's class, built on first use.
-
-    Deferred so importing this module does not require
-    ``agent-client-protocol[http]``: a caller who only drives local subprocesses
-    still gets the rest of the harness.
-    """
+try:
     from .remote import ACPRemoteConfig
+except ImportError as exc:  # Keep the local harness usable without the HTTP extra.
+    if not TYPE_CHECKING:
+        FakeACPRemoteConfig = missing_additional_dependency("FakeACPRemoteConfig", "agent-client-protocol[http]", exc)
+else:
 
     @dataclass(slots=True, kw_only=True)
     class FakeACPRemoteConfig(_FakeConfigViews, ACPRemoteConfig):
         """:class:`ACPRemoteConfig` bound to the scripted in-process agent."""
-
-    return FakeACPRemoteConfig
 
 
 def _scripted_connect(
@@ -272,8 +309,8 @@ def _scripted_connect(
     script = list(turns)
 
     @asynccontextmanager
-    async def connect(client: acp.Client) -> "AsyncGenerator[tuple[_FakeConnection, None]]":
-        conn = _FakeConnection(
+    async def connect(client: acp.Client) -> "AsyncGenerator[tuple[FakeACPConnection, None]]":
+        conn = FakeACPConnection(
             client,
             iter(script),
             agent_capabilities=agent_capabilities,
@@ -310,8 +347,11 @@ def fake_acp_config(
     ``permission_policy=...``, ``turn_timeout=...``). ``agent_capabilities``
     shapes the fake's ``initialize`` response; by default it advertises HTTP MCP
     support like the real Claude Code / Codex / OpenCode adapters do.
-    ``config_options`` are advertised in the ``session/new`` response (the
-    agent's model picker et al.); ``session/set_config_option`` calls are
+    ``config_options`` are advertised in the ``session/new`` and
+    ``session/options`` responses (the agent's model picker et al.), and initial
+    values sent with ``session/new`` are applied to them when offered — give
+    ``agent_capabilities`` ``sessionCapabilities.options`` for the client to send
+    any. ``session/set_config_option`` calls are
     appended to the caller-supplied ``config_option_calls`` list as
     ``(config_id, value)`` tuples. The text of each ``session/prompt`` the agent
     receives is appended to ``prompt_calls``.
@@ -355,14 +395,14 @@ def fake_remote_acp_config(
     initialize_elicitations: "Sequence[ScriptedElicitation]" = (),
     elicitation_responses: "list[schema.CreateElicitationResponse] | None" = None,
     **overrides: Any,
-) -> "ACPRemoteConfig":
+) -> FakeACPRemoteConfig:
     """:func:`fake_acp_config`, but behind an :class:`ACPRemoteConfig`.
 
     Same scripted agent, same arguments; only the config the turns run through
     differs. No socket is opened — ``url`` is there because a remote config must
     have one, and to prove behaviour does not depend on it.
     """
-    config = _fake_remote_config_type()(url=url, **overrides)
+    config = FakeACPRemoteConfig(url=url, **overrides)
     config._connect = _scripted_connect(
         *turns,
         agent_capabilities=agent_capabilities,
@@ -376,11 +416,14 @@ def fake_remote_acp_config(
     return config
 
 
-def _duplex_connect(agent: "Callable[[acp.Client], Any] | Any") -> "ConnectHook":
+def _duplex_connect(
+    agent: "Callable[[acp.Client], Any] | Any", *, use_unstable_protocol: bool = False
+) -> "ConnectHook":
     """A connection hook that reaches ``agent`` over a real ACP connection in-process.
 
     ``agent`` is what ``acp.run_agent`` takes: an object implementing the SDK's
     ``Agent`` protocol, or a callable handed the connection to talk back through.
+    ``use_unstable_protocol`` opens the agent side's unstable routes.
     """
 
     @asynccontextmanager
@@ -390,7 +433,9 @@ def _duplex_connect(agent: "Callable[[acp.Client], Any] | Any") -> "ConnectHook"
         (agent_reader, agent_writer), (client_reader, client_writer) = await duplex()
         # `listening=False` + an explicit task: the receive loop must be owned here
         # so it is cancelled with the connection rather than outliving the test.
-        agent_conn = AgentSideConnection(agent, agent_writer, agent_reader, listening=False)
+        agent_conn = AgentSideConnection(
+            agent, agent_writer, agent_reader, listening=False, use_unstable_protocol=use_unstable_protocol
+        )
         serving = asyncio.ensure_future(agent_conn.listen())
         # The same arguments the real transports pass: a harness that connected
         # differently would not be exercising AG2's wiring.
@@ -409,7 +454,12 @@ def _duplex_connect(agent: "Callable[[acp.Client], Any] | Any") -> "ConnectHook"
     return cast("ConnectHook", connect)
 
 
-def duplex_acp_config(agent: "Callable[[acp.Client], Any] | Any", **overrides: Any) -> FakeACPConfig:
+def duplex_acp_config(
+    agent: "Callable[[acp.Client], Any] | Any",
+    *,
+    use_unstable_protocol: bool = False,
+    **overrides: Any,
+) -> FakeACPConfig:
     """An :class:`~.config.ACPConfig` reaching ``agent`` over a real ACP connection.
 
     Unlike :func:`fake_acp_config`, which calls the client's methods directly, both
@@ -423,14 +473,27 @@ def duplex_acp_config(agent: "Callable[[acp.Client], Any] | Any", **overrides: A
     :func:`fake_acp_config` — a scripted turn says more about behaviour with less
     machinery. What this does not cover is the launch path itself (argv, env,
     ``cwd``, a process to terminate); a test about that needs a real subprocess.
+
+    ``use_unstable_protocol`` opens the agent side's unstable routes — such as
+    ``session/options`` — which a real agent serving them would have enabled. The
+    client side always has them, as AG2's own transports do.
     """
     config = FakeACPConfig(**overrides)
-    config._connect = _duplex_connect(agent)
+    config._connect = _duplex_connect(agent, use_unstable_protocol=use_unstable_protocol)
     return config
 
 
+def tool_call_text(update: schema.ToolCallProgress) -> str:
+    """Read a tool result expected to contain a single text block."""
+    match update.content:
+        case [schema.ContentToolCallContent(content=schema.TextContentBlock(text=text))]:
+            return text
+        case _:
+            raise AssertionError(f"Expected a single text tool result, got {update.content!r}")
+
+
 class RecordingClient:
-    """An :class:`acp.Client` that records every ``session/update`` it receives.
+    """Record every ``session/update`` received by the test client.
 
     The server side of the harness: pair it with :func:`connect` to assert on the
     notifications an :class:`~ag2.acp.agent.ACPAgent` actually emitted, in the
@@ -448,19 +511,34 @@ class RecordingClient:
         """Only the updates belonging to ``session_id``, in arrival order."""
         return [u for sid, u in self.updates if sid == session_id]
 
-    async def session_update(self, *, session_id: str, update: Any, **kwargs: Any) -> None:
+    def agent_texts_for(self, session_id: str) -> list[str]:
+        """Text chunks sent by the agent, in arrival order, without reasoning or tool output."""
+        return [
+            update.content.text
+            for update in self.updates_for(session_id)
+            if isinstance(update, schema.AgentMessageChunk) and isinstance(update.content, schema.TextContentBlock)
+        ]
+
+    def as_client(self) -> acp.Client:
+        """Expose the recorder to the ACP SDK. Pass optional hook arguments by keyword."""
+        return _RecordingClientAdapter(self)
+
+    def on_connect(self, conn: acp.Agent) -> None:
+        pass
+
+    async def session_update(self, *, session_id: str, update: SessionUpdate, **kwargs: Any) -> None:
         self.updates.append((session_id, update))
 
-    async def request_permission(self, **kwargs: Any) -> Any:
+    async def request_permission(self, **kwargs: Any) -> schema.RequestPermissionResponse:
         raise NotImplementedError("RecordingClient does not implement permissions.")
 
-    async def write_text_file(self, **kwargs: Any) -> Any:
+    async def write_text_file(self, **kwargs: Any) -> schema.WriteTextFileResponse | None:
         raise NotImplementedError("RecordingClient does not implement fs/write_text_file.")
 
-    async def read_text_file(self, **kwargs: Any) -> Any:
+    async def read_text_file(self, **kwargs: Any) -> schema.ReadTextFileResponse:
         raise NotImplementedError("RecordingClient does not implement fs/read_text_file.")
 
-    async def create_terminal(self, **kwargs: Any) -> Any:
+    async def create_terminal(self, **kwargs: Any) -> schema.CreateTerminalResponse:
         raise NotImplementedError("RecordingClient does not implement terminals.")
 
     async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -468,6 +546,72 @@ class RecordingClient:
 
     async def ext_notification(self, method: str, params: dict[str, Any]) -> None:
         return None
+
+
+class _RecordingClientAdapter:
+    """Adapt the recorder's built-in hooks and expose optional handlers unchanged."""
+
+    # These declarations double as the list of optional hooks to forward.
+    terminal_output: Callable[..., Coroutine[Any, Any, schema.TerminalOutputResponse]]
+    wait_for_terminal_exit: Callable[..., Coroutine[Any, Any, schema.WaitForTerminalExitResponse]]
+    release_terminal: Callable[..., Coroutine[Any, Any, schema.ReleaseTerminalResponse | None]]
+    kill_terminal: Callable[..., Coroutine[Any, Any, schema.KillTerminalResponse | None]]
+    mcp_message: Callable[..., Coroutine[Any, Any, schema.MessageMcpResponse]]
+    create_elicitation: Callable[..., Coroutine[Any, Any, schema.CreateElicitationResponse]]
+    complete_elicitation: Callable[..., Coroutine[Any, Any, None]]
+    auth_status_update: Callable[..., Coroutine[Any, Any, None]]
+
+    def __init__(self, recorder: RecordingClient) -> None:
+        self.recorder = recorder
+        self.on_connect = recorder.on_connect
+        self.ext_method = recorder.ext_method
+        self.ext_notification = recorder.ext_notification
+
+        # The SDK discovers handlers by attribute presence. Registering even a
+        # no-op for a missing hook would suppress the router's per-method default.
+        for name in _RecordingClientAdapter.__annotations__:
+            if hasattr(recorder, name):
+                setattr(self, name, getattr(recorder, name))
+
+    async def session_update(self, session_id: str, update: SessionUpdate, **kwargs: Any) -> None:
+        await self.recorder.session_update(session_id=session_id, update=update, **kwargs)
+
+    async def request_permission(
+        self, session_id: str, tool_call: schema.ToolCallUpdate, options: list[schema.PermissionOption], **kwargs: Any
+    ) -> schema.RequestPermissionResponse:
+        return await self.recorder.request_permission(
+            session_id=session_id, tool_call=tool_call, options=options, **kwargs
+        )
+
+    async def write_text_file(
+        self, session_id: str, path: str, content: str, **kwargs: Any
+    ) -> schema.WriteTextFileResponse | None:
+        return await self.recorder.write_text_file(session_id=session_id, path=path, content=content, **kwargs)
+
+    async def read_text_file(
+        self, session_id: str, path: str, line: int | None = None, limit: int | None = None, **kwargs: Any
+    ) -> schema.ReadTextFileResponse:
+        return await self.recorder.read_text_file(session_id=session_id, path=path, line=line, limit=limit, **kwargs)
+
+    async def create_terminal(
+        self,
+        session_id: str,
+        command: str,
+        args: list[str] | None = None,
+        env: list[schema.EnvVariable] | None = None,
+        cwd: str | None = None,
+        output_byte_limit: int | None = None,
+        **kwargs: Any,
+    ) -> schema.CreateTerminalResponse:
+        return await self.recorder.create_terminal(
+            session_id=session_id,
+            command=command,
+            args=args,
+            env=env,
+            cwd=cwd,
+            output_byte_limit=output_byte_limit,
+            **kwargs,
+        )
 
 
 @asynccontextmanager
@@ -498,13 +642,10 @@ async def connect(
     agent_reader, agent_writer = await asyncio.open_connection(sock=agent_end)
     client_reader, client_writer = await asyncio.open_connection(sock=client_end)
 
-    # ``ACPAgent`` / ``RecordingClient`` implement the SDK's Agent / Client
-    # Protocols structurally; mypy cannot see that through the ``**kwargs``
-    # signatures the Protocols declare.
     from .guard import serve
 
     agent_task = asyncio.create_task(serve(server.bind, agent_reader, agent_writer))
-    conn = ClientSideConnection(cast("Any", lambda _agent: recorder), client_writer, client_reader)
+    conn = ClientSideConnection(recorder.as_client(), client_writer, client_reader)
     try:
         if initialize:
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)

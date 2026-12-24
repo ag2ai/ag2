@@ -3,13 +3,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+from typing import Any, get_type_hints
 
 import pytest
-from botocore.exceptions import ClientError, ReadTimeoutError
+from botocore.exceptions import ClientError, ParamValidationError, ReadTimeoutError
 from dirty_equals import IsPartialDict, IsStr
 
 from ag2.config import BedrockConfig
 from ag2.config.bedrock import BedrockClient
+from ag2.testing import Gate
 from test.config.bedrock._helpers import FakeBedrock, ask
 
 
@@ -23,6 +25,13 @@ def test_defaults() -> None:
     assert config.temperature is None
     assert config.timeout is None
     assert config.max_retries is None
+
+
+def test_public_config_type_hints_resolve_at_runtime() -> None:
+    hints = get_type_hints(BedrockConfig)
+
+    assert hints["guardrail_config"] == dict[str, Any] | None
+    assert hints["performance_config"] == dict[str, Any] | None
 
 
 def test_copy_without_overrides_returns_equal_new_instance() -> None:
@@ -84,6 +93,19 @@ class TestRequestFields:
             "requestMetadata": {"team": "research"},
         })
 
+    async def test_streaming_guardrail_mode_is_sent_to_converse_stream(self, bedrock: FakeBedrock) -> None:
+        guardrail = {"guardrailIdentifier": "g1", "guardrailVersion": "1", "streamProcessingMode": "async"}
+        await ask(bedrock.config(streaming=True, guardrail_config=guardrail))
+
+        assert bedrock.body == IsPartialDict({"guardrailConfig": guardrail})
+
+    async def test_streaming_guardrail_mode_is_rejected_for_converse(self, bedrock: FakeBedrock) -> None:
+        guardrail = {"guardrailIdentifier": "g1", "guardrailVersion": "1", "streamProcessingMode": "async"}
+        with pytest.raises(ParamValidationError, match="streamProcessingMode"):
+            await ask(bedrock.config(guardrail_config=guardrail))
+
+        assert not bedrock.requests
+
 
 @pytest.mark.asyncio
 async def test_explicit_keys_and_region_sign_the_request(bedrock: FakeBedrock) -> None:
@@ -109,7 +131,7 @@ class TestConnection:
         assert len(bedrock.requests) == 1
 
     async def test_timeout_bounds_the_read(self, bedrock: FakeBedrock) -> None:
-        bedrock.hang = True
+        bedrock.gate = Gate()
 
         with pytest.raises(ReadTimeoutError):
             # The outer bound keeps a regressed timeout from costing botocore's 60s default

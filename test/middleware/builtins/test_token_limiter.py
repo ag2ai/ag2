@@ -1,173 +1,99 @@
 # Copyright (c) 2026, AG2ai, Inc., AG2ai open-source projects maintainers and core contributors
 #
 # SPDX-License-Identifier: Apache-2.0
-from collections.abc import Sequence
-from unittest.mock import MagicMock
 
 import pytest
 
 from ag2 import Context
 from ag2.events import (
     BaseEvent,
-    BuiltinToolCallEvent,
-    BuiltinToolResultEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     TextInput,
     ToolCallEvent,
     ToolCallsEvent,
-    ToolResult,
     ToolResultEvent,
     ToolResultsEvent,
     estimated_tokens,
 )
 from ag2.middleware import TokenLimiter
-from test._helpers import DurableReasoning
+from ag2.testing import TestConfig, TrackingConfig
+from test.middleware._helpers import web_search_round
 
 
-@pytest.mark.asyncio()
-async def test_token_limiter_passes_events_through_when_within_budget(mock: MagicMock) -> None:
-    events = [
-        ModelRequest([TextInput("hello")]),
-        ModelResponse(ModelMessage("world")),
-    ]
-    middleware = TokenLimiter(max_tokens=10_000)(events[-1], mock)
-
-    async def llm_call(history: Sequence[BaseEvent], ctx: Context) -> ModelResponse:
-        mock.llm_call(history)
-        return ModelResponse(ModelMessage("result"))
-
-    await middleware.on_llm_call(llm_call, events, mock)
-
-    mock.llm_call.assert_called_once_with(events)
+async def _messages(context: Context, limiter: TokenLimiter, *history: BaseEvent) -> tuple[BaseEvent, ...]:
+    # Use the public hook so the history can end in a response, without another user request.
+    config = TrackingConfig(TestConfig("done"))
+    middleware = limiter(history[-1], context)
+    await middleware.on_llm_call(config.create(), history, context)
+    [call] = config.calls
+    return call.messages
 
 
-@pytest.mark.asyncio()
-async def test_token_limiter_keeps_first_request_while_trimming(mock: MagicMock) -> None:
-    events = [
-        ModelRequest([TextInput("keep-me")]),
-        ModelResponse(ModelMessage("drop-me-1")),
-        ModelResponse(ModelMessage("drop-me-2")),
-        ModelResponse(ModelMessage("keep-me-too")),
-    ]
-    # content tokens (cpt=1): 7 + 9 + 9 + 11. Budget fits first(7)+last(11) but not a middle.
-    middleware = TokenLimiter(max_tokens=20, chars_per_token=1)(events[-1], mock)
-
-    async def llm_call(history: Sequence[BaseEvent], ctx: Context) -> ModelResponse:
-        mock.llm_call(history)
-        return ModelResponse(ModelMessage("result"))
-
-    await middleware.on_llm_call(llm_call, events, mock)
-
-    mock.llm_call.assert_called_once_with([
-        ModelRequest([TextInput("keep-me")]),
-        ModelResponse(ModelMessage("keep-me-too")),
-    ])
+@pytest.mark.parametrize(("tokens", "chars", "invalid"), [(0, 4, "max_tokens"), (1, 0, "chars_per_token")])
+def test_rejects_nonpositive_limits(tokens: int, chars: int, invalid: str) -> None:
+    with pytest.raises(ValueError, match=f"{invalid} must be greater than 0"):
+        TokenLimiter(max_tokens=tokens, chars_per_token=chars)
 
 
-@pytest.mark.asyncio()
-async def test_token_limiter_trims_from_front_without_initial_request(mock: MagicMock) -> None:
-    events = [
-        ModelResponse(ModelMessage("drop-me-1")),
-        ModelResponse(ModelMessage("drop-me-2")),
-        ModelResponse(ModelMessage("keep-me")),
-    ]
-    # content tokens (cpt=1): 9 + 9 + 7. Budget fits only the most recent.
-    middleware = TokenLimiter(max_tokens=10, chars_per_token=1)(events[-1], mock)
+@pytest.mark.asyncio
+class TestTokenLimiter:
+    async def test_passes_through_history_within_budget(self, context: Context) -> None:
+        history = (ModelRequest([TextInput("hello")]), ModelResponse(ModelMessage("world")))
 
-    async def llm_call(history: Sequence[BaseEvent], ctx: Context) -> ModelResponse:
-        mock.llm_call(history)
-        return ModelResponse(ModelMessage("result"))
+        assert await _messages(context, TokenLimiter(max_tokens=10_000), *history) == history
 
-    await middleware.on_llm_call(llm_call, events, mock)
-
-    mock.llm_call.assert_called_once_with([ModelResponse(ModelMessage("keep-me"))])
-
-
-@pytest.mark.asyncio()
-async def test_token_limiter_drops_tool_results_without_parent_message(mock: MagicMock) -> None:
-    tool_call = ToolCallEvent(id="tool-call-1", name="lookup", arguments="{}")
-    events = [
-        ModelRequest([TextInput("turn 1")]),
-        ModelResponse(tool_calls=ToolCallsEvent([tool_call])),
-        ToolResultsEvent([ToolResultEvent.from_call(tool_call, result="ok")]),
-        ModelResponse(ModelMessage("answer 1")),
-        ModelRequest([TextInput("turn 2")]),
-    ]
-    budget_after_dropping_tool_call = sum(
-        estimated_tokens(event, 1) for event in [events[0], events[2], events[3], events[4]]
+    @pytest.mark.parametrize(
+        ("prefix", "budget", "latest"),
+        [
+            pytest.param((ModelRequest([TextInput("keep-me")]),), 20, "keep-me-too", id="keep-first-request"),
+            pytest.param((), 10, "keep-me", id="no-initial-request"),
+        ],
     )
-    middleware = TokenLimiter(max_tokens=budget_after_dropping_tool_call, chars_per_token=1)(events[-1], mock)
+    async def test_trims_oldest_responses(
+        self, context: Context, prefix: tuple[BaseEvent, ...], budget: int, latest: str
+    ) -> None:
+        limiter = TokenLimiter(max_tokens=budget, chars_per_token=1)
+        old = (ModelResponse(ModelMessage("drop-me-1")), ModelResponse(ModelMessage("drop-me-2")))
+        last = ModelResponse(ModelMessage(latest))
 
-    async def llm_call(history: Sequence[BaseEvent], ctx: Context) -> ModelResponse:
-        mock.llm_call(history)
-        return ModelResponse(ModelMessage("result"))
+        assert await _messages(context, limiter, *prefix, *old, last) == (*prefix, last)
 
-    await middleware.on_llm_call(llm_call, events, mock)
+    async def test_keeps_latest_response_even_when_it_exceeds_budget(self, context: Context) -> None:
+        last = ModelResponse(ModelMessage("too long"))
 
-    mock.llm_call.assert_called_once_with([
-        ModelRequest([TextInput("turn 1")]),
-        ModelResponse(ModelMessage("answer 1")),
-        ModelRequest([TextInput("turn 2")]),
-    ])
+        assert await _messages(context, TokenLimiter(max_tokens=1), last) == (last,)
 
+    @pytest.mark.parametrize(
+        ("prefix", "suffix"),
+        [
+            pytest.param((ModelRequest([TextInput("turn 1")]),), (ModelRequest([TextInput("turn 2")]),), id="requests"),
+            pytest.param((), (), id="no-requests"),
+        ],
+    )
+    async def test_drops_results_when_their_tool_call_is_trimmed(
+        self, context: Context, prefix: tuple[BaseEvent, ...], suffix: tuple[BaseEvent, ...]
+    ) -> None:
+        call = ToolCallEvent(id="tool-call-1", name="lookup", arguments="{}")
+        response = ModelResponse(tool_calls=ToolCallsEvent([call]))
+        results = ToolResultsEvent([ToolResultEvent.from_call(call, result="ok")])
+        answer = ModelResponse(ModelMessage("answer 1"))
+        budget = sum(estimated_tokens(event, 1) for event in (*prefix, results, answer, *suffix))
+        limiter = TokenLimiter(max_tokens=budget, chars_per_token=1)
 
-@pytest.mark.asyncio()
-async def test_token_limiter_drops_tool_results_without_parent_message_and_no_initial_request(
-    mock: MagicMock,
-) -> None:
-    tool_call = ToolCallEvent(id="tool-call-1", name="lookup", arguments="{}")
-    events = [
-        ModelResponse(tool_calls=ToolCallsEvent([tool_call])),
-        ToolResultsEvent([ToolResultEvent.from_call(tool_call, result="ok")]),
-        ModelResponse(ModelMessage("answer 1")),
-    ]
-    budget_after_dropping_tool_call = sum(estimated_tokens(event, 1) for event in [events[1], events[2]])
-    middleware = TokenLimiter(max_tokens=budget_after_dropping_tool_call, chars_per_token=1)(events[-1], mock)
+        messages = await _messages(context, limiter, *prefix, response, results, answer, *suffix)
 
-    async def llm_call(history: Sequence[BaseEvent], ctx: Context) -> ModelResponse:
-        mock.llm_call(history)
-        return ModelResponse(ModelMessage("result"))
+        assert messages == (*prefix, answer, *suffix)
 
-    await middleware.on_llm_call(llm_call, events, mock)
+    async def test_drops_builtin_call_and_result_when_reasoning_is_trimmed(self, context: Context) -> None:
+        first = ModelRequest([TextInput("q")])
+        reasoning, *search = web_search_round()
+        tail = (ModelResponse(ModelMessage("answer")), ModelRequest([TextInput("next")]))
+        # The call and result fit, but the provider also requires the preceding reasoning item.
+        budget = sum(estimated_tokens(event, 1) for event in (first, *search, *tail))
+        limiter = TokenLimiter(max_tokens=budget, chars_per_token=1)
 
-    mock.llm_call.assert_called_once_with([ModelResponse(ModelMessage("answer 1"))])
+        messages = await _messages(context, limiter, first, reasoning, *search, *tail)
 
-
-def test_token_limiter_rejects_invalid_limits() -> None:
-    with pytest.raises(ValueError, match="max_tokens must be greater than 0"):
-        TokenLimiter(max_tokens=0)
-
-    with pytest.raises(ValueError, match="chars_per_token must be greater than 0"):
-        TokenLimiter(max_tokens=1, chars_per_token=0)
-
-
-@pytest.mark.asyncio()
-async def test_token_limiter_never_orphans_a_builtin_tool_call(mock: MagicMock) -> None:
-    """Same invariant as ``HistoryLimiter``: the budget must not strand a ws_ item.
-
-    Verified live against ``gpt-5.6-terra`` + ``WebSearchTool``: replaying a
-    ``web_search_call`` whose ``reasoning`` item was trimmed is rejected with
-    ``400 invalid_request_error``.
-    """
-    events = [
-        ModelRequest([TextInput("q")]),
-        DurableReasoning("plan"),
-        BuiltinToolCallEvent(id="ws_1", name="web_search", arguments="{}"),
-        BuiltinToolResultEvent(parent_id="ws_1", name="web_search", result=ToolResult("ok")),
-        ModelResponse(ModelMessage("answer")),
-        ModelRequest([TextInput("next")]),
-    ]
-    # Fits everything but the reasoning item, so the cut lands on the builtin call.
-    budget = sum(estimated_tokens(event, 1) for event in [events[0], *events[2:]])
-    middleware = TokenLimiter(max_tokens=budget, chars_per_token=1)(events[-1], mock)
-
-    async def llm_call(history: Sequence[BaseEvent], ctx: Context) -> ModelResponse:
-        mock.llm_call(history)
-        return ModelResponse(ModelMessage("result"))
-
-    await middleware.on_llm_call(llm_call, events, mock)
-
-    # The whole group goes with its anchor: no web_search_call is left behind.
-    mock.llm_call.assert_called_once_with([events[0], events[4], events[5]])
+        assert messages == (first, *tail)

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["uv_build>=0.9.2,<0.13"]
+requires = ["uv_build>=0.13.0,<0.15"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
@@ -35,7 +35,7 @@ keywords = ["ai", "agent", "autogen", "ag2", "ag2.ai", "ag2ai", "agentic"]
 
 requires-python = ">=3.11"
 
-version = "1.3.4"
+version = "1.4.4"
 
 classifiers = [
     "Development Status :: 5 - Production/Stable",
@@ -75,10 +75,10 @@ dependencies = [
 # tinyfish, ...) use `missing_additional_dependency` and are installed directly, not as extras.
 
 # === Agent protocols ===
-a2a = ["a2a-sdk>=1.3.0,<2"]
+a2a = ["a2a-sdk>=1.4.1,<2"]
 a2ui = ["jsonschema>=4.18.0,<5", "starlette>=0.40,<2"]
 acp = [
-    "agent-client-protocol>=1.0.0,<2",
+    "agent-client-protocol>=1.1.0,<2",
     # Tool exposure to CLI agents runs an in-process HTTP MCP server, also requiring starlette and uvicorn
     "ag2[mcp]",
     "starlette>=0.40,<2",
@@ -87,13 +87,10 @@ acp = [
 ag-ui = ["ag-ui-protocol>=1.0,<2"]
 
 # === LLM providers (ag2.config) ===
-openai = ["openai>=3.45.0,<4"]
-anthropic = ["anthropic>=1.15.0,<3"]
+openai = ["openai>=3.67.0,<4"]
+anthropic = ["anthropic>=2.17.0,<3"]
 gemini = [
-    # 2.x and 3.x are both supported until 1.4.0, which requires 3.x; what differs
-    # between them lives in ag2/config/gemini/_compat.py.
-    "google-genai>=1.68.0,<4",
-    # `http_client` takes an httpx2 client; google-genai 3.x brings it in, 2.x does not.
+    "google-genai>=3.11,<4",
     "httpx2>=2.0.0,<3",
     # `google.auth.credentials` / `google.oauth2.service_account` in gemini_client.py.
     # Vertex AI is reached through google-genai's own `vertexai=True`, so
@@ -108,7 +105,7 @@ zai = ["zai-sdk>=0.2.3,<1"]
 mistral = ["mistralai>=3.9.0,<4"]
 ollama = ["ollama>=0.5.2,<1"]
 bedrock = ["aiobotocore>=3.9.1,<4"]
-dashscope = ["dashscope>=1.25.13"]
+dashscope = ["dashscope>=2.1.2,<3"]
 typesafe = ["typesafe-sdk>=0.7.5,<0.8"]
 
 redis = ["redis>=8.2.0,<9"]
@@ -125,8 +122,8 @@ perplexity = ["perplexityai>=0.30.0,<1"]
 
 # === MCP (ag2.mcp) ===
 mcp = [
-    "mcp>=2.3.0,<3",
-    "mcp-types>=2.3.0,<3",
+    "mcp>=2.4.0,<3",
+    "mcp-types>=2.4.0,<3",
     # imported directly to validate tool arguments; `mcp` requires it too, so this
     # only pins what is already installed
     "jsonschema>=4.20.0,<5",
@@ -134,7 +131,7 @@ mcp = [
 # MCP-UI resources (ag2.mcp_ui) — return renderable UI blobs from tool results
 mcp-ui = [
     "mcp-ui-server>=1.0.0",
-    "mcp>=2.3.0,<3",
+    "mcp>=2.4.0,<3",
 ]
 
 [dependency-groups]
@@ -163,7 +160,7 @@ test = [
     "respx>=0.23.0,<0.24.0", # search tests
     # starlette >=1.0 drives `starlette.testclient.TestClient` with httpx2 and warns
     # (StarletteDeprecationWarning) when it has to fall back to httpx 0.x; the 2.10
-    # floor is what mcp>=2.3 requires
+    # floor is what mcp>=2.4 requires
     "httpx2>=2.10.0,<3",
 ]
 
@@ -183,12 +180,13 @@ optionals = [
     # search tools
     "ag2[tavily,ddgs,perplexity]",
     # extensions are not shipped as extras; install their packages directly for testing
-    "a2a-sdk[signing,sqlite]", # AgentCard JWS signing (test_card_signing.py) and the SQL task store (test_multi_replica.py); not part of ag2[a2a]
+    "a2a-sdk[signing,sqlite,telemetry]", # AgentCard signing, SQL task store, and request tracing (test/a2a); not part of ag2[a2a]
     "agent-client-protocol[http]", # ag2.acp.remote transports — without them `test/acp/test_remote_*` importorskips itself out of the run
     "watchdog>=4.0,<7",  # DiskKnowledgeStore (ag2.knowledge)
     "websockets>=14.0,<17",  # WsLink (ag2.network)
     "mistralai[realtime]>=3.9.0,<4",  # MistralRealtimeTranscriber, MistralRealtimeTTSConfig (ag2.live)
     "docker>=6.0.0,<8",  # code execution (ag2.extensions.docker)
+    "pydantic-monty>=1.7.0,<2",
     "daytona>=0.171.0,<1",
     "tenki>=1.4.0,<2",
     "boxd>=0.3.0,<1",
@@ -221,6 +219,7 @@ docs = [
     "ag2[ag-ui]",   # AG-UI is exposed in the public API by the optional `ag2.ag_ui` module
     # Extensions are not shipped as extras; install their packages directly so docs can import the modules
     "tinyfish>=0.5,<0.6",
+    "pydantic-monty>=1.7.0,<2",
     "daytona>=0.171.0,<1",
     "tenki>=1.4.0,<2",
     "boxd>=0.3.0,<1",
@@ -258,7 +257,7 @@ docs = [
     "mkdocs-redirects==1.2.3",                          # required for handling redirects natively
     "jinja2==3.1.6",
     "pyyaml==6.0.3",
-    "mcp>=2.3.0,<3",
+    "mcp>=2.4.0,<3",
 ]
 
 types = [
@@ -274,6 +273,8 @@ types = [
     # types are Any and trip `disallow_any_unimported`
     "types-grpcio",
     "types-protobuf",
+    # test/a2a/test_multi_replica.py uses SQLAlchemy's async engine directly.
+    "a2a-sdk[sqlite]",
     { include-group = "test" },
     "ag2[openai, anthropic, gemini, mistral, xai, zai, ollama, dashscope, typesafe, elevenlabs, a2a, ag-ui, acp]",
     # search tools in `ag2/tools/search`, checked under `disallow_any_unimported`
@@ -287,6 +288,7 @@ types = [
     "textual",
     # Extensions are not shipped as extras. Unresolved, their packages are Any, which hides
     # real errors or trips `disallow_any_unimported` in `ag2/extensions/*`.
+    "pydantic-monty>=1.7.0,<2",
     "daytona>=0.171.0,<1",
     "tenki>=1.4.0,<2",
     "boxd>=0.3.0,<1",
@@ -450,9 +452,12 @@ files = [
     "ag2",
     "test/__init__.py",
     "test/_helpers.py",
+    "test/_peer_variables.py",
     "test/_serving.py",
+    "test/a2a",
+    "test/a2ui",
+    "test/acp",
     "test/ag_ui",
-    "test/beta",
     "test/conftest.py",
     "test/dynamic",
     "test/eval/__init__.py",
@@ -471,9 +476,12 @@ files = [
     "test/eval/test_scorer_decorator.py",
     "test/eval/test_trace.py",
     "test/events",
+    "test/extensions/nlip",
     "test/files",
     "test/knowledge",
+    "test/mcp",
     "test/mcp_ui",
+    "test/middleware",
     "test/observer",
     "test/orchestration",
     "test/policies",

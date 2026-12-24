@@ -4,7 +4,7 @@
 
 """Anthropic's reasoning count as an AG-UI client receives it.
 
-**A deliberate exception to `test/CLAUDE.md`'s "always use `TestConfig`" rule.**
+**A deliberate exception to `test/AGENTS.md`’s "always use `TestConfig`" rule.**
 ``TestConfig`` returns a ready-made ``Usage`` verbatim, so it starts *downstream* of the
 mapper this ticket changes and cannot observe whether the provider layer reads the count
 at all — the rule's own goal, a public-API test, is met here instead by driving the
@@ -25,12 +25,21 @@ import pytest
 
 pytest.importorskip("ag_ui")
 
-from ag_ui.core import RunFinishedEvent, TokenUsage, UserMessage  # noqa: E402
+from ag_ui.core import (
+    RunFinishedEvent,
+    TextMessageContentEvent,
+    TextMessageEndEvent,
+    TextMessageStartEvent,
+    TokenUsage,
+    UserMessage,
+)
 
 from ag2 import Agent  # noqa: E402
 from ag2.ag_ui import AGUIStream  # noqa: E402
 from ag2.config.anthropic import AnthropicConfig  # noqa: E402
-from test.ag_ui.harness import dispatch_run, run_input  # noqa: E402
+from ag2.events import ModelMessage, ModelMessageChunk, ModelResponse, MultipartModelMessage  # noqa: E402
+from ag2.testing import TestConfig, Turn  # noqa: E402
+from test.ag_ui.harness import dispatch_events, dispatch_run, run_input
 
 pytestmark = pytest.mark.asyncio
 
@@ -64,6 +73,27 @@ async def _finished(agent: Agent) -> RunFinishedEvent:
     """The terminating event of a completed run, parsed by the class that sent it."""
     frames = await dispatch_run(AGUIStream(agent), run_input(UserMessage(id="msg_1", content="go")))
     return RunFinishedEvent.model_validate(frames[-1])
+
+
+@pytest.mark.parametrize("final", [None, "Final.", ""], ids=["no-pause", "pause", "textless-final"])
+async def test_multipart_stream_reaches_ag_ui_once(final: str | None) -> None:
+    parts = ["Part one. ", "Part two."]
+    script: list[Turn] = [*(ModelMessageChunk(part) for part in parts), ModelMessage("".join(parts))]
+    if final is None:
+        script.append(ModelResponse(MultipartModelMessage(parts)))
+    else:
+        if final:
+            script.append(ModelMessageChunk(final))
+        script.extend([ModelMessage(final), ModelResponse(ModelMessage(final) if final else None)])
+    agent = Agent("test_agent", config=TestConfig(*script))
+    events = await dispatch_events(AGUIStream(agent), run_input(UserMessage(id="msg_1", content="go")))
+
+    assert sum(isinstance(event, TextMessageStartEvent) for event in events) == 1 + bool(final)
+    assert sum(isinstance(event, TextMessageEndEvent) for event in events) == 1 + bool(final)
+    assert "".join(event.delta for event in events if isinstance(event, TextMessageContentEvent)) == (
+        "Part one. Part two." + (final or "")
+    )
+    assert isinstance(events[-1], RunFinishedEvent)
 
 
 async def test_a_client_sees_the_reasoning_tokens_anthropic_measured() -> None:

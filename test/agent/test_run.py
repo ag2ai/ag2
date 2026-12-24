@@ -39,7 +39,7 @@ from ag2.events import (
     ToolResultsEvent,
 )
 from ag2.stream import MemoryStream
-from ag2.testing import TestConfig, TrackingConfig
+from ag2.testing import Gate, TestConfig, TrackingConfig
 from ag2.tools.types import ClientTool
 
 
@@ -340,39 +340,19 @@ class TestEnqueue:
 
 @pytest.mark.asyncio
 async def test_cancelling_result_cancels_turn_inline() -> None:
-    started = asyncio.Event()
-    cancelled = asyncio.Event()
-
-    @tool
-    async def block() -> str:
-        """Blocks forever, flagging if it is cancelled."""
-        started.set()
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            cancelled.set()
-            raise
-        return "never"
-
-    agent = Agent(
-        "runner",
-        config=TestConfig(
-            ToolCallEvent(name="block", arguments="{}"),
-            "unreachable",
-        ),
-        tools=[block],
-    )
+    gate = Gate()
+    agent = Agent("runner", config=TestConfig(ToolCallEvent(name="pause"), "unreachable"), tools=[gate.pause])
 
     async with agent.run("Hi!") as run:
         # result() drives the turn inline; cancel it only once the tool is in
         # flight, so the assertion is about propagation, not turn-startup speed.
         result_task = asyncio.ensure_future(run.result())
-        await asyncio.wait_for(started.wait(), timeout=5)
+        await gate.wait_until_running()
         result_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await result_task
 
-    assert cancelled.is_set(), "cancelling the result() await must cancel the in-flight turn"
+    assert gate.cancelled, "cancelling the result() await must cancel the in-flight turn"
 
 
 @pytest.mark.asyncio
@@ -420,32 +400,15 @@ class TestStart:
         assert reply.body == "hello"
 
     async def test_leaving_block_cancels_started_turn(self) -> None:
-        cancelled = asyncio.Event()
-        running = asyncio.Event()
-
-        @tool
-        async def block() -> str:
-            """Blocks forever, flagging when it runs and when it is cancelled."""
-            running.set()
-            try:
-                await asyncio.Event().wait()
-            except asyncio.CancelledError:
-                cancelled.set()
-                raise
-            return "never"
-
-        agent = Agent(
-            "runner",
-            config=TestConfig(ToolCallEvent(name="block", arguments="{}"), "unreachable"),
-            tools=[block],
-        )
+        gate = Gate()
+        agent = Agent("runner", config=TestConfig(ToolCallEvent(name="pause"), "unreachable"), tools=[gate.pause])
 
         async with agent.run("Hi!") as run:
             run.start()
-            await asyncio.wait_for(running.wait(), timeout=1.0)  # let the turn reach the tool
+            await gate.wait_until_running(timeout=1.0)
             # leave the block without awaiting result()
 
-        assert cancelled.is_set(), "leaving the block must cancel a started, still-running turn"
+        assert gate.cancelled, "leaving the block must cancel a started, still-running turn"
 
     async def test_start_outside_block_raises(self) -> None:
         agent = Agent("runner", config=TestConfig("hello"))

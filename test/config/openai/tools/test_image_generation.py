@@ -2,11 +2,13 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import Literal
+
 import pytest
 
 from ag2 import Context
 from ag2.config.openai.mappers import tool_to_responses_api
-from ag2.tools.builtin.image_generation import ImageGenerationTool
+from ag2.tools import ImageGenerationTool
 
 
 @pytest.mark.asyncio
@@ -45,13 +47,14 @@ async def test_responses_api_background(context: Context) -> None:
     assert tool_to_responses_api(schema) == {"type": "image_generation", "background": "transparent"}
 
 
+@pytest.mark.parametrize("output_format", ["webp", "gif", "svg"])
 @pytest.mark.asyncio
-async def test_responses_api_output_format(context: Context) -> None:
-    tool = ImageGenerationTool(output_format="webp")
+async def test_responses_api_output_format(context: Context, output_format: Literal["webp", "gif", "svg"]) -> None:
+    tool = ImageGenerationTool(output_format=output_format)
 
     [schema] = await tool.schemas(context)
 
-    assert tool_to_responses_api(schema) == {"type": "image_generation", "output_format": "webp"}
+    assert tool_to_responses_api(schema) == {"type": "image_generation", "output_format": output_format}
 
 
 @pytest.mark.asyncio

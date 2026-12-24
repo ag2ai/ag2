@@ -29,7 +29,7 @@ from ag2.events import (
 from ag2.events.task_events import TaskEvent
 from ag2.knowledge import KnowledgePlugin, KnowledgeStore, MemoryKnowledgeStore
 from ag2.observers import BaseObserver
-from ag2.testing import TestConfig
+from ag2.testing import Gate, TestConfig
 from ag2.usage import UsageReport
 from ag2.watch import EventWatch
 
@@ -109,8 +109,12 @@ def three_levels() -> Agent:
     )
 
 
-def reload(events: list[BaseEvent]) -> list[BaseEvent]:
-    return [type(event).from_dict(json.loads(json.dumps(event.to_dict()))) for event in events]
+def reload_accounting_records(events: list[BaseEvent]) -> list[BaseEvent]:
+    return [
+        type(event).from_dict(json.loads(json.dumps(event.to_dict())))
+        for event in events
+        if isinstance(event, (UsageEvent, TaskStarted))
+    ]
 
 
 def task_ids(events: list[BaseEvent]) -> dict[str, str]:
@@ -121,7 +125,7 @@ def task_ids(events: list[BaseEvent]) -> dict[str, str]:
 async def test_stored_usage_names_its_spender_at_every_level() -> None:
     reply = await three_levels().ask("start")
 
-    history = reload(list(await reply.history.get_events()))
+    history = reload_accounting_records(list(await reply.history.get_events()))
 
     ids = task_ids(history)
     spent = sorted(
@@ -135,7 +139,7 @@ async def test_stored_usage_names_its_spender_at_every_level() -> None:
         ("leaf", ids["leaf"], [ids["worker"], ids["leaf"]], 30),
     ])
     assert UsageReport.from_events(history).total.total_tokens == 60
-    assert UsageReport.from_events([*history, *reload(history)]).total.total_tokens == 60
+    assert UsageReport.from_events([*history, *reload_accounting_records(history)]).total.total_tokens == 60
 
 
 @pytest.mark.asyncio
@@ -163,7 +167,7 @@ async def test_descendant_usage_keeps_its_spender_through_compaction() -> None:
 
     reply = await root.ask("start")
 
-    history = reload(list(await reply.history.get_events()))
+    history = reload_accounting_records(list(await reply.history.get_events()))
     spent = [event for event in history if isinstance(event, UsageEvent)]
     assert [(event.agent_name, len(event.path), event.usage.total_tokens) for event in spent] == [("leaf", 2, 30)]
     assert UsageReport.from_events(history).total.total_tokens == 30
@@ -294,14 +298,12 @@ async def test_forwarded_events_do_not_run_the_roots_tools_model_or_hitl() -> No
 
 @dataclass
 class UsageHold:
-    entered: asyncio.Event = field(default_factory=asyncio.Event)
-    release: asyncio.Event = field(default_factory=asyncio.Event)
+    gate: Gate = field(default_factory=Gate)
     context: Context | None = None
 
     async def hold(self, event: UsageEvent, ctx: Context) -> None:
         self.context = ctx
-        self.entered.set()
-        await self.release.wait()
+        await self.gate.pause()
 
 
 @pytest.mark.asyncio
@@ -322,11 +324,12 @@ async def test_root_cancel_keeps_grandchild_usage_once_at_every_level() -> None:
     stream = MemoryStream()
 
     turn = asyncio.create_task(root.ask("start", stream=stream))
-    await asyncio.wait_for(hold.entered.wait(), 2)
+    await hold.gate.wait_until_running(timeout=2)
     turn.cancel()
     with pytest.raises(asyncio.CancelledError):
         await turn
 
+    assert hold.gate.cancelled
     assert hold.context is not None
     for history, cancelled in (
         (list(await stream.history.get_events()), "middle"),

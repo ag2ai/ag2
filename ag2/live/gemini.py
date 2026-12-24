@@ -7,6 +7,7 @@ import json
 from collections.abc import AsyncGenerator, Iterable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
+from os import getenv
 from typing import Any, Literal
 
 from fast_depends.library.serializer import SerializerProto
@@ -16,6 +17,7 @@ from google.genai.live import AsyncSession
 
 from ag2.context import ConversationContext
 from ag2.events import (
+    AudioInterruptedEvent,
     DataInput,
     ModelMessage,
     ModelMessageChunk,
@@ -54,6 +56,8 @@ LiveVoice = Literal[
     "Zephyr",
 ]
 ModelName = Literal[
+    "gemini-live-1",
+    "gemini-4-live",
     "gemini-3.8-live",
     "gemini-3.8-live-extended-thinking",
 ]
@@ -106,7 +110,9 @@ class RealTimeConfig(RealtimeConfig):
     Implements the `RealtimeConfig` protocol — call `session(...)` to
     open a websocket connection that pumps captured audio into the API
     and emits transcription, audio, and tool-call events on the supplied
-    context.
+    context. Tool calls run concurrently without pausing reads. A provider
+    response may end before its tool calls do; closing the session cancels
+    pending tool tasks.
     """
 
     def __init__(
@@ -166,7 +172,14 @@ class RealTimeConfig(RealtimeConfig):
         self._config: gtypes.LiveConnectConfigDict = base
         self._config_overrides: gtypes.LiveConnectConfigDict = config or {}
 
-        self.client = client or Client()
+        self._default_api_version: str | None = None
+        if client is not None:
+            self.client = client
+        else:
+            self.client = Client()
+            if not self.client.vertexai and not getenv("GOOGLE_GENAI_API_VERSION"):
+                # The Developer API serves Live on v1beta, not the SDK's default v1.
+                self._default_api_version = "v1beta"
 
     def _build_session(
         self,
@@ -181,7 +194,12 @@ class RealTimeConfig(RealtimeConfig):
         function_decls = [_tool_schema_to_function_declaration(t) for t in tools]
         if function_decls:
             overlay["tools"] = [{"function_declarations": function_decls}]
-        return {**self._config, **overlay, **self._config_overrides}
+        config: gtypes.LiveConnectConfigDict = {**self._config, **overlay, **self._config_overrides}
+        if self._default_api_version is not None:
+            http_options = config.get("http_options") or {}
+            if http_options.get("api_version") is None:
+                config["http_options"] = {**http_options, "api_version": self._default_api_version}
+        return config
 
     @asynccontextmanager
     async def session(
@@ -286,12 +304,25 @@ async def _pump_events(
     context: ConversationContext,
     model: str,
 ) -> None:
+    # Keep tool dispatch scoped to the receive task, so shutdown cancels and
+    # joins the calls before the session unsubscribes or closes the socket.
+    async with asyncio.TaskGroup() as tool_tasks:
+        await _receive_events(session, context, model, tool_tasks)
+
+
+async def _receive_events(
+    session: AsyncSession,
+    context: ConversationContext,
+    model: str,
+    tool_tasks: asyncio.TaskGroup,
+) -> None:
+    pending_tools: set[asyncio.Task[None]] = set()
     # `session.receive()` is a per-turn iterator (it breaks after each
     # `turn_complete`), so wrap it in a loop to keep the conversation
     # alive across turns. An empty receive() means the connection closed.
     text = ""
     usage = Usage()
-    user_speech = _InputTranscription(joins_fragments=not _sends_final_input_transcription(model))
+    user_speech = _InputTranscription.for_model(model)
     while True:
         had_message = False
         async for message in session.receive():
@@ -310,13 +341,12 @@ async def _pump_events(
             if message.tool_call is not None:
                 for fc in message.tool_call.function_calls or ():
                     if fc.name and fc.id:
-                        await context.send(
-                            ToolCallEvent(
-                                id=fc.id,
-                                name=fc.name,
-                                arguments=_encode_args(fc.args),
-                            ),
-                        )
+                        call = ToolCallEvent(id=fc.id, name=fc.name, arguments=_encode_args(fc.args))
+                        # Stream subscribers await the tool inline. Dispatch
+                        # each call separately to keep the reader responsive.
+                        task = tool_tasks.create_task(context.send(call))
+                        pending_tools.add(task)
+                        task.add_done_callback(pending_tools.discard)
 
             if message.server_content is not None and message.server_content.turn_complete:
                 if usage:
@@ -335,6 +365,10 @@ async def _pump_events(
                 usage = Usage()
 
         if not had_message:
+            # On clean EOF the task group would otherwise wait for tools
+            # whose results can no longer be sent to the server.
+            for task in pending_tools:
+                task.cancel()
             return
 
 
@@ -364,6 +398,13 @@ async def _handle_server_content(
                 emitted_text += part.text
                 await context.send(ModelMessageChunk(part.text))
 
+    if content.interrupted:
+        # Something the client sent, usually the user's speech, cut the reply
+        # off. The server has stopped the reply, but audio it already sent may
+        # still be queued in the player. Sent last, so that it also drops any
+        # audio that came with this message.
+        await context.send(AudioInterruptedEvent())
+
     return emitted_text
 
 
@@ -371,21 +412,35 @@ async def _handle_server_content(
 class _InputTranscription:
     """The user's speech in the current utterance, sent as chunks and then as one completed transcript.
 
-    Gemini 3.x Live, the live translate model included, sends one final
-    transcription per utterance, so each one is complete as it arrives. Earlier
-    models send fragments, which the Gemini API never marks `finished` (Vertex
-    AI may): they are joined until one is `finished`, or the generation
-    completes, is interrupted, or the turn completes. This is the split Google's
-    ADK makes in `GeminiLlmConnection`, except that ADK joins the translate
-    model's transcriptions, which never reach a generation or turn boundary.
+    The Live API does not guarantee the order of input transcriptions relative
+    to other server messages. A fragment arriving after a turn boundary can
+    therefore join the next utterance.
+    https://ai.google.dev/api/live#BidiGenerateContentServerContent
 
-    The Live API does not order the input transcription against the other
-    server messages, so a fragment that arrives after one of those boundaries
-    completes with the next utterance.
+    Live Translate processes speech continuously without waiting for turns.
+    https://ai.google.dev/gemini-api/docs/live-api/live-translate#live-agent-vs-live-translation
+
+    In live API tests, both 3.5 and 4 Live Translate sent empty input
+    transcriptions during pauses. We use the first one after speech as a
+    heuristic, not a documented end-of-utterance signal.
     """
 
-    joins_fragments: bool
+    mode: Literal["utterance", "fragments", "translate"]
     heard: str = ""
+
+    @classmethod
+    def for_model(cls, model: str) -> "_InputTranscription":
+        # This split is based on live API tests, not a model naming guarantee.
+        # Gemini 2.5 and Live Translate sent fragments. Conversational Gemini 3.x,
+        # Gemini 4 Live and Gemini Live 1 sent whole utterances without `finished`.
+        name = model.rsplit("/", 1)[-1]
+        if not name.startswith("gemini-") or "-live" not in name:
+            return cls("fragments")
+        if "-live-translate" in name:
+            return cls("translate")
+        if name.startswith(("gemini-2.", "gemini-live-2.5-")):
+            return cls("fragments")
+        return cls("utterance")
 
     async def receive(self, content: gtypes.LiveServerContent, context: ConversationContext) -> None:
         transcription = content.input_transcription
@@ -393,8 +448,10 @@ class _InputTranscription:
             await context.send(TranscriptionChunkEvent(transcription.text))
             self.heard += transcription.text
 
-        if not self.joins_fragments or (
-            (transcription is not None and transcription.finished)
+        if (
+            self.mode == "utterance"
+            or (transcription is not None and transcription.finished)
+            or (self.mode == "translate" and transcription is not None and not transcription.text)
             or content.interrupted
             or content.generation_complete
             or content.turn_complete
@@ -405,11 +462,6 @@ class _InputTranscription:
         heard, self.heard = self.heard.strip(), ""
         if heard:
             await context.send(TranscriptionCompletedEvent(heard))
-
-
-def _sends_final_input_transcription(model: str) -> bool:
-    name = model.rsplit("/", 1)[-1]
-    return name.startswith("gemini-3.") and "-live" in name
 
 
 def _encode_args(args: dict[str, Any] | None) -> str:

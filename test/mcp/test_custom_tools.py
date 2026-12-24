@@ -2,8 +2,6 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Any
-
 import pytest
 from dirty_equals import IsPartialDict
 from mcp.types import TextContent, ToolAnnotations
@@ -13,47 +11,32 @@ from ag2.mcp.errors import MCPToolNameConflictError
 from ag2.mcp.testing import connect
 from ag2.mcp.tools import MCPRequestContext, ToolContext
 
-from ._helpers import greeter
+from ._helpers import greeter, tool_named
 
 
-async def _echo(args: dict[str, Any], _ctx: ToolContext) -> TextContent:
+async def _echo(args: dict[str, object], _ctx: ToolContext) -> TextContent:
     return TextContent(type="text", text=f"got {args.get('x')}")
 
 
 @pytest.mark.asyncio
 class TestCustomTools:
-    async def test_custom_tools_listed_next_to_ask(self) -> None:
-        server = MCPServer(
-            greeter(),
-            tools=[
-                MCPFunctionTool("echo", "Echo x", _echo, {"type": "object", "properties": {"x": {"type": "string"}}})
-            ],
-        )
+    async def test_custom_tool_and_ask_are_listed_and_dispatched_independently(self) -> None:
+        schema = {"type": "object", "properties": {"x": {"type": "string"}}}
+        server = MCPServer(greeter("hello"), tools=[MCPFunctionTool("echo", "Echo x", _echo, schema)])
 
         async with connect(server) as session:
             tools = await session.list_tools()
+            echo = await session.call_tool("echo", {"x": "42"})
+            answer = await session.call_tool("ask", {"message": "hi"})
 
         assert [t.name for t in tools.tools] == ["ask", "echo"]
-
-    async def test_custom_tool_dispatches_to_handler(self) -> None:
-        server = MCPServer(greeter(), tools=[MCPFunctionTool("echo", "Echo x", _echo)])
-
-        async with connect(server) as session:
-            result = await session.call_tool("echo", {"x": "42"})
-
-        assert result.is_error is False
-        assert result.content == [TextContent(type="text", text="got 42")]
-
-    async def test_ask_still_works_alongside_custom_tools(self) -> None:
-        server = MCPServer(greeter("hello"), tools=[MCPFunctionTool("echo", "Echo x", _echo)])
-
-        async with connect(server) as session:
-            result = await session.call_tool("ask", {"message": "hi"})
-
-        assert result.content[0] == TextContent(type="text", text="hello")
+        assert tool_named(tools, "echo").input_schema == schema
+        assert not echo.is_error and not answer.is_error
+        assert echo.content == [TextContent(type="text", text="got 42")]
+        assert answer.content[0] == TextContent(type="text", text="hello")
 
     async def test_sync_handler_runs(self) -> None:
-        def sync_handler(args: dict[str, Any], _ctx: ToolContext) -> TextContent:
+        def sync_handler(args: dict[str, object], _ctx: ToolContext) -> TextContent:
             return TextContent(type="text", text="sync ok")
 
         server = MCPServer(greeter(), tools=[MCPFunctionTool("s", "sync", sync_handler)])
@@ -99,7 +82,7 @@ class TestCustomTools:
 
         # ``by_alias``: the assertion is about the wire spelling the host sees, and
         # ``mcp`` 2.0 dumps field names unless asked for the aliases.
-        assert tools.tools[1].model_dump(by_alias=True, exclude_none=True) == IsPartialDict({
+        assert tool_named(tools, "echo").model_dump(by_alias=True, exclude_none=True) == IsPartialDict({
             "name": "echo",
             "title": "Echo",
             "annotations": {"readOnlyHint": True},
@@ -147,7 +130,7 @@ class TestMcpToolDecorator:
             tools = await session.list_tools()
             result = await session.call_tool("add", {"good_id": "42"})
 
-        assert tools.tools[1].input_schema == IsPartialDict({"required": ["good_id"]})
+        assert tool_named(tools, "add").input_schema == IsPartialDict({"required": ["good_id"]})
         assert result.content == [TextContent(type="text", text="added 42")]
 
     async def test_default_argument_is_optional(self) -> None:

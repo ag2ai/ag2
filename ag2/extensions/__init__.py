@@ -8,6 +8,6 @@ Extensions are first-class components maintained separately to
 the AG2 core classes. See
 https://docs.ag2.ai/docs/contributor-guide/contribution_policy/ for details.
 
-During Phase 1 (until v1.0) extensions live here and ship as part of
-``pip install ag2``. At v1.0 they will move to a dedicated repository.
+Extensions moving to ``ag2_extensions`` warn on import until their
+removal from AG2 in 1.6.0.
 """

@@ -16,8 +16,8 @@ Breaking work across multiple agents gives you:
 !!! note
     When the LLM returns multiple tool calls in a single response, the framework dispatches them concurrently. Plain variables are deep-copied for each branch; explicitly shared variables remain visible across the tree. See [Variable Scopes Across Subagents](/docs/user-guide/context/variables#variable-scopes-across-subagents) for ownership and synchronization rules.
 
-!!! warning "TaskConfig is deprecated"
-    `TaskConfig`, `Agent(tasks=...)`, `Agent.tasks`, and the automatically injected `run_subtask` / `run_subtasks` tools will be removed in **1.4.0**. Existing code continues to work with deprecation warnings. Use `Agent.as_tool()` for new code and follow the [migration guide](/docs/user-guide/subagents#migrating-from-taskconfig) below.
+!!! note "TaskConfig was removed in 1.4.0"
+    `TaskConfig`, `Agent(tasks=...)`, `Agent.tasks`, and the automatically injected `run_subtask` / `run_subtasks` tools were removed in **1.4.0**. Use `Agent.as_tool()` and follow the [migration guide](/docs/user-guide/subagents#migrating-from-taskconfig) below.
 
 ## Subagents API
 
@@ -201,13 +201,9 @@ coordinator = Agent(
 !!! warning "Use a function, not a middleware object"
     Tool middleware is deep-copied when its tool is registered. A callable *object* holding the semaphore is copied once per delegate, so each delegate silently gets its own cap. A function and its closure are not copied, so every delegate shares one semaphore. Create the limiter inside the event loop that runs the agent; an `asyncio.Semaphore` must not be shared across loops.
 
-### Deprecation warnings
-
-`Agent(tasks=TaskConfig(...))` emits one `DeprecationWarning` pointing at the line that builds the Agent. Constructing, copying or pickling a `TaskConfig` doesn't warn at runtime, but type checkers flag every use of the class. Reading `Agent.tasks` and leaving tasks disabled emit no warning.
-
 ## Background Subagents
 
-`#!python as_tool()` and `#!python subagent_tool()` are **blocking**: the tool call doesn't return until the sub-task finishes, so the calling LLM waits for the result before doing anything else. `#!python background_agent_tool()` is **fire-and-forget** — it starts the sub-task, returns a task id immediately, and lets the parent LLM keep working in the same turn. The result is delivered later as a follow-up message to the parent.
+Use `#!python background_agent_tool()` when the parent can keep working without the result. For example, the parent can outline an article while a worker researches it. If the parent needs the findings before it can answer, use [foreground delegation](/docs/user-guide/subagents#subagents-api) instead.
 
 ```python linenums="1" hl_lines="1 8"
 from ag2.tools.subagents import background_agent_tool
@@ -226,11 +222,9 @@ reply = await coordinator.ask("Start deep research on Rust async runtimes, then 
 
 The calling LLM sees a tool named `#!python background_task_{agent.name}` with the same `objective` (required) and `context` (optional) parameters as `as_tool()`. Calling it returns `#!python "Background task started: {task_id}"` right away, so the LLM can issue other tool calls or continue reasoning while the sub-task runs.
 
-How it behaves:
+An ordinary top-level `#!python ask()` can return while the worker is still running. A parent that opts into the [task lifecycle](/docs/user-guide/tasks#model-runs) waits for its workers before returning, but its model may already have produced its final answer.
 
-- The sub-task runs concurrently via `#!python run_task` on its own stream (a fresh `#!python MemoryStream` by default, or one built by the `stream` factory).
-- The parent `#!python Agent.ask` loop **keeps running and will not return** until the background task finishes. Once it does, its result is pushed back into the parent's inbox as a follow-up turn (via `#!python context.enqueue`), so the parent LLM can react to it.
-- On success the follow-up message reports the task result; on failure it reports the error — the exception does not propagate to the parent.
+The worker runs on its own stream. Its result or failure goes into the **parent's inbox** with the task ID. The parent model sees queued messages on its next call. If the turn has ended, use `#!python await reply.ask("What did the researcher find?")` to continue on the same stream. This picks up any queued result without waiting for unfinished work.
 
 `background_agent_tool()` accepts these parameters:
 
@@ -242,8 +236,18 @@ How it behaves:
 | `stream` | `StreamFactory | None` | Factory to create custom streams for sub-tasks (see [Sub-Task Streams](/docs/user-guide/subagents#sub-task-streams)) |
 | `middleware` | `Iterable[ToolMiddleware]` | Tool middleware applied to the delegate tool (e.g., `approval_required`) |
 
-!!! note
-    Background sub-tasks are for work the parent can fire off and revisit later within the *same* turn — the `ask` call still awaits their completion before returning. They are not detached jobs that outlive the turn.
+### Human input for background work
+
+Choose where to ask based on what the person needs to decide:
+
+- **Clarify the task in the current conversation.** Use `#!python worker.as_tool(...)` with a [HITL hook](/docs/user-guide/context/human_in_the_loop#hitl-registration) on the parent. The parent waits for the worker and can handle its questions.
+- **Approve the launch.** Pass `#!python middleware=[approval_required(timeout=60)]` to `#!python background_agent_tool(...)`. The parent asks before starting the worker. Approving the launch does not approve the worker's own tool calls.
+- **Approve an action inside the worker.** To review an email before sending it, put [approval_required()](/docs/user-guide/tools/approval_required) on the worker's send tool. Give the worker its own `#!python hitl_hook` that can reach the reviewer after the parent returns. Set a timeout on `#!python approval_required()` or `#!python ctx.input()` to bound the wait.
+
+A worker uses its own hook first. Otherwise, it forwards questions to the parent's stream. The parent's hook is active only during a turn. A question sent between turns can wait indefinitely without a timeout. Starting another turn does not replay the question.
+
+!!! warning "An unanswered approval is not permission"
+    If a required approval times out, the gated tool does not run. An uncaught [human-input error](/docs/user-guide/context/human_in_the_loop#when-nobody-can-answer) ends the background worker's turn, not the parent's. The worker queues a failure message with the task ID, the objective, and the reason “Required human input was unavailable.” The message omits the hook's error details. To receive the original exception, subscribe to [TaskFailed](/docs/user-guide/subagents#delegation-lifecycle) on the parent's stream before launching the worker.
 
 ## Self-Delegation
 

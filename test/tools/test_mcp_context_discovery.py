@@ -21,7 +21,7 @@ from ag2.events import ToolCallEvent, ToolErrorEvent, ToolResultEvent, ToolResul
 from ag2.exceptions import ToolNotFoundError
 from ag2.mcp import AskContext, MCPFunctionTool, MCPServer, mcp_tool
 from ag2.stream import MemoryStream
-from ag2.testing import TestConfig, TrackingConfig
+from ag2.testing import Gate, TestConfig, TrackingConfig
 from ag2.tools import MCPServerConfig, MCPStdioServerConfig, MCPToolkit, Toolkit, tool
 from ag2.tools.builtin.tool_search import ToolSearchTool
 from ag2.tools.types import FunctionToolSchema, Tool, ToolSchema
@@ -319,8 +319,8 @@ class _PauseBeforeRegistration(Tool):
 
     async def schemas(self, context: Context) -> list[ToolSchema]:
         if context.variables.get("pause"):
-            context.dependencies["entered"].set()
-            await asyncio.wait_for(context.dependencies["release"].wait(), timeout=10)
+            async with asyncio.timeout(10):
+                await context.dependencies["gate"].pause()
         return []
 
 
@@ -331,8 +331,7 @@ async def test_concurrent_conversations_keep_their_own_tools_during_registration
     second_call = ToolCallEvent(name="second_reverse", arguments='{"message":"hi"}')
     first = TrackingConfig(TestConfig(first_call, "done"))
     second = TrackingConfig(TestConfig(second_call, "done"))
-    entered = asyncio.Event()
-    release = asyncio.Event()
+    gate = Gate()
 
     async with _serve(echo, reverse) as url:
         toolkit = MCPToolkit(
@@ -347,14 +346,14 @@ async def test_concurrent_conversations_keep_their_own_tools_during_registration
                 "First",
                 config=first,
                 variables={"allowed": ["echo"], "prefix": "first_", "pause": True},
-                dependencies={"entered": entered, "release": release},
+                dependencies={"gate": gate},
             )
         )
         try:
-            await asyncio.wait_for(entered.wait(), timeout=10)
+            await gate.wait_until_running(timeout=10)
             await agent.ask("Second", config=second, variables={"allowed": ["echo", "reverse"], "prefix": "second_"})
         finally:
-            release.set()
+            gate.release()
             await pending
 
     assert _offered(first) == [["first_echo"], ["first_echo"]]

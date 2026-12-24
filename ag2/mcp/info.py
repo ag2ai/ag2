@@ -11,7 +11,7 @@ from pydantic import BaseModel, TypeAdapter
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import core_schema
 
-from ag2.agent import Agent
+from ag2.agent import Agent, TResult
 from ag2.response import ResponseSchema
 
 from .sessions import ConversationBounds
@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 
 def build_ask_tool(
-    agent: Agent,
+    agent: Agent[TResult],
     *,
     tool_name: str = "ask",
     tool_description: str | None = None,

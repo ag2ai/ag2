@@ -7,12 +7,13 @@
 import pytest
 from dirty_equals import HasAttributes, IsPartialDict
 
-from ag2 import Agent, Context, KnowledgeConfig
+from ag2 import Agent, Context
 from ag2.compact import CompactTrigger, CompactionSummary, SummarizeCompact, TailWindowCompact
 from ag2.events import (
     BaseEvent,
     BuiltinToolCallEvent,
     BuiltinToolResultEvent,
+    ClientToolHandoff,
     CompactionCompleted,
     CompactionFailed,
     CompactionStarted,
@@ -32,6 +33,8 @@ from ag2.events.base import is_conversational
 from ag2.knowledge import KnowledgePlugin, MemoryKnowledgeStore
 from ag2.stream import MemoryStream
 from ag2.testing import TestConfig, TrackingConfig
+from ag2.tools import tool
+from ag2.tools.types import ClientTool
 from test._helpers import DurableReasoning, lookup
 
 
@@ -84,6 +87,16 @@ def _cycle(cid: str, name: str = "t") -> tuple[ModelResponse, ToolResultsEvent]:
     return mr, res
 
 
+def _paused_mixed_batch() -> tuple[list[BaseEvent], ToolResultsEvent]:
+    remote_response, remote_result = _cycle("client-1")
+    local_response, local_result = _cycle("local-1")
+    combined = ModelResponse(
+        tool_calls=ToolCallsEvent([*local_response.tool_calls.calls, *remote_response.tool_calls.calls]),
+    )
+    handoff = ClientToolHandoff(tool_calls=remote_response.tool_calls, response_force=True)
+    return [ModelRequest([TextInput("u0")]), combined, local_result, handoff], remote_result
+
+
 @pytest.mark.asyncio
 class TestTailWindowToolCycleBoundary:
     """A tool-call/result cycle must never be split across the compaction
@@ -115,6 +128,22 @@ class TestTailWindowToolCycleBoundary:
         # target=2 would cut between the second call and its result
         result = await TailWindowCompact(target=2).compact(events, Context(stream=MemoryStream()), None)
         assert result == [events[4]]
+
+    async def test_handoff_does_not_keep_result_after_original_call_is_cut(self) -> None:
+        paused, remote_result = _paused_mixed_batch()
+        answer = ModelResponse(ModelMessage("done"))
+        events = [*paused, remote_result, answer]
+
+        retained = await TailWindowCompact(target=3).compact(events, Context(stream=MemoryStream()), None)
+
+        assert retained == [answer]
+
+    async def test_paused_batch_is_not_replaced_by_handoff_only(self) -> None:
+        events, _ = _paused_mixed_batch()
+
+        retained = await TailWindowCompact(target=1).compact(events, Context(stream=MemoryStream()), None)
+
+        assert retained == events
 
     async def test_split_cycle_persisted_whole(self) -> None:
         store = MemoryKnowledgeStore()
@@ -387,6 +416,50 @@ class TestCompactionWiredOnAgent:
     on the stream and shrinks history once the trigger threshold is crossed."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("persist_all", [False, True])
+    async def test_compaction_waits_for_client_tool_result(self, persist_all: bool) -> None:
+        @tool(name="local")
+        def local_tool() -> str:
+            return "amber"
+
+        local = ToolCallEvent(name="local")
+        remote = ToolCallEvent(name="remote")
+        response = ModelResponse(tool_calls=ToolCallsEvent([local, remote]))
+        local_result = ToolResultsEvent([ToolResultEvent.from_call(local, "amber")])
+        remote_result = ToolResultsEvent([ToolResultEvent.from_call(remote, "indigo")])
+        client_tool = ClientTool({"function": {"name": "remote", "description": "Remote tool", "parameters": {}}})
+        stream = MemoryStream(persist_all=persist_all)
+        completed: list[CompactionCompleted] = []
+        stream.where(CompactionCompleted).subscribe(lambda event: completed.append(event))
+        tracking = TrackingConfig(TestConfig("done"))
+        agent = Agent(
+            "compactor",
+            config=TestConfig(response),
+            tools=[local_tool, client_tool],
+            plugins=[
+                KnowledgePlugin(
+                    store=MemoryKnowledgeStore(),
+                    compact=TailWindowCompact(target=1),
+                    compact_trigger=CompactTrigger(max_events=2),
+                )
+            ],
+        )
+
+        await agent.ask("Call both tools", stream=stream)
+        history = list(await stream.history.get_events())
+        assert completed == []
+
+        await agent.resume(*history, remote_result, stream=stream, config=tracking)
+
+        [call] = tracking.calls
+        assert [event for event in call.messages if isinstance(event, (ModelResponse, ToolResultsEvent))] == [
+            response,
+            local_result,
+            remote_result,
+        ]
+        assert len(completed) == 1
+
+    @pytest.mark.asyncio
     async def test_fires_when_threshold_crossed(self) -> None:
         store = MemoryKnowledgeStore()
         stream = MemoryStream()
@@ -411,37 +484,6 @@ class TestCompactionWiredOnAgent:
         )
 
         # Four turns on the same stream — history grows past max_events=3
-        reply = await agent.ask("turn-1", stream=stream)
-        for q in ("turn-2", "turn-3", "turn-4"):
-            reply = await reply.ask(q)
-
-        assert len(completions) >= 1
-        assert completions[0].agent == "compactor"
-        assert completions[0].strategy == "TailWindowCompact"
-        assert completions[0].events_after <= 2
-
-    @pytest.mark.asyncio
-    @pytest.mark.filterwarnings(r"ignore:Agent\(knowledge=:DeprecationWarning")
-    async def test_legacy_knowledge_config_fires_when_threshold_crossed(self) -> None:
-        stream = MemoryStream()
-        completions: list[CompactionCompleted] = []
-        stream.where(CompactionCompleted).subscribe(lambda e: completions.append(e))
-
-        agent = Agent(
-            "compactor",
-            config=TestConfig(
-                ModelResponse(ModelMessage("a")),
-                ModelResponse(ModelMessage("b")),
-                ModelResponse(ModelMessage("c")),
-                ModelResponse(ModelMessage("d")),
-            ),
-            knowledge=KnowledgeConfig(
-                store=MemoryKnowledgeStore(),
-                compact=TailWindowCompact(target=2),
-                compact_trigger=CompactTrigger(max_events=3),
-            ),
-        )
-
         reply = await agent.ask("turn-1", stream=stream)
         for q in ("turn-2", "turn-3", "turn-4"):
             reply = await reply.ask(q)

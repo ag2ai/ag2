@@ -6,7 +6,6 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from functools import partial
-from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -36,7 +35,6 @@ from ag2.a2a.testing import (
     ObservedAgentExecutor,
     TaskStatusRecorder,
     ToolRoundsConfig,
-    TurnGate,
     make_test_client_factory,
 )
 from ag2.events import (
@@ -49,7 +47,7 @@ from ag2.events import (
 )
 from ag2.observers import observer
 from ag2.stream import MemoryStream
-from ag2.testing import TestConfig
+from ag2.testing import Gate, TestConfig, Turn
 
 from ._helpers import (
     EventCollector,
@@ -65,74 +63,74 @@ _URL = "http://test"
 _both_modes = pytest.mark.parametrize("streaming", [True, False], ids=["streaming", "polling"])
 
 
-async def _growing_artifact(updater: TaskUpdater, release: asyncio.Event) -> None:
+async def _growing_artifact(updater: TaskUpdater, gate: Gate) -> None:
     await updater.add_artifact(parts=[Part(text="a")], artifact_id="art")
-    await release.wait()
+    await gate.pause()
     await updater.add_artifact(parts=[Part(text="b")], artifact_id="art", append=True)
     await updater.add_artifact(parts=[Part(text="c")], artifact_id="art", append=True, last_chunk=True)
     await updater.complete()
 
 
-async def _resent_artifact(updater: TaskUpdater, release: asyncio.Event) -> None:
+async def _resent_artifact(updater: TaskUpdater, gate: Gate) -> None:
     await updater.add_artifact(parts=[Part(text="a")], artifact_id="art")
     await updater.add_artifact(parts=[Part(text="ab")], artifact_id="art")
     await updater.complete()
 
 
-async def _answer_in_completion_message(updater: TaskUpdater, release: asyncio.Event) -> None:
+async def _answer_in_completion_message(updater: TaskUpdater, gate: Gate) -> None:
     await updater.complete(message=updater.new_agent_message([Part(text="done")]))
 
 
-async def _answer_in_artifact_and_completion_message(updater: TaskUpdater, release: asyncio.Event) -> None:
+async def _answer_in_artifact_and_completion_message(updater: TaskUpdater, gate: Gate) -> None:
     await updater.add_artifact(parts=[Part(text="done")], artifact_id="art", last_chunk=True)
     await updater.complete(message=updater.new_agent_message([Part(text="done")]))
 
 
-async def _answer_in_artifact_then_summary(updater: TaskUpdater, release: asyncio.Event) -> None:
+async def _answer_in_artifact_then_summary(updater: TaskUpdater, gate: Gate) -> None:
     await updater.add_artifact(parts=[Part(text="long answer")], artifact_id="art", last_chunk=True)
     await updater.complete(message=updater.new_agent_message([Part(text="Done.")]))
 
 
-async def _shortened_replacement(updater: TaskUpdater, release: asyncio.Event) -> None:
+async def _shortened_replacement(updater: TaskUpdater, gate: Gate) -> None:
     await updater.add_artifact(parts=[Part(text="hello world")], artifact_id="art")
     await updater.add_artifact(parts=[Part(text="hello")], artifact_id="art")
     await updater.complete()
 
 
-async def _cleared_replacement(updater: TaskUpdater, release: asyncio.Event) -> None:
+async def _cleared_replacement(updater: TaskUpdater, gate: Gate) -> None:
     await updater.add_artifact(parts=[Part(text="hello")], artifact_id="art")
     await updater.add_artifact(parts=[Part(text="")], artifact_id="art")
     await updater.complete()
 
 
-async def _growing_mixed_artifact(updater: TaskUpdater, release: asyncio.Event) -> None:
+async def _growing_mixed_artifact(updater: TaskUpdater, gate: Gate) -> None:
     image = Part(url="http://test/image.png", media_type="image/png")
     await updater.add_artifact(parts=[Part(text="hello"), image], artifact_id="art")
     await updater.add_artifact(parts=[Part(text="hello world"), image], artifact_id="art")
     await updater.complete()
 
 
-async def _cancelled_midway(updater: TaskUpdater, release: asyncio.Event) -> None:
+async def _cancelled_midway(updater: TaskUpdater, gate: Gate) -> None:
     await updater.add_artifact(parts=[Part(text="partial")], artifact_id="art")
     await updater.cancel()
 
 
-async def _two_artifacts(updater: TaskUpdater, release: asyncio.Event) -> None:
+async def _two_artifacts(updater: TaskUpdater, gate: Gate) -> None:
     await updater.add_artifact(parts=[Part(text="first")], artifact_id="one", last_chunk=True)
     await updater.add_artifact(parts=[Part(text="-second")], artifact_id="two", last_chunk=True)
     await updater.complete()
 
 
-async def _progress_note_then_answer(updater: TaskUpdater, release: asyncio.Event) -> None:
+async def _progress_note_then_answer(updater: TaskUpdater, gate: Gate) -> None:
     note = updater.new_agent_message([Part(text="thinking...")])
     await updater.update_status(TaskState.TASK_STATE_WORKING, message=note)
     await updater.add_artifact(parts=[Part(text="answer")], artifact_id="art", last_chunk=True)
     await updater.complete()
 
 
-async def _held_until_cancelled(updater: TaskUpdater, release: asyncio.Event) -> None:
+async def _held_until_cancelled(updater: TaskUpdater, gate: Gate) -> None:
     await updater.add_artifact(parts=[Part(text="partial")], artifact_id="art")
-    await asyncio.Event().wait()
+    await gate.pause()
 
 
 class _CompletesWhenCancelled(ScriptedExecutor):
@@ -142,14 +140,14 @@ class _CompletesWhenCancelled(ScriptedExecutor):
         super().__init__(self._held_then_completed)
         self.completed = asyncio.Event()
 
-    async def _held_then_completed(self, updater: TaskUpdater, release: asyncio.Event) -> None:
+    async def _held_then_completed(self, updater: TaskUpdater, gate: Gate) -> None:
         await updater.add_artifact(parts=[Part(text="done")], artifact_id="art")
-        await release.wait()
+        await gate.pause()
         await updater.complete()
         self.completed.set()
 
     async def cancel(self, request_context: RequestContext, event_queue: EventQueue) -> None:
-        self.release.set()
+        self.gate.release()
         await self.completed.wait()
 
 
@@ -197,13 +195,13 @@ class _FinishedTaskExecutor(A2AAgentExecutorBase):
 class _ChunkGate(EventCollector):
     """Collects chunk events; the executor holds its remaining output until the first one lands."""
 
-    def __init__(self, executor: ScriptedExecutor) -> None:
+    def __init__(self, gate: Gate) -> None:
         super().__init__()
-        self._executor = executor
+        self._gate = gate
 
     async def on_event(self, event: BaseEvent) -> None:
         await super().on_event(event)
-        self._executor.release.set()
+        self._gate.release()
 
 
 @pytest.mark.asyncio
@@ -212,17 +210,17 @@ async def test_growing_artifact_is_returned_in_full(streaming: bool) -> None:
     executor = ScriptedExecutor(_growing_artifact)
     pair = make_executor_pair(executor, streaming=streaming)
     stream = MemoryStream()
-    gate = _ChunkGate(executor)
-    stream.where(ModelMessageChunk).subscribe(gate.on_event)
+    collector = _ChunkGate(executor.gate)
+    stream.where(ModelMessageChunk).subscribe(collector.on_event)
     if streaming:
         # The in-process transport buffers a streamed response until the task ends,
         # so no chunk can arrive early to open the gate.
-        executor.release.set()
+        executor.gate.release()
 
     reply = await pair.client.ask("go", stream=stream)
 
     assert reply.response.content == "abc"
-    assert "".join(gate.chunks) == "abc"
+    assert "".join(collector.chunks) == "abc"
 
 
 @pytest.mark.asyncio
@@ -245,7 +243,7 @@ async def test_resent_artifact_replaces_instead_of_concatenating() -> None:
 )
 @_both_modes
 async def test_full_restatement_replaces_artifact_text(
-    script: Callable[[TaskUpdater, asyncio.Event], Awaitable[None]],
+    script: Callable[[TaskUpdater, Gate], Awaitable[None]],
     expected: str | None,
     streaming: bool,
 ) -> None:
@@ -380,7 +378,7 @@ def _closing_flags_per_artifact(updates: Sequence[A2ATextArtifact]) -> list[list
     return list(flags.values())
 
 
-def _client(server_agent: Agent, *, streaming: bool = True, tools: Sequence[Any] = ()) -> Agent:
+def _client(server_agent: Agent, *, streaming: bool = True, tools: Sequence[Callable[..., object]] = ()) -> Agent:
     server = A2AServer(server_agent)
     return Agent(
         "client",
@@ -390,7 +388,7 @@ def _client(server_agent: Agent, *, streaming: bool = True, tools: Sequence[Any]
             streaming=streaming,
             polling_interval=0.01,
         ),
-        tools=list(tools),
+        tools=tools,
     )
 
 
@@ -500,7 +498,7 @@ def weather(city: str) -> str:
     ],
 )
 async def test_server_turn_with_several_model_calls_sends_its_final_text_once(
-    streaming: bool, final_turn: tuple[Any, ...]
+    streaming: bool, final_turn: tuple[Turn, ...]
 ) -> None:
     config = TestConfig(
         ModelMessageChunk("Let me check. "),
@@ -574,7 +572,11 @@ async def test_server_works_on_a_continuation_turn_again() -> None:
     reply = await pair.client.ask("weather?", stream=stream)
 
     assert reply.body == "done"
-    assert [event.update.status.state for event in wire.events] == [
+    states = []
+    for event in wire.events:
+        assert isinstance(event, A2ATaskStatusUpdate)
+        states.append(event.update.status.state)
+    assert states == [
         TaskState.TASK_STATE_WORKING,
         TaskState.TASK_STATE_INPUT_REQUIRED,
         TaskState.TASK_STATE_WORKING,
@@ -721,13 +723,13 @@ async def test_tool_calls_growing_in_one_artifact_all_run(streaming: bool) -> No
     assert reply.response.content == "ok"
 
 
-async def _tool_call_then_complete(updater: TaskUpdater, release: asyncio.Event) -> None:
+async def _tool_call_then_complete(updater: TaskUpdater, gate: Gate) -> None:
     await updater.add_artifact(parts=[Part(text="hi")], artifact_id="art", last_chunk=True)
     await updater.add_artifact(parts=[_call_part("step")], artifact_id="call", last_chunk=True)
     await updater.complete()
 
 
-async def _mixed_tool_call_then_complete(updater: TaskUpdater, release: asyncio.Event) -> None:
+async def _mixed_tool_call_then_complete(updater: TaskUpdater, gate: Gate) -> None:
     await updater.add_artifact(parts=[Part(text="hi"), _call_part("step")], artifact_id="art", last_chunk=True)
     await updater.complete()
 
@@ -739,7 +741,7 @@ async def _mixed_tool_call_then_complete(updater: TaskUpdater, release: asyncio.
 )
 async def test_tool_call_on_a_task_that_completes_is_not_run(
     streaming: bool,
-    script: Callable[[TaskUpdater, asyncio.Event], Awaitable[None]],
+    script: Callable[[TaskUpdater, Gate], Awaitable[None]],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     pair = make_executor_pair(ScriptedExecutor(script), streaming=streaming)
@@ -760,12 +762,11 @@ class _Blocker:
     """A tool that never returns, so a task stays ``working`` until it is cancelled."""
 
     def __init__(self) -> None:
-        self.started = asyncio.Event()
+        self.gate = Gate()
 
     async def hold(self, context: Context) -> str:
-        self.started.set()
         try:
-            await asyncio.Event().wait()
+            await self.gate.pause()
         except asyncio.CancelledError:
             # The model keeps streaming while the cancel is being processed.
             await context.send(ModelMessageChunk("late"))
@@ -783,7 +784,7 @@ async def test_cancelled_task_closes_the_streamed_text_artifact_for_good() -> No
     stream.where(A2ATaskArtifactUpdate).subscribe(collector.on_event)
 
     asking = asyncio.create_task(client.ask("go", stream=stream))
-    await blocker.started.wait()
+    await blocker.gate.wait_until_running()
     [task] = (await list_tasks(a2a_config(client))).tasks
     await cancel_task(a2a_config(client), task.id)
 
@@ -801,7 +802,7 @@ async def test_cancelling_a_task_waiting_for_a_client_tool_marks_it_cancelled() 
     client = _client(server, tools=[blocker.hold])
 
     asking = asyncio.create_task(client.ask("go"))
-    await blocker.started.wait()
+    await blocker.gate.wait_until_running()
     [task] = (await list_tasks(a2a_config(client))).tasks
     await cancel_task(a2a_config(client), task.id)
     asking.cancel()
@@ -828,16 +829,16 @@ class _FailOn:
 @pytest.mark.parametrize("error", [ValueError("observer bug"), asyncio.CancelledError()], ids=["error", "cancelled"])
 async def test_failing_observer_does_not_turn_a_cancel_into_a_failure(error: BaseException) -> None:
     # CANCELED is terminal (spec §4.1.3): an observer failing on it must not let the SDK write FAILED after it.
-    gate = TurnGate()
+    gate = Gate()
     statuses = TaskStatusRecorder()
-    server = Agent("server", config=TestConfig(ToolCallEvent(name="hold", arguments="{}"), "unused"), tools=[gate.hold])
+    server = Agent("server", config=TestConfig(ToolCallEvent(name="pause"), "unused"), tools=[gate.pause])
     executor = ObservedAgentExecutor(
         server, statuses, observer(A2ATaskStatusUpdate, _FailOn(TaskState.TASK_STATE_CANCELED, error).on_status)
     )
     client = make_executor_pair(executor, streaming=True).client
 
     asking = asyncio.create_task(client.ask("go"))
-    await gate.entered.wait()
+    await gate.wait_until_running()
     [task] = (await list_tasks(a2a_config(client))).tasks
     cancelled = await cancel_task(a2a_config(client), task.id)
 
@@ -988,7 +989,7 @@ def _complete_partial_artifacts() -> list[Artifact]:
     ]
 
 
-async def _partial_artifacts_then_error(updater: TaskUpdater, release: asyncio.Event, *, state: TaskState) -> None:
+async def _partial_artifacts_then_error(updater: TaskUpdater, gate: Gate, *, state: TaskState) -> None:
     image, blank, mixed, replaced = _complete_partial_artifacts()
     await updater.add_artifact(
         parts=list(image.parts),
@@ -1047,7 +1048,7 @@ async def test_task_errors_preserve_complete_received_artifacts(
     assert list(exc_info.value.task.artifacts) == _complete_partial_artifacts()
 
 
-async def _closed_image_then_cancelled(updater: TaskUpdater, release: asyncio.Event, *, append: bool) -> None:
+async def _closed_image_then_cancelled(updater: TaskUpdater, gate: Gate, *, append: bool) -> None:
     await updater.add_artifact(
         parts=[Part(url="https://test/first.png", media_type="image/png")], artifact_id="image", last_chunk=True
     )

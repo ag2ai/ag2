@@ -66,7 +66,7 @@ from ag2.config import (  # noqa: E402
     MistralConfig,
     ModelConfig,
     OllamaConfig,
-    OpenAIConfig,
+    OpenAICompletionsConfig,
     OpenAIResponsesConfig,
     TypeSafeConfig,
     VertexAIConfig,
@@ -124,7 +124,7 @@ _IMAGES_AND_PDF = {"png", "image url", "pdf", "pdf url", "file id"}
 _BEDROCK = {"png", "mp4", "pdf", "webm"}
 _DASHSCOPE = {"png", "image url", "avif"}
 _GEMINI_TOOL_RESULT = {"png", "image url", "pdf", "pdf url", "avif", "zip"}
-_MISTRAL = {"png", "image url", "pdf", "pdf url", "avif", "zip", "file id"}
+_IMAGES_AND_DOCUMENTS = {"png", "image url", "pdf", "pdf url", "avif", "zip", "file id"}
 _OPENAI_COMPLETIONS_USER = {"png", "image url", "wav", "pdf", "avif", "zip", "file id"}
 
 
@@ -148,11 +148,11 @@ _ACCEPTED: dict[str, tuple[Callable[[], ModelConfig], set[str], set[str]]] = {
     "dashscope": (_keyed(DashScopeConfig), _DASHSCOPE, _DASHSCOPE),
     "gemini": (_keyed(GeminiConfig), _EVERYTHING, _GEMINI_TOOL_RESULT),
     "vertexai": (_vertex, _EVERYTHING, _GEMINI_TOOL_RESULT),
-    "mistral": (_keyed(MistralConfig), _MISTRAL, _MISTRAL),
+    "mistral": (_keyed(MistralConfig), _IMAGES_AND_DOCUMENTS, _IMAGES_AND_DOCUMENTS),
     "ollama": (_keyless(OllamaConfig), {"png", "avif"}, _NOTHING),
-    "openai": (_keyed(OpenAIConfig), _OPENAI_COMPLETIONS_USER, _NOTHING),
-    "openai-responses": (_keyed(OpenAIResponsesConfig), _MISTRAL, _MISTRAL),
-    "xai": (_keyed(XAIConfig), _MISTRAL, _NOTHING),
+    "openai": (_keyed(OpenAICompletionsConfig), _OPENAI_COMPLETIONS_USER, _NOTHING),
+    "openai-responses": (_keyed(OpenAIResponsesConfig), _IMAGES_AND_DOCUMENTS | {"wav"}, _IMAGES_AND_DOCUMENTS),
+    "xai": (_keyed(XAIConfig), _IMAGES_AND_DOCUMENTS, _NOTHING),
     "zai": (_keyed(ZAIConfig), _NOTHING, _NOTHING),
     "typesafe": (_keyed(TypeSafeConfig), {"png", "avif"}, {"png", "avif"}),
 }

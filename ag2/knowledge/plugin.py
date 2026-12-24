@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator, Iterable
 from contextlib import asynccontextmanager, suppress
+from typing import Literal
 from weakref import WeakValueDictionary
 
 from ag2 import aggregate as aggregation
@@ -18,16 +19,32 @@ from ag2.tools.final import tool
 from ag2.utils import AGENT_CONTEXT_DEPENDENCY_KEY
 
 from ._maintenance import _AggregationMiddlewareFactory, _CompactionMiddlewareFactory, _effective_store
+from ._mutation import KnowledgeMutationScope, _require_scoped_store
 from .base import KnowledgeStore
 from .bootstrap import DefaultBootstrap, StoreBootstrap
 from .config import KnowledgeConfig
+from .constants import LOG_PREFIX
 from .log import EventLogWriter
 
 
-class _KnowledgeTool:
-    def __init__(self, store: KnowledgeStore | None = None) -> None:
-        self.store = store
+async def _mutate_knowledge(store: KnowledgeStore, action: Literal["write", "delete"], path: str, content: str) -> str:
+    scope = KnowledgeMutationScope(LOG_PREFIX)
+    try:
+        scoped = _require_scoped_store(store)
+        match action:
+            case "write":
+                if not content:
+                    return "Error: content is required for write action."
+                await scoped.write_scoped(path, content, scope=scope)
+                return f"Written to {path}"
+            case "delete":
+                await scoped.delete_scoped(path, scope=scope)
+                return f"Deleted: {path}"
+    except PermissionError as exc:
+        return f"Error: {exc.strerror or exc}"
 
+
+class _KnowledgeTool:
     async def execute(self, action: str, ctx: Context, path: str = "/", content: str = "") -> str:
         """Manage your knowledge store.
 
@@ -35,17 +52,17 @@ class _KnowledgeTool:
             read   - Read file at path.
             write  - Write content to path.
             list   - List entries at path.
-            delete - Delete file at path.
+            delete - Delete entry at path.
+
+        The /log/ directory is read-only. Deleting the store root is not allowed.
         """
-        store = _effective_store(self.store, ctx)
+        store = _effective_store(ctx)
+        match action:
+            case "write" | "delete" as mutation:
+                return await _mutate_knowledge(store, mutation, path, content)
         if action == "read":
             result = await store.read(path)
             return result if result is not None else f"Not found: {path}"
-        elif action == "write":
-            if not content:
-                return "Error: content is required for write action."
-            await store.write(path, content)
-            return f"Written to {path}"
         elif action == "list":
             entries = await store.list(path)
             if not entries:
@@ -55,16 +72,12 @@ class _KnowledgeTool:
             if skill:
                 listing = f"{skill}\n---\n{listing}"
             return listing
-        elif action == "delete":
-            await store.delete(path)
-            return f"Deleted: {path}"
         return f"Unknown action: {action}. Available: read, write, list, delete."
 
 
 class _KnowledgeMiddlewareFactory:
-    def __init__(self, config: KnowledgeConfig, legacy_store: KnowledgeStore | None = None) -> None:
+    def __init__(self, config: KnowledgeConfig) -> None:
         self.config = config
-        self._legacy_store = legacy_store
         # Active callers own the locks; custom stores need no weakref/hash support.
         self._locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         self._configured_store_initialized = False
@@ -74,7 +87,7 @@ class _KnowledgeMiddlewareFactory:
 
     @asynccontextmanager
     async def scope(self, event: BaseEvent, context: Context) -> AsyncGenerator[None]:
-        store = _effective_store(self._legacy_store, context)
+        store = _effective_store(context)
         actor = context.dependencies[AGENT_CONTEXT_DEPENDENCY_KEY].name
         configured_store = self.config.store
         uses_configured_store = store is configured_store
@@ -96,7 +109,8 @@ class _KnowledgeMiddlewareFactory:
         yield
         if self.config.write_event_log:
             try:
-                await EventLogWriter(store).persist(context.stream.id, await context.stream.history.get_events())
+                records = await context.stream.history._get_archive_events()
+                await EventLogWriter(store).persist(context.stream.id, records)
             except Exception as exc:
                 logging.getLogger(__name__).exception("Event log persistence failed for %s", actor)
                 with suppress(Exception):
@@ -112,7 +126,9 @@ class KnowledgePlugin(Plugin):
 
     Args:
         store: Backing knowledge store, contributed as a dependency default.
-        expose_tool: Expose the model's read/write/list/delete tool (default True).
+        expose_tool: Expose the model's knowledge tool (default True). Reads and
+            listings are always supported; writes and deletes require explicit
+            scoped mutation support from the store.
         write_event_log: Persist the final stream log (default True).
         bootstrap: Custom store initialization, or the default layout when None.
         compact: Optional history compaction strategy.
@@ -157,20 +173,18 @@ class KnowledgePlugin(Plugin):
         )
 
 
-def _knowledge_middleware(
-    config: KnowledgeConfig, legacy_store: KnowledgeStore | None = None
-) -> list[MiddlewareFactory]:
-    factories: list[MiddlewareFactory] = [_KnowledgeMiddlewareFactory(config, legacy_store)]
+def _knowledge_middleware(config: KnowledgeConfig) -> list[MiddlewareFactory]:
+    factories: list[MiddlewareFactory] = [_KnowledgeMiddlewareFactory(config)]
     if config.compact is not None:
         if config.compact_trigger is None:
             raise ValueError("Knowledge compaction requires compact_trigger alongside compact.")
-        factories.append(_CompactionMiddlewareFactory(config.compact, config.compact_trigger, legacy_store))
+        factories.append(_CompactionMiddlewareFactory(config.compact, config.compact_trigger))
     if (trigger := config.aggregate_trigger) and (
         trigger.every_n_turns > 0 or trigger.every_n_events > 0 or trigger.on_end
     ):
         if config.aggregate is None:
             raise ValueError("Knowledge aggregate_trigger requires an aggregate strategy.")
-        factories.append(_AggregationMiddlewareFactory(config.aggregate, trigger, legacy_store))
+        factories.append(_AggregationMiddlewareFactory(config.aggregate, trigger))
     return factories
 
 
@@ -183,8 +197,6 @@ def validate_knowledge_middleware(factories: Iterable[MiddlewareFactory]) -> Non
     knowledge = [f for f in factories if isinstance(f, _KnowledgeMiddlewareFactory)]
     if len(knowledge) < 2:
         return
-    if any(f._legacy_store is not None for f in knowledge):
-        raise ValueError("Agent(knowledge=...) cannot be combined with KnowledgePlugin; migrate to plugins only.")
     raise ValueError(
         "Only one KnowledgePlugin may apply to an agent invocation; combine stores in one KnowledgeStore instead."
     )
