@@ -478,6 +478,7 @@ files = [
     "test/knowledge",
     "test/mcp",
     "test/mcp_ui",
+    "test/middleware",
     "test/observer",
     "test/orchestration",
     "test/policies",

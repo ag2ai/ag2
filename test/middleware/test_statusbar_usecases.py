@@ -56,12 +56,7 @@ async def test_statusbar_example_entrypoint(scenario: str) -> None:
 @pytest.mark.asyncio
 async def test_persistent_status_scope_survives_run_and_both_inbox_drains() -> None:
     config = TrackingConfig(
-        TestConfig(
-            ToolCallEvent("queue_update"),
-            "first completion",
-            "final completion",
-            "continuation",
-        )
+        TestConfig(ToolCallEvent("queue_update"), "first completion", "final completion", "continuation")
     )
     stream = MemoryStream()
     stream.where(ModelResponse).subscribe(queue_after_completion)
@@ -77,16 +72,17 @@ async def test_persistent_status_scope_survives_run_and_both_inbox_drains() -> N
 
     await reply.ask("next question")
 
-    snapshots = [
-        tuple(
-            part.data["calls"]
+    expected = []
+    for call, count in zip(config.calls, (0, 1, 1, 0), strict=True):
+        expected.append(DataInput({"calls": count}, metadata={"case": "input-scope"}))
+        assert [
+            part
             for event in call.messages
-            for part in getattr(event, "parts", ())
-            if isinstance(part, DataInput) and part.metadata.get("case") == "input-scope"
-        )
-        for call in config.calls
-    ]
-    assert snapshots == [(0,), (0, 1), (0, 1, 1), (0, 1, 1, 0)]
+            if isinstance(event, ModelRequest)
+            for part in event.parts
+            if isinstance(part, DataInput)
+        ] == expected
+
     assert await reply.history.since_last_user_input().where(ToolCallEvent).count() == 0
     assert [request.origin for request in await reply.history.where(ModelRequest).all()] == [
         "user",
