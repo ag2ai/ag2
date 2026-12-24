@@ -1,0 +1,37 @@
+{
+  "task": "Add 12 and 18.",
+  "events": [
+    {
+      "agent": "Planner",
+      "content": "  Add the values.\n",
+      "coordinate": "1"
+    },
+    {
+      "agent": "Calculator",
+      "content": "12+18=60.",
+      "coordinate": "2"
+    }
+  ],
+  "taxonomy": [
+    {
+      "id": "R.2",
+      "name": "Reasoning error",
+      "definition": "The stated calculation is incorrect."
+    },
+    {
+      "id": "A.1",
+      "name": "Action error",
+      "definition": "The action violates a task constraint."
+    }
+  ],
+  "selected_event": 0,
+  "selected_mode": "A.1",
+  "diagnostic": {
+    "full": "Diagnose the earliest recorded event that introduces an error in this multi-agent execution. Judge the event against the task and the recorded evidence. Later propagation, correction, or additional errors do not change the first-error target. Use the following official error definitions to understand what constitutes an error. Identify the actual event coordinate and its recorded agent, not an option letter. Return only a compact JSON object with string fields in this order: step, agent.\n\nAdd 12 and 18.\n\nERROR DEFINITIONS\nR.2: Reasoning error: The stated calculation is incorrect.\nA.1: Action error: The action violates a task constraint.\n\nRECORDED EXECUTION\n=== Candidate 1 | Agent: Planner ===\n  Add the values.\n\n\n=== Candidate 2 | Agent: Calculator ===\n12+18=60.\n\nFIRST ERROR (JSON):",
+    "metadata": "Diagnose the earliest recorded event that introduces an error in this multi-agent execution. Judge the event against the task and the recorded evidence. Later propagation, correction, or additional errors do not change the first-error target. Use the following official error definitions to understand what constitutes an error. Identify the actual event coordinate and its recorded agent, not an option letter. Return only a compact JSON object with string fields in this order: step, agent.\n\nAdd 12 and 18.\n\nERROR DEFINITIONS\nR.2: Reasoning error: The stated calculation is incorrect.\nA.1: Action error: The action violates a task constraint.\n\nRECORDED EXECUTION\n=== Candidate 1 | Agent: Planner ===\n[Recorded event content not provided.]\n\n=== Candidate 2 | Agent: Calculator ===\n[Recorded event content not provided.]\n\nFIRST ERROR (JSON):"
+  },
+  "what": {
+    "full": "Judge whether the error at the selected first decisive failure matches the supplied error-mode definition. Use the task and exact step evidence. Answer Yes if this mode describes that error, otherwise No. Return only Yes or No.\n\nAdd 12 and 18.\n\nSELECTED STEP\n=== Candidate 1 | Agent: Planner ===\n  Add the values.\n\n\nOBSERVED RECORD SCOPE\nPosition of the selected event in recorded order: 1 of 2.\nNumber of recorded events after the selected event: 1.\nThe end of the supplied record is an observation boundary, not proof of task completion.\n\nERROR-MODE DEFINITION\nAction error: The action violates a task constraint.\n\nDoes this definition describe the error at the selected step?\nANSWER:",
+    "metadata": "Judge whether the error at the selected first decisive failure matches the supplied error-mode definition. Use the task and exact step evidence. Answer Yes if this mode describes that error, otherwise No. Return only Yes or No.\n\nAdd 12 and 18.\n\nSELECTED STEP\n=== Candidate 1 | Agent: Planner ===\n[Recorded event content not provided.]\n\nOBSERVED RECORD SCOPE\nPosition of the selected event in recorded order: 1 of 2.\nNumber of recorded events after the selected event: 1.\nThe end of the supplied record is an observation boundary, not proof of task completion.\n\nERROR-MODE DEFINITION\nAction error: The action violates a task constraint.\n\nDoes this definition describe the error at the selected step?\nANSWER:"
+  }
+}
