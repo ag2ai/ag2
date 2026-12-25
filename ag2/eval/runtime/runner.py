@@ -154,7 +154,9 @@ async def run_agent(
         disk by the time this function returns.
     """
     resolved_suite = _resolve_suite(suite)
-    tasks_to_run = _expand_repeats(resolved_suite, repeats)
+    expanded = _expand_repeats(resolved_suite, repeats)
+    tasks_to_run = [task for task, _ in expanded]
+    source_task_ids = [source_id for _, source_id in expanded]
 
     # Resolve run_id up front so it can be stamped on the produced spans; caller keys win.
     resolved_run_id = run_id if run_id is not None else uuid4().hex
@@ -174,6 +176,7 @@ async def run_agent(
         concurrency=concurrency,
         span_attributes=run_span_attributes,
         span_processors=span_processors,
+        source_task_ids=source_task_ids,
     )
 
     suite_to_grade = Suite(tasks=tuple(tasks_to_run), name=resolved_suite.name, source=resolved_suite.source)
@@ -258,9 +261,11 @@ async def _produce(
     concurrency: int,
     span_attributes: dict[str, str] | None = None,
     span_processors: "Sequence[SpanProcessor] | None" = None,
+    source_task_ids: Sequence[str] | None = None,
 ) -> InMemoryTraceSource:
     """Run ``agent`` across ``tasks``, returning one Trace per task (in order)."""
     tasks = list(tasks)
+    config_task_ids = list(source_task_ids) if source_task_ids is not None else [t.task_id for t in tasks]
     missing = [t.task_id for t in tasks if "input" not in t.inputs]
     if missing:
         raise ValueError(
@@ -277,8 +282,9 @@ async def _produce(
                 model_config,
                 span_attributes=span_attributes,
                 span_processors=span_processors,
+                source_task_id=source_task_id,
             )
-            for task in tasks
+            for task, source_task_id in zip(tasks, config_task_ids, strict=True)
         ),
         return_exceptions=True,
     )
@@ -302,9 +308,10 @@ async def _produce_one(
     *,
     span_attributes: dict[str, str] | None = None,
     span_processors: "Sequence[SpanProcessor] | None" = None,
+    source_task_id: str | None = None,
 ) -> tuple[TraceRef, Trace]:
     async with semaphore:
-        config = _resolve_task_config(task, model_config)
+        config = _resolve_task_config(task, model_config, source_task_id=source_task_id)
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
         # In-memory processor is the grading source; caller processors are additive, never replace it.
@@ -361,20 +368,22 @@ def _resolve_suite(suite: str | Suite) -> Suite:
     return Suite([Task(inputs={"input": suite})])
 
 
-def _expand_repeats(suite: Suite, repeats: int) -> list[Task]:
-    """Expand each task into ``repeats`` runs with distinct ids (consistency sugar)."""
+def _expand_repeats(suite: Suite, repeats: int) -> list[tuple[Task, str]]:
+    """Expand each task into ``repeats`` runs, paired with its original ``task_id``."""
     if repeats <= 1:
-        return list(suite)
-    return [replace(task, task_id=f"{task.task_id}#{i + 1}") for task in suite for i in range(repeats)]
+        return [(task, task.task_id) for task in suite]
+    return [(replace(task, task_id=f"{task.task_id}#{i + 1}"), task.task_id) for task in suite for i in range(repeats)]
 
 
 def _resolve_task_config(
     task: Task,
     model_config: ModelConfig | Mapping[str, ModelConfig] | None,
+    *,
+    source_task_id: str | None = None,
 ) -> ModelConfig | None:
     """Pick the right ``ModelConfig`` for a task from the ``model_config`` argument."""
     if model_config is None:
         return None
     if isinstance(model_config, Mapping):
-        return model_config.get(task.task_id)
+        return model_config.get(task.task_id if source_task_id is None else source_task_id)
     return model_config
