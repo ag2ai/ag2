@@ -256,12 +256,14 @@ So a conforming server never asks for what you would refuse. There is nothing to
 
 A server that asks anyway is refused, and the two refusals do not look alike:
 
-- **Elicitation has a `decline` action on the wire.** A question this agent will not answer is declined, and the server can degrade deliberately.
+- **Elicitation has a `decline` action on the wire.** A question this agent will not answer, or your human refuses, is declined, and the server can degrade deliberately.
 - **Sampling and roots have no such arm.** The error returned for one of those ends the client session's request loop, so the **tool call** fails with that message rather than the server hearing an answer.
 
 ### A question has to fit a one-line answer
 
 `context.input()` is one string in, one string out, so that is the only shape of question this side can answer. A form-mode elicitation with exactly one property is put to your human and answered on that property, carrying the text they typed verbatim — a server that declared the property as a number receives that text, not a number.
+
+The prompt your human sees ends with a line saying how to refuse: `!decline`, the same word [ACP questions](/docs/user-guide/acp/client) use, or an empty answer. Either reaches the server as `decline`. Any other text is an answer and reaches it as `accept`, including `no`, because a text field may legitimately hold that.
 
 Anything else is declined without your human ever seeing it: a URL-mode elicitation, because a text channel cannot confirm that an out-of-band browser flow happened, and a form with more than one property, because splitting one free-text answer across fields would be fabricating data.
 

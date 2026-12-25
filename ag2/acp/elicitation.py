@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 from acp import schema
 
 from ag2.exceptions import HumanInputNotProvidedError
+from ag2.hitl import REFUSE
 
 from .events import ACPElicitation
 from .types import ElicitationProperty, ElicitationValue
@@ -41,10 +42,6 @@ _URL_MODES = (schema.ElicitationUrlSessionMode, schema.ElicitationUrlRequestMode
 
 _AFFIRMATIVE = {"y", "yes", "done", "ok", "confirm", "confirmed", "finished"}
 _NEGATIVE = {"n", "no", "cancel", "abort", "nope"}
-
-# Typed by the user to refuse a form part-way through. A sentinel rather than a
-# bare word because a plain string field may legitimately be answered "no".
-REFUSE = "!decline"
 
 # How many times one property may be asked before the request is declined. A
 # human who cannot answer a field types `!decline`; a *programmatic* HITL hook

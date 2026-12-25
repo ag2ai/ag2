@@ -36,6 +36,11 @@ HitlFactory: TypeAlias = Callable[[Iterable["BaseMiddleware"]], HitlExecution]
 # once — a second alias with the same two values would be free to drift.
 ElicitationPolicy = Literal["ask", "decline"]
 
+# Typed by the human to refuse a peer's question. A sentinel rather than a bare
+# word because a plain string field may legitimately be answered "no". Shared by
+# both integrations for the same reason as the policy above.
+REFUSE = "!decline"
+
 
 def wrap_hitl(
     func: HumanHook,
