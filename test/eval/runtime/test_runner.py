@@ -477,6 +477,73 @@ async def test_repeats_runs_each_task_n_times(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_repeats_uses_per_task_model_config(tmp_path: Path) -> None:
+    """Per-task ``model_config`` entries apply to every repeat of that task."""
+    suite = Suite.from_list([
+        {"task_id": "tokyo", "inputs": {"input": "Tokyo?"}, "reference_outputs": {"city": "Tokyo"}},
+        {"task_id": "paris", "inputs": {"input": "Paris?"}, "reference_outputs": {"city": "Paris"}},
+    ])
+
+    result = await run_agent(
+        suite,
+        agent=_build_weather_agent(),
+        scorers=[called_get_weather, city_argument_correct],
+        store_dir=tmp_path,
+        model_config={"tokyo": _cassette("Tokyo"), "paris": _cassette("Paris")},
+        repeats=2,
+        concurrency=2,
+    )
+
+    assert tuple(t.task.task_id for t in result.tasks) == ("tokyo#1", "tokyo#2", "paris#1", "paris#2")
+    assert result.aggregates.errors == 0
+    assert result.pass_rate("city_argument_correct") == 1.0
+
+
+@pytest.mark.asyncio
+async def test_repeats_per_task_model_config_overrides_agent_config(tmp_path: Path) -> None:
+    """With ``repeats > 1``, per-task ``model_config`` does not silently fall back to ``agent.config``."""
+    suite = Suite.from_list([
+        {"task_id": "tokyo", "inputs": {"input": "Tokyo?"}, "reference_outputs": {"city": "Tokyo"}},
+    ])
+    agent = Agent("weather", config=_cassette("Fallback"), tools=[get_weather])
+
+    result = await run_agent(
+        suite,
+        agent=agent,
+        scorers=[city_argument_correct],
+        store_dir=tmp_path,
+        model_config={"tokyo": _cassette("Tokyo")},
+        repeats=2,
+    )
+
+    assert result.aggregates.errors == 0
+    assert result.pass_rate("city_argument_correct") == 1.0
+
+
+@pytest.mark.asyncio
+async def test_repeats_resolves_source_task_id_without_hash_collision(tmp_path: Path) -> None:
+    """Config lookup uses the unexpanded source task id, even when ids contain ``#``."""
+    suite = Suite.from_list([
+        {"task_id": "a", "inputs": {"input": "Fallback?"}, "reference_outputs": {"city": "Fallback"}},
+        {"task_id": "a#1", "inputs": {"input": "Paris?"}, "reference_outputs": {"city": "Paris"}},
+    ])
+    agent = Agent("weather", config=_cassette("Fallback"), tools=[get_weather])
+
+    result = await run_agent(
+        suite,
+        agent=agent,
+        scorers=[city_argument_correct],
+        store_dir=tmp_path,
+        model_config={"a#1": _cassette("Paris")},
+        repeats=2,
+    )
+
+    assert tuple(t.task.task_id for t in result.tasks) == ("a#1", "a#2", "a#1#1", "a#1#2")
+    assert result.aggregates.errors == 0
+    assert result.pass_rate("city_argument_correct") == 1.0
+
+
+@pytest.mark.asyncio
 async def test_label_is_recorded_and_serialized(tmp_path: Path) -> None:
     """A user-defined ``label`` is carried on the result and persisted to the run JSON."""
     result = await run_agent(
