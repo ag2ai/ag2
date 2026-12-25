@@ -125,14 +125,13 @@ async def test_lower_bound_is_inclusive() -> None:
 
 
 @pytest.mark.asyncio()
-async def test_dual_bounds_are_inclusive_on_both_ends() -> None:
+@pytest.mark.parametrize(("score", "expected"), [(0.2, False), (0.3, True), (0.5, True), (0.7, True), (0.9, False)])
+async def test_dual_bounds_are_inclusive_on_both_ends(score: float, expected: bool) -> None:
     gate = threshold(raw, at_least=0.3, at_most=0.7)
 
-    assert (await _run(gate, outputs={"score": 0.5}))[0].score is True
-    assert (await _run(gate, outputs={"score": 0.2}))[0].score is False
-    assert (await _run(gate, outputs={"score": 0.9}))[0].score is False
-    assert (await _run(gate, outputs={"score": 0.3}))[0].score is True
-    assert (await _run(gate, outputs={"score": 0.7}))[0].score is True
+    [feedback] = await _run(gate, outputs={"score": score})
+
+    assert feedback.score is expected
 
 
 @pytest.mark.asyncio()
@@ -221,4 +220,6 @@ async def test_gate_lands_in_pass_rate_and_records_number(tmp_path) -> None:
     result = await evaluate_traces(source, scorers=[judge], suite=suite, store_dir=tmp_path)
 
     assert result.pass_rate("quality") == 0.0  # 0.6 < 0.7 -> fail -> gates into pass_rate
-    assert result.tasks[0].feedback[0].detail == IsPartialDict({"score": 0.6})  # raw number recorded per task
+    [task] = result.tasks
+    [feedback] = task.feedback
+    assert feedback.detail == IsPartialDict({"score": 0.6})  # raw number recorded per task

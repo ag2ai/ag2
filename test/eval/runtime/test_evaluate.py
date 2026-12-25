@@ -12,6 +12,7 @@ import pytest
 
 from ag2.eval import (
     BudgetThresholds,
+    Feedback,
     InMemoryTraceSource,
     MissingTraceError,
     Suite,
@@ -109,8 +110,7 @@ async def test_evaluate_reference_free_without_suite(tmp_path) -> None:
     result = await evaluate_traces(source, scorers=[has_one_response], store_dir=tmp_path)
 
     assert result.pass_rate("has_one_response") == 1.0
-    assert len(result.tasks) == 1
-    assert result.tasks[0].task.task_id == "only"
+    assert [entry.task.task_id for entry in result.tasks] == ["only"]
 
 
 @pytest.mark.asyncio()
@@ -207,7 +207,7 @@ async def test_evaluate_does_not_crash_whole_run_on_one_ref_failure(tmp_path) ->
     assert isinstance(failed.trace.exception, RuntimeError)
     # The surviving ref scored correctly
     surviving = next(tr for tr in result.tasks if tr.task.task_id == "task-2")
-    assert surviving.feedback[0].score is True
+    assert surviving.feedback == (Feedback(key="has_one_response", score=True),)
 
 
 @pytest.mark.asyncio()
@@ -304,7 +304,7 @@ class TestOnMissingTask:
         assert result.aggregates.errors == 0
         extra = result.tasks[-1]
         assert extra.task.reference_outputs is None
-        assert extra.feedback[0].score is True
+        assert extra.feedback == (Feedback(key="has_one_response", score=True),)
 
     async def test_missing_task_error_survives_save_and_load(self, tmp_path) -> None:
         source, suite = _two_of_three()
