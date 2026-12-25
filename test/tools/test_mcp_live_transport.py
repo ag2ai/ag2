@@ -334,7 +334,8 @@ async def test_a_served_question_is_answered_by_the_calling_agents_human() -> No
     async with _serving_mcp(served) as url:
         result = await _ask_through_toolkit(url, human, MCPAnswerPolicy(elicitation="ask"))
 
-    assert human.asked == ["What colour?"], "the served agent's question never reached the calling human"
+    [asked] = human.asked
+    assert asked.startswith("What colour?"), "the served agent's question never reached the calling human"
     assert answers == ["blue"], "the human's answer never reached the served tool"
     assert isinstance(result, ToolResultEvent), f"the call did not complete: {result}"
     assert "done" in _text(result)
@@ -363,12 +364,27 @@ async def test_the_handshake_era_answers_inline_with_no_retry() -> None:
         with calling.stream.where(HumanInputRequest).sub_scope(human, interrupt=True):
             result = await proxy(ToolCallEvent(name="ask", arguments='{"message": "pick one"}'), calling)
 
-    assert human.asked == ["What colour?"]
+    [asked] = human.asked
+    assert asked.startswith("What colour?")
     assert answers == ["green"], "the human's answer never reached the served tool"
     assert isinstance(result, ToolResultEvent), f"the call did not complete: {result}"
     assert "done" in _text(result)
     assert _tool_calls(methods) == 1, "the handshake era has a back-channel and must not pause"
     assert runs == ["ran"]
+
+
+@pytest.mark.asyncio
+async def test_a_human_who_refuses_a_served_question_ends_the_served_turn() -> None:
+    """The refusal reaches the served agent as a decline, not as the text it was typed as."""
+    runs: list[str] = []
+    answers: list[str] = []
+
+    async with _serving_mcp(MCPServer(_asking_agent(runs, answers), path="/mcp")) as url:
+        result = await _ask_through_toolkit(url, _Human("!decline"), MCPAnswerPolicy(elicitation="ask"))
+
+    assert answers == [], "the refusal reached the served tool as an answer"
+    assert isinstance(result, ToolErrorEvent), f"expected a deliberate failure, got {result}"
+    assert "'decline'" in str(result.error)
 
 
 @pytest.mark.asyncio

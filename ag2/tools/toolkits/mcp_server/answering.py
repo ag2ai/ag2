@@ -10,11 +10,11 @@ enabled — the ``mcp`` client derives its declared capabilities from which
 callbacks were supplied, so not enabling one *is* how it goes unadvertised.
 
 Refusal looks different per request type, and only one kind reaches the server.
-Elicitation has a ``decline`` action, so a question this agent will not answer is
-declined on the wire. Sampling and roots have no such arm: the ``ErrorData``
-returned for one aborts the ``ClientSession``'s request loop, so the *tool call*
-fails with that message instead. A conforming server never provokes either; the
-arms exist for one that asks anyway.
+Elicitation has a ``decline`` action, so a question this agent will not answer,
+or its human refuses, is declined on the wire. Sampling and roots have no such
+arm: the ``ErrorData`` returned for one aborts the ``ClientSession``'s request
+loop, so the *tool call* fails with that message instead. A conforming server
+never provokes either; the arms exist for one that asks anyway.
 """
 
 import base64
@@ -48,7 +48,7 @@ from mcp.types import (
 from ag2.annotations import Context
 from ag2.context import ConversationContext
 from ag2.events import BaseEvent, BinaryInput, BinaryType, Input, ModelMessage, ModelRequest, TextInput
-from ag2.hitl import ElicitationPolicy
+from ag2.hitl import REFUSE, ElicitationPolicy
 from ag2.stream import MemoryStream
 from ag2.utils import MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY
 
@@ -77,8 +77,9 @@ class MCPAnswerPolicy:
     elicitation: ElicitationPolicy = "decline"
     """Whether a server's question reaches your own human.
 
-    ``"ask"`` routes it to the agent's ``context.input()``; ``"decline"`` (the
-    default) advertises no elicitation capability at all.
+    ``"ask"`` routes it to the agent's ``context.input()``, where ``!decline`` or
+    an empty answer refuses it; ``"decline"`` (the default) advertises no
+    elicitation capability at all.
     """
 
     sampling: bool = False
@@ -157,7 +158,11 @@ class InputRequestAnswerer:
             # Splitting one free-text answer across fields is fabricating data.
             logger.debug("declining an MCP elicitation whose form is not a single property")
             return _declined()
-        answer = await self._context.input(params.message)
+        answer = await self._context.input(f"{params.message}\nAnswer, or {REFUSE} (or leave empty) to refuse:")
+        # Matched loosely but sent verbatim: a server may take ``accept`` as
+        # consent, so a mistyped refusal must not become one.
+        if answer.strip().lower() in ("", REFUSE):
+            return _declined()
         return ElicitResult(action="accept", content={field: answer})
 
     async def on_sampling(

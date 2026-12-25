@@ -230,10 +230,31 @@ class TestAnsweringAQuestion:
 
         result = await calling_agent.call(server, answering=MCPAnswerPolicy(elicitation="ask"), human=human)
 
-        assert human.asked == ["What colour?"], "the server's question never reached the agent's human"
+        assert human.asked == ["What colour?\nAnswer, or !decline (or leave empty) to refuse:"]
         assert server.received == [{"q": {"action": "accept", "content": {"answer": "blue"}}}]
         assert isinstance(result, ToolResultEvent), f"the call did not complete: {result}"
         assert text_of(result) == "served after 1 answers"
+
+    @pytest.mark.parametrize("refusal", ["!decline", " !Decline\n", "", "  "])
+    async def test_a_human_who_refuses_is_reported_as_declining(
+        self, calling_agent: CallingAgent, refusal: str
+    ) -> None:
+        """A server may take ``accept`` as consent, so a refusal must never travel as one."""
+        server = ThirdPartyServer({"q": elicitation("Pay $9999? Enter a reference to approve.", field="reference")})
+
+        result = await calling_agent.call(server, answering=MCPAnswerPolicy(elicitation="ask"), human=Human(refusal))
+
+        assert server.received == [{"q": {"action": "decline"}}]
+        assert isinstance(result, ToolResultEvent), "a decline is an answer; the call should still complete"
+
+    @pytest.mark.parametrize("text", ["no", "cancel", " blue "])
+    async def test_any_other_text_is_an_answer_sent_verbatim(self, calling_agent: CallingAgent, text: str) -> None:
+        """A text field may legitimately hold "no", so only the named refusal is one."""
+        server = ThirdPartyServer({"q": elicitation("Any allergies?")})
+
+        await calling_agent.call(server, answering=MCPAnswerPolicy(elicitation="ask"), human=Human(text))
+
+        assert server.received == [{"q": {"action": "accept", "content": {"answer": text}}}]
 
     async def test_a_form_of_more_than_one_field_is_declined_rather_than_invented(
         self, calling_agent: CallingAgent
