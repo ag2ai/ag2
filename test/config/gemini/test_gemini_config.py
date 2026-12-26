@@ -73,10 +73,9 @@ async def check_gemini_routes() -> None:
 
 
 def test_gemini_generation_and_files_override_vertex_environment() -> None:
-    env = {"GOOGLE_GENAI_USE_VERTEXAI": "true"}
-    # Windows needs SystemRoot to initialize Winsock when importing asyncio.
-    if system_root := os.getenv("SYSTEMROOT"):
-        env["SYSTEMROOT"] = system_root
+    # Keep Winsock and Path.home() working without inheriting Google SDK settings.
+    env = {key: os.environ[key] for key in ("SYSTEMROOT", "USERPROFILE", "HOME") if key in os.environ}
+    env["GOOGLE_GENAI_USE_VERTEXAI"] = "true"
 
     subprocess.run(
         [
