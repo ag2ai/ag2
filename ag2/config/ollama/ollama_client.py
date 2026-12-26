@@ -68,6 +68,8 @@ class OllamaClient(LLMClient):
         self._host = host
         self._streaming = streaming
         self._create_options = {k: v for k, v in (create_options or {}).items() if v is not None}
+        if isinstance(stop := self._create_options.get("stop"), str):
+            self._create_options["stop"] = [stop]
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
         if http_client is None:
             self._client = AsyncClient(host=host, headers=headers)
