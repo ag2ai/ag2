@@ -10,279 +10,127 @@ from dirty_equals import IsPartialDict
 from pydantic import BaseModel, Field
 
 from ag2.config.anthropic.mappers import response_proto_to_output_config
-from ag2.response import ResponseSchema
+from ag2.response import PromptedSchema, ResponseSchema
 from ag2.response.schema import RawSchema
 
 
-def _embedded_data_schema(inner: dict) -> dict:  # type: ignore[type-arg]
-    """JSON schema for a primitive/union wrapped in ``{\"data\": ...}`` (default ``embed=True``)."""
-    return {
-        "properties": {
-            "data": {
-                "description": 'Response with a one-field JSON `"{"data":...}"`',
-                "title": "Data",
-                **inner,
-            }
-        },
-        "required": ["data"],
-        "type": "object",
-    }
+@dataclass
+class User:
+    name: str
+    age: int
 
 
-def test_response_proto_to_output_config_none_returns_none() -> None:
+class Item(BaseModel):
+    name: str
+    price: float
+    quantity: Annotated[int, Field(ge=0, le=100)]
+
+
+class Order(BaseModel):
+    items: list[Item]
+
+
+def test_absent_or_prompted_schema_omits_output_config() -> None:
     assert response_proto_to_output_config(None) is None
+    assert response_proto_to_output_config(PromptedSchema(int)) is None
 
 
 @pytest.mark.parametrize(
-    ("type_", "name", "expected_inner_schema"),
+    "schema,inner",
     [
-        pytest.param(int, "IntSchema", {"type": "integer"}, id="int"),
-        pytest.param(float, "FloatSchema", {"type": "number"}, id="float"),
-        pytest.param(bool, "BoolSchema", {"type": "boolean"}, id="bool"),
+        pytest.param(ResponseSchema(int, name="IntSchema"), {"type": "integer"}, id="int"),
+        pytest.param(ResponseSchema(float, name="FloatSchema"), {"type": "number"}, id="float"),
+        pytest.param(ResponseSchema(bool, name="BoolSchema"), {"type": "boolean"}, id="bool"),
+        pytest.param(
+            ResponseSchema(int | str, name="IntOrStr"), {"anyOf": [{"type": "integer"}, {"type": "string"}]}, id="union"
+        ),
+        pytest.param(
+            ResponseSchema((int, float), name="Number"),
+            {"anyOf": [{"type": "integer"}, {"type": "number"}]},
+            id="tuple",
+        ),
     ],
 )
-def test_primitive_schemas_primitive_type(
-    type_: type,
-    name: str,
-    expected_inner_schema: dict,  # type: ignore[type-arg]
-) -> None:
-    schema = ResponseSchema(type_, name=name)
-
-    result = response_proto_to_output_config(schema)
-
-    assert result == {
+def test_embedded_data_schema(schema: ResponseSchema[object], inner: dict[str, object]) -> None:
+    assert response_proto_to_output_config(schema) == {
         "format": {
             "type": "json_schema",
-            "schema": IsPartialDict({
-                **_embedded_data_schema(expected_inner_schema),
+            "schema": {
+                "type": "object",
                 "title": "ResponseSchema",
-            }),
-        },
+                "additionalProperties": False,
+                "required": ["data"],
+                "properties": {
+                    "data": {
+                        "description": 'Response with a one-field JSON `"{"data":...}"`',
+                        "title": "Data",
+                        **inner,
+                    }
+                },
+            },
+        }
     }
 
 
-class TestDataclassSchemas:
-    def test_simple_dataclass(self) -> None:
-        @dataclass
-        class User:
-            name: str
-            age: int
-
-        schema = ResponseSchema(User)
-
-        result = response_proto_to_output_config(schema)
-
-        assert result == {
-            "format": {
-                "type": "json_schema",
-                "schema": IsPartialDict({
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": IsPartialDict({
-                        "name": IsPartialDict({"type": "string"}),
-                        "age": IsPartialDict({"type": "integer"}),
-                    }),
-                }),
+@pytest.mark.parametrize("description", [None, "A registered user."])
+def test_dataclass_description_is_not_a_format_option(description: str | None) -> None:
+    schema = ResponseSchema(User, description=description)
+    assert response_proto_to_output_config(schema) == {
+        "format": {
+            "type": "json_schema",
+            "schema": {
+                "type": "object",
+                "required": ["name", "age"],
+                "additionalProperties": False,
+                "properties": {"name": {"title": "Name", "type": "string"}, "age": {"title": "Age", "type": "integer"}},
             },
         }
-
-    def test_dataclass_with_description(self) -> None:
-        @dataclass
-        class Response:
-            """The structured response."""
-
-            value: int
-
-        schema = ResponseSchema(Response, description="Custom desc")
-
-        result = response_proto_to_output_config(schema)
-
-        assert result == IsPartialDict({
-            "format": IsPartialDict({"type": "json_schema"}),
-        })
+    }
 
 
-class TestPydanticModelSchemas:
-    def test_simple_model(self) -> None:
-        class Item(BaseModel):
-            name: str
-            price: float
+def test_nested_models_retain_constraints_and_close_each_definition() -> None:
+    assert response_proto_to_output_config(ResponseSchema(Order)) == {
+        "format": {
+            "type": "json_schema",
+            "schema": IsPartialDict({
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {"items": IsPartialDict({"type": "array", "items": {"$ref": "#/$defs/Item"}})},
+                "$defs": {
+                    "Item": IsPartialDict({
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "name": IsPartialDict({"type": "string"}),
+                            "price": IsPartialDict({"type": "number"}),
+                            "quantity": IsPartialDict({"type": "integer", "minimum": 0, "maximum": 100}),
+                        },
+                    })
+                },
+            }),
+        }
+    }
 
-        schema = ResponseSchema(Item)
 
-        result = response_proto_to_output_config(schema)
-
-        assert result == {
-            "format": {
-                "type": "json_schema",
-                "schema": IsPartialDict({
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": IsPartialDict({
-                        "name": IsPartialDict({"type": "string"}),
-                        "price": IsPartialDict({"type": "number"}),
-                    }),
-                }),
+@pytest.mark.parametrize("keyword", ["anyOf", "oneOf", "allOf"])
+def test_closes_objects_inside_raw_schema_combinations_without_mutating_the_source(keyword: str) -> None:
+    inner = {"type": "object", "properties": {"x": {"type": "integer"}}}
+    schema = RawSchema(
+        {"type": "array", "items": {keyword: [inner, {"type": "string"}]}}, name="Custom", description="A custom schema"
+    )
+    assert response_proto_to_output_config(schema) == {
+        "format": {
+            "type": "json_schema",
+            "schema": {
+                "type": "array",
+                "items": {keyword: [{**inner, "additionalProperties": False}, {"type": "string"}]},
             },
         }
-
-    def test_model_with_field_constraints(self) -> None:
-        class Bounded(BaseModel):
-            value: Annotated[int, Field(ge=0, le=100)]
-
-        schema = ResponseSchema(Bounded)
-
-        result = response_proto_to_output_config(schema)
-
-        assert result == {
-            "format": {
-                "type": "json_schema",
-                "schema": IsPartialDict({
-                    "properties": IsPartialDict({
-                        "value": IsPartialDict({"minimum": 0, "maximum": 100}),
-                    }),
-                }),
-            },
-        }
+    }
+    assert "additionalProperties" not in inner
 
 
-class TestUnionSchemas:
-    def test_union_type(self) -> None:
-        schema = ResponseSchema(int | str, name="IntOrStr")
-
-        result = response_proto_to_output_config(schema)
-
-        # Union is embedded in {"data": ...} object
-        assert result == IsPartialDict({
-            "format": IsPartialDict({"schema": IsPartialDict({"type": "object", "additionalProperties": False})}),
-        })
-
-    def test_tuple_of_types(self) -> None:
-        schema = ResponseSchema((int, float), name="Number")
-
-        result = response_proto_to_output_config(schema)
-
-        assert result == IsPartialDict({
-            "format": IsPartialDict({"schema": IsPartialDict({"type": "object", "additionalProperties": False})}),
-        })
-
-
-class TestAdditionalPropertiesFalse:
-    """Anthropic requires additionalProperties: false on all object schemas."""
-
-    def test_added_to_top_level_object(self) -> None:
-        @dataclass
-        class Simple:
-            x: int
-
-        schema = ResponseSchema(Simple)
-        result = response_proto_to_output_config(schema)
-
-        assert result == IsPartialDict({
-            "format": IsPartialDict({"schema": IsPartialDict({"additionalProperties": False})}),
-        })
-
-    def test_added_to_nested_objects(self) -> None:
-        class Inner(BaseModel):
-            value: int
-
-        class Outer(BaseModel):
-            inner: Inner
-
-        schema = ResponseSchema(Outer)
-        result = response_proto_to_output_config(schema)
-
-        assert result is not None
-        outer_schema = result["format"]["schema"]
-        if "$defs" in outer_schema:
-            for def_schema in outer_schema["$defs"].values():
-                if def_schema.get("type") == "object":
-                    assert def_schema["additionalProperties"] is False
-
-    def test_not_added_to_primitives_raw(self) -> None:
-        """RawSchema with a primitive type should not get additionalProperties."""
-        raw = RawSchema({"type": "string"}, name="Simple")
-        result = response_proto_to_output_config(raw)
-
-        assert result is not None
-        assert "additionalProperties" not in result["format"]["schema"]
-
-    def test_embedded_primitive_gets_additional_properties(self) -> None:
-        """Embedded primitives produce an object wrapper that should get additionalProperties: false."""
-        schema = ResponseSchema(int, name="IntSchema")
-        result = response_proto_to_output_config(schema)
-
-        assert result == IsPartialDict({
-            "format": IsPartialDict({"schema": IsPartialDict({"type": "object", "additionalProperties": False})}),
-        })
-
-
-class TestDescriptionHandling:
-    def test_no_description_not_in_output(self) -> None:
-        """Anthropic output_config has no description field — verify schema still works."""
-
-        class Simple(BaseModel):
-            x: int
-
-        schema = ResponseSchema(Simple, name="NoDesc")
-
-        result = response_proto_to_output_config(schema)
-
-        assert result == IsPartialDict({
-            "format": IsPartialDict({"type": "json_schema"}),
-        })
-
-    def test_description_not_passed_to_api(self) -> None:
-        """Anthropic output_config format does not include name or description."""
-        schema = ResponseSchema(int, name="WithDesc", description="An integer value")
-
-        result = response_proto_to_output_config(schema)
-
-        assert result is not None
-        # Anthropic format only has type + schema, no name/description
-        assert "name" not in result["format"]
-        assert "description" not in result["format"]
-
-
-class TestRawSchema:
-    def test_from_schema_maps_correctly(self) -> None:
-        raw = RawSchema(
-            {"type": "object", "properties": {"x": {"type": "integer"}}},
-            name="Custom",
-            description="A custom schema",
-        )
-
-        result = response_proto_to_output_config(raw)
-
-        assert result == {
-            "format": {
-                "type": "json_schema",
-                "schema": {"type": "object", "properties": {"x": {"type": "integer"}}, "additionalProperties": False},
-            },
-        }
-
-    def test_from_schema_no_description(self) -> None:
-        raw = RawSchema(
-            {"type": "string"},
-            name="Simple",
-        )
-
-        result = response_proto_to_output_config(raw)
-
-        assert result == {
-            "format": {
-                "type": "json_schema",
-                "schema": {"type": "string"},
-            },
-        }
-
-
-def test_no_json_schema_returns_none() -> None:
-    class FakeProto:
-        name = "test"
-        description = None
-        json_schema = None
-        system_prompt = None
-
-    result = response_proto_to_output_config(FakeProto())  # type: ignore[arg-type]
-    assert result is None
+def test_raw_primitive_is_not_wrapped() -> None:
+    assert response_proto_to_output_config(RawSchema({"type": "string"}, name="Simple")) == {
+        "format": {"type": "json_schema", "schema": {"type": "string"}},
+    }

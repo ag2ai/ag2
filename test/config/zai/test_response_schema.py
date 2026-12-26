@@ -2,16 +2,18 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+
 import pytest
 from dirty_equals import IsPartialDict
-from fast_depends.use import SerializerCls
 from pydantic import BaseModel
+from zai.types.chat.chat_completion import CompletionMessage
 
-from ag2.config.zai import ZAIClient
+from ag2 import Context
+from ag2.config import ZAIConfig
 from ag2.config.zai.mappers import response_proto_to_format, schema_instruction
-from ag2.events import ModelRequest, TextInput
-from ag2.response import PromptedSchema, ResponseSchema
-from test.config.zai._helpers import FakeCompletions, FakeZAIClient, make_call_context
+from ag2.response import PromptedSchema, ResponseProto, ResponseSchema
+from test.config.zai._helpers import Exchange, complete, completion
 
 
 class Verdict(BaseModel):
@@ -20,51 +22,76 @@ class Verdict(BaseModel):
 
 
 class Nested(BaseModel):
-    verdict: Verdict
+    verdict: Verdict | None
     tags: list[str]
 
 
-def test_none_response_schema_returns_none() -> None:
-    assert response_proto_to_format(None) is None
-    # PromptedSchema carries no native json_schema — it prompts for JSON itself.
-    assert response_proto_to_format(PromptedSchema(Verdict)) is None
+@pytest.mark.parametrize(
+    "schema",
+    [
+        None,
+        ResponseSchema(str),
+        PromptedSchema(ResponseSchema.from_schema(Verdict.model_json_schema(), name="Verdict")),
+    ],
+    ids=["absent", "plain-text", "prompted"],
+)
+def test_no_native_format_or_duplicate_instruction(schema: ResponseProto[str] | None) -> None:
+    assert response_proto_to_format(schema) is None
+    assert schema_instruction(schema) is None
 
 
-def test_native_schema_uses_json_mode() -> None:
-    # Z.AI only supports JSON mode; the schema travels in the prompt, not response_format.
-    assert response_proto_to_format(ResponseSchema(Verdict)) == {"type": "json_object"}
-
-
-def test_schema_instruction_describes_schema() -> None:
-    instruction = schema_instruction(ResponseSchema(Nested))
+def test_schema_instruction_closes_nested_objects() -> None:
+    schema = ResponseSchema.from_schema(Nested.model_json_schema(), name="Nested")
+    instruction = schema_instruction(schema)
 
     assert instruction is not None
-    assert '"additionalProperties": false' in instruction
-    assert '"verdict"' in instruction
-    assert '"tags"' in instruction
-
-
-def test_schema_instruction_skips_prompted_schema() -> None:
-    # PromptedSchema supplies its own system prompt; don't double up.
-    assert schema_instruction(PromptedSchema(Verdict)) is None
-    assert schema_instruction(None) is None
+    _, body, _ = instruction.split("```")
+    assert json.loads(body.removeprefix("json")) == {
+        "title": "Nested",
+        "$defs": {"Verdict": {**Verdict.model_json_schema(), "additionalProperties": False}},
+        "type": "object",
+        "properties": {
+            "verdict": {"anyOf": [{"$ref": "#/$defs/Verdict"}, {"type": "null"}]},
+            "tags": {"items": {"type": "string"}, "title": "Tags", "type": "array"},
+        },
+        "required": ["verdict", "tags"],
+        "additionalProperties": False,
+    }
 
 
 @pytest.mark.asyncio
-async def test_schema_sends_json_mode_and_prompt() -> None:
-    completions = FakeCompletions()
-    client = ZAIClient(create_options={"model": "glm-test"})
-    client._client = FakeZAIClient(completions)
-
-    await client(
-        messages=[ModelRequest([TextInput("hello")])],
-        context=make_call_context(),
-        tools=[],
-        response_schema=ResponseSchema(Verdict),
-        serializer=SerializerCls,
+@pytest.mark.parametrize("prompted", [False, True], ids=["native-json-mode", "custom-prompt"])
+async def test_schema_in_request_and_reply(
+    zai_config: ZAIConfig, exchange: Exchange, context: Context, prompted: bool
+) -> None:
+    context.prompt.append("You are helpful.")
+    schema = (
+        PromptedSchema(Verdict, prompt_template="Use this schema: {schema}") if prompted else ResponseSchema(Verdict)
     )
+    answer = '{"answer":"yes","confidence":0.9}'
+    exchange.responses.append(completion(CompletionMessage(role="assistant", content=answer)))
 
-    assert completions.kwargs == IsPartialDict({"response_format": {"type": "json_object"}})
-    system = next(m for m in completions.kwargs["messages"] if m["role"] == "system")
-    assert "JSON schema" in system["content"]
-    assert '"answer"' in system["content"]
+    response = await complete(zai_config, context, response_schema=schema)
+
+    assert response.content == answer
+    assert await schema.validate(response.content, context) == Verdict(answer="yes", confidence=0.9)
+    [request] = exchange.requests
+    if prompted:
+        instruction = schema.system_prompt
+        assert instruction is not None and '"answer"' in instruction
+    else:
+        assert schema.json_schema is not None
+        expected = json.dumps({**schema.json_schema, "additionalProperties": False}, indent=2)
+        instruction = (
+            "You must respond with valid JSON that conforms to the following JSON schema:\n"
+            f"```json\n{expected}\n```\n"
+            "Respond with only the JSON object — no markdown code fences, no commentary."
+        )
+    assert json.loads(request.content) == IsPartialDict({
+        "response_format": None if prompted else {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": f"You are helpful.\n{instruction}"},
+            {"role": "user", "content": "hello"},
+        ],
+    })
+    assert context.prompt == ["You are helpful."]

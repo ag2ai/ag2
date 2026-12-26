@@ -2,52 +2,42 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 import pytest
+from xai_sdk import tools
+from xai_sdk.proto import chat_pb2
 
 from ag2 import Context
 from ag2.config.xai.mappers import tool_to_api
-from ag2.tools.builtin.x_search import XSearchTool
+from ag2.tools.builtin import XSearchTool
 
 
 @pytest.mark.asyncio
-async def test_defaults(context: Context) -> None:
-    tool = XSearchTool()
-
+@pytest.mark.parametrize(
+    ("tool", "expected"),
+    [
+        pytest.param(XSearchTool(), tools.x_search(), id="defaults"),
+        pytest.param(
+            XSearchTool(allowed_x_handles=["xai"], enable_image_understanding=True, enable_video_understanding=False),
+            tools.x_search(
+                allowed_x_handles=["xai"], enable_image_understanding=True, enable_video_understanding=False
+            ),
+            id="allowed-handles-and-images",
+        ),
+        pytest.param(
+            XSearchTool(excluded_x_handles=["bot"], enable_video_understanding=True),
+            tools.x_search(excluded_x_handles=["bot"], enable_video_understanding=True),
+            id="excluded-handles-and-video",
+        ),
+        pytest.param(
+            XSearchTool(from_date=datetime(2025, 1, 1, tzinfo=UTC), to_date=datetime(2025, 6, 1, tzinfo=UTC)),
+            tools.x_search(from_date=datetime(2025, 1, 1, tzinfo=UTC), to_date=datetime(2025, 6, 1, tzinfo=UTC)),
+            id="date-range",
+        ),
+    ],
+)
+async def test_x_search(context: Context, tool: XSearchTool, expected: chat_pb2.Tool) -> None:
     [schema] = await tool.schemas(context)
-    api = tool_to_api(schema)
 
-    assert api.HasField("x_search")
-
-
-@pytest.mark.asyncio
-async def test_handles_and_flags(context: Context) -> None:
-    tool = XSearchTool(
-        allowed_x_handles=["xai"],
-        excluded_x_handles=["bot"],
-        enable_image_understanding=True,
-        enable_video_understanding=False,
-    )
-
-    [schema] = await tool.schemas(context)
-    api = tool_to_api(schema)
-
-    assert list(api.x_search.allowed_x_handles) == ["xai"]
-    assert list(api.x_search.excluded_x_handles) == ["bot"]
-    assert api.x_search.enable_image_understanding is True
-
-
-@pytest.mark.asyncio
-async def test_date_range(context: Context) -> None:
-    tool = XSearchTool(
-        from_date=datetime(2025, 1, 1),
-        to_date=datetime(2025, 6, 1),
-    )
-
-    [schema] = await tool.schemas(context)
-    api = tool_to_api(schema)
-
-    # x_search proto stores timestamps; verify they're populated
-    assert api.x_search.from_date.seconds > 0
-    assert api.x_search.to_date.seconds > api.x_search.from_date.seconds
+    assert tool_to_api(schema) == expected

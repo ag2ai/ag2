@@ -3,8 +3,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from collections import deque
 from collections.abc import Sequence
-from typing import Literal
+from dataclasses import dataclass, field
+from functools import partial
+from typing import Literal, TypeVar
 
 import httpx2
 from anthropic import OpenTelemetryClientOption
@@ -28,13 +31,83 @@ from anthropic.types import (
     ThinkingBlock,
     ThinkingDelta,
     ToolUseBlock,
+    Usage,
 )
 from anthropic.types.raw_message_delta_event import Delta
-from fast_depends.use import SerializerCls
+from fast_depends.pydantic import PydanticSerializer
 
-from ag2 import Context, MemoryStream
-from ag2.config.anthropic import AnthropicConfig
-from ag2.events import BaseEvent, ModelResponse
+from ag2 import Context
+from ag2.config.anthropic import AnthropicClient, AnthropicConfig
+from ag2.events import BaseEvent, ModelRequest, ModelResponse, TextInput
+from ag2.response import ResponseProto
+from ag2.tools.schemas import ToolSchema
+
+
+@dataclass
+class MessagesAPI:
+    """Record actual SDK requests and serve queued messages as JSON or SSE."""
+
+    requests: list[httpx2.Request] = field(default_factory=list)
+    replies: deque[Message] = field(default_factory=deque)
+
+    @property
+    def request(self) -> httpx2.Request:
+        [request] = self.requests
+        return request
+
+    @property
+    def body(self) -> dict[str, object]:
+        data: dict[str, object] = json.loads(self.request.content)
+        return data
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        self.requests.append(request)
+        body: dict[str, object] = json.loads(request.content)
+        message = (
+            self.replies.popleft()
+            if self.replies
+            else Message(
+                id="msg_1",
+                type="message",
+                role="assistant",
+                model="claude-haiku-4-5",
+                content=[TextBlock(type="text", text="ok")],
+                stop_reason="end_turn",
+                usage=Usage(input_tokens=1, output_tokens=1),
+            )
+        )
+        if body.get("stream") is True:
+            return stream_response(message)
+        return httpx2.Response(200, json=message.model_dump(mode="json", exclude_unset=True))
+
+
+T = TypeVar("T")
+
+
+class Events(list[T]):
+    async def record(self, event: T) -> None:
+        self.append(event)
+
+
+async def send(
+    client: AnthropicClient,
+    context: Context,
+    *,
+    tools: Sequence[ToolSchema] = (),
+    messages: Sequence[BaseEvent] | None = None,
+    response_schema: ResponseProto[T] | None = None,
+) -> ModelResponse:
+    return await client(
+        messages=messages if messages is not None else [ModelRequest([TextInput("hi")])],
+        context=context,
+        response_schema=response_schema,
+        serializer=PydanticSerializer(),
+        tools=tools,
+    )
+
+
+def _respond(response: httpx2.Response, _request: httpx2.Request) -> httpx2.Response:
+    return response
 
 
 async def call_with_mocked_response(
@@ -44,8 +117,8 @@ async def call_with_mocked_response(
     streaming: bool,
     open_telemetry: OpenTelemetryClientOption = None,
 ) -> ModelResponse:
-    assert SerializerCls is not None
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda request: response)) as http_client:
+    transport = httpx2.MockTransport(partial(_respond, response))
+    async with httpx2.AsyncClient(transport=transport) as http_client:
         client = AnthropicConfig(
             model="claude-sonnet-5",
             api_key="test",
@@ -55,13 +128,13 @@ async def call_with_mocked_response(
             max_retries=0,
             open_telemetry=open_telemetry,
         ).create()
-        return await client(messages=[], context=context, response_schema=None, serializer=SerializerCls, tools=[])
+        return await send(client, context)
 
 
 async def call_with_json_blocks(
+    context: Context,
     blocks: Sequence[ContentBlock | dict[str, object]],
 ) -> tuple[ModelResponse, list[BaseEvent]]:
-    context = Context(stream=MemoryStream())
     reply = httpx2.Response(
         200,
         json={
@@ -85,9 +158,11 @@ def stream_response(
     input_deltas: dict[int, list[str]] | None = None,
     text_in_start: bool = False,
 ) -> httpx2.Response:
+    initial_usage = message.usage.model_copy(update={"output_tokens": 1, "output_tokens_details": None})
     events: list[RawMessageStreamEvent] = [
         RawMessageStartEvent(
-            type="message_start", message=message.model_copy(update={"content": [], "stop_reason": None})
+            type="message_start",
+            message=message.model_copy(update={"content": [], "stop_reason": None, "usage": initial_usage}),
         )
     ]
     for index, block in enumerate(message.content):
@@ -118,7 +193,9 @@ def stream_response(
         RawMessageDeltaEvent(
             type="message_delta",
             delta=Delta(stop_reason=message.stop_reason, stop_sequence=None),
-            usage=MessageDeltaUsage(output_tokens=message.usage.output_tokens),
+            usage=MessageDeltaUsage(
+                output_tokens=message.usage.output_tokens, output_tokens_details=message.usage.output_tokens_details
+            ),
         ),
         RawMessageStopEvent(type="message_stop"),
     ])

@@ -19,9 +19,10 @@ from anthropic.types import (
     ThinkingBlock,
     Usage,
 )
-from fast_depends.use import SerializerCls
+from fast_depends.pydantic import PydanticSerializer
 
 from ag2 import Context
+from ag2.config.anthropic import AnthropicConfig
 from ag2.config.anthropic.events import (
     AnthropicContainerUploadEvent,
     AnthropicModelResponse,
@@ -29,14 +30,9 @@ from ag2.config.anthropic.events import (
     AnthropicServerToolCallEvent,
 )
 from ag2.config.anthropic.mappers import convert_messages
-from ag2.events import ModelMessageChunk, ModelResponse
+from ag2.events import ModelMessage, ModelMessageChunk, ModelReasoning, ModelResponse
 from ag2.knowledge import EventLogWriter, MemoryKnowledgeStore
-from test.config.anthropic._helpers import call_with_mocked_response, stream_response
-
-
-class _Chunks(list[str]):
-    async def collect(self, event: ModelMessageChunk) -> None:
-        self.append(event.content)
+from test.config.anthropic._helpers import Events, MessagesAPI, call_with_mocked_response, send, stream_response
 
 
 def _message(block: ContentBlock) -> Message:
@@ -63,14 +59,55 @@ async def _reload_response(context: Context, response: ModelResponse) -> Anthrop
 @pytest.mark.parametrize("text_in_start", [False, True], ids=["text-delta", "text-in-start"])
 async def test_text_is_streamed_once_regardless_of_how_it_arrives(context: Context, text_in_start: bool) -> None:
     message = _message(TextBlock(type="text", text="Answer."))
-    chunks = _Chunks()
-    context.stream.where(ModelMessageChunk).subscribe(chunks.collect)
+    chunks = Events[ModelMessageChunk]()
+    context.stream.where(ModelMessageChunk).subscribe(chunks.record)
     response = await call_with_mocked_response(
         stream_response(message, text_in_start=text_in_start), context, streaming=True
     )
 
-    assert chunks == ["Answer."]
+    assert chunks == [ModelMessageChunk("Answer.")]
     assert response.content == "Answer."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_reasoning_is_separate_from_answer_text(context: Context, streaming: bool) -> None:
+    message = _message(ThinkingBlock(type="thinking", thinking="Check the facts", signature="signed"))
+    message.content.append(TextBlock(type="text", text="Answer"))
+    reasoning = Events[ModelReasoning]()
+    context.stream.where(ModelReasoning).subscribe(reasoning.record)
+    reply = stream_response(message) if streaming else httpx2.Response(200, json=message.model_dump(mode="json"))
+    result = await call_with_mocked_response(reply, context, streaming=streaming)
+    assert result.message == ModelMessage("Answer")
+    assert reasoning == (
+        [ModelReasoning("Check"), ModelReasoning(" the facts")] if streaming else [ModelReasoning("Check the facts")]
+    )
+
+
+@pytest.mark.asyncio
+async def test_textless_final_slice_closes_a_streamed_pause(
+    context: Context, config: AnthropicConfig, api: MessagesAPI
+) -> None:
+    pause = _message(TextBlock(type="text", text="Searching"))
+    pause.stop_reason = "pause_turn"
+    final = _message(ContainerUploadBlock(type="container_upload", file_id="file_1"))
+    api.replies.extend([pause, final])
+    messages = Events[ModelMessage]()
+    context.stream.where(ModelMessage).subscribe(messages.record)
+    response = await send(config.copy(streaming=True).create(), context)
+    assert response.message is None
+    assert messages == [ModelMessage("Searching"), ModelMessage("")]
+
+
+@pytest.mark.asyncio
+async def test_overlapping_block_starts_are_rejected(context: Context) -> None:
+    message = _message(TextBlock(type="text", text="First"))
+    message.content.append(TextBlock(type="text", text="Second"))
+    frames = stream_response(message).text.split("\n\n")
+    del frames[next(i for i, frame in enumerate(frames) if frame.startswith("event: content_block_stop"))]
+    reply = httpx2.Response(200, text="\n\n".join(frames), headers={"content-type": "text/event-stream"})
+    with pytest.raises(httpx2.RemoteProtocolError, match="previous block closed"):
+        await call_with_mocked_response(reply, context, streaming=True)
 
 
 @pytest.mark.asyncio
@@ -80,7 +117,9 @@ async def test_server_tool_use_input_is_accumulated(context: Context) -> None:
     await call_with_mocked_response(reply, context, streaming=True)
 
     [call] = [e for e in await context.stream.history.get_events() if isinstance(e, AnthropicServerToolCallEvent)]
-    assert call.block.input == {"query": "capital of Iceland"}
+    assert call.block == ServerToolUseBlock(
+        id="srvtoolu_1", name="web_search", input={"query": "capital of Iceland"}, type="server_tool_use"
+    )
     assert call.arguments == '{"query": "capital of Iceland"}'
 
 
@@ -127,11 +166,11 @@ async def test_unknown_block_does_not_stream_its_text_delta(context: Context) ->
     message.content.append(TextBlock(type="text", text="Real answer"))
     body = stream_response(message).text.replace('"type":"text"', '"type":"future_block"', 1)
     reply = httpx2.Response(200, text=body, headers={"content-type": "text/event-stream"})
-    chunks = _Chunks()
-    context.stream.where(ModelMessageChunk).subscribe(chunks.collect)
+    chunks = Events[ModelMessageChunk]()
+    context.stream.where(ModelMessageChunk).subscribe(chunks.record)
     response = await call_with_mocked_response(reply, context, streaming=True)
 
-    assert chunks == ["Real answer"]
+    assert chunks == [ModelMessageChunk("Real answer")]
     assert response.content == "Real answer"
 
 
@@ -149,8 +188,7 @@ async def test_unsigned_thinking_is_not_saved_for_replay(context: Context, strea
     response = await call_with_mocked_response(reply, context, streaming=streaming)
     restored = await _reload_response(context, response)
 
-    assert SerializerCls is not None
-    assert convert_messages([restored], SerializerCls) == [
+    assert convert_messages([restored], PydanticSerializer()) == [
         {"role": "assistant", "content": [{"type": "text", "text": "Real "}, {"type": "text", "text": "answer"}]}
     ]
 
@@ -171,8 +209,7 @@ async def test_single_text_citation_replays_as_request_param_after_reload(contex
     response = await call_with_mocked_response(reply, context, streaming=streaming)
     restored = await _reload_response(context, response)
 
-    assert SerializerCls is not None
-    assert convert_messages([restored], SerializerCls) == [
+    assert convert_messages([restored], PydanticSerializer()) == [
         {
             "role": "assistant",
             "content": [
@@ -221,12 +258,12 @@ async def test_stream_rejects_invalid_message_framing(context: Context, nonempty
     else:
         frames = [frame for frame in frames if not frame.startswith("event: content_block_stop")]
     reply = httpx2.Response(200, text="\n\n".join(frames) + "\n\n", headers={"content-type": "text/event-stream"})
-    chunks = _Chunks()
-    context.stream.where(ModelMessageChunk).subscribe(chunks.collect)
+    chunks = Events[ModelMessageChunk]()
+    context.stream.where(ModelMessageChunk).subscribe(chunks.record)
 
     with pytest.raises(httpx2.RemoteProtocolError, match="message_start" if nonempty_start else "blocks closed"):
         await call_with_mocked_response(reply, context, streaming=True)
-    assert chunks == ([] if nonempty_start else ["Answer"])
+    assert chunks == ([] if nonempty_start else [ModelMessageChunk("Answer")])
 
 
 @pytest.mark.asyncio
@@ -260,11 +297,10 @@ async def test_invalid_server_tool_input_does_not_fail_the_turn(
         response = await call_with_mocked_response(reply, context, streaming=True)
 
     [call] = [e for e in await context.stream.history.get_events() if isinstance(e, AnthropicServerToolCallEvent)]
-    assert call.block.input == {}
+    assert call.block == block
     assert "srvtoolu_1" in caplog.text
     restored = await _reload_response(context, response)
-    assert SerializerCls is not None
-    assert convert_messages([restored], SerializerCls) == [
+    assert convert_messages([restored], PydanticSerializer()) == [
         {
             "role": "assistant",
             "content": [{"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}}],

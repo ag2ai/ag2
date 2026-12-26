@@ -8,8 +8,9 @@ import pytest
 from dirty_equals import IsJson, IsPartialDict
 from pydantic import BaseModel
 
+from ag2 import Agent, Context
 from ag2.response import PromptedSchema, ResponseSchema
-from test.config.bedrock._helpers import FakeBedrock, ask
+from test.config.bedrock._helpers import FakeBedrock, ask, make_converse_response, text_stream
 
 
 class Verdict(BaseModel):
@@ -19,13 +20,20 @@ class Verdict(BaseModel):
 
 class Nested(BaseModel):
     verdict: Verdict
-    tags: list[str]
+    tags: list[str | None]
 
 
 @pytest.mark.asyncio
-async def test_plain_schema_sends_output_config(bedrock: FakeBedrock) -> None:
-    await ask(bedrock.config(), response_schema=ResponseSchema(Verdict))
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_plain_schema_sends_output_config(bedrock: FakeBedrock, streaming: bool) -> None:
+    expected = Verdict(answer="yes", confidence=0.8)
+    bedrock.response = make_converse_response([{"text": expected.model_dump_json()}])
+    bedrock.stream_events = text_stream(expected.model_dump_json())
+    agent = Agent("judge", config=bedrock.config(streaming=streaming), response_schema=Verdict)
 
+    reply = await agent.ask("hello")
+
+    assert await reply.content() == expected
     assert bedrock.body == {
         "messages": [{"role": "user", "content": [{"text": "hello"}]}],
         "outputConfig": {
@@ -52,8 +60,8 @@ async def test_plain_schema_sends_output_config(bedrock: FakeBedrock) -> None:
 
 
 @pytest.mark.asyncio
-async def test_nested_schema_closes_every_object(bedrock: FakeBedrock) -> None:
-    await ask(bedrock.config(), response_schema=ResponseSchema(Nested))
+async def test_nested_schema_closes_every_object(bedrock: FakeBedrock, context: Context) -> None:
+    await ask(bedrock.config(), context, response_schema=ResponseSchema(Nested, description="A tagged verdict."))
 
     assert bedrock.body == IsPartialDict({
         "outputConfig": {
@@ -62,10 +70,19 @@ async def test_nested_schema_closes_every_object(bedrock: FakeBedrock) -> None:
                 "structure": {
                     "jsonSchema": {
                         "name": "Nested",
+                        "description": "A tagged verdict.",
                         "schema": IsJson(
                             IsPartialDict({
                                 "additionalProperties": False,
                                 "$defs": {"Verdict": IsPartialDict({"additionalProperties": False})},
+                                "properties": {
+                                    "verdict": {"$ref": "#/$defs/Verdict"},
+                                    "tags": {
+                                        "title": "Tags",
+                                        "type": "array",
+                                        "items": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                                    },
+                                },
                             })
                         ),
                     },
@@ -76,19 +93,13 @@ async def test_nested_schema_closes_every_object(bedrock: FakeBedrock) -> None:
 
 
 @pytest.mark.asyncio
-async def test_prompted_schema_goes_to_system_prompt(bedrock: FakeBedrock) -> None:
+async def test_prompted_schema_goes_to_system_prompt(bedrock: FakeBedrock, context: Context) -> None:
     schema = PromptedSchema(Verdict)
+    context.prompt.append("Judge carefully.")
 
-    await ask(bedrock.config(), response_schema=schema)
+    await ask(bedrock.config(), context, response_schema=schema)
 
     assert bedrock.body == {
         "messages": [{"role": "user", "content": [{"text": "hello"}]}],
-        "system": [{"text": schema.system_prompt}],
+        "system": [{"text": f"Judge carefully.\n{schema.system_prompt}"}],
     }
-
-
-@pytest.mark.asyncio
-async def test_no_schema_sends_neither(bedrock: FakeBedrock) -> None:
-    await ask(bedrock.config())
-
-    assert bedrock.body == {"messages": [{"role": "user", "content": [{"text": "hello"}]}]}

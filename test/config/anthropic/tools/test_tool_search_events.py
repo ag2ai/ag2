@@ -10,11 +10,12 @@ from anthropic.types import (
     ToolSearchToolSearchResultBlock,
 )
 
+from ag2 import ToolResult
 from ag2.config.anthropic.events import AnthropicServerToolCallEvent, AnthropicServerToolResultEvent
 from ag2.tools.builtin.tool_search import TOOL_SEARCH_TOOL_NAME
 
 
-def test_call_event_from_tool_search_server_tool_use():
+def test_call_event_from_tool_search_server_tool_use() -> None:
     block = ServerToolUseBlock(
         id="srvtoolu_1",
         name="tool_search_tool_regex",
@@ -22,11 +23,12 @@ def test_call_event_from_tool_search_server_tool_use():
         type="server_tool_use",
     )
     event = AnthropicServerToolCallEvent.from_block(block)
-    assert event is not None
-    assert event.name == TOOL_SEARCH_TOOL_NAME
+    assert event == AnthropicServerToolCallEvent(
+        id="srvtoolu_1", name=TOOL_SEARCH_TOOL_NAME, arguments='{"query": "weather"}', block=block
+    )
 
 
-def test_result_event_extracts_tool_references():
+def test_result_event_extracts_tool_references() -> None:
     block = ToolSearchToolResultBlock(
         tool_use_id="srvtoolu_1",
         type="tool_search_tool_result",
@@ -36,12 +38,15 @@ def test_result_event_extracts_tool_references():
         ),
     )
     event = AnthropicServerToolResultEvent.from_block(block)
-    assert event is not None
-    assert event.name == TOOL_SEARCH_TOOL_NAME
-    assert event.result.metadata["tool_references"] == ["get_weather"]
+    assert event == AnthropicServerToolResultEvent(
+        parent_id="srvtoolu_1",
+        name=TOOL_SEARCH_TOOL_NAME,
+        block=block,
+        result=ToolResult("get_weather", metadata={"tool_references": ["get_weather"]}),
+    )
 
 
-def test_result_event_handles_error():
+def test_result_event_handles_error() -> None:
     block = ToolSearchToolResultBlock(
         tool_use_id="srvtoolu_1",
         type="tool_search_tool_result",
@@ -51,6 +56,12 @@ def test_result_event_handles_error():
         ),
     )
     event = AnthropicServerToolResultEvent.from_block(block)
-    assert event is not None
-    assert event.result.metadata["error"] is True
-    assert event.result.metadata["error_code"] == "unavailable"
+    assert event == AnthropicServerToolResultEvent(
+        parent_id="srvtoolu_1",
+        name=TOOL_SEARCH_TOOL_NAME,
+        block=block,
+        result=ToolResult(
+            "tool_search_tool_result_error: unavailable",
+            metadata={"error": True, "error_code": "unavailable", "type": "tool_search_tool_result_error"},
+        ),
+    )

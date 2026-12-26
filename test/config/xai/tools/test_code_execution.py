@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+from xai_sdk.proto import chat_pb2
 
 from ag2 import Context
 from ag2.config.xai.mappers import tool_to_api
@@ -14,6 +15,5 @@ async def test_defaults(context: Context) -> None:
     tool = CodeExecutionTool()
 
     [schema] = await tool.schemas(context)
-    api = tool_to_api(schema)
 
-    assert api.HasField("code_execution")
+    assert tool_to_api(schema) == chat_pb2.Tool(code_execution=chat_pb2.CodeExecution())

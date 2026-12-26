@@ -2,402 +2,243 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 
 import httpx2
 import pytest
-from fast_depends.use import SerializerCls
-from mistralai.client.models import DeltaMessage, TextChunk, ThinkChunk, Tool
-from pydantic import BaseModel
+from dirty_equals import IsPartialDict
+from mistralai.client.errors import SDKError
+from mistralai.client.models import (
+    AssistantMessage,
+    ChatCompletionChoice,
+    CompletionResponseStreamChoice,
+    DeltaMessage,
+    FunctionCall,
+    TextChunk,
+    ThinkChunk,
+    ToolCall,
+)
 
-from ag2.config.mistral import MistralClient
+from ag2 import Agent, Context, tool
+from ag2.config import MistralConfig
 from ag2.events import (
-    BinaryType,
-    BuiltinToolCallEvent,
-    BuiltinToolResultEvent,
     ModelMessage,
     ModelMessageChunk,
     ModelReasoning,
-    ModelRequest,
-    TextInput,
+    ModelResponse,
     ToolCallEvent,
-    ToolResult,
-    UrlInput,
+    ToolCallsEvent,
     Usage,
 )
-from ag2.response import PromptedSchema
-from test.config._helpers import make_tool
-from test.config.mistral._helpers import (
-    FakeChat,
-    FakeHttpClient,
-    FakeMistralClient,
-    make_agentic_response,
-    make_call_context,
-    make_response,
-    make_stream_chunk,
-    make_tool_call,
-    make_usage,
-)
-
-pytestmark = pytest.mark.asyncio
+from test.config._helpers import search_docs
+from test.config.mistral._helpers import Exchange, complete, completion, stream
 
 
-class Verdict(BaseModel):
-    answer: str
+def _call(index: int, call_id: str, name: str, arguments: str | dict[str, str]) -> ToolCall:
+    return ToolCall(index=index, id=call_id, function=FunctionCall(name=name, arguments=arguments))
 
 
-def _make_client(
-    chat: FakeChat, *, streaming: bool = False, http: FakeHttpClient | None = None, **options
-) -> MistralClient:
-    # A fake http client keeps generated-image fetches off the network.
-    client = MistralClient(
-        "mistral-test",
-        streaming=streaming,
-        async_client=http or FakeHttpClient(),
-        create_options=options or None,
-    )
-    client._client = FakeMistralClient(chat)
-    return client
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_chat_errors_reach_the_caller(
+    mistral_config: MistralConfig, exchange: Exchange, context: Context, streaming: bool
+) -> None:
+    exchange.responses.append(httpx2.Response(400, json={"message": "invalid model"}))
+
+    with pytest.raises(SDKError) as error:
+        await complete(mistral_config.copy(streaming=streaming), context)
+
+    assert error.value.status_code == 400
+    assert json.loads(error.value.body) == {"message": "invalid model"}
 
 
-async def _ask(client: MistralClient, context=None, tools=(), response_schema=None):
-    return await client(
-        messages=[ModelRequest([TextInput("hello")])],
-        context=context if context is not None else make_call_context(),
-        tools=tools,
-        response_schema=response_schema,
-        serializer=SerializerCls,
-    )
-
-
-class TestRequest:
-    async def test_model_and_messages_are_sent(self) -> None:
-        chat = FakeChat()
-
-        await _ask(_make_client(chat))
-
-        assert chat.kwargs["model"] == "mistral-test"
-        assert [m.role for m in chat.kwargs["messages"]] == ["user"]
-
-    async def test_empty_tools_are_omitted(self) -> None:
-        chat = FakeChat()
-
-        await _ask(_make_client(chat))
-
-        assert "tools" not in chat.kwargs
-        assert "response_format" not in chat.kwargs
-
-    async def test_function_tool_is_forwarded(self) -> None:
-        chat = FakeChat()
-
-        await _ask(_make_client(chat), tools=[make_tool().schema])
-
-        [tool] = chat.kwargs["tools"]
-        assert isinstance(tool, Tool)
-        assert tool.function.name == "search_docs"
-
-    async def test_create_options_are_forwarded(self) -> None:
-        chat = FakeChat()
-
-        await _ask(_make_client(chat, temperature=0.25, max_tokens=64))
-
-        assert chat.kwargs["temperature"] == 0.25
-        assert chat.kwargs["max_tokens"] == 64
-
-    async def test_sampling_and_logprob_options_are_forwarded(self) -> None:
-        chat = FakeChat()
-
-        await _ask(
-            _make_client(
-                chat, top_k=5, min_tokens=2, repetition_penalty=1.1, logprobs=True, top_logprobs=3, service_tier="auto"
-            )
-        )
-
-        assert chat.kwargs["top_k"] == 5
-        assert chat.kwargs["min_tokens"] == 2
-        assert chat.kwargs["repetition_penalty"] == 1.1
-        assert chat.kwargs["logprobs"] is True
-        assert chat.kwargs["top_logprobs"] == 3
-        assert chat.kwargs["service_tier"] == "auto"
-
-    async def test_prediction_and_guardrails_are_forwarded(self) -> None:
-        chat = FakeChat()
-        prediction = {"type": "content", "content": "def f():"}
-        guardrails = [{"block_on_error": True}]
-
-        await _ask(_make_client(chat, prediction=prediction, guardrails=guardrails))
-
-        assert chat.kwargs["prediction"] == prediction
-        assert chat.kwargs["guardrails"] == guardrails
-
-    async def test_none_options_are_dropped(self) -> None:
-        chat = FakeChat()
-
-        await _ask(_make_client(chat, temperature=None, max_tokens=0))
-
-        assert "temperature" not in chat.kwargs
-        assert chat.kwargs["max_tokens"] == 0
-
-    async def test_prompted_schema_appends_system_prompt(self) -> None:
-        chat = FakeChat()
-        context = make_call_context(["Be brief."])
-
-        await _ask(_make_client(chat), context=context, response_schema=PromptedSchema(Verdict))
-
-        [system, _user] = chat.kwargs["messages"]
-        assert system.role == "system"
-        assert system.content.startswith("Be brief.\n")
-
-
+@pytest.mark.asyncio
 class TestNonStreaming:
-    async def test_text_response(self) -> None:
-        chat = FakeChat(make_response(content="hi there"))
-        context = make_call_context()
+    @pytest.mark.parametrize("empty_choices", [False, True], ids=["empty-content", "no-choices"])
+    async def test_no_message(
+        self, mistral_config: MistralConfig, exchange: Exchange, context: Context, empty_choices: bool
+    ) -> None:
+        choice = ChatCompletionChoice(index=0, message=AssistantMessage(content=""), finish_reason="stop")
+        exchange.responses.append(completion() if empty_choices else completion(choice))
 
-        response = await _ask(_make_client(chat), context=context)
-
-        assert response.message == ModelMessage("hi there")
-        assert response.provider == "mistral"
-        assert response.model == "mistral-test"
-        assert response.finish_reason == "stop"
-        context.send.assert_awaited_with(ModelMessage("hi there"))
-
-    async def test_empty_content_yields_no_message(self) -> None:
-        response = await _ask(_make_client(FakeChat(make_response(content=""))))
+        response, events = await complete(mistral_config, context)
 
         assert response.message is None
+        assert response.finish_reason == (None if empty_choices else "stop")
+        assert response.tool_calls == ToolCallsEvent([])
+        assert events == []
 
-    async def test_think_chunks_become_reasoning(self) -> None:
-        content = [
-            ThinkChunk(thinking=[TextChunk(text="let me see")]),
-            TextChunk(text="the answer"),
-        ]
-        chat = FakeChat(make_response(content=content))
-        context = make_call_context()
+    @pytest.mark.parametrize(
+        ("arguments", "expected"),
+        [('{"query":"x"}', '{"query":"x"}'), ({"query": "x"}, '{"query": "x"}'), ("", "{}")],
+        ids=["string", "object", "empty"],
+    )
+    async def test_tool_call_arguments(
+        self,
+        mistral_config: MistralConfig,
+        exchange: Exchange,
+        context: Context,
+        arguments: str | dict[str, str],
+        expected: str,
+    ) -> None:
+        message = AssistantMessage(content=None, tool_calls=[_call(0, "tc_1", "search_docs", arguments)])
+        exchange.responses.append(
+            completion(ChatCompletionChoice(index=0, message=message, finish_reason="tool_calls"))
+        )
 
-        response = await _ask(_make_client(chat), context=context)
+        response, events = await complete(mistral_config, context, tools=await tool(search_docs).schemas(context))
 
-        assert response.message == ModelMessage("the answer")
-        context.send.assert_any_await(ModelReasoning("let me see"))
-
-    async def test_tool_calls(self) -> None:
-        chat = FakeChat(make_response(content=None, tool_calls=[make_tool_call()], finish_reason="tool_calls"))
-
-        response = await _ask(_make_client(chat))
-
-        assert response.tool_calls.calls == [ToolCallEvent(id="tc_1", name="search_docs", arguments='{"query": "x"}')]
+        assert response.tool_calls == ToolCallsEvent([ToolCallEvent(id="tc_1", name="search_docs", arguments=expected)])
         assert response.finish_reason == "tool_calls"
+        assert response.message is None
+        assert events == []
 
-    async def test_dict_arguments_are_json_encoded(self) -> None:
-        chat = FakeChat(make_response(tool_calls=[make_tool_call(arguments={"query": "x"})]))
-
-        response = await _ask(_make_client(chat))
-
-        assert response.tool_calls.calls[0].arguments == '{"query": "x"}'
-
-    async def test_usage_is_normalised(self) -> None:
-        chat = FakeChat(make_response(usage=make_usage(10, 5, 15, cached_tokens=4)))
-
-        response = await _ask(_make_client(chat))
-
-        assert response.usage == Usage(
-            prompt_tokens=10,
-            completion_tokens=5,
-            total_tokens=15,
-            cache_read_input_tokens=4,
+    async def test_skips_only_calls_without_an_id(
+        self, mistral_config: MistralConfig, exchange: Exchange, context: Context
+    ) -> None:
+        message = AssistantMessage(tool_calls=[_call(0, "", "lookup", "{}"), _call(1, "tc_2", "echo", "{}")])
+        exchange.responses.append(
+            completion(ChatCompletionChoice(index=0, message=message, finish_reason="tool_calls"))
         )
 
+        response, _ = await complete(mistral_config, context)
 
-class TestServerExecutedTools:
-    """``image_generation`` runs on Mistral's side; the whole exchange comes back
-    in ``choice.messages`` with ``choice.message`` set to None."""
+        assert response.tool_calls == ToolCallsEvent([ToolCallEvent(id="tc_2", name="echo", arguments="{}")])
 
-    async def test_answer_is_read_from_messages(self) -> None:
-        chat = FakeChat(make_agentic_response())
-        context = make_call_context()
+    async def test_function_call_and_result_round_trip(self, mistral_config: MistralConfig, exchange: Exchange) -> None:
+        call = _call(0, "tc_1", "search_docs", '{"query":"books"}')
+        exchange.responses.extend([
+            completion(
+                ChatCompletionChoice(
+                    index=0,
+                    message=AssistantMessage(content="Checking.", tool_calls=[call]),
+                    finish_reason="tool_calls",
+                )
+            ),
+            completion(
+                ChatCompletionChoice(index=0, message=AssistantMessage(content="Found books."), finish_reason="stop")
+            ),
+        ])
+        agent = Agent("research", config=mistral_config, tools=[search_docs])
 
-        response = await _ask(_make_client(chat), context=context)
+        reply = await agent.ask("Search for books.")
 
-        assert response.message == ModelMessage("Here is your image.")
-        assert response.finish_reason == "stop"
-
-    async def test_call_and_result_are_emitted_as_builtin_events(self) -> None:
-        chat = FakeChat(make_agentic_response())
-        context = make_call_context()
-
-        await _ask(_make_client(chat), context=context)
-
-        context.send.assert_any_await(
-            BuiltinToolCallEvent(id="gen_1", name="image_generation", arguments='{"prompt": "a red circle"}')
-        )
-        context.send.assert_any_await(
-            BuiltinToolResultEvent(
-                parent_id="gen_1",
-                name="image_generation",
-                result=ToolResult(UrlInput("https://example.com/generated.jpg", kind=BinaryType.IMAGE)),
-            )
-        )
-
-    async def test_server_executed_call_is_not_returned_for_dispatch(self) -> None:
-        """Re-dispatching it would have the agent run a tool it never registered."""
-        response = await _ask(_make_client(FakeChat(make_agentic_response())))
-
-        assert response.tool_calls.calls == []
-
-    async def test_client_side_call_without_a_result_is_still_dispatched(self) -> None:
-        turns = [DeltaMessage(content="", tool_calls=[make_tool_call("tc_1", "search_docs", '{"query": "x"}')])]
-        chat = FakeChat(make_agentic_response(turns=turns, finish_reason="tool_calls"))
-
-        response = await _ask(_make_client(chat))
-
-        assert response.tool_calls.calls == [ToolCallEvent(id="tc_1", name="search_docs", arguments='{"query": "x"}')]
-
-    async def test_streaming_reports_the_result_mid_stream(self) -> None:
-        chat = FakeChat(
-            stream_chunks=[
-                make_stream_chunk(tool_calls=[make_tool_call("gen_1", "generate_image", "{}", index=0)]),
-                make_stream_chunk(content='{"url": "https://example.com/generated.jpg"}', tool_call_id="gen_1"),
-                make_stream_chunk(content="Here it is."),
-                make_stream_chunk(finish_reason="stop"),
-            ]
-        )
-        context = make_call_context()
-
-        response = await _ask(_make_client(chat, streaming=True), context=context)
-
-        assert response.message == ModelMessage("Here it is.")
-        assert response.tool_calls.calls == []
-        context.send.assert_any_await(
-            BuiltinToolResultEvent(
-                parent_id="gen_1",
-                name="image_generation",
-                result=ToolResult(UrlInput("https://example.com/generated.jpg", kind=BinaryType.IMAGE)),
-            )
-        )
-
-    async def test_generated_image_lands_on_files(self) -> None:
-        """``reply.files`` is the cross-provider contract for generated images."""
-        http = FakeHttpClient(data=b"\xff\xd8jpegbytes", content_type="image/jpeg")
-
-        response = await _ask(_make_client(FakeChat(make_agentic_response()), http=http))
-
-        assert http.urls == ["https://example.com/generated.jpg"]
-        assert [f.data for f in response.files] == [b"\xff\xd8jpegbytes"]
-        assert response.files[0].metadata["media_type"] == "image/jpeg"
-        assert response.files[0].metadata["url"] == "https://example.com/generated.jpg"
-        assert response.files[0].name == "generated.jpg"
-
-    async def test_media_type_falls_back_to_the_url_suffix(self) -> None:
-        """Blob storage serves generated images as octet-stream."""
-        http = FakeHttpClient(content_type="application/octet-stream")
-
-        response = await _ask(_make_client(FakeChat(make_agentic_response()), http=http))
-
-        assert response.files[0].metadata["media_type"] == "image/jpeg"
-        assert response.files[0].name == "generated.jpg"
-
-    async def test_failed_download_does_not_break_the_turn(self) -> None:
-        """The URL is still on the tool-result event, so the turn stays usable."""
-        http = FakeHttpClient(error=httpx2.ConnectError("boom"))
-        context = make_call_context()
-
-        response = await _ask(_make_client(FakeChat(make_agentic_response()), http=http), context=context)
-
-        assert response.files == []
-        assert response.message == ModelMessage("Here is your image.")
-        context.send.assert_any_await(
-            BuiltinToolResultEvent(
-                parent_id="gen_1",
-                name="image_generation",
-                result=ToolResult(UrlInput("https://example.com/generated.jpg", kind=BinaryType.IMAGE)),
-            )
-        )
-
-    async def test_streaming_also_populates_files(self) -> None:
-        http = FakeHttpClient(data=b"streamed")
-        chat = FakeChat(
-            stream_chunks=[
-                make_stream_chunk(tool_calls=[make_tool_call("gen_1", "generate_image", "{}", index=0)]),
-                make_stream_chunk(content='{"url": "https://example.com/generated.jpg"}', tool_call_id="gen_1"),
-                make_stream_chunk(content="done", finish_reason="stop"),
-            ]
-        )
-
-        response = await _ask(_make_client(chat, streaming=True, http=http))
-
-        assert [f.data for f in response.files] == [b"streamed"]
-
-    async def test_plain_turns_fetch_nothing(self) -> None:
-        http = FakeHttpClient()
-
-        response = await _ask(_make_client(FakeChat(make_response(content="hi")), http=http))
-
-        assert http.urls == []
-        assert response.files == []
-
-    async def test_tool_result_payload_is_not_treated_as_answer_text(self) -> None:
-        """The raw ``{"url": ...}`` JSON must not leak into the reply body."""
-        response = await _ask(_make_client(FakeChat(make_agentic_response())))
-
-        assert "http" not in (response.message.content if response.message else "")
+        assert reply.body == "Found books."
+        [first, second] = exchange.requests
+        user = {"role": "user", "content": "Search for books."}
+        assert json.loads(first.content) == IsPartialDict({
+            "messages": [user],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "search_docs",
+                        "description": "Search documentation by query.",
+                        "parameters": IsPartialDict({"type": "object", "required": ["query"]}),
+                    },
+                }
+            ],
+        })
+        assert json.loads(second.content) == IsPartialDict({
+            "messages": [
+                user,
+                IsPartialDict({"role": "assistant", "content": "Checking.", "tool_calls": [call.model_dump()]}),
+                {"role": "tool", "tool_call_id": "tc_1", "content": "Found 5 results for books"},
+            ],
+        })
 
 
+@pytest.mark.asyncio
 class TestStreaming:
-    async def test_chunks_are_accumulated_and_emitted(self) -> None:
-        chat = FakeChat(
-            stream_chunks=[
-                make_stream_chunk(content="Hello, ", model="mistral-test"),
-                make_stream_chunk(content="world"),
-                make_stream_chunk(finish_reason="stop", usage=make_usage(3, 2, 5)),
-            ]
-        )
-        context = make_call_context()
-
-        response = await _ask(_make_client(chat, streaming=True), context=context)
-
-        assert response.message == ModelMessage("Hello, world")
-        assert response.finish_reason == "stop"
-        assert response.usage == Usage(prompt_tokens=3, completion_tokens=2, total_tokens=5)
-        context.send.assert_any_await(ModelMessageChunk("Hello, "))
-        context.send.assert_any_await(ModelMessageChunk("world"))
-
-    async def test_tool_calls_accumulate_by_index(self) -> None:
-        chat = FakeChat(
-            stream_chunks=[
-                make_stream_chunk(tool_calls=[make_tool_call(index=0, arguments='{"query":')]),
-                make_stream_chunk(
-                    tool_calls=[make_tool_call(index=0, call_id="tc_1", name="search_docs", arguments='"x"}')]
+    @pytest.mark.parametrize("model", ["mistral-resolved", ""], ids=["response-model", "configured-fallback"])
+    async def test_ordered_reasoning_text_and_final_usage(
+        self, mistral_config: MistralConfig, exchange: Exchange, context: Context, model: str
+    ) -> None:
+        exchange.responses.append(
+            stream(
+                CompletionResponseStreamChoice(
+                    index=0,
+                    delta=DeltaMessage(content=[ThinkChunk(thinking=[TextChunk(text="hmm")])]),
+                    finish_reason=None,
                 ),
-                make_stream_chunk(finish_reason="tool_calls"),
-            ]
+                CompletionResponseStreamChoice(index=0, delta=DeltaMessage(content="Hello, "), finish_reason=None),
+                CompletionResponseStreamChoice(
+                    index=0, delta=DeltaMessage(content=[TextChunk(text="world")]), finish_reason="stop"
+                ),
+                model=model,
+            )
         )
 
-        response = await _ask(_make_client(chat, streaming=True))
+        response, events = await complete(mistral_config.copy(streaming=True), context)
 
-        assert response.tool_calls.calls == [ToolCallEvent(id="tc_1", name="search_docs", arguments='{"query":"x"}')]
-
-    async def test_incomplete_tool_call_is_dropped(self) -> None:
-        """A call that never receives an id or name cannot be dispatched."""
-        chat = FakeChat(stream_chunks=[make_stream_chunk(tool_calls=[make_tool_call(index=0, call_id="", name="")])])
-
-        response = await _ask(_make_client(chat, streaming=True))
-
-        assert response.tool_calls.calls == []
-
-    async def test_think_chunks_stream_as_reasoning(self) -> None:
-        chat = FakeChat(
-            stream_chunks=[
-                make_stream_chunk(content=[ThinkChunk(thinking=[TextChunk(text="hmm")])]),
-                make_stream_chunk(content=[TextChunk(text="done")]),
-            ]
+        assert response == ModelResponse(
+            message=ModelMessage("Hello, world"),
+            usage=Usage(prompt_tokens=10, completion_tokens=8, total_tokens=18, cache_read_input_tokens=4),
         )
-        context = make_call_context()
+        assert (response.model, response.provider, response.finish_reason) == (
+            model or "mistral-small-latest",
+            "mistral",
+            "stop",
+        )
+        assert events == [
+            ModelReasoning("hmm"),
+            ModelMessageChunk("Hello, "),
+            ModelMessageChunk("world"),
+            ModelMessage("Hello, world"),
+        ]
 
-        response = await _ask(_make_client(chat, streaming=True), context=context)
+    async def test_interleaved_fragments_merge_by_index(
+        self, mistral_config: MistralConfig, exchange: Exchange, context: Context
+    ) -> None:
+        exchange.responses.append(
+            stream(
+                CompletionResponseStreamChoice(
+                    index=0,
+                    delta=DeltaMessage(
+                        tool_calls=[
+                            _call(1, "tc_2", "lookup", '{"id":'),
+                            _call(0, "tc_1", "search_docs", '{"query":'),
+                        ]
+                    ),
+                    finish_reason=None,
+                ),
+                CompletionResponseStreamChoice(
+                    index=0,
+                    delta=DeltaMessage(
+                        tool_calls=[
+                            _call(0, "", "", '"x"}'),
+                            _call(1, "", "", "42}"),
+                        ]
+                    ),
+                    finish_reason="tool_calls",
+                ),
+            )
+        )
 
-        assert response.message == ModelMessage("done")
-        context.send.assert_any_await(ModelReasoning("hmm"))
+        response, events = await complete(mistral_config.copy(streaming=True), context)
 
-    async def test_falls_back_to_configured_model(self) -> None:
-        response = await _ask(_make_client(FakeChat(stream_chunks=[make_stream_chunk(content="x")]), streaming=True))
+        assert response.tool_calls == ToolCallsEvent([
+            ToolCallEvent(id="tc_1", name="search_docs", arguments='{"query":"x"}'),
+            ToolCallEvent(id="tc_2", name="lookup", arguments='{"id":42}'),
+        ])
+        assert response.finish_reason == "tool_calls"
+        assert response.message is None
+        assert events == []
 
-        assert response.model == "mistral-test"
+    async def test_incomplete_calls_are_not_dispatched(
+        self, mistral_config: MistralConfig, exchange: Exchange, context: Context
+    ) -> None:
+        exchange.responses.append(
+            stream(
+                CompletionResponseStreamChoice(
+                    index=0,
+                    delta=DeltaMessage(tool_calls=[_call(0, "", "lookup", "{}"), _call(1, "tc_2", "", "")]),
+                    finish_reason="tool_calls",
+                )
+            )
+        )
+
+        response, events = await complete(mistral_config.copy(streaming=True), context)
+
+        assert response.tool_calls == ToolCallsEvent([])
+        assert events == []

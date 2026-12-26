@@ -2,127 +2,63 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Iterable, Iterator
-from types import SimpleNamespace
-from typing import Any
-from unittest.mock import AsyncMock
+import json
+from dataclasses import dataclass, field
+from typing import TypeVar
 
-from zai.core import StreamResponse
+import httpx
+from fast_depends.use import SerializerCls
+from zai.types.chat.chat_completion import Completion, CompletionChoice, CompletionMessage, CompletionUsage
 
+from ag2 import Context
+from ag2.config import ZAIConfig
+from ag2.events import ModelRequest, ModelResponse, TextInput
+from ag2.response import ResponseProto
 
-def make_usage(
-    prompt_tokens: int | None = None,
-    completion_tokens: int | None = None,
-    total_tokens: int | None = None,
-    cached_tokens: int | None = None,
-    reasoning_tokens: int | None = None,
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        total_tokens=total_tokens,
-        prompt_tokens_details=SimpleNamespace(cached_tokens=cached_tokens) if cached_tokens is not None else None,
-        completion_tokens_details=(
-            SimpleNamespace(reasoning_tokens=reasoning_tokens) if reasoning_tokens is not None else None
-        ),
-    )
+T = TypeVar("T")
 
 
-def make_response(
-    content: str | None = "ok",
-    reasoning_content: str | None = None,
-    tool_calls: list[Any] | None = None,
-    finish_reason: str = "stop",
-    usage: Any | None = None,
-    model: str = "glm-test",
-) -> SimpleNamespace:
-    return SimpleNamespace(
+@dataclass
+class Exchange:
+    requests: list[httpx.Request] = field(default_factory=list)
+    responses: list[httpx.Response] = field(default_factory=list)
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        return self.responses.pop(0)
+
+
+def completion(message: CompletionMessage | None = None, *, finish_reason: str = "stop") -> httpx.Response:
+    response = Completion(
         choices=[
-            SimpleNamespace(
-                message=SimpleNamespace(
-                    content=content,
-                    reasoning_content=reasoning_content,
-                    tool_calls=tool_calls or [],
-                ),
+            CompletionChoice(
+                index=0,
                 finish_reason=finish_reason,
+                message=message or CompletionMessage(role="assistant", content="ok"),
             )
         ],
-        usage=usage if usage is not None else make_usage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
-        model=model,
+        usage=CompletionUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
     )
+    return httpx.Response(200, json=response.model_dump())
 
 
-def make_tool_call(
-    call_id: str = "tc_1",
-    name: str = "search_docs",
-    arguments: Any = '{"query": "x"}',
-) -> SimpleNamespace:
-    return SimpleNamespace(id=call_id, function=SimpleNamespace(name=name, arguments=arguments))
+def stream(*chunks: dict[str, object]) -> httpx.Response:
+    body = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+    return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
 
 
-def make_stream_chunk(
-    content: str | None = None,
-    reasoning_content: str | None = None,
-    tool_calls: list[Any] | None = None,
-    finish_reason: str | None = None,
-    usage: Any | None = None,
-    model: str | None = None,
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        choices=[
-            SimpleNamespace(
-                delta=SimpleNamespace(
-                    content=content,
-                    reasoning_content=reasoning_content,
-                    tool_calls=tool_calls or [],
-                ),
-                finish_reason=finish_reason,
-            )
-        ],
-        usage=usage,
-        model=model,
+def delta(*, finish_reason: str | None = None, **fields: object) -> dict[str, object]:
+    return {"choices": [{"index": 0, "delta": fields, "finish_reason": finish_reason}]}
+
+
+async def complete(
+    config: ZAIConfig, context: Context, *, response_schema: ResponseProto[T] | None = None
+) -> ModelResponse:
+    assert SerializerCls is not None
+    return await config.create()(
+        messages=[ModelRequest([TextInput("hello")])],
+        context=context,
+        tools=[],
+        response_schema=response_schema,
+        serializer=SerializerCls,
     )
-
-
-def make_stream_tool_call(
-    index: int, call_id: str | None = None, name: str | None = None, arguments: Any = None
-) -> SimpleNamespace:
-    return SimpleNamespace(index=index, id=call_id, function=SimpleNamespace(name=name, arguments=arguments))
-
-
-class FakeStreamResponse(StreamResponse[Any]):
-    """A `StreamResponse` over canned chunks, without the HTTP response the SDK's own builds from."""
-
-    def __init__(self, chunks: Iterable[Any]) -> None:
-        self._chunks = iter(chunks)
-
-    def __next__(self) -> Any:
-        return next(self._chunks)
-
-    def __iter__(self) -> Iterator[Any]:
-        return self._chunks
-
-
-class FakeCompletions:
-    def __init__(self, response: Any | None = None, stream_chunks: Iterable[Any] = ()) -> None:
-        self.response = response if response is not None else make_response()
-        self.stream_chunks = list(stream_chunks)
-        self.kwargs: dict[str, Any] | None = None
-
-    def create(self, **kwargs: Any) -> Any:
-        self.kwargs = kwargs
-        if kwargs.get("stream"):
-            return FakeStreamResponse(self.stream_chunks)
-        return self.response
-
-
-class FakeZAIClient:
-    def __init__(self, completions: FakeCompletions) -> None:
-        self.chat = SimpleNamespace(completions=completions)
-
-
-def make_call_context(prompt: list[str] | None = None) -> AsyncMock:
-    ctx = AsyncMock()
-    ctx.send = AsyncMock()
-    ctx.prompt = prompt or []
-    return ctx

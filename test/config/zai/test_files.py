@@ -4,12 +4,13 @@
 
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from email import policy
+from email.parser import BytesParser
 from functools import partial
-from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from dirty_equals import IsPartialDict
 from zai.core import (
     APIAuthenticationError,
     APIInternalError,
@@ -21,169 +22,115 @@ from zai.core import (
 
 from ag2 import FilesAPI
 from ag2.config import ZAIConfig
-from ag2.config.zai.files import ZAIFilesClient
+from ag2.config.zai.files import ZAIFilePurpose
 from ag2.files.types import FileContent, FileProvider, UploadedFile
+from test.config.zai._helpers import Exchange
 
 
-@patch("ag2.config.zai.files.ZaiClient")
-def test_files_client_construction_omits_none_options(mock_zai_client: MagicMock, zai_config: MagicMock) -> None:
-    ZAIFilesClient(zai_config)
-
-    mock_zai_client.assert_called_once_with(
-        api_key="test-key",
-        max_retries=3,
-        disable_token_cache=True,
-    )
+def _multipart(request: httpx.Request) -> dict[str, tuple[str | None, bytes]]:
+    header = f"Content-Type: {request.headers['content-type']}\r\n\r\n".encode()
+    message = BytesParser(policy=policy.default).parsebytes(header + request.content)
+    fields: dict[str, tuple[str | None, bytes]] = {}
+    for part in message.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        data = part.get_payload(decode=True)
+        assert isinstance(name, str) and isinstance(data, bytes)
+        assert name not in fields
+        fields[name] = (part.get_filename(), data)
+    return fields
 
 
 @pytest.mark.asyncio
 class TestZAIFilesClient:
-    # The zai SDK is synchronous (wrapped via asyncio.to_thread), so the inner client is a
-    # MagicMock, not an AsyncMock.
-
-    @patch("ag2.config.zai.files.ZaiClient")
-    async def test_upload_defaults_to_batch(self, mock_zai_client: MagicMock, zai_config: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_zai_client.return_value = mock_client
-        mock_client.files.create.return_value = SimpleNamespace(
-            id="file_123",
-            filename="hello.jsonl",
-            bytes=5,
-            purpose="batch",
-            created_at=123,
+    @pytest.mark.parametrize(("purpose", "expected"), [(None, "batch"), ("batch", "batch"), ("fine-tune", "fine-tune")])
+    async def test_upload_purpose_and_bytes(
+        self, zai_config: ZAIConfig, exchange: Exchange, purpose: ZAIFilePurpose | None, expected: str
+    ) -> None:
+        exchange.responses.append(
+            httpx.Response(
+                200,
+                json={
+                    "id": "file_123",
+                    "filename": "hello.jsonl",
+                    "bytes": 5,
+                    "purpose": expected,
+                    "created_at": 123,
+                },
+            )
         )
 
-        result = await ZAIFilesClient(zai_config).upload(b"hello", "hello.jsonl")
+        result = await zai_config.create_files_client().upload(b"hello", "hello.jsonl", purpose)
 
         assert result == UploadedFile(
-            file_id="file_123",
-            filename="hello.jsonl",
-            provider=FileProvider.ZAI,
-            bytes_count=5,
-            purpose="batch",
-            created_at=123.0,
+            file_id="file_123", filename="hello.jsonl", provider=FileProvider.ZAI, bytes_count=5, purpose=expected
         )
-        kwargs = mock_client.files.create.call_args.kwargs
-        assert kwargs["purpose"] == "batch"
-        # Provider-specific extras are omitted unless the caller sets them.
-        assert "knowledge_id" not in kwargs
-        name, buffer = kwargs["file"]
-        assert name == "hello.jsonl"
-        assert buffer.read() == b"hello"
+        assert result.created_at == 123.0
+        [request] = exchange.requests
+        assert request.method == "POST"
+        assert request.url.path.endswith("/files")
+        assert request.headers["authorization"] == "Bearer test-key"
+        assert _multipart(request) == {"purpose": (None, expected.encode()), "file": ("hello.jsonl", b"hello")}
 
-    @patch("ag2.config.zai.files.ZaiClient")
-    async def test_upload_forwards_retrieval_options(self, mock_zai_client: MagicMock, zai_config: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_zai_client.return_value = mock_client
-        mock_client.files.create.return_value = SimpleNamespace(
-            id="file_123", filename="doc.pdf", bytes=5, purpose="retrieval", created_at=1
-        )
-
-        await ZAIFilesClient(zai_config).upload(
-            b"hello",
-            "doc.pdf",
-            "retrieval",
-            knowledge_id="kb-123",
-            sentence_size=256,
-            custom_separator=["\n"],
+    async def test_upload_retrieval_options(self, zai_config: ZAIConfig, exchange: Exchange) -> None:
+        exchange.responses.append(
+            httpx.Response(
+                200,
+                json={
+                    "id": "file_123",
+                    "filename": "doc.pdf",
+                    "bytes": 5,
+                    "purpose": "retrieval",
+                    "created_at": 1,
+                },
+            )
         )
 
-        kwargs = mock_client.files.create.call_args.kwargs
-        assert kwargs["purpose"] == "retrieval"
-        assert kwargs["knowledge_id"] == "kb-123"
-        assert kwargs["sentence_size"] == 256
-        assert kwargs["custom_separator"] == ["\n"]
-
-    @patch("ag2.config.zai.files.ZaiClient")
-    async def test_upload_with_explicit_purpose(self, mock_zai_client: MagicMock, zai_config: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_zai_client.return_value = mock_client
-        mock_client.files.create.return_value = SimpleNamespace(
-            id="file_123",
-            filename="data.jsonl",
-            bytes=10,
-            purpose="batch",
-            created_at=1,
+        result = await zai_config.create_files_client().upload(
+            b"hello", "doc.pdf", "retrieval", knowledge_id="kb-123", sentence_size=256
         )
-
-        result = await ZAIFilesClient(zai_config).upload(b"payload---", "data.jsonl", "batch")
 
         assert result == UploadedFile(
-            file_id="file_123",
-            filename="data.jsonl",
-            provider=FileProvider.ZAI,
-            bytes_count=10,
-            purpose="batch",
-            created_at=1.0,
+            file_id="file_123", filename="doc.pdf", provider=FileProvider.ZAI, bytes_count=5, purpose="retrieval"
         )
-        assert mock_client.files.create.call_args.kwargs["purpose"] == "batch"
-
-    @patch("ag2.config.zai.files.ZaiClient")
-    async def test_read_returns_bytes_without_metadata(self, mock_zai_client: MagicMock, zai_config: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_zai_client.return_value = mock_client
-        mock_client.files.content.return_value = SimpleNamespace(content=b"file-bytes")
-
-        result = await ZAIFilesClient(zai_config).read("file_123")
-
-        assert result == FileContent(name=None, data=b"file-bytes", media_type=None)
-        mock_client.files.content.assert_called_once_with("file_123")
-
-    @patch("ag2.config.zai.files.ZaiClient")
-    async def test_list_aggregates_across_purposes(self, mock_zai_client: MagicMock, zai_config: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_zai_client.return_value = mock_client
-
-        # GET /files needs a purpose filter, so the client queries each listable purpose
-        # and merges the results.
-        per_purpose = {
-            "batch": [SimpleNamespace(id="file_1", filename="a.jsonl", bytes=100, purpose="batch", created_at=1)],
-            "fine-tune": [
-                SimpleNamespace(id="file_2", filename="b.jsonl", bytes=200, purpose="fine-tune", created_at=2)
-            ],
+        [request] = exchange.requests
+        assert _multipart(request) == {
+            "purpose": (None, b"retrieval"),
+            "knowledge_id": (None, b"kb-123"),
+            "sentence_size": (None, b"256"),
+            "file": ("doc.pdf", b"hello"),
         }
-        mock_client.files.list.side_effect = lambda *, purpose: SimpleNamespace(data=per_purpose.get(purpose, []))
 
-        result = await ZAIFilesClient(zai_config).list()
+    async def test_upload_rejects_a_file_without_an_id(self, zai_config: ZAIConfig, exchange: Exchange) -> None:
+        exchange.responses.append(httpx.Response(200, json={"id": None, "filename": "hello.jsonl"}))
 
-        assert result == [
-            UploadedFile(
-                file_id="file_1",
-                filename="a.jsonl",
-                provider=FileProvider.ZAI,
-                bytes_count=100,
-                purpose="batch",
-                created_at=1.0,
-            ),
-            UploadedFile(
-                file_id="file_2",
-                filename="b.jsonl",
-                provider=FileProvider.ZAI,
-                bytes_count=200,
-                purpose="fine-tune",
-                created_at=2.0,
-            ),
-        ]
+        with pytest.raises(ValueError, match="Z.AI answered with a file that has no id"):
+            await zai_config.create_files_client().upload(b"hello", "hello.jsonl")
 
-    @patch("ag2.config.zai.files.ZaiClient")
-    async def test_delete(self, mock_zai_client: MagicMock, zai_config: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_zai_client.return_value = mock_client
-
-        await ZAIFilesClient(zai_config).delete("file_123")
-
-        mock_client.files.delete.assert_called_once_with("file_123")
-
-    @patch("ag2.config.zai.files.ZaiClient")
-    async def test_upload_rejects_a_file_without_an_id(self, mock_zai_client: MagicMock, zai_config: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_zai_client.return_value = mock_client
-        mock_client.files.create.return_value = SimpleNamespace(
-            id=None, filename="hello.jsonl", bytes=5, purpose="batch", created_at=123
+    async def test_read_and_delete_with_connection_options(self, zai_config: ZAIConfig, exchange: Exchange) -> None:
+        exchange.responses.extend([
+            httpx.Response(200, content=b"\x00file-bytes\xff"),
+            httpx.Response(200, json={"id": "file_123", "object": "file", "deleted": True}),
+        ])
+        config = zai_config.copy(
+            base_url="https://files.test/v4/", timeout=12, custom_headers={"x-test": "files"}, source_channel="ag2-test"
         )
+        files = config.create_files_client()
 
-        with pytest.raises(ValueError, match="no id"):
-            await ZAIFilesClient(zai_config).upload(b"hello", "hello.jsonl")
+        result = await files.read("file_123")
+        await files.delete("file_123")
+
+        assert result == FileContent(name=None, data=b"\x00file-bytes\xff", media_type=None)
+        assert [(request.method, str(request.url)) for request in exchange.requests] == [
+            ("GET", "https://files.test/v4/files/file_123/content"),
+            ("DELETE", "https://files.test/v4/files/file_123"),
+        ]
+        for request in exchange.requests:
+            assert request.extensions["timeout"] == httpx.Timeout(12).as_dict()
+            assert dict(request.headers) == IsPartialDict({
+                "authorization": "Bearer test-key",
+                "x-test": "files",
+                "x-source-channel": "ag2-test",
+            })
 
 
 @contextmanager
@@ -202,8 +149,9 @@ def _file_list_timeout(request: httpx.Request) -> httpx.Response:
 
 
 def _file_list_response(
-    request: httpx.Request, *, successful_purposes: tuple[str, ...], has_files: bool
+    request: httpx.Request, *, requests: list[httpx.Request], successful_purposes: tuple[str, ...], has_files: bool
 ) -> httpx.Response:
+    requests.append(request)
     purpose = request.url.params["purpose"]
     if purpose not in successful_purposes:
         return _file_list_error(request, status_code=503)
@@ -213,7 +161,7 @@ def _file_list_response(
 
 
 @pytest.mark.asyncio
-class TestZAIFileListingErrors:
+class TestZAIFileListing:
     @pytest.mark.parametrize(
         ("status_code", "error_type"),
         [
@@ -247,10 +195,19 @@ class TestZAIFileListingErrors:
     async def test_successful_requests_still_return_files_or_empty_list(
         self, successful_purposes: tuple[str, ...], has_files: bool
     ) -> None:
-        handler = partial(_file_list_response, successful_purposes=successful_purposes, has_files=has_files)
+        requests: list[httpx.Request] = []
+        handler = partial(
+            _file_list_response, requests=requests, successful_purposes=successful_purposes, has_files=has_files
+        )
         with _files_api(handler) as files_api:
             result = await files_api.list()
 
+        assert sorted((request.method, str(request.url.params)) for request in requests) == [
+            ("GET", "purpose=batch"),
+            ("GET", "purpose=fine-tune"),
+            ("GET", "purpose=voice-clone-input"),
+        ]
+        assert all(request.url.path.endswith("/files") for request in requests)
         assert result == [
             UploadedFile(
                 file_id=f"file-{purpose}",
@@ -258,8 +215,8 @@ class TestZAIFileListingErrors:
                 provider=FileProvider.ZAI,
                 bytes_count=12,
                 purpose=purpose,
-                created_at=123.0,
             )
             for purpose in successful_purposes
             if has_files
         ]
+        assert [file.created_at for file in result] == ([123.0] * len(successful_purposes) if has_files else [])

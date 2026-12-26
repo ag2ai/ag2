@@ -3,93 +3,78 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
-from typing import Any
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field, replace
+from typing import TypeVar
 
 import httpx
-from fast_depends.use import SerializerCls
+from fast_depends.pydantic import PydanticSerializer
+from ollama import ChatResponse, Message
 
 from ag2 import Context, MemoryStream
-from ag2.config.ollama import OllamaConfig
+from ag2.config import OllamaConfig
 from ag2.events import BaseEvent, ModelRequest, ModelResponse, TextInput
+from ag2.response import ResponseProto
+from ag2.tools.schemas import ToolSchema
+
+T = TypeVar("T")
+
+
+def make_call(name: str, **arguments: object) -> Message.ToolCall:
+    return Message.ToolCall(function=Message.ToolCall.Function(name=name, arguments=arguments))
 
 
 def make_chunk(
     *,
     content: str = "",
     thinking: str | None = None,
-    tool_calls: list[tuple[str, dict[str, Any]]] | None = None,
+    tool_calls: Sequence[Message.ToolCall] = (),
     done: bool = False,
-) -> dict[str, Any]:
-    """One `/api/chat` payload: a stream chunk, or the whole reply when not streaming."""
-    message: dict[str, Any] = {"role": "assistant", "content": content}
-    if thinking:
-        message["thinking"] = thinking
-    if tool_calls:
-        message["tool_calls"] = [{"function": {"name": name, "arguments": args}} for name, args in tool_calls]
-    chunk: dict[str, Any] = {"model": "m1", "message": message, "done": done}
-    if done:
-        chunk |= {"done_reason": "stop", "prompt_eval_count": 4, "eval_count": 6}
-    return chunk
+) -> ChatResponse:
+    return ChatResponse(
+        model="resolved-model",
+        message=Message(role="assistant", content=content, thinking=thinking, tool_calls=tool_calls or None),
+        done=done,
+        done_reason="stop" if done else None,
+        prompt_eval_count=4 if done else None,
+        eval_count=6 if done else None,
+    )
 
 
+@dataclass
 class FakeOllama:
-    """Scripts `/api/chat` replies on an `httpx.MockTransport` and records the requests it gets.
-
-    `chunks` are sent as newline-delimited JSON when the request asks to stream; otherwise the
-    last chunk, which carries the whole reply, is sent as one JSON document.
-    """
-
-    def __init__(self) -> None:
-        self.requests: list[httpx.Request] = []
-        self.chunks: list[dict[str, Any]] = [make_chunk(content="ok", done=True)]
-
-    def client(self, **kwargs: Any) -> httpx.AsyncClient:
-        return httpx.AsyncClient(transport=httpx.MockTransport(self.handle), **kwargs)
-
-    def config(self, http_client: httpx.AsyncClient | None = None, **overrides: Any) -> OllamaConfig:
-        return OllamaConfig(**{"model": "m1", "http_client": http_client or self.client(), **overrides})
+    chunks: list[ChatResponse]
+    requests: list[httpx.Request] = field(default_factory=list)
 
     @property
     def request(self) -> httpx.Request:
         [request] = self.requests
         return request
 
-    @property
-    def body(self) -> dict[str, Any]:
-        return json.loads(self.request.content)
-
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
-        if not json.loads(request.content).get("stream"):
-            return httpx.Response(200, json=self.chunks[-1])
-        body = b"".join(json.dumps(chunk).encode() + b"\n" for chunk in self.chunks)
-        return httpx.Response(200, headers={"content-type": "application/x-ndjson"}, content=body)
-
-
-def recording(stream: MemoryStream) -> list[BaseEvent]:
-    """Every event sent on `stream`, transient ones included — history keeps none of those."""
-    captured: list[BaseEvent] = []
-
-    async def capture(event: BaseEvent) -> None:
-        captured.append(event)
-
-    stream.subscribe(capture)
-    return captured
+        if json.loads(request.content)["stream"]:
+            body = "".join(chunk.model_dump_json(exclude_none=True) + "\n" for chunk in self.chunks)
+            return httpx.Response(200, headers={"content-type": "application/x-ndjson"}, text=body)
+        [reply] = self.chunks
+        return httpx.Response(200, json=reply.model_dump(exclude_none=True))
 
 
 async def ask(
     config: OllamaConfig,
-    messages: list[BaseEvent] | None = None,
-    tools: list[Any] | None = None,
+    context: Context,
+    *,
+    messages: Sequence[BaseEvent] | None = None,
+    tools: Iterable[ToolSchema] = (),
+    response_schema: ResponseProto[T] | None = None,
 ) -> tuple[ModelResponse, list[BaseEvent]]:
-    """One client call; returns the response and every event the client sent."""
-    stream = MemoryStream()
-    events = recording(stream)
+    """Capture transient reasoning and chunk events as well as the complete reply."""
+    stream = MemoryStream(persist_all=True)
     response = await config.create()(
-        messages=messages or [ModelRequest([TextInput("hello")])],
-        context=Context(stream=stream),
-        tools=tools or [],
-        response_schema=None,
-        serializer=SerializerCls,
+        messages=messages if messages is not None else [ModelRequest([TextInput("hello")])],
+        context=replace(context, stream=stream),
+        tools=tools,
+        response_schema=response_schema,
+        serializer=PydanticSerializer(),
     )
-    return response, events
+    return response, list(await stream.history.get_events())

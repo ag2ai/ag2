@@ -5,37 +5,32 @@
 import json
 from pathlib import Path
 
-import httpx
 import pytest
 from dirty_equals import IsOneOf, IsPartialDict
 from fast_depends.pydantic import PydanticSerializer
+from google.genai import types
 
-from ag2 import Context, MemoryStream
-from ag2.config import GeminiConfig
+from ag2 import Context
 from ag2.events import ImageInput, ModelRequest
+
+from ._helpers import GeminiAPI, candidate
 
 
 @pytest.mark.asyncio
-async def test_explicit_path_media_type_reaches_sdk_request(tmp_path: Path) -> None:
+async def test_explicit_path_media_type_reaches_sdk_request(api: GeminiAPI, context: Context, tmp_path: Path) -> None:
     path = tmp_path / "download.jpg"
     path.write_bytes(b"image")
-    requests: list[httpx.Request] = []
+    api.reply(candidate(types.Part(text="ok")))
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "ok"}], "role": "model"}}]})
+    response = await api.config.create()(
+        [ModelRequest([ImageInput(path=path, media_type="image/png")])],
+        context,
+        tools=(),
+        response_schema=None,
+        serializer=PydanticSerializer(),
+    )
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
-        client = GeminiConfig(model="test", api_key="test", http_client=http_client).create()
-        response = await client(
-            [ModelRequest([ImageInput(path=path, media_type="image/png")])],
-            Context(stream=MemoryStream()),
-            tools=(),
-            response_schema=None,
-            serializer=PydanticSerializer(),
-        )
-
-    [request] = requests
+    [request] = api.requests
     assert json.loads(request.content) == IsPartialDict({
         "contents": [
             {

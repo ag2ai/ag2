@@ -2,105 +2,58 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-import json
-
-import httpx2
 import pytest
-from fast_depends.use import SerializerCls
 
-from ag2 import Context, MemoryStream
-from ag2.config.openai import OpenAIResponsesConfig
-from ag2.events import ModelRequest, TextInput
+from ag2 import Context
+from ag2.config import OpenAIResponsesConfig
+from ag2.events import ModelMessage
 
-# Optional generation params that must never be serialized as an explicit
-# `null`: strict OpenAI-compatible servers (e.g. vLLM) reject e.g.
-# `service_tier: null` / `truncation: null`. When unset they must be omitted.
-NULLABLE_OPTIONS = (
-    "temperature",
-    "top_p",
-    "max_output_tokens",
-    "max_tool_calls",
-    "top_logprobs",
-    "metadata",
-    "reasoning",
-    "service_tier",
-    "truncation",
-)
+from ._helpers import MockAPI, ask_client
 
 
-def _capturing_config(captured: dict[str, object], **overrides: object) -> OpenAIResponsesConfig:
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        captured["body"] = json.loads(request.content)
-        return httpx2.Response(
-            200,
-            json={
-                "id": "resp_1",
-                "object": "response",
-                "created_at": 0,
-                "model": "m",
-                "status": "completed",
-                "output": [],
-                "usage": None,
-                "parallel_tool_calls": True,
-                "tool_choice": "auto",
-                "tools": [],
-                "instructions": None,
-                "metadata": {},
-                "text": {"format": {"type": "text"}},
-            },
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured", [False, True])
+async def test_only_configured_generation_options_are_sent(
+    context: Context, responses_config: OpenAIResponsesConfig, responses_api: MockAPI, configured: bool
+) -> None:
+    context.prompt.extend(["You are a helpful assistant.", "Be brief."])
+    if configured:
+        responses_config = responses_config.copy(
+            temperature=0.7,
+            top_p=0.95,
+            service_tier="auto",
+            truncation="disabled",
+            reasoning={"effort": "low", "summary": "auto"},
+            max_output_tokens=150,
+            max_tool_calls=3,
+            top_logprobs=4,
+            metadata={"task": "test"},
+            parallel_tool_calls=False,
         )
-
-    return OpenAIResponsesConfig(
-        model="m",
-        api_key="test",
-        base_url="http://test/v1",
-        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
-        **overrides,
+    result = await ask_client(responses_config.create(), context)
+    assert result.message == ModelMessage("ok")
+    options = (
+        {
+            "temperature": 0.7,
+            "top_p": 0.95,
+            "service_tier": "auto",
+            "truncation": "disabled",
+            "reasoning": {"effort": "low", "summary": "auto"},
+            "max_output_tokens": 150,
+            "max_tool_calls": 3,
+            "top_logprobs": 4,
+            "metadata": {"task": "test"},
+        }
+        if configured
+        else {}
     )
-
-
-async def _request_body(captured: dict[str, object], **overrides: object) -> dict[str, object]:
-    client = _capturing_config(captured, **overrides).create()
-    await client(
-        messages=[ModelRequest([TextInput("capital of France?")])],
-        context=Context(stream=MemoryStream(), prompt=["You are a helpful assistant."]),
-        tools=[],
-        response_schema=None,
-        serializer=SerializerCls,
-    )
-    return captured["body"]  # type: ignore[return-value]
-
-
-@pytest.mark.asyncio
-async def test_unset_options_omitted_not_null() -> None:
-    captured: dict[str, object] = {}
-    body = await _request_body(captured)
-
-    for key in NULLABLE_OPTIONS:
-        assert key not in body, f"{key} should be omitted when unset, got {body.get(key)!r}"
-    assert [k for k, v in body.items() if v is None] == []
-
-
-@pytest.mark.asyncio
-async def test_set_options_serialized() -> None:
-    captured: dict[str, object] = {}
-    body = await _request_body(
-        captured,
-        temperature=0.7,
-        top_p=0.95,
-        service_tier="auto",
-        truncation="disabled",
-    )
-
-    assert body["temperature"] == 0.7
-    assert body["top_p"] == 0.95
-    assert body["service_tier"] == "auto"
-    assert body["truncation"] == "disabled"
-
-
-@pytest.mark.asyncio
-async def test_reasoning_serialized() -> None:
-    captured: dict[str, object] = {}
-    body = await _request_body(captured, reasoning={"effort": "low", "summary": "auto"})
-
-    assert body["reasoning"] == {"effort": "low", "summary": "auto"}
+    # Strict compatible endpoints reject explicit nulls for unset generation options.
+    assert responses_api.body == {
+        "model": "gpt-5",
+        "stream": False,
+        "store": True,
+        "parallel_tool_calls": not configured,
+        "instructions": "You are a helpful assistant.\nBe brief.",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": "go"}]}],
+        **options,
+    }

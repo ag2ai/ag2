@@ -2,97 +2,34 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-import json
-
-import httpx2
 import pytest
-from fast_depends.use import SerializerCls
+from dirty_equals import IsPartialDict
 
-from ag2 import Context, MemoryStream
-from ag2.config.openai import OpenAIResponsesConfig
-from ag2.events import ModelRequest, TextInput
+from ag2 import Context
+from ag2.config import OpenAIResponsesConfig
 from ag2.tools.builtin.file_search import FileSearchTool
 
-ENCRYPTED_REASONING = "reasoning.encrypted_content"
-
-
-def _capturing_config(captured: dict[str, object], **kwargs: object) -> OpenAIResponsesConfig:
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        captured["body"] = json.loads(request.content)
-        return httpx2.Response(
-            200,
-            json={
-                "id": "resp_1",
-                "object": "response",
-                "created_at": 0,
-                "model": "m",
-                "status": "completed",
-                "output": [],
-                "usage": None,
-                "parallel_tool_calls": True,
-                "tool_choice": "auto",
-                "tools": [],
-                "instructions": None,
-                "metadata": {},
-                "text": {"format": {"type": "text"}},
-            },
-        )
-
-    return OpenAIResponsesConfig(
-        model="m",
-        api_key="test",
-        base_url="http://test/v1",
-        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
-        **kwargs,  # type: ignore[arg-type]
-    )
-
-
-async def _request_body(captured: dict[str, object], tools: list, **kwargs: object) -> dict[str, object]:
-    context = Context(stream=MemoryStream())
-    schemas = []
-    for t in tools:
-        schemas.extend(await t.schemas(context))
-    client = _capturing_config(captured, **kwargs).create()
-    await client(
-        messages=[ModelRequest([TextInput("hi")])],
-        context=context,
-        tools=schemas,
-        response_schema=None,
-        serializer=SerializerCls,
-    )
-    return captured["body"]  # type: ignore[return-value]
+from ._helpers import MockAPI, ask_client
 
 
 @pytest.mark.asyncio
-async def test_store_false_requests_encrypted_reasoning() -> None:
-    """With store=False nothing is persisted server-side, so a reasoning item replayed
-    by id on the next turn 404s. The encrypted payload makes it self-contained."""
-    captured: dict[str, object] = {}
-
-    body = await _request_body(captured, [], store=False)
-
-    assert body["include"] == [ENCRYPTED_REASONING]
-
-
-@pytest.mark.asyncio
-async def test_store_true_does_not_request_encrypted_reasoning() -> None:
-    """Stored responses resolve reasoning items by id, so the payload is dead weight."""
-    captured: dict[str, object] = {}
-
-    body = await _request_body(captured, [], store=True)
-
-    assert ENCRYPTED_REASONING not in (body.get("include") or [])
-
-
-@pytest.mark.asyncio
-async def test_store_false_appends_to_tool_derived_includes() -> None:
-    """The reasoning include is additive — it must not clobber tool-derived ones."""
-    captured: dict[str, object] = {}
-
-    body = await _request_body(
-        captured,
-        [FileSearchTool(vector_store_ids=["vs_1"], include_results=True)],
-        store=False,
-    )
-
-    assert body["include"] == ["file_search_call.results", ENCRYPTED_REASONING]
+@pytest.mark.parametrize("store", [True, False])
+@pytest.mark.parametrize("search", [True, False])
+async def test_stateless_reasoning_adds_to_tool_includes(
+    context: Context, responses_api: MockAPI, responses_config: OpenAIResponsesConfig, store: bool, search: bool
+) -> None:
+    schemas = await FileSearchTool(vector_store_ids=["vs_1"], include_results=True).schemas(context) if search else []
+    await ask_client(responses_config.copy(store=store).create(), context, tools=schemas)
+    body = responses_api.body
+    expected = ["file_search_call.results"] if search else []
+    if not store:
+        expected.append("reasoning.encrypted_content")
+    assert body == IsPartialDict({"store": store})
+    if expected:
+        assert body == IsPartialDict({"include": expected})
+    else:
+        assert "include" not in body
+    if search:
+        assert body == IsPartialDict({"tools": [{"type": "file_search", "vector_store_ids": ["vs_1"]}]})
+    else:
+        assert "tools" not in body

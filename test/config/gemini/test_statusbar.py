@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from fast_depends.use import SerializerCls
+from fast_depends.pydantic import PydanticSerializer
 
 from ag2 import DataInput, ImageInput, TextInput
 from ag2.config.gemini.mappers import convert_messages
@@ -17,7 +17,7 @@ async def test_status_uses_gemini_input_parts_and_preserves_tool_links(persist: 
         TextInput("status"), DataInput({"step": 1}), ImageInput(data=b"png", media_type="image/png"), persist=persist
     )
 
-    expected = [
+    expected: list[dict[str, object]] = [
         {"role": "user", "parts": [{"text": "start"}]},
         {"role": "model", "parts": [{"function_call": {"id": "call-1", "name": "echo", "args": {}}}]},
         {
@@ -35,4 +35,6 @@ async def test_status_uses_gemini_input_parts_and_preserves_tool_links(persist: 
     ]
     if persist:
         expected.insert(1, expected[-1])
-    assert [content.model_dump(exclude_none=True) for content in convert_messages(messages, SerializerCls)] == expected
+    assert [
+        content.model_dump(exclude_none=True) for content in convert_messages(messages, PydanticSerializer())
+    ] == expected
