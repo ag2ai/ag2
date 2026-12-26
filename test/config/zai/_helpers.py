@@ -85,7 +85,7 @@ def make_stream_chunk(
 
 
 def make_stream_tool_call(
-    index: int, call_id: str | None = None, name: str | None = None, arguments: Any = None
+    index: int | None, call_id: str | None = None, name: str | None = None, arguments: Any = None
 ) -> SimpleNamespace:
     return SimpleNamespace(index=index, id=call_id, function=SimpleNamespace(name=name, arguments=arguments))
 
