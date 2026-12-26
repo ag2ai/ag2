@@ -33,6 +33,7 @@ from test.config.mistral._helpers import (
     make_agentic_response,
     make_call_context,
     make_response,
+    make_server_tool_turns,
     make_stream_chunk,
     make_tool_call,
     make_usage,
@@ -291,6 +292,43 @@ class TestServerExecutedTools:
         http = FakeHttpClient(content_type="application/octet-stream")
 
         response = await _ask(_make_client(FakeChat(make_agentic_response()), http=http))
+
+        assert response.files[0].metadata["media_type"] == "image/jpeg"
+        assert response.files[0].name == "generated.jpg"
+
+    async def test_no_suffix_url_sniffs_png_from_body(self) -> None:
+        """Signed URLs often carry no image extension, so the body decides."""
+        http = FakeHttpClient(data=b"\x89PNG\r\n\x1a\npngbytes", content_type="application/octet-stream")
+        chat = FakeChat(make_agentic_response(turns=make_server_tool_turns(url="https://example.com/generated")))
+
+        response = await _ask(_make_client(chat, http=http))
+
+        assert response.files[0].metadata["media_type"] == "image/png"
+        assert response.files[0].name == "generated.png"
+
+    async def test_gif_suffix_is_recognized(self) -> None:
+        http = FakeHttpClient(data=b"GIF89agifbytes", content_type="application/octet-stream")
+        chat = FakeChat(make_agentic_response(turns=make_server_tool_turns(url="https://example.com/generated.gif")))
+
+        response = await _ask(_make_client(chat, http=http))
+
+        assert response.files[0].metadata["media_type"] == "image/gif"
+        assert response.files[0].name == "generated.gif"
+
+    async def test_unknown_suffix_sniffs_jpeg_from_body(self) -> None:
+        http = FakeHttpClient(data=b"\xff\xd8\xffjpegbytes", content_type="application/octet-stream")
+        chat = FakeChat(make_agentic_response(turns=make_server_tool_turns(url="https://example.com/generated.bin")))
+
+        response = await _ask(_make_client(chat, http=http))
+
+        assert response.files[0].metadata["media_type"] == "image/jpeg"
+        assert response.files[0].name == "generated.jpg"
+
+    async def test_unrecognized_body_falls_back_to_jpeg(self) -> None:
+        http = FakeHttpClient(data=b"not-an-image", content_type="application/octet-stream")
+        chat = FakeChat(make_agentic_response(turns=make_server_tool_turns(url="https://example.com/generated")))
+
+        response = await _ask(_make_client(chat, http=http))
 
         assert response.files[0].metadata["media_type"] == "image/jpeg"
         assert response.files[0].name == "generated.jpg"
