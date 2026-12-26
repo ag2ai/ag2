@@ -2,208 +2,118 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Sequence
-from typing import Any
-from unittest.mock import MagicMock
-
 import pytest
 
 from ag2 import Agent, Context, MemoryStream
-from ag2.config import LLMClient
-from ag2.events import BaseEvent, ModelMessage, ModelResponse
+from ag2.events import BaseEvent, ModelRequest
+from ag2.testing import TestConfig, TrackingConfig
 
 
 class CustomEvent(BaseEvent):
     pass
 
 
-class MockClient(LLMClient):
-    def __init__(self, mock: MagicMock) -> None:
-        self.mock = mock
-
-    def create(self) -> "MockClient":
-        return self
-
-    async def __call__(
-        self,
-        messages: Sequence[BaseEvent],
-        ctx: Context,
-        **kwargs: Any,
-    ) -> ModelResponse:
-        await ctx.send(CustomEvent())
-        self.mock(ctx.prompt)
-        return ModelResponse(ModelMessage("Hi, user!"))
+async def dynamic_prompt() -> str:
+    return "dynamic"
 
 
-@pytest.mark.asyncio()
-async def test_sysprompt(mock: MagicMock):
-    agent = Agent(
-        "test",
-        prompt="You are a helpful agent!",
-        config=MockClient(mock),
+@pytest.mark.asyncio
+class TestSystemPrompt:
+    @pytest.mark.parametrize(
+        ("prompt", "expected"), [("helpful", ["helpful"]), (["first", "second"], ["first", "second"])]
     )
+    async def test_configured_prompt_reaches_context_and_model(
+        self, prompt: str | list[str], expected: list[str]
+    ) -> None:
+        config = TrackingConfig(TestConfig("answer"))
+        agent = Agent("test", prompt=prompt, config=config)
 
-    conversation = await agent.ask("Hi, agent!")
+        reply = await agent.ask("Hi!")
 
-    mock.assert_called_once_with(["You are a helpful agent!"])
-    assert conversation.context.prompt == ["You are a helpful agent!"]
+        [call] = config.calls
+        assert call.prompt == tuple(expected)
+        assert reply.context.prompt == expected
 
+    async def test_per_call_prompt_replaces_configured_prompt(self) -> None:
+        config = TrackingConfig(TestConfig("answer"))
+        agent = Agent("test", prompt="default", config=config)
 
-@pytest.mark.asyncio()
-async def test_multiple_sysprompts(mock: MagicMock):
-    agent = Agent(
-        "test",
-        prompt=["1", "2"],
-        config=MockClient(mock),
-    )
+        await agent.ask("Hi!", prompt=["override"])
 
-    conversation = await agent.ask("Hi, agent!")
+        [call] = config.calls
+        assert call.prompt == ("override",)
 
-    mock.assert_called_once_with(["1", "2"])
-    assert conversation.context.prompt == ["1", "2"]
+    async def test_async_callable_without_arguments(self) -> None:
+        config = TrackingConfig(TestConfig("answer"))
+        agent = Agent("test", prompt=dynamic_prompt, config=config)
 
+        await agent.ask("Hi!")
 
-@pytest.mark.asyncio()
-async def test_sysprompt_reuse(mock: MagicMock):
-    agent = Agent(
-        "test",
-        prompt="You are a helpful agent!",
-        config=MockClient(mock),
-    )
+        [call] = config.calls
+        assert call.prompt == ("dynamic",)
 
-    conversation = await agent.ask("Hi, agent!")
-    await conversation.ask("Next turn")
+    async def test_decorated_prompt_is_computed_once_and_reused_on_continuation(self) -> None:
+        requests: list[BaseEvent] = []
+        config = TrackingConfig(TestConfig("first", "second"))
+        agent = Agent("test", config=config)
 
-    mock.assert_called_with(["You are a helpful agent!"])
-    assert mock.call_count == 2
+        @agent.prompt
+        async def sysprompt(event: BaseEvent, ctx: Context) -> str:
+            requests.append(event)
+            return "dynamic"
 
+        reply = await agent.ask("Hi!")
+        await reply.ask("Next turn")
 
-@pytest.mark.asyncio()
-async def test_sysprompt_override_with_call(mock: MagicMock):
-    agent = Agent(
-        "test",
-        prompt="You are a helpful agent!",
-        config=MockClient(mock),
-    )
+        assert requests == [ModelRequest.ensure_request(["Hi!"])]
+        assert [call.prompt for call in config.calls] == [("dynamic",), ("dynamic",)]
 
-    await agent.ask("Hi, agent!", prompt=["1"])
-    mock.assert_called_once_with(["1"])
+    async def test_sync_prompt_decorator_with_parentheses(self) -> None:
+        config = TrackingConfig(TestConfig("answer"))
+        agent = Agent("test", config=config)
 
+        @agent.prompt()
+        def sysprompt(ctx: Context) -> str:
+            return f"Hello {ctx.variables['name']}"
 
-@pytest.mark.asyncio()
-async def test_callable_sysprompt(mock: MagicMock):
-    async def sysprompt() -> str:
-        return "1"
+        await agent.ask("Hi!", variables={"name": "Alice"})
 
-    agent = Agent(
-        "test",
-        prompt=sysprompt,
-        config=MockClient(mock),
-    )
+        [call] = config.calls
+        assert call.prompt == ("Hello Alice",)
 
-    await agent.ask("Hi, agent!")
-    mock.assert_called_once_with(["1"])
+    async def test_dynamic_prompt_sees_static_fragments(self) -> None:
+        async def sysprompt(event: BaseEvent, ctx: Context) -> str:
+            return f"after {','.join(ctx.prompt)}"
 
+        config = TrackingConfig(TestConfig("answer"))
+        agent = Agent("test", prompt=("first", sysprompt), config=config)
 
-@pytest.mark.asyncio()
-async def test_callable_sysprompt_called_once(mock: MagicMock):
-    async def sysprompt(event: BaseEvent, ctx: Context) -> str:
-        mock.prompt()
-        return "1"
+        await agent.ask("Hi!")
 
-    agent = Agent(
-        "test",
-        prompt=sysprompt,
-        config=MockClient(mock),
-    )
+        [call] = config.calls
+        assert call.prompt == ("first", "after first")
 
-    conversation = await agent.ask("Hi, agent!")
-    await conversation.ask("Next turn")
+    async def test_caller_can_change_prompt_between_turns(self) -> None:
+        config = TrackingConfig(TestConfig("first", "second"))
+        agent = Agent("test", prompt="original", config=config)
 
-    mock.prompt.assert_called_once()
+        reply = await agent.ask("Hi!")
+        reply.context.prompt = ["updated"]
+        await reply.ask("Next turn")
 
+        assert [call.prompt for call in config.calls] == [("original",), ("updated",)]
 
-@pytest.mark.asyncio()
-async def test_decorator_sysprompt(mock: MagicMock):
-    agent = Agent("test", config=MockClient(mock))
+    async def test_subscriber_mutation_reaches_next_model_call(self) -> None:
+        config = TrackingConfig(TestConfig(CustomEvent(), "first", "second"))
+        agent = Agent("test", prompt="original", config=config)
+        stream = MemoryStream()
 
-    @agent.prompt
-    async def sysprompt(event: BaseEvent, ctx: Context) -> str:
-        return "1"
+        @stream.where(CustomEvent).subscribe()
+        async def mutate_prompt(event: CustomEvent, ctx: Context) -> None:
+            ctx.prompt = ["updated"]
 
-    await agent.ask("Hi, agent!")
-    mock.assert_called_once_with(["1"])
+        reply = await agent.ask("Hi!", stream=stream)
+        assert reply.context.prompt == ["updated"]
+        await reply.ask("Next turn")
 
-
-@pytest.mark.asyncio()
-async def test_callable_sysprompt_decorator(mock: MagicMock):
-    agent = Agent("test", config=MockClient(mock))
-
-    @agent.prompt()
-    def sysprompt(ctx: Context) -> str:
-        return "1"
-
-    await agent.ask("Hi, agent!")
-    mock.assert_called_once_with(["1"])
-
-
-@pytest.mark.asyncio()
-async def test_mixed_sysprompts(mock: MagicMock):
-    async def sysprompt(event: BaseEvent, ctx: Context) -> str:
-        assert ctx.prompt == ["1"]
-        return "2"
-
-    agent = Agent(
-        "test",
-        prompt=["1", sysprompt],
-        config=MockClient(mock),
-    )
-
-    await agent.ask("Hi, agent!")
-
-    mock.assert_called_once_with(["1", "2"])
-
-
-@pytest.mark.asyncio()
-async def test_prompt_mutation(mock: MagicMock):
-    agent = Agent(
-        "test",
-        prompt="1",
-        config=MockClient(mock),
-    )
-
-    # test first call
-    conversation = await agent.ask("Hi, agent!")
-    mock.assert_called_once_with(["1"])
-
-    # test second call
-    conversation.context.prompt = ["2"]
-    await conversation.ask("Next turn")
-
-    # validate latest call
-    mock.assert_called_with(["2"])
-
-    # validate all calls
-    assert [c[0][0] for c in mock.call_args_list] == [
-        ["1"],
-        ["2"],
-    ]
-
-
-@pytest.mark.asyncio()
-async def test_prompt_mutation_from_subscriber(mock: MagicMock):
-    agent = Agent(
-        "test",
-        prompt="1",
-        config=MockClient(mock),
-    )
-
-    stream = MemoryStream()
-
-    @stream.where(CustomEvent).subscribe()
-    async def mutate_prompt(event: CustomEvent, ctx: Context) -> None:
-        assert ctx.prompt == ["1"]
-        ctx.prompt = ["2"]
-
-    await agent.ask("Hi, agent!", stream=stream)
-    mock.assert_called_once_with(["2"])
+        assert [call.prompt for call in config.calls] == [("original",), ("updated",)]

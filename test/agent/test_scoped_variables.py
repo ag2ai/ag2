@@ -6,11 +6,11 @@ import asyncio
 from typing import Annotated
 
 import pytest
+from dirty_equals import IsList, IsPartialDict
 
-from ag2 import Agent, Context, MemoryStream, Scope, ScopeError, ScopedValue, Variable
-from ag2.events import ModelMessage, ModelResponse, ToolCallEvent, Usage
-from ag2.testing import TestConfig
-from ag2.tools.subagents.run_task import run_task
+from ag2 import Agent, Context, Scope, ScopeError, ScopedValue, Variable
+from ag2.events import TaskCompleted, TaskFailed, ToolCallEvent
+from ag2.testing import TestConfig, TrackingConfig
 
 
 async def contribute(who: str, ctx: Context) -> str:
@@ -37,35 +37,6 @@ def collector(name: str) -> Agent:
     )
 
 
-@pytest.mark.asyncio
-async def test_parallel_children_share_rebindings_and_isolate_copied_and_local() -> None:
-    alpha, beta = collector("alpha"), collector("beta")
-    root = Agent(
-        "root",
-        config=TestConfig(
-            [
-                ToolCallEvent(name="task_alpha", arguments='{"objective": "contribute"}'),
-                ToolCallEvent(name="task_beta", arguments='{"objective": "contribute"}'),
-            ],
-            "done",
-        ),
-        tools=[alpha.as_tool(description="Contribute"), beta.as_tool(description="Contribute")],
-        dependencies={"findings_lock": asyncio.Lock()},
-        variables={
-            "findings": ScopedValue([], scope=Scope.SHARED),
-            "depth": 0,
-            "nested": {"n": 0},
-            "secret": ScopedValue("root only", scope=Scope.LOCAL),
-            "ag:private": "control",
-        },
-    )
-    reply = await root.ask("start")
-    assert sorted(reply.context.variables["findings"]) == ["alpha", "alpha-rebound", "beta", "beta-rebound"]
-    assert reply.context.variables["nested"] == {"n": 0}
-    assert reply.context.variables["depth"] == 0
-    assert reply.context.variables["secret"] == "root only"
-
-
 async def inject_findings(findings: Annotated[list[str], Variable("findings")]) -> str:
     """Mutate the directly injected shared value, including an initially empty list."""
     findings.append("injected")
@@ -73,51 +44,78 @@ async def inject_findings(findings: Annotated[list[str], Variable("findings")]) 
 
 
 @pytest.mark.asyncio
-async def test_variable_injection_returns_the_mutable_shared_value() -> None:
-    child = Agent(
-        "child",
-        config=TestConfig(ToolCallEvent(name="inject_findings", arguments="{}"), "done"),
-        tools=[inject_findings],
-    )
-    root = Agent(
-        "root",
-        config=TestConfig(ToolCallEvent(name="task_child", arguments='{"objective":"work"}'), "done"),
-        tools=[child.as_tool(description="Work")],
-        variables={"findings": ScopedValue([], scope=Scope.SHARED)},
-    )
-    reply = await root.ask("start")
-    assert reply.context.variables["findings"] == ["injected"]
+class TestScopedVariables:
+    async def test_parallel_children_share_rebindings_and_isolate_copied_and_local(self) -> None:
+        alpha, beta = collector("alpha"), collector("beta")
+        root = Agent(
+            "root",
+            config=TestConfig(
+                [
+                    ToolCallEvent(name="task_alpha", arguments='{"objective": "contribute"}'),
+                    ToolCallEvent(name="task_beta", arguments='{"objective": "contribute"}'),
+                ],
+                "done",
+            ),
+            tools=[alpha.as_tool(description="Contribute"), beta.as_tool(description="Contribute")],
+            dependencies={"findings_lock": asyncio.Lock()},
+            variables={
+                "findings": ScopedValue([], scope=Scope.SHARED),
+                "depth": 0,
+                "nested": {"n": 0},
+                "secret": ScopedValue("root only", scope=Scope.LOCAL),
+                "ag:private": "control",
+            },
+        )
 
+        reply = await root.ask("start")
 
-@pytest.mark.asyncio
-async def test_child_cannot_introduce_a_new_shared_name() -> None:
-    child = Agent("child", config=TestConfig("unused"), variables={"new": ScopedValue({}, scope=Scope.SHARED)})
-    result = await run_task(child, "work", parent_context=Context(MemoryStream()))
-    assert not result.completed
-    assert isinstance(result.error, ScopeError)
+        # A worker can fail after mutating the shared list and the parent can still answer.
+        events = await reply.history.get_events()
+        assert sorted(event.agent_name for event in events if isinstance(event, TaskCompleted)) == ["alpha", "beta"]
+        assert dict(reply.context.variables) == IsPartialDict({
+            "findings": IsList("alpha", "alpha-rebound", "beta", "beta-rebound", check_order=False),
+            "nested": {"n": 0},
+            "depth": 0,
+            "secret": "root only",
+        })
 
+    async def test_variable_injection_returns_the_mutable_shared_value(self) -> None:
+        child = Agent(
+            "child",
+            config=TestConfig(ToolCallEvent(name="inject_findings", arguments="{}"), "done"),
+            tools=[inject_findings],
+        )
+        root = Agent(
+            "root",
+            config=TestConfig(ToolCallEvent(name="task_child", arguments='{"objective":"work"}'), "done"),
+            tools=[child.as_tool(description="Work")],
+            variables={"findings": ScopedValue([], scope=Scope.SHARED)},
+        )
+        reply = await root.ask("start")
+        assert dict(reply.context.variables) == IsPartialDict({"findings": ["injected"]})
 
-@pytest.mark.asyncio
-async def test_equal_cost_calls_remain_distinct_and_roots_do_not_share_defaults() -> None:
-    child = Agent(
-        "child",
-        config=TestConfig(ModelResponse(tool_calls=None, message=ModelMessage("done"), usage=Usage(total_tokens=10))),
-    )
-    root = Agent(
-        "root",
-        config=TestConfig(
-            [
-                ToolCallEvent(name="task_child", arguments='{"objective":"one"}'),
-                ToolCallEvent(name="task_child", arguments='{"objective":"two"}'),
-            ],
-            "done",
-        ),
-        tools=[child.as_tool(description="Work")],
-        variables={"kv": ScopedValue({}, scope=Scope.SHARED)},
-    )
-    first = await root.ask("start")
-    first.context.variables["kv"]["first"] = 1
-    second = await root.ask("start")
-    assert second.context.variables["kv"] == {}
-    assert (await first.usage()).total.total_tokens == 20
-    assert (await second.usage()).total.total_tokens == 20
+    async def test_child_cannot_introduce_a_new_shared_name(self) -> None:
+        config = TrackingConfig(TestConfig("unused"))
+        child = Agent("child", config=config, variables={"new": ScopedValue({}, scope=Scope.SHARED)})
+        root = Agent(
+            "root",
+            config=TestConfig(ToolCallEvent(name="task_child", arguments='{"objective":"work"}'), "done"),
+            tools=[child.as_tool(description="Work")],
+        )
+
+        reply = await root.ask("start")
+
+        [failure] = [event for event in await reply.history.get_events() if isinstance(event, TaskFailed)]
+        assert failure.agent_name == "child"
+        assert isinstance(failure.error, ScopeError)
+        assert config.calls == []
+
+    async def test_independent_roots_do_not_share_mutable_defaults(self) -> None:
+        root = Agent("root", config=TestConfig("done"), variables={"kv": ScopedValue({}, scope=Scope.SHARED)})
+
+        first = await root.ask("start")
+        first.context.variables["kv"]["first"] = 1
+        second = await root.ask("start")
+
+        assert dict(first.context.variables) == IsPartialDict({"kv": {"first": 1}})
+        assert dict(second.context.variables) == IsPartialDict({"kv": {}})

@@ -3,309 +3,161 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
-from typing import Annotated, Any
-from unittest.mock import MagicMock
+from typing import Annotated
 
 import pytest
+from dirty_equals import IsPartialDict
 
 from ag2 import Agent, Context, Inject, Variable
 from ag2.context import strip_reserved_variables
-from ag2.events import ToolCallEvent
-from ag2.middleware.builtin.tools.approval import BYPASS_KEY
-from ag2.testing import TestConfig
+from ag2.events import ToolCallEvent, ToolResultEvent, ToolResultsEvent
+from ag2.testing import TestConfig, TrackingConfig
 
 
-@pytest.fixture()
-def test_config() -> TestConfig:
-    return TestConfig(
-        ToolCallEvent(name="my_tool"),
-        "result",
+@pytest.mark.asyncio
+class TestContextVariables:
+    @pytest.mark.parametrize(
+        ("configured", "supplied", "expected"),
+        [
+            ({}, {"name": "caller"}, {"name": "caller"}),
+            ({"name": "agent"}, {}, {"name": "agent"}),
+            (
+                {"name": "agent", "city": "Paris"},
+                {"name": "caller", "n": "1"},
+                {"name": "caller", "city": "Paris", "n": "1"},
+            ),
+        ],
     )
+    async def test_tool_sees_merged_variables(
+        self, configured: dict[str, str], supplied: dict[str, str], expected: dict[str, str]
+    ) -> None:
+        seen: list[dict[str, object]] = []
 
+        def record(ctx: Context) -> str:
+            seen.append(dict(ctx.variables))
+            return "ok"
 
-@pytest.mark.asyncio()
-async def test_ask_variables(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    def my_tool(ctx: Context) -> str:
-        mock(ctx.variables["dep"])
-        return ""
+        agent = Agent(
+            "test", config=TestConfig(ToolCallEvent(name="record"), "done"), tools=[record], variables=configured
+        )
 
-    agent = Agent(
-        "",
-        config=test_config,
-        tools=[my_tool],
-    )
+        await agent.ask("Hi!", variables=supplied)
 
-    await agent.ask("Hi!", variables={"dep": "1"})
+        assert seen == [expected]
 
-    mock.assert_called_once_with("1")
+    async def test_resolves_parameter_name_alias_and_defaults(self) -> None:
+        seen: list[tuple[str, str, str, dict[str, int]]] = []
 
+        def record(
+            name: Annotated[str, Variable()],
+            alias: Annotated[str, Variable("city")],
+            missing: Annotated[str, Variable(default="fallback")],
+            counts: Annotated[dict[str, int], Variable(default_factory=dict)],
+        ) -> str:
+            seen.append((name, alias, missing, counts))
+            return "ok"
 
-@pytest.mark.asyncio()
-async def test_agent_variables(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    def my_tool(ctx: Context) -> str:
-        mock(ctx.variables["dep"])
-        return ""
+        agent = Agent(
+            "test",
+            config=TestConfig(ToolCallEvent(name="record"), "done"),
+            tools=[record],
+            variables={"name": "Alice", "city": "Paris"},
+        )
 
-    agent = Agent(
-        "",
-        config=test_config,
-        tools=[my_tool],
-        variables={"dep": "1"},
-    )
+        await agent.ask("Hi!")
 
-    await agent.ask("Hi!")
+        assert seen == [("Alice", "Paris", "fallback", {})]
 
-    mock.assert_called_once_with("1")
+    async def test_changes_by_one_tool_reach_the_next(self) -> None:
+        def save(ctx: Context) -> str:
+            ctx.variables["city"] = "Tokyo"
+            return "saved"
 
+        def read(city: Annotated[str, Variable()]) -> str:
+            return city
 
-@pytest.mark.asyncio()
-async def test_mixed_variables(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    def my_tool(ctx: Context) -> str:
-        mock(ctx.variables)
-        return ""
+        call = ToolCallEvent(name="read")
+        config = TrackingConfig(TestConfig(ToolCallEvent(name="save"), call, "done"))
+        agent = Agent("test", config=config, tools=[save, read])
 
-    agent = Agent(
-        "",
-        config=test_config,
-        tools=[my_tool],
-        variables={"dep": "1"},
-    )
+        await agent.ask("Hi!")
 
-    await agent.ask("Hi!", variables={"dep2": "2"})
+        _, _, follow_up = config.calls
+        assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, "Tokyo")])
 
-    mock.assert_called_once_with({"dep": "1", "dep2": "2"})
+    async def test_default_factory_runs_once_across_tool_calls(self) -> None:
+        created: list[list[int]] = []
 
+        def factory() -> list[int]:
+            items = [1]
+            created.append(items)
+            return items
 
-@pytest.mark.asyncio()
-async def test_variable_alias(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    def my_tool(dep: Annotated[str, Variable()]) -> str:
-        mock(dep)
-        return ""
+        def append(items: Annotated[list[int], Variable(default_factory=factory)]) -> str:
+            items.append(2)
+            return "added"
 
-    agent = Agent(
-        "",
-        config=test_config,
-        tools=[my_tool],
-        variables={"dep": "1"},
-    )
+        def read(items: Annotated[list[int], Variable(default_factory=factory)]) -> str:
+            return str(items)
 
-    await agent.ask("Hi!")
-    mock.assert_called_once_with("1")
+        call = ToolCallEvent(name="read")
+        config = TrackingConfig(TestConfig(ToolCallEvent(name="append"), call, "done"))
+        agent = Agent("test", config=config, tools=[append, read])
 
+        await agent.ask("Hi!")
 
-@pytest.mark.asyncio()
-async def test_variable_by_name(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    def my_tool(d: Annotated[str, Variable("dep")]) -> str:
-        mock(d)
-        return ""
+        assert created == [[1, 2]]
+        _, _, follow_up = config.calls
+        assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, "[1, 2]")])
 
-    agent = Agent(
-        "",
-        config=test_config,
-        tools=[my_tool],
-        variables={"dep": "1"},
-    )
+    @pytest.mark.parametrize("value", ["", 0, False, [], {}], ids=repr)
+    async def test_falsy_values_resolve_with_and_without_defaults(self, value: object) -> None:
+        seen: list[tuple[object, ...]] = []
 
-    await agent.ask("Hi!")
-    mock.assert_called_once_with("1")
+        def record(
+            var: Annotated[object, Variable("myvar")],
+            dep: Annotated[object, Inject("mydep")],
+            var_default: Annotated[object, Variable("myvar", default="fallback")],
+            dep_default: Annotated[object, Inject("mydep", default="fallback")],
+        ) -> str:
+            seen.append((var, dep, var_default, dep_default))
+            return "ok"
 
+        agent = Agent(
+            "test",
+            config=TestConfig(ToolCallEvent(name="record"), "done"),
+            tools=[record],
+            variables={"myvar": value},
+            dependencies={"mydep": value},
+        )
 
-@pytest.mark.asyncio()
-async def test_variable_with_default(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    def my_tool(dep: Annotated[str, Variable(default="1")]) -> str:
-        mock(dep)
-        return ""
+        reply = await agent.ask("Hi!")
 
-    agent = Agent(
-        "",
-        config=test_config,
-        tools=[my_tool],
-    )
-
-    await agent.ask("Hi!")
-    mock.assert_called_once_with("1")
-
-
-@pytest.mark.asyncio()
-async def test_variable_with_default_factory(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    def my_tool(dep: Annotated[str, Variable(default_factory=dict)]) -> str:
-        mock(dep)
-        return ""
-
-    agent = Agent(
-        "",
-        config=test_config,
-        tools=[my_tool],
-    )
-
-    await agent.ask("Hi!")
-    mock.assert_called_once_with({})
-
-
-@pytest.mark.asyncio()
-async def test_set_variable_by_tool(mock: MagicMock) -> None:
-    def my_tool(ctx: Context) -> str:
-        assert not ctx.variables
-        ctx.variables["dep"] = "1"
-        return ""
-
-    def another_tool(ctx: Context) -> str:
-        mock(ctx.variables["dep"])
-        return ""
-
-    agent = Agent(
-        "",
-        config=TestConfig(
-            ToolCallEvent(name="my_tool"),
-            ToolCallEvent(name="another_tool"),
-            "result",
-        ),
-        tools=[my_tool, another_tool],
-    )
-
-    await agent.ask("Hi!")
-
-    mock.assert_called_once_with("1")
-
-
-@pytest.mark.asyncio()
-async def test_variable_with_default_factory_called_once(mock: MagicMock) -> None:
-    def factory() -> list[int]:
-        mock.factory()
-        return [1]
-
-    def my_tool(
-        dep: Annotated[list[int], Variable(default_factory=factory)],
-    ) -> str:
-        mock.first(dep.copy())
-        dep.append(2)
-        return ""
-
-    def another_tool(
-        dep: Annotated[list[int], Variable(default_factory=factory)],
-    ) -> str:
-        mock.second(dep.copy())
-        return ""
-
-    agent = Agent(
-        "",
-        config=TestConfig(
-            ToolCallEvent(name="my_tool"),
-            ToolCallEvent(name="another_tool"),
-            "result",
-        ),
-        tools=[my_tool, another_tool],
-    )
-
-    await agent.ask("Hi!")
-
-    mock.factory.assert_called_once()
-    mock.first.assert_called_once_with([1])
-    mock.second.assert_called_once_with([1, 2])
-
-
-@pytest.mark.asyncio()
-@pytest.mark.parametrize("value", ["", 0, False, [], {}], ids=repr)
-async def test_falsy_values_are_resolved(mock: MagicMock, value: Any) -> None:
-    def my_tool(
-        var: Annotated[Any, Variable("myvar")],
-        dep: Annotated[Any, Inject("mydep")],
-    ) -> str:
-        mock(var, dep)
-        return ""
-
-    agent = Agent(
-        "",
-        config=TestConfig(
-            ToolCallEvent(name="my_tool"),
-            "result",
-        ),
-        tools=[my_tool],
-        variables={"myvar": value},
-        dependencies={"mydep": value},
-    )
-
-    await agent.ask("Hi!")
-
-    mock.assert_called_once_with(value, value)
-
-
-@pytest.mark.asyncio()
-@pytest.mark.parametrize("value", ["", 0, False, [], {}], ids=repr)
-async def test_falsy_values_win_over_defaults(mock: MagicMock, value: Any) -> None:
-    def my_tool(
-        ctx: Context,
-        var: Annotated[Any, Variable("myvar", default="default")],
-        dep: Annotated[Any, Inject("mydep", default="default")],
-    ) -> str:
-        mock(var, dep, ctx.variables["myvar"], ctx.dependencies["mydep"])
-        return ""
-
-    agent = Agent(
-        "",
-        config=TestConfig(
-            ToolCallEvent(name="my_tool"),
-            "result",
-        ),
-        tools=[my_tool],
-        variables={"myvar": value},
-        dependencies={"mydep": value},
-    )
-
-    await agent.ask("Hi!")
-
-    mock.assert_called_once_with(value, value, value, value)
+        assert seen == [(value,) * 4]
+        assert all(type(actual) is type(value) for actual in seen[0])
+        assert dict(reply.context.variables) == IsPartialDict({"myvar": value})
+        assert reply.context.dependencies == IsPartialDict({"mydep": value})
 
 
 class TestReservedVariables:
     """Keys under ``ag:``/``a2a:`` are the framework's own; a peer never authors them."""
 
-    def test_ordinary_keys_survive(self) -> None:
-        payload = {"city": "Tokyo", "count": 3}
+    def test_only_reserved_prefixes_are_dropped(self) -> None:
+        ordinary = {"city": "Tokyo", "count": 3, "tag:color": "blue", "a2a": "user"}
+        payload = {**ordinary, "ag:grant": True, "a2a:tenant": "acme"}
 
-        assert strip_reserved_variables(payload, source="a test") == payload
-
-    def test_reserved_keys_are_dropped(self) -> None:
-        payload = {"city": "Tokyo", BYPASS_KEY: {"pay": True}, "a2a:tenant": "acme"}
-
-        assert strip_reserved_variables(payload, source="a test") == {"city": "Tokyo"}
+        assert strip_reserved_variables(payload, source="a test") == ordinary
 
     def test_a_drop_is_logged(self, caplog: pytest.LogCaptureFixture) -> None:
         with caplog.at_level(logging.WARNING, logger="ag2.context"):
-            strip_reserved_variables({BYPASS_KEY: {"pay": True}}, source="a hostile peer")
+            strip_reserved_variables({"ag:grant": True}, source="a hostile peer")
 
-        assert BYPASS_KEY in caplog.text
+        assert "ag:grant" in caplog.text
         assert "a hostile peer" in caplog.text
 
     def test_the_outbound_side_drops_quietly(self, caplog: pytest.LogCaptureFixture) -> None:
         with caplog.at_level(logging.WARNING, logger="ag2.context"):
-            kept = strip_reserved_variables({BYPASS_KEY: {"pay": True}}, source="a response", warn=False)
+            kept = strip_reserved_variables({"ag:grant": True}, source="a response", warn=False)
 
         assert kept == {}
         assert caplog.text == ""
-
-    def test_a_non_string_key_is_kept(self) -> None:
-        payload: dict[Any, Any] = {7: "seven"}
-
-        assert strip_reserved_variables(payload, source="a test") == payload

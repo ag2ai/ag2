@@ -455,6 +455,7 @@ files = [
     "test/a2ui",
     "test/acp",
     "test/ag_ui",
+    "test/agent",
     "test/conftest.py",
     "test/dynamic",
     "test/eval",

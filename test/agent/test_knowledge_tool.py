@@ -9,17 +9,20 @@ import json
 import pytest
 
 from ag2 import Agent
-from ag2.events import EventLogFailed, ModelMessage, ModelResponse, ToolCallEvent, ToolResultsEvent
+from ag2.events import EventLogFailed, ModelMessage, ModelResponse, ToolCallEvent, ToolResultEvent, ToolResultsEvent
 from ag2.knowledge import LOG_PREFIX, DefaultBootstrap, KnowledgePlugin, KnowledgeStore, MemoryKnowledgeStore
 from ag2.stream import MemoryStream
 from ag2.testing import TestConfig, TrackingConfig
+from ag2.tools.final import FunctionToolSchema
 
 
-async def knowledge_result(store: MemoryKnowledgeStore, **arguments: str) -> str:
-    config = TrackingConfig(TestConfig(ToolCallEvent(name="knowledge", arguments=json.dumps(arguments)), "done"))
-    reply = await Agent("test", config=config, plugins=[KnowledgePlugin(store)]).ask("Use knowledge")
-    results = [e for e in await reply.history.get_events() if isinstance(e, ToolResultsEvent)]
-    return results[0].results[0].result.parts[0].content
+async def assert_knowledge_result(store: MemoryKnowledgeStore, expected: str, **arguments: str) -> None:
+    call = ToolCallEvent(name="knowledge", arguments=json.dumps(arguments))
+    config = TrackingConfig(TestConfig(call, "done"))
+    await Agent("test", config=config, plugins=[KnowledgePlugin(store)]).ask("Use knowledge")
+
+    _, follow_up = config.calls
+    assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, expected)])
 
 
 @pytest.mark.asyncio
@@ -39,7 +42,7 @@ class TestKnowledgeTool:
     async def test_actions(self, arguments: dict[str, str], expected: str) -> None:
         store = MemoryKnowledgeStore()
         await store.write("/test.txt", "hello world")
-        assert await knowledge_result(store, **arguments) == expected
+        await assert_knowledge_result(store, expected, **arguments)
         if arguments["action"] == "delete":
             assert await store.read("/test.txt") is None
         if arguments.get("content"):
@@ -49,8 +52,9 @@ class TestKnowledgeTool:
         store = MemoryKnowledgeStore()
         await store.write("/dir/SKILL.md", "This directory stores artifacts.")
         await store.write("/dir/file1.txt", "data")
-        result = await knowledge_result(store, action="list", path="/dir/")
-        assert result == "This directory stores artifacts.\n---\nSKILL.md\nfile1.txt"
+        await assert_knowledge_result(
+            store, "This directory stores artifacts.\n---\nSKILL.md\nfile1.txt", action="list", path="/dir/"
+        )
 
 
 @pytest.mark.asyncio
@@ -63,8 +67,14 @@ class TestExposeToolFlag:
         config = TrackingConfig(TestConfig("ok"))
         agent = Agent("test", config=config, plugins=[KnowledgePlugin(store, expose_tool=expose)])
         await agent.ask("hi")
-        assert [s.function.name for s in config.calls[0].tools] == (["knowledge"] if expose else [])
-        assert config.calls[0].dependencies[KnowledgeStore] is store
+        [call] = config.calls
+        assert call.dependencies[KnowledgeStore] is store
+        if expose:
+            [schema] = call.tools
+            assert isinstance(schema, FunctionToolSchema)
+            assert schema.function.name == "knowledge"
+        else:
+            assert call.tools == ()
 
     async def test_default_bootstrap_omits_tool_instruction_when_unexposed(self) -> None:
         """The root SKILL.md should not tell the model about a tool that does not exist."""
@@ -109,7 +119,9 @@ class TestWriteEventLogFlag:
         await agent.ask("hi", stream=stream)
 
         path = f"{LOG_PREFIX}{stream.id}.jsonl"
-        assert await store.read(path) is not None
+        log = await store.read(path)
+        assert log is not None
+        assert '"hi"' in log and '"ok"' in log
 
     async def test_opt_out_skips_event_log(self) -> None:
         store = MemoryKnowledgeStore()
@@ -133,9 +145,6 @@ class _FailingStore(MemoryKnowledgeStore):
     ``/log/{stream_id}.jsonl``.
     """
 
-    def __init__(self) -> None:
-        super().__init__()
-
     async def write(self, path: str, content: str) -> None:
         if path.startswith(LOG_PREFIX) and path.endswith(".jsonl"):
             raise OSError("disk on fire")
@@ -143,25 +152,16 @@ class _FailingStore(MemoryKnowledgeStore):
 
 
 @pytest.mark.asyncio
-class TestEventLogFailedLifecycle:
-    async def test_failure_emits_stream_event(self) -> None:
-        store = _FailingStore()
-        stream = MemoryStream()
-        failures: list[EventLogFailed] = []
-        stream.where(EventLogFailed).subscribe(lambda e: failures.append(e))
+async def test_log_failure_emits_stream_event_without_losing_reply() -> None:
+    stream = MemoryStream()
+    failures: list[EventLogFailed] = []
+    stream.where(EventLogFailed).subscribe(lambda e: failures.append(e))
+    agent = Agent("log-fails", config=TestConfig("ok"), plugins=[KnowledgePlugin(store=_FailingStore())])
 
-        agent = Agent(
-            "log-fails",
-            config=TestConfig(ModelResponse(ModelMessage("ok"))),
-            plugins=[KnowledgePlugin(store=store)],
-        )
-        # Turn must still succeed even if log persistence fails.
-        await agent.ask("hi", stream=stream)
+    reply = await agent.ask("hi", stream=stream)
 
-        assert len(failures) == 1
-        assert failures[0].agent == "log-fails"
-        assert failures[0].error_type == "OSError"
-        assert "disk on fire" in failures[0].error
+    assert reply.body == "ok"
+    assert failures == [EventLogFailed(agent="log-fails", error_type="OSError", error="disk on fire")]
 
 
 @pytest.mark.asyncio
