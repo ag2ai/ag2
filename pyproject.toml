@@ -191,6 +191,7 @@ optionals = [
     "tenki>=1.4.0,<2",
     "boxd>=0.3.0,<1",
     "e2b>=2.0.0,<3",
+    "blinkvm>=1.0.4,<2",
     "tinyfish>=0.5,<0.6",
     "exa-py>=2.12.1,<3",
     "firecrawl-py>=4.53,<5",
@@ -223,6 +224,7 @@ docs = [
     "tenki>=1.4.0,<2",
     "boxd>=0.3.0,<1",
     "e2b>=2.0.0,<3",
+    "blinkvm>=1.0.4,<2",
     "exa-py>=2.12.1,<3",
     "firecrawl-py>=4.53,<5",
     "docker>=6.0.0,<8",                # Code execution tools are exposed in the public API by the optional `ag2.tools` module
@@ -294,6 +296,7 @@ types = [
     "nlip-sdk>=0.1.0,<1",
     "nlip-server>=0.1.3,<1",
     "e2b>=2.0.0,<3",
+    "blinkvm>=1.0.4,<2",
 ]
 
 lint = ["ruff==0.16.10", "codespell==2.4.3", "zizmor==1.30.1"]

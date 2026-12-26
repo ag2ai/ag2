@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.15' and sys_platform == 'linux'",
@@ -160,6 +160,7 @@ zai = [
 dev = [
     { name = "a2a-sdk", extra = ["sqlite"] },
     { name = "ag2", extra = ["a2a", "acp", "ag-ui", "anthropic", "dashscope", "ddgs", "elevenlabs", "gemini", "mcp", "mcp-ui", "metrics", "mistral", "ollama", "openai", "perplexity", "redis", "tavily", "tracing", "typesafe", "xai", "zai"] },
+    { name = "blinkvm" },
     { name = "boxd" },
     { name = "codespell" },
     { name = "daytona" },
@@ -213,6 +214,7 @@ dev = [
 ]
 docs = [
     { name = "ag2", extra = ["a2a", "ag-ui", "anthropic", "dashscope", "ddgs", "gemini", "metrics", "mistral", "ollama", "openai", "perplexity", "redis", "tavily", "tracing", "xai"] },
+    { name = "blinkvm" },
     { name = "boxd" },
     { name = "daytona" },
     { name = "docker" },
@@ -252,6 +254,7 @@ optionals = [
     { name = "a2a-sdk", extra = ["signing", "sqlite", "telemetry"] },
     { name = "ag2", extra = ["a2a", "a2ui", "acp", "ag-ui", "anthropic", "bedrock", "dashscope", "ddgs", "elevenlabs", "gemini", "mcp", "mcp-ui", "metrics", "mistral", "ollama", "openai", "perplexity", "redis", "tavily", "tracing", "typesafe", "xai", "zai"] },
     { name = "agent-client-protocol", extra = ["http"] },
+    { name = "blinkvm" },
     { name = "boxd" },
     { name = "daytona" },
     { name = "docker" },
@@ -294,6 +297,7 @@ test-core = [
 types = [
     { name = "a2a-sdk", extra = ["sqlite"] },
     { name = "ag2", extra = ["a2a", "acp", "ag-ui", "anthropic", "dashscope", "ddgs", "elevenlabs", "gemini", "mcp", "mcp-ui", "metrics", "mistral", "ollama", "openai", "perplexity", "redis", "typesafe", "xai", "zai"] },
+    { name = "blinkvm" },
     { name = "boxd" },
     { name = "daytona" },
     { name = "dirty-equals" },
@@ -385,6 +389,7 @@ dev = [
     { name = "ag2", extras = ["tavily", "ddgs", "perplexity"] },
     { name = "ag2", extras = ["tracing"] },
     { name = "ag2", extras = ["xai"] },
+    { name = "blinkvm", specifier = ">=1.0.4,<2" },
     { name = "boxd", specifier = ">=0.3.0,<1" },
     { name = "codespell", specifier = "==2.4.3" },
     { name = "daytona", specifier = ">=0.171.0,<1" },
@@ -450,6 +455,7 @@ docs = [
     { name = "ag2", extras = ["tavily", "ddgs", "perplexity"] },
     { name = "ag2", extras = ["tracing"] },
     { name = "ag2", extras = ["xai"] },
+    { name = "blinkvm", specifier = ">=1.0.4,<2" },
     { name = "boxd", specifier = ">=0.3.0,<1" },
     { name = "daytona", specifier = ">=0.171.0,<1" },
     { name = "docker", specifier = ">=6.0.0,<8" },
@@ -509,6 +515,7 @@ optionals = [
     { name = "ag2", extras = ["xai"] },
     { name = "ag2", extras = ["zai"] },
     { name = "agent-client-protocol", extras = ["http"] },
+    { name = "blinkvm", specifier = ">=1.0.4,<2" },
     { name = "boxd", specifier = ">=0.3.0,<1" },
     { name = "daytona", specifier = ">=0.171.0,<1" },
     { name = "docker", specifier = ">=6.0.0,<8" },
@@ -556,6 +563,7 @@ types = [
     { name = "ag2", extras = ["mcp-ui"] },
     { name = "ag2", extras = ["openai", "anthropic", "gemini", "mistral", "xai", "zai", "ollama", "dashscope", "typesafe", "elevenlabs", "a2a", "ag-ui", "acp"] },
     { name = "ag2", extras = ["redis", "metrics"] },
+    { name = "blinkvm", specifier = ">=1.0.4,<2" },
     { name = "boxd", specifier = ">=0.3.0,<1" },
     { name = "daytona", specifier = ">=0.171.0,<1" },
     { name = "dirty-equals", specifier = ">=0.11,<0.12" },
@@ -1021,6 +1029,24 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/9a/6e/026678aa5a830e07cd9498a05d3e7e650a4f56a42f267a53d22bcda1bdc9/bidict-0.23.1.tar.gz", hash = "sha256:03069d763bc387bbd20e7d49914e75fc4132a41937fa3405417e1a5a2d006d71", size = 29093, upload-time = "2024-02-18T19:09:05.748Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/99/37/e8730c3587a65eb5645d4aba2d27aae48e8003614d6aaf15dda67f702f1f/bidict-0.23.1-py3-none-any.whl", hash = "sha256:5dae8d4d79b552a71cbabc7deb25dfe8ce710b17ff41711e13010ead2abfc3e5", size = 32764, upload-time = "2024-02-18T19:09:04.156Z" },
+]
+
+[[package]]
+name = "blinkvm"
+version = "1.0.9"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "httpx" },
+    { name = "websockets" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/2b/1c/b0645bdb61ab09934b24fa55da13c5e02ad2b62de3e930fedbe34adb1d0a/blinkvm-1.0.9.tar.gz", hash = "sha256:958e572e99f4d05e4c5a53bd1849d6530556ed5d0299ca3749d8d023d440ffce", size = 112914, upload-time = "2026-12-18T16:06:40.329Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/40/e7/306c621d4d156bdb7ba8ec2e4fcd9c56582251e9724ecd8ef12c0be13a3d/blinkvm-1.0.9-py3-none-macosx_10_12_x86_64.whl", hash = "sha256:f2eb154225f27a53c0adc9f66849074e4d5314e861b5161be17ccaf27e9512a8", size = 3304546, upload-time = "2026-12-18T16:06:30.649Z" },
+    { url = "https://files.pythonhosted.org/packages/54/ed/9369e9256e81960b8bdbf7024cf3997ccf7ebb6f81f7dcb37846847efd33/blinkvm-1.0.9-py3-none-macosx_11_0_arm64.whl", hash = "sha256:03f04df6515f25fa89046fb7b5d035499d10c99fd96cbf218f7ec1a2b4519a85", size = 3043688, upload-time = "2026-12-18T16:06:32.762Z" },
+    { url = "https://files.pythonhosted.org/packages/a4/76/5f42939f79ee088a35c917d5a75ca8f1a8e592a41b16650d6e9f69f3600a/blinkvm-1.0.9-py3-none-manylinux_2_17_aarch64.musllinux_1_1_aarch64.whl", hash = "sha256:fb853a522df579f3337c708f0a7a50cd3eecafed90028511f0bbcac7744d26cc", size = 2954420, upload-time = "2026-12-18T16:06:34.375Z" },
+    { url = "https://files.pythonhosted.org/packages/4e/f3/faf345d61240a847e7363867637d4d831757d0c560339f395eacef68fff9/blinkvm-1.0.9-py3-none-manylinux_2_17_x86_64.musllinux_1_1_x86_64.whl", hash = "sha256:81caf817f8d755146b02be392fc8c6c2d789bc1f97e7d511bbc4d93de76fedeb", size = 3276073, upload-time = "2026-12-18T16:06:35.914Z" },
+    { url = "https://files.pythonhosted.org/packages/1c/36/880d4beff4a8d694f95da9ee48015b413e31d2f73c2f967bc9b6017f3917/blinkvm-1.0.9-py3-none-win_amd64.whl", hash = "sha256:5f43e376863e757308943c86bbbe4b55c50c310f79f6fdc6924293658ab4e4bd", size = 3358529, upload-time = "2026-12-18T16:06:37.233Z" },
+    { url = "https://files.pythonhosted.org/packages/b1/97/3a8fd188940eae564c51653975a8d257321a514a44589869e40fc288d7c4/blinkvm-1.0.9-py3-none-win_arm64.whl", hash = "sha256:eaeaed2e9e2971c0704f43ea117db615cfecd49bf44b8138ad086ae92bb035cd", size = 2999519, upload-time = "2026-12-18T16:06:38.993Z" },
 ]
 
 [[package]]
