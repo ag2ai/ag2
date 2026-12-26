@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
-from typing import Any
 
 from fast_depends.pydantic import PydanticSerializer
 from google.genai import types
@@ -13,11 +12,11 @@ from ag2.config.gemini.mappers import convert_messages
 from ag2.events import ModelResponse, ToolCallsEvent
 
 
-def _decode_gemini_calls(data: list[dict[str, Any]]) -> list[GeminiToolCallEvent]:
+def _decode_gemini_calls(data: list[dict[str, object]]) -> list[GeminiToolCallEvent]:
     return [GeminiToolCallEvent.from_dict(call) for call in data]
 
 
-def _decode_gemini_tool_calls(data: dict[str, Any]) -> ToolCallsEvent:
+def _decode_gemini_tool_calls(data: dict[str, object]) -> ToolCallsEvent:
     return ToolCallsEvent.from_dict(data, field_decoders={"calls": _decode_gemini_calls})
 
 

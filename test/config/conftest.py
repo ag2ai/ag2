@@ -2,22 +2,18 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
 import pytest_asyncio
 
-from ag2 import Agent, Context, MemoryStream, ToolResult, events, testing, tool
-from ag2.events import BaseEvent
-from ag2.tools.builtin.tool_search import ToolSearchTool
-from ag2.tools.schemas import ToolSchema
+from ag2 import Agent, Context, MemoryStream, ToolResult, tool
+from ag2.events import BaseEvent, ToolCallEvent
+from ag2.testing import TestConfig
+from test.config._helpers import recording
 
 
-def _lookup(order_id: str) -> str:
-    return order_id
-
-
-@pytest_asyncio.fixture
-async def tool_search_schema(context: Context) -> ToolSchema:
-    [schema, *_] = await ToolSearchTool(_lookup).schemas(context)
-    return schema
+@pytest.fixture
+def events(context: Context) -> list[BaseEvent]:
+    return recording(context.stream)
 
 
 @tool
@@ -38,9 +34,9 @@ async def final_turn_history() -> list[BaseEvent]:
     the first turn ends on the forced reply ``"sent"``; the second turn answers
     ``"second reply"``. Each mapper must replay both tool results exactly once.
     """
-    calls = [events.ToolCallEvent("finish", id="final-call"), events.ToolCallEvent("lookup", id="lookup-call")]
+    calls = [ToolCallEvent("finish", id="final-call"), ToolCallEvent("lookup", id="lookup-call")]
     stream = MemoryStream()
-    agent = Agent("assistant", config=testing.TestConfig(calls, "second reply"), tools=[finish, lookup])
+    agent = Agent("assistant", config=TestConfig(calls, "second reply"), tools=[finish, lookup])
 
     reply = await agent.ask("first turn", stream=stream)
     await reply.ask("second turn")
