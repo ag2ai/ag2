@@ -375,6 +375,20 @@ class TestStreaming:
 
         assert response.tool_calls.calls == [ToolCallEvent(id="tc_1", name="search_docs", arguments='{"query":"x"}')]
 
+    async def test_tool_calls_continue_when_index_is_omitted(self) -> None:
+        """A continuation fragment without an index belongs to the previous call."""
+        chat = FakeChat(
+            stream_chunks=[
+                make_stream_chunk(tool_calls=[make_tool_call(arguments='{"query":')]),
+                make_stream_chunk(tool_calls=[make_tool_call(call_id="", name="", arguments='"x"}')]),
+                make_stream_chunk(finish_reason="tool_calls"),
+            ]
+        )
+
+        response = await _ask(_make_client(chat, streaming=True))
+
+        assert response.tool_calls.calls == [ToolCallEvent(id="tc_1", name="search_docs", arguments='{"query":"x"}')]
+
     async def test_incomplete_tool_call_is_dropped(self) -> None:
         """A call that never receives an id or name cannot be dispatched."""
         chat = FakeChat(stream_chunks=[make_stream_chunk(tool_calls=[make_tool_call(index=0, call_id="", name="")])])
