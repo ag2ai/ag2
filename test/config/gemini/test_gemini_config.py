@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -72,13 +73,18 @@ async def check_gemini_routes() -> None:
 
 
 def test_gemini_generation_and_files_override_vertex_environment() -> None:
+    env = {"GOOGLE_GENAI_USE_VERTEXAI": "true"}
+    # Windows needs SystemRoot to initialize Winsock when importing asyncio.
+    if system_root := os.getenv("SYSTEMROOT"):
+        env["SYSTEMROOT"] = system_root
+
     subprocess.run(
         [
             sys.executable,
             "-c",
             f"import asyncio; from {__name__} import check_gemini_routes; asyncio.run(check_gemini_routes())",
         ],
-        env={"GOOGLE_GENAI_USE_VERTEXAI": "true"},
+        env=env,
         check=True,
     )
 
