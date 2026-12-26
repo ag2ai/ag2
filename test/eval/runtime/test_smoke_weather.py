@@ -20,6 +20,7 @@ import json
 from pathlib import Path
 
 import pytest
+from dirty_equals import IsPartialDict
 
 pytest.importorskip("opentelemetry.sdk")
 
@@ -155,9 +156,9 @@ async def test_smoke_weather_end_to_end(tmp_path: Path) -> None:
 
     data = json.loads(expected_path.read_text(encoding="utf-8"))
     _assert_schema_0_2(data)
-    assert data["suite"]["size"] == 5
+    assert data["suite"] == IsPartialDict({"size": 5})
     assert len(data["tasks"]) == 5
-    assert data["aggregates"]["pass_rate"]["tool_called[get_weather]"] == 1.0
+    assert data["aggregates"] == IsPartialDict({"pass_rate": IsPartialDict({"tool_called[get_weather]": 1.0})})
 
 
 def _assert_schema_0_2(data: dict) -> None:
@@ -180,7 +181,7 @@ def _assert_schema_0_2(data: dict) -> None:
     ):
         assert key in data, f"missing top-level key: {key}"
 
-    assert {"name", "size", "source"} <= data["suite"].keys()
+    assert {"name", "size", "source"}.issubset(data["suite"])
 
     for task in data["tasks"]:
         for key in (
@@ -196,7 +197,7 @@ def _assert_schema_0_2(data: dict) -> None:
             "feedback",
         ):
             assert key in task, f"missing per-task key: {key}"
-        assert {"input", "output", "cache_creation", "cache_read"} <= task["tokens"].keys()
+        assert {"input", "output", "cache_creation", "cache_read"}.issubset(task["tokens"])
         for fb in task["feedback"]:
             assert {"key", "score", "value", "comment"} <= fb.keys()
         for event in task["events"]:
