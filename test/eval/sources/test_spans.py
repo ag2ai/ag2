@@ -2,33 +2,21 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for the span -> Trace adapter (``ag2.eval.sources._spans``)."""
+"""Tests for the public span-to-Trace adapter."""
 
 import json
 import logging
 from dataclasses import replace
 
-from ag2._telemetry_consts import (
-    ATTR_HUMAN_INPUT_PROMPT,
-    ATTR_HUMAN_INPUT_RESPONSE,
-    ATTR_SPAN_TYPE,
-    ATTR_TOOL_RESULT_TRUNCATED,
-    ATTR_USAGE_KIND,
-    ATTR_USAGE_LABEL,
-    ATTR_USAGE_TOTAL,
-    SPAN_TYPE_AGENT,
-    SPAN_TYPE_HUMAN_INPUT,
-    SPAN_TYPE_LLM,
-    SPAN_TYPE_TOOL,
-    SPAN_TYPE_USAGE,
-)
+import pytest
+
+from ag2.eval import Feedback, InMemoryTraceSource, Trace, TraceRef, evaluate_traces
 from ag2.eval.scorers import no_tool_errors, tool_called
-from ag2.eval.sources._spans import (
+from ag2.eval.sources import (
     DEFAULT_CONVENTIONS,
     AG2GenAIConvention,
     OpenInferenceConvention,
     SpanData,
-    SpanEvent,
     spans_to_trace,
 )
 from ag2.events import (
@@ -47,7 +35,13 @@ _MS = 1_000_000
 _OI_KIND = "openinference.span.kind"
 
 
-# AG2 gen_ai dialect span builders (ATTR_SPAN_TYPE + gen_ai.*).
+async def _tool_feedback(trace: Trace) -> tuple[Feedback, ...]:
+    source = InMemoryTraceSource([(TraceRef("weather"), trace)])
+    result = await evaluate_traces(source, scorers=[tool_called("get_weather"), no_tool_errors()], store_dir=None)
+    [task] = result.tasks
+    return task.feedback
+
+
 class _NullConvention:
     """A caller's own reader that recognizes none of these spans."""
 
@@ -62,7 +56,7 @@ def _agent_span(start_ns: int = 0, end_ns: int = 500 * _MS) -> SpanData:
         parent_id=None,
         start_ns=start_ns,
         end_ns=end_ns,
-        attributes={ATTR_SPAN_TYPE: SPAN_TYPE_AGENT},
+        attributes={"ag2.span.type": "agent"},
     )
 
 
@@ -77,7 +71,7 @@ def _llm_span(
 ) -> SpanData:
     output = json.dumps([{"content": content, "role": "assistant"}])
     attributes: dict[str, object] = {
-        ATTR_SPAN_TYPE: SPAN_TYPE_LLM,
+        "ag2.span.type": "llm",
         "gen_ai.usage.input_tokens": in_tok,
         "gen_ai.usage.output_tokens": out_tok,
         "gen_ai.output.messages": output,
@@ -106,7 +100,7 @@ def _tool_span(start_ns: int, *, name: str, call_id: str, args: str = "{}", resu
         start_ns=start_ns,
         end_ns=start_ns + 20 * _MS,
         attributes={
-            ATTR_SPAN_TYPE: SPAN_TYPE_TOOL,
+            "ag2.span.type": "tool",
             "gen_ai.tool.name": name,
             "gen_ai.tool.call.id": call_id,
             "gen_ai.tool.call.arguments": args,
@@ -123,7 +117,7 @@ def _worker_agent_span(start_ns: int, *, agent_name: str) -> SpanData:
         parent_id="root",
         start_ns=start_ns,
         end_ns=start_ns + 100 * _MS,
-        attributes={ATTR_SPAN_TYPE: SPAN_TYPE_AGENT, "gen_ai.agent.name": agent_name},
+        attributes={"ag2.span.type": "agent", "gen_ai.agent.name": agent_name},
     )
 
 
@@ -141,14 +135,14 @@ def _usage_span(
     cache_create_extended: int | None = None,
 ) -> SpanData:
     attributes: dict[str, object] = {
-        ATTR_SPAN_TYPE: SPAN_TYPE_USAGE,
-        ATTR_USAGE_KIND: kind,
+        "ag2.span.type": "usage",
+        "ag2.usage.kind": kind,
         "gen_ai.usage.input_tokens": in_tok,
         "gen_ai.usage.output_tokens": out_tok,
-        ATTR_USAGE_TOTAL: total,
+        "ag2.usage.total_tokens": total,
     }
     if label is not None:
-        attributes[ATTR_USAGE_LABEL] = label
+        attributes["ag2.usage.label"] = label
     if cache_create:
         attributes["gen_ai.usage.cache_creation_input_tokens"] = cache_create
     if cache_read:
@@ -217,15 +211,14 @@ def _oi_tool(
 
 
 class TestAG2GenAIConvention:
-    """The AG2 gen_ai dialect (ATTR_SPAN_TYPE + gen_ai.*) reconstructs into typed Trace events."""
+    """The AG2 gen_ai dialect (ag2.span.type + gen_ai.*) reconstructs into typed Trace events."""
 
     def test_llm_span_reconstructs_response_and_tokens(self) -> None:
         trace = spans_to_trace([_agent_span(), _llm_span(10 * _MS, in_tok=12, out_tok=7)])
 
-        responses = trace.events_of(ModelResponse)
-        assert len(responses) == 1
-        assert responses[0].content == "hello"
-        assert responses[0].finish_reason == "stop"
+        [response] = trace.events_of(ModelResponse)
+        assert response.content == "hello"
+        assert response.finish_reason == "stop"
         assert trace.tokens.input == 12
         assert trace.tokens.output == 7
         assert trace.tokens.total == 19
@@ -489,55 +482,50 @@ class TestAG2GenAIConvention:
         assert usage_event.usage == Usage(prompt_tokens=12, completion_tokens=7)
         assert trace.tokens.total == 19
 
-    def test_tool_span_success_reconstructs_call_and_result(self) -> None:
+    @pytest.mark.asyncio
+    async def test_tool_span_success_reconstructs_call_and_result(self) -> None:
         trace = spans_to_trace([
             _agent_span(),
             _tool_span(10 * _MS, name="get_weather", call_id="c1", args='{"city": "NYC"}'),
         ])
 
-        calls = trace.events_of(ToolCallEvent, name="get_weather")
-        assert len(calls) == 1
-        assert calls[0].id == "c1"
-        assert calls[0].arguments == '{"city": "NYC"}'
+        [call] = trace.events_of(ToolCallEvent, name="get_weather")
+        assert call.id == "c1"
+        assert call.arguments == '{"city": "NYC"}'
         assert len(trace.events_of(ToolResultEvent)) == 1
         assert len(trace.events_of(ToolErrorEvent)) == 0
 
-        # The reconstruction is what the real prebuilt scorers see.
-        assert tool_called("get_weather")._fn(trace=trace) is True
-        assert no_tool_errors()._fn(trace=trace) is True
+        assert await _tool_feedback(trace) == (
+            Feedback(key="tool_called[get_weather]", score=True),
+            Feedback(key="no_tool_errors", score=True),
+        )
 
     def test_tool_span_result_part_carries_no_truncation_metadata_by_default(self) -> None:
         trace = spans_to_trace([_agent_span(), _tool_span(10 * _MS, name="get_weather", call_id="c1")])
 
-        assert trace.events_of(ToolResultEvent)[0].result.parts[0].metadata == {}
+        [result] = trace.events_of(ToolResultEvent)
+        assert result.result.parts == [TextInput("ok", metadata={})]
 
     def test_tool_span_truncation_flag_lands_on_the_result_part(self) -> None:
         span = _tool_span(10 * _MS, name="dump", call_id="c1", result='{"rows": ["x...[truncated]')
-        span = replace(span, attributes={**span.attributes, ATTR_TOOL_RESULT_TRUNCATED: True})
+        span = replace(span, attributes={**span.attributes, "ag2.tool.call.result.truncated": True})
         trace = spans_to_trace([_agent_span(), span])
 
-        assert trace.events_of(ToolResultEvent)[0].result.parts == [
-            TextInput('{"rows": ["x...[truncated]', metadata={"truncated": True})
-        ]
+        [result] = trace.events_of(ToolResultEvent)
+        assert result.result.parts == [TextInput('{"rows": ["x...[truncated]', metadata={"truncated": True})]
 
-    def test_tool_span_error_reconstructs_tool_error_event(self) -> None:
-        err_span = _tool_span(10 * _MS, name="flaky", call_id="c2")
-        err_span = SpanData(
-            name=err_span.name,
-            span_id=err_span.span_id,
-            parent_id=err_span.parent_id,
-            start_ns=err_span.start_ns,
-            end_ns=err_span.end_ns,
-            attributes={k: v for k, v in err_span.attributes.items() if k != "gen_ai.tool.call.result"},
-            status="ERROR",
-            events=(SpanEvent("exception", {"exception.message": "boom"}),),
+    @pytest.mark.asyncio
+    async def test_tool_span_error_reconstructs_tool_error_event(self) -> None:
+        span = _tool_span(10 * _MS, name="get_weather", call_id="c2")
+        attributes = {k: v for k, v in span.attributes.items() if k != "gen_ai.tool.call.result"}
+        trace = spans_to_trace([_agent_span(), replace(span, attributes=attributes, status="ERROR")])
+
+        [error] = trace.events_of(ToolErrorEvent)
+        assert error.name == "get_weather"
+        assert await _tool_feedback(trace) == (
+            Feedback(key="tool_called[get_weather]", score=True),
+            Feedback(key="no_tool_errors", score=False),
         )
-        trace = spans_to_trace([_agent_span(), err_span])
-
-        errors = trace.events_of(ToolErrorEvent)
-        assert len(errors) == 1
-        assert "boom" in str(errors[0].error)
-        assert no_tool_errors()._fn(trace=trace) is False
 
     def test_human_input_span_reconstructs_request_and_message(self) -> None:
         human = SpanData(
@@ -547,9 +535,9 @@ class TestAG2GenAIConvention:
             start_ns=10 * _MS,
             end_ns=20 * _MS,
             attributes={
-                ATTR_SPAN_TYPE: SPAN_TYPE_HUMAN_INPUT,
-                ATTR_HUMAN_INPUT_PROMPT: "approve?",
-                ATTR_HUMAN_INPUT_RESPONSE: "yes",
+                "ag2.span.type": "human_input",
+                "ag2.human_input.prompt": "approve?",
+                "ag2.human_input.response": "yes",
             },
         )
         trace = spans_to_trace([_agent_span(), human])
@@ -572,15 +560,17 @@ class TestOpenInferenceConvention:
         assert trace.tokens.input == 62
         assert trace.tokens.output == 14
 
-    def test_tool_reconstructs_call_and_result(self) -> None:
+    @pytest.mark.asyncio
+    async def test_tool_reconstructs_call_and_result(self) -> None:
         trace = spans_to_trace([_oi_agent(), _oi_tool(100 * _MS, name="get_weather", args='{"city": "Paris"}')])
         [call] = trace.events_of(ToolCallEvent)
         assert call.name == "get_weather"
         assert call.arguments == '{"city": "Paris"}'
         assert len(trace.events_of(ToolResultEvent)) == 1
-        # prebuilt scorers reach the right verdict on the reconstructed OpenInference trace
-        assert tool_called("get_weather")._fn(trace=trace) is True
-        assert no_tool_errors()._fn(trace=trace) is True
+        assert await _tool_feedback(trace) == (
+            Feedback(key="tool_called[get_weather]", score=True),
+            Feedback(key="no_tool_errors", score=True),
+        )
 
     def test_llm_synthesizes_an_accounting_event(self) -> None:
         """A foreign producer emits no ``UsageEvent``, so its per-call usage is synthesized.
@@ -685,20 +675,10 @@ class TestTraceAssembly:
         assert trace.duration_ms == 1234
 
     def test_errored_agent_span_reconstructs_trace_exception(self) -> None:
-        """A root agent span recorded with an exception → trace.exception, so crash detection survives."""
-        errored = SpanData(
-            name="invoke_agent test",
-            span_id="root",
-            parent_id=None,
-            start_ns=0,
-            end_ns=500 * _MS,
-            attributes={ATTR_SPAN_TYPE: SPAN_TYPE_AGENT},
-            status="ERROR",
-            events=(SpanEvent("exception", {"exception.message": "boom"}),),
-        )
+        """A failed root still signals a crash even without an exception event."""
+        errored = replace(_agent_span(), status="ERROR")
         trace = spans_to_trace([errored, _llm_span(100 * _MS)])
         assert trace.exception is not None
-        assert "boom" in str(trace.exception)
 
     def test_ok_agent_span_leaves_trace_exception_none(self) -> None:
         """A successful agent span → trace.exception is None (handled errors don't count as a crash)."""

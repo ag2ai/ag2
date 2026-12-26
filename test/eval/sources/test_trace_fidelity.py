@@ -6,7 +6,7 @@
 Trace captured from the in-memory event stream, on what scorers actually read.
 
 Runs a real (mocked-LLM) agent with ``TelemetryMiddleware`` while capturing
-both the live event stream (``EventCapture`` — the runner's substrate) and the
+both the live event stream (via a public observer) and the
 emitted spans. The two Traces are compared on scorer-relevant projections, so
 a divergence between what telemetry emits and what scorers expect surfaces here
 rather than silently scoring a replayed trace incorrectly.
@@ -22,11 +22,11 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from ag2 import Agent
-from ag2.eval import readable_spans_to_trace
-from ag2.eval.runtime._capture import EventCapture
+from ag2.eval import Feedback, InMemoryTraceSource, TraceRef, evaluate_traces, readable_spans_to_trace
 from ag2.eval.scorers import no_tool_errors, tool_called
 from ag2.eval.trace import TokenUsage, Trace
 from ag2.events import (
+    BaseEvent,
     ModelMessage,
     ModelResponse,
     TextInput,
@@ -37,13 +37,20 @@ from ag2.events import (
     UsageEvent,
 )
 from ag2.middleware.builtin.telemetry import TelemetryMiddleware
+from ag2.observers import observer
 from ag2.testing import TestConfig
 from ag2.tools import tool
 from ag2.usage import UsageReport
 
 
-def _live_trace(capture: EventCapture) -> Trace:
-    return Trace(events=capture.events, exception=None, duration_ms=0)
+async def _live_trace(agent: Agent, prompt: str) -> Trace:
+    events: list[BaseEvent] = []
+
+    async def record(event: BaseEvent) -> None:
+        events.append(event)
+
+    await agent.ask(prompt, observers=[observer(callback=record, sync_to_thread=False)])
+    return Trace(events=events, exception=None, duration_ms=0)
 
 
 @pytest.mark.asyncio
@@ -97,18 +104,14 @@ async def test_llm_only_run_tokens_and_response_match(otel_provider) -> None:
         ),
         middleware=[TelemetryMiddleware(tracer_provider=provider, agent_name="assistant", model_name="mock")],
     )
-    capture = EventCapture()
 
-    await agent.ask("Hi", observers=[capture])
-
-    live = _live_trace(capture)
+    live = await _live_trace(agent, "Hi")
     spans = readable_spans_to_trace(exporter.get_finished_spans())
 
-    assert len(spans.events_of(ModelResponse)) == len(live.events_of(ModelResponse))
-    assert spans.tokens == live.tokens
-    assert spans.tokens.input == 11
-    assert spans.tokens.output == 4
-    assert spans.events_of(ModelResponse)[-1].content == live.events_of(ModelResponse)[-1].content
+    assert spans.tokens == live.tokens == TokenUsage(input=11, output=4)
+    [response] = spans.events_of(ModelResponse)
+    [original] = live.events_of(ModelResponse)
+    assert response.content == original.content == "Hello there!"
 
 
 @pytest.mark.asyncio()
@@ -125,11 +128,8 @@ async def test_tool_run_tool_calls_and_results_match(otel_provider) -> None:
         tools=[get_weather],
         middleware=[TelemetryMiddleware(tracer_provider=provider, agent_name="weather", model_name="mock")],
     )
-    capture = EventCapture()
 
-    await agent.ask("Weather in NYC?", observers=[capture])
-
-    live = _live_trace(capture)
+    live = await _live_trace(agent, "Weather in NYC?")
     spans = readable_spans_to_trace(exporter.get_finished_spans())
 
     def calls(trace: Trace) -> list[tuple[str, str]]:
@@ -140,9 +140,14 @@ async def test_tool_run_tool_calls_and_results_match(otel_provider) -> None:
     assert len(spans.events_of(ToolResultEvent)) == len(live.events_of(ToolResultEvent)) == 1
     assert len(spans.events_of(ToolErrorEvent)) == len(live.events_of(ToolErrorEvent)) == 0
 
-    # Prebuilt scorers reach the same verdict on both Traces.
-    assert tool_called("get_weather")._fn(trace=spans) == tool_called("get_weather")._fn(trace=live) is True
-    assert no_tool_errors()._fn(trace=spans) == no_tool_errors()._fn(trace=live) is True
+    source = InMemoryTraceSource([(TraceRef("live"), live), (TraceRef("spans"), spans)])
+    result = await evaluate_traces(source, scorers=[tool_called("get_weather"), no_tool_errors()], store_dir=None)
+    [original, reconstructed] = result.tasks
+    assert original.feedback == reconstructed.feedback
+    assert reconstructed.feedback == (
+        Feedback(key="tool_called[get_weather]", score=True),
+        Feedback(key="no_tool_errors", score=True),
+    )
 
 
 @pytest.mark.asyncio()
@@ -220,11 +225,8 @@ async def test_accounting_events_survive_the_span_round_trip(otel_provider) -> N
         ),
         middleware=[TelemetryMiddleware(tracer_provider=provider, agent_name="assistant", model_name="mock")],
     )
-    capture = EventCapture()
 
-    await agent.ask("Hi", observers=[capture])
-
-    live = _live_trace(capture)
+    live = await _live_trace(agent, "Hi")
     spans = readable_spans_to_trace(exporter.get_finished_spans())
 
     def accounting(trace: Trace) -> list[tuple[str, Usage]]:
@@ -266,9 +268,8 @@ async def test_extended_cache_writes_survive_the_span_round_trip(otel_provider, 
 async def test_delegated_spend_survives_the_span_round_trip(otel_provider) -> None:
     """Sub-agent spend is the majority of a delegating agent's bill.
 
-    The worker is deliberately uninstrumented — the rollup on the parent's
-    stream is what carries its spend, and the parent's telemetry is what
-    records it.
+    The worker is deliberately uninstrumented. Its usage reaches the parent's
+    stream, where the parent's telemetry records it.
     """
     exporter, provider = otel_provider
     worker = Agent(
@@ -289,11 +290,8 @@ async def test_delegated_spend_survives_the_span_round_trip(otel_provider) -> No
         tools=[worker.as_tool(description="Delegate research")],
         middleware=[TelemetryMiddleware(tracer_provider=provider, agent_name="coordinator", model_name="mock")],
     )
-    capture = EventCapture()
 
-    await coordinator.ask("Tell me about X", observers=[capture])
-
-    live = _live_trace(capture)
+    live = await _live_trace(coordinator, "Tell me about X")
     spans = readable_spans_to_trace(exporter.get_finished_spans())
 
     def by_kind(trace: Trace) -> dict[str, int]:
@@ -340,8 +338,7 @@ async def test_public_bridge_reconstructs_a_tool_run_end_to_end(otel_provider) -
     calls = trace.events_of(ToolCallEvent)
     assert [(c.name, c.arguments) for c in calls] == [("lookup_order", '{"order_id": "A-42"}')]
 
-    results = trace.events_of(ToolResultEvent)
-    assert len(results) == 1
-    assert results[0].name == "lookup_order"
-    assert "A-42 shipped" in str(results[0].result)
+    [result] = trace.events_of(ToolResultEvent)
+    assert result.name == "lookup_order"
+    assert "A-42 shipped" in str(result.result)
     assert len(trace.events_of(ToolErrorEvent)) == 0
