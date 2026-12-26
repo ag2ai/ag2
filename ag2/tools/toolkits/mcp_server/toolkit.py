@@ -5,6 +5,7 @@
 import asyncio
 import base64
 import hashlib
+import json
 from collections.abc import AsyncGenerator, Iterable
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
 from copy import copy, deepcopy
@@ -518,17 +519,46 @@ def _resolve_value(value: Any, context: "Context") -> Any:
 
 
 def _endpoint(config: AnyMCPConfig) -> str:
-    """Which server a resolved ``config`` reaches, without the secrets a URL or argv may carry.
+    """Which server a resolved ``config`` reaches, without the secrets a URL, headers, or env may carry.
 
-    An HTTP server is its URL minus credentials and query; a stdio server is its
-    command plus a digest of its arguments.
+    An HTTP server is its URL minus credentials and query, plus a digest when
+    credentials, headers, query parameters, or proxy settings distinguish it.
+    A stdio server is its command plus a digest of its arguments, working
+    directory, and environment variables.
     """
     if isinstance(config, MCPStdioServerConfig):
         argv = config.args if isinstance(config.args, list) else []
-        args = hashlib.sha256("\0".join(argv).encode()).hexdigest()[:12]
-        return f"{config.command}#{args}"
+        cwd = str(config.cwd) if config.cwd is not None else None
+        env = sorted(config.env.items()) if isinstance(config.env, dict) else None
+        payload = json.dumps({"args": argv, "cwd": cwd, "env": env}, separators=(",", ":"))
+        digest = hashlib.sha256(payload.encode()).hexdigest()[:16]
+        return f"{config.command}#{digest}"
+
     url = urlsplit(str(config.server_url))
-    return f"{url.scheme}://{url.netloc.rpartition('@')[2]}{url.path}"
+    userinfo, _, hostport = url.netloc.rpartition("@")
+    base = f"{url.scheme}://{hostport}{url.path}"
+
+    headers: dict[str, str] = {}
+    if isinstance(config.headers, dict):
+        headers = {k.lower(): v for k, v in config.headers.items()}
+    if isinstance(config.authorization_token, str) and config.authorization_token and "authorization" not in headers:
+        headers["authorization"] = f"Bearer {config.authorization_token}"
+
+    extra: dict[str, Any] = {}
+    if userinfo:
+        extra["userinfo"] = userinfo
+    if url.query:
+        extra["query"] = url.query
+    if headers:
+        extra["headers"] = sorted(headers.items())
+    if config.proxy:
+        extra["proxy"] = config.proxy
+
+    if not extra:
+        return base
+    payload = json.dumps(extra, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(payload.encode()).hexdigest()[:16]
+    return f"{base}#{digest}"
 
 
 def _resolve_config(config: AnyMCPConfig, context: "Context") -> AnyMCPConfig:

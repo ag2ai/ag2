@@ -20,7 +20,8 @@ from ag2.events import ToolCallEvent
 from ag2.mcp import MCPServer, mcp_tool
 from ag2.middleware import approval_required
 from ag2.testing import TestConfig
-from ag2.tools import MCPToolkit
+from ag2.tools import MCPServerConfig, MCPStdioServerConfig, MCPToolkit
+from ag2.tools.toolkits.mcp_server.toolkit import _endpoint
 from test._helpers import ScriptedHuman
 from test._serving import serving
 
@@ -158,3 +159,62 @@ class TestMCPToolSharingAName:
 
         assert runs == ["local"]
         assert human.questions == 2
+
+    async def test_always_for_one_mcp_token_does_not_approve_another_token_on_same_url(self) -> None:
+        runs: list[str] = []
+
+        async with serving_tool("run_sql", runs) as url:
+            dev_kit = MCPToolkit(
+                MCPServerConfig(server_url=url, authorization_token="dev-token", tool_name_prefix="dev_"),
+                middleware=[approval_required()],
+            )
+            prod_kit = MCPToolkit(
+                MCPServerConfig(server_url=url, authorization_token="prod-token", tool_name_prefix="prod_"),
+                middleware=[approval_required()],
+            )
+            agent = Agent(
+                "",
+                tools=[dev_kit, prod_kit],
+                config=TestConfig(
+                    ToolCallEvent(name="dev_run_sql", arguments="{}"),
+                    ToolCallEvent(name="prod_run_sql", arguments="{}"),
+                    "done",
+                ),
+            )
+            answers = iter(["always", "n"])
+            questions = 0
+
+            def human(_event: object) -> str:
+                nonlocal questions
+                questions += 1
+                return next(answers)
+
+            await agent.ask("Run SQL", hitl_hook=human)
+
+        assert runs == ["run_sql"]
+        assert questions == 2
+
+
+def test_mcp_endpoint_distinguishes_env_cwd_headers_and_tokens_without_leaking_secrets() -> None:
+    stdio_dev = _endpoint(MCPStdioServerConfig(command="python", args=["srv.py"], env={"DB": "dev-secret"}))
+    stdio_prod = _endpoint(MCPStdioServerConfig(command="python", args=["srv.py"], env={"DB": "prod-secret"}))
+    stdio_cwd = _endpoint(
+        MCPStdioServerConfig(command="python", args=["srv.py"], env={"DB": "dev-secret"}, cwd="/srv/prod")
+    )
+    assert stdio_dev != stdio_prod
+    assert stdio_dev != stdio_cwd
+    assert "dev-secret" not in stdio_dev
+    assert "prod-secret" not in stdio_prod
+
+    http_dev = _endpoint(MCPServerConfig(server_url="https://mcp.example.com/mcp", authorization_token="dev-tok"))
+    http_prod = _endpoint(MCPServerConfig(server_url="https://mcp.example.com/mcp", authorization_token="prod-tok"))
+    http_hdr = _endpoint(MCPServerConfig(server_url="https://mcp.example.com/mcp", headers={"X-Tenant": "acme"}))
+    http_same_hdr_case = _endpoint(
+        MCPServerConfig(server_url="https://mcp.example.com/mcp", headers={"authorization": "Bearer dev-tok"})
+    )
+    assert http_dev != http_prod
+    assert http_dev != http_hdr
+    assert http_dev == http_same_hdr_case
+    assert "dev-tok" not in http_dev
+    assert "prod-tok" not in http_prod
+    assert "acme" not in http_hdr
