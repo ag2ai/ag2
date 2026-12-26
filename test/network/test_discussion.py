@@ -27,6 +27,7 @@ from collections.abc import Awaitable, Callable
 import pytest
 
 from ag2 import Agent
+from ag2.events import ModelMessage, ModelRequest, ModelResponse, TextInput
 from ag2.knowledge import DiskKnowledgeStore, MemoryKnowledgeStore
 from ag2.network import (
     EV_CHANNEL_INVITE,
@@ -50,7 +51,7 @@ from ag2.network.adapters.discussion import (
 from ag2.network.channel import ChannelState
 from ag2.network.client.agent_client import AgentClient
 from ag2.network.errors import ProtocolError
-from ag2.testing import TestConfig
+from ag2.testing import TestConfig, TrackingConfig
 
 from ._helpers import ScriptedConfig, wait_for_text_count
 
@@ -302,6 +303,39 @@ async def test_discussion_hydrate_refolds_round_robin_state(tmp_path) -> None:
     assert state.participant_order == [alice.agent_id, bob.agent_id, carol.agent_id]
 
     await hub2.close()
+
+
+@pytest.mark.asyncio
+async def test_discussion_replays_each_speakers_own_reply_in_order() -> None:
+    hub = await Hub.open(MemoryKnowledgeStore(), ttl_sweep_interval=0, expectation_sweep_interval=0)
+    try:
+        host = await HubClient(LocalLink(hub), hub=hub).register_human(Passport(name="host"))
+        alice_config = TrackingConfig(TestConfig("draft", "revision", persistent=True))
+        bob_config = TrackingConfig(TestConfig("feedback", "approved", persistent=True))
+        alice = await hub.register(Agent("alice", config=alice_config))
+        bob = await hub.register(Agent("bob", config=bob_config))
+        channel = await host.open(type=DISCUSSION_TYPE, target=[alice.agent_id, bob.agent_id])
+
+        await host.send(channel.channel_id, "start")
+        await wait_for_text_count(hub, channel.channel_id, expected=3)
+        await host.send(channel.channel_id, "continue")
+        await wait_for_text_count(hub, channel.channel_id, expected=6)
+
+        assert alice_config.calls[1].messages == (
+            ModelRequest([TextInput("[host]: start")]),
+            ModelResponse(ModelMessage("draft")),
+            ModelRequest([TextInput("[bob]: feedback")]),
+            ModelRequest([TextInput("[host]: continue")]),
+        )
+        assert bob_config.calls[1].messages == (
+            ModelRequest([TextInput("[host]: start")]),
+            ModelRequest([TextInput("[alice]: draft")]),
+            ModelResponse(ModelMessage("feedback")),
+            ModelRequest([TextInput("[host]: continue")]),
+            ModelRequest([TextInput("[alice]: revision")]),
+        )
+    finally:
+        await hub.close()
 
 
 @pytest.mark.asyncio

@@ -30,7 +30,7 @@ import pytest
 
 from ag2 import Agent
 from ag2.compact import CompactionSummary
-from ag2.events import BaseEvent, ImageInput, ModelMessage, ModelRequest, TextInput
+from ag2.events import BaseEvent, ImageInput, ModelMessage, ModelRequest, ModelResponse, TextInput
 from ag2.knowledge import MemoryKnowledgeStore
 from ag2.network import (
     FullTranscript,
@@ -83,7 +83,7 @@ async def test_full_transcript_accepts_name_for_kwarg() -> None:
     # Built-ins ignore name_for today — same shape as without it.
     assert projection == [
         ModelRequest([TextInput("hi")]),
-        ModelMessage("hello"),
+        ModelResponse(ModelMessage("hello")),
     ]
 
 
@@ -107,7 +107,7 @@ async def test_windowed_summary_accepts_name_for_kwarg() -> None:
 
     assert projection == [
         ModelRequest([TextInput("hi")]),
-        ModelMessage("hello"),
+        ModelResponse(ModelMessage("hello")),
     ]
 
 
@@ -223,7 +223,7 @@ async def test_named_transcript_prefixes_non_self_envelopes() -> None:
 
     assert projection == [
         ModelRequest([TextInput("[Alice]: hi bob")]),
-        ModelMessage("hi alice"),
+        ModelResponse(ModelMessage("hi alice")),
         ModelRequest([TextInput("[Alice]: how's it going")]),
     ]
 
@@ -264,7 +264,7 @@ async def test_named_windowed_summary_short_history_labels_recents() -> None:
 
     assert projection == [
         ModelRequest([TextInput("[Alice]: hi")]),
-        ModelMessage("hello"),
+        ModelResponse(ModelMessage("hello")),
     ]
 
 
@@ -517,7 +517,8 @@ class TestTurnInput:
 
         assert await _handed_to_bob(adapter) == ModelRequest([TextInput("from the adapter")])
 
-    async def test_a_view_projecting_an_assistant_message_still_hands_over_its_text(self) -> None:
-        adapter = _ScriptedConversation(view=_FixedView(ModelMessage("my own message")))
+    @pytest.mark.parametrize("event", [ModelMessage("my own message"), ModelResponse(ModelMessage("my own message"))])
+    async def test_a_view_projecting_an_assistant_message_still_hands_over_its_text(self, event: BaseEvent) -> None:
+        adapter = _ScriptedConversation(view=_FixedView(event))
 
         assert await _handed_to_bob(adapter) == ModelRequest([TextInput("my own message")])
