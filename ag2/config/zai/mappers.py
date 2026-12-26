@@ -222,7 +222,7 @@ def convert_messages(
             result.append({"role": "user", "content": f"[Summary of earlier conversation]\n{message.summary}"})
 
         elif isinstance(message, (ToolResultEvent, ToolErrorEvent)):
-            if message.parent_id in wrapped_result_ids:
+            if message.outer_call_id is not None or message.parent_id in wrapped_result_ids:
                 continue
             result.append({
                 "role": "tool",

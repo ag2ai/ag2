@@ -64,7 +64,7 @@ def _required_ids(event: BaseEvent) -> set[str]:
     """Call ids this event is a result for; empty for everything else."""
     if isinstance(event, ToolResultsEvent):
         return {result.parent_id for result in event.results if result.parent_id}
-    if isinstance(event, ToolResultEvent) and event.parent_id:
+    if isinstance(event, ToolResultEvent) and event.outer_call_id is None and event.parent_id:
         return {event.parent_id}
     return set()
 
@@ -152,7 +152,11 @@ def _announced_ids(event: BaseEvent) -> set[str]:
     """
     if isinstance(event, ToolCallsEvent):
         return {call.id for call in event.calls}
-    if isinstance(event, (ToolCallEvent, ClientToolCallEvent)) and not isinstance(event, BuiltinToolCallEvent):
+    if (
+        isinstance(event, (ToolCallEvent, ClientToolCallEvent))
+        and event.outer_call_id is None
+        and not isinstance(event, BuiltinToolCallEvent)
+    ):
         return {event.id}
     return set()
 

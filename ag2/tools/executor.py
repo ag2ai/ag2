@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-from collections.abc import Callable, Iterable
-from contextlib import AsyncExitStack, ExitStack
+import json
+from collections.abc import Callable, Generator, Iterable
+from contextlib import AsyncExitStack, ExitStack, contextmanager
 from copy import copy
 from typing import Any, cast
 
@@ -177,6 +178,43 @@ def _client_call_for_response(call: ToolCallEvent, outcome: ClientToolCallEvent)
     return response_call
 
 
+class _NestedDispatch:
+    def __init__(self, context: Context, allowed: Iterable[str]) -> None:
+        if context.tool_call_id is None:
+            raise RuntimeError("Nested dispatch requires an invoking tool")
+        self._outer_call_id = context.tool_call_id
+        self._context: Context | None = context
+        self._allowed = frozenset(allowed)
+
+    def close(self) -> None:
+        self._context = None
+
+    async def __call__(self, name: str, arguments: dict[str, Any]) -> ToolResultEvent:
+        if self._context is None:
+            raise RuntimeError("Nested dispatch has closed")
+        if name not in self._allowed:
+            raise ToolNotFoundError(name)
+        call = ToolCallEvent(name, arguments=json.dumps(arguments), outer_call_id=self._outer_call_id)
+        outcome = await _execute_call(self._context, call)
+        if isinstance(outcome, ClientToolCallEvent):
+            raise TypeError("Nested calls cannot hand off to a client")
+        return outcome
+
+
+@contextmanager
+def nested_dispatch(context: Context, *, allowed: Iterable[str]) -> Generator[_NestedDispatch]:
+    """Bind a host callback to one outer tool and its permitted names for this turn.
+
+    Dispatch single calls through the live subscribers. Only the outer executor
+    publishes the batch that advances the model loop.
+    """
+    dispatch = _NestedDispatch(context, allowed)
+    try:
+        yield dispatch
+    finally:
+        dispatch.close()
+
+
 async def _execute_call(
     context: Context, call: ToolCallEvent
 ) -> ToolErrorEvent | ToolResultEvent | ClientToolCallEvent:
@@ -187,6 +225,10 @@ async def _execute_call(
     ) as result:
         try:
             await context.send(call)
+            # send awaits registered handlers. A provider-only schema can be
+            # known to the turn without any host handler to settle this call.
+            if call.outer_call_id is not None and not result.done():
+                raise TypeError(f"No host handler for nested tool {call.name!r}")
             # The condition above names the three types this can settle as;
             # `Stream.get` is typed for any event, since its filter is a runtime
             # object the checker cannot read.
@@ -198,9 +240,13 @@ async def _execute_call(
         except HumanInputError:
             raise
 
-        # tool-level middleware could leads to execution exceptions
         except Exception as e:
-            return ToolErrorEvent.from_call(call, e)
+            error = ToolErrorEvent.from_call(call, e)
+            # A middleware exception can bypass the handler's publication.
+            # Nested calls have no later batch to carry that failure.
+            if call.outer_call_id is not None and not result.done():
+                await context.send(error)
+            return error
 
 
 def _tool_not_found(known_tools: Iterable[str]) -> Callable[..., Any]:
