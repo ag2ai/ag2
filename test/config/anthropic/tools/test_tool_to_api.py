@@ -2,31 +2,39 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
+
+from ag2 import Context
 from ag2.config.anthropic.mappers import tool_to_api
-from test.config._helpers import make_parameterless_tool, make_tool
+from ag2.tools import tool
+from test.config._helpers import ask_human, search_docs
 
 
-def test_tool_to_api() -> None:
-    api_tool = tool_to_api(make_tool().schema)
+@pytest.mark.asyncio
+async def test_function_parameters(context: Context) -> None:
+    [schema] = await tool(search_docs).schemas(context)
 
-    assert api_tool == {
+    assert tool_to_api(schema) == {
         "name": "search_docs",
         "description": "Search documentation by query.",
         "input_schema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string"},
-                "limit": {"type": "integer", "minimum": 1},
+                "query": {"title": "Query", "type": "string"},
+                "limit": {"title": "Limit", "type": "integer", "minimum": 1, "default": 5},
             },
             "required": ["query"],
         },
     }
 
 
-def test_tool_to_api_parameterless() -> None:
-    api_tool = tool_to_api(make_parameterless_tool().schema)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parameters", [None, {"type": "null"}], ids=["generated", "explicit-null"])
+async def test_parameterless_function(context: Context, parameters: dict[str, str] | None) -> None:
+    [schema] = await tool(ask_human, schema=parameters).schemas(context)
 
-    assert api_tool["input_schema"] == {
-        "type": "object",
-        "properties": {},
+    assert tool_to_api(schema) == {
+        "name": "ask_human",
+        "description": "Ask the human for input.",
+        "input_schema": {"type": "object", "properties": {}},
     }

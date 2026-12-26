@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from fast_depends.use import SerializerCls
+from fast_depends.library.serializer import SerializerProto
 from mistralai.client.models import AssistantMessage, FunctionCall, ToolCall, ToolMessage, UserMessage
 
 from ag2 import TextInput
@@ -13,11 +13,11 @@ from test.config._helpers import status_model_inputs
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("persist", [False, True])
-async def test_status_follows_the_tool_result_in_mistral(persist: bool) -> None:
+async def test_status_follows_the_tool_result_in_mistral(persist: bool, serializer: SerializerProto) -> None:
     messages = await status_model_inputs(TextInput("saved"), persist=persist)
 
     status = UserMessage(content="saved")
-    assert convert_messages([], list(messages), SerializerCls) == [
+    assert convert_messages([], messages, serializer) == [
         UserMessage(content="start"),
         *([status] if persist else []),
         AssistantMessage(

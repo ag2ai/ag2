@@ -3,100 +3,112 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+from dirty_equals import IsPartialDict
 
 from ag2 import Context
-from ag2.config.openai.mappers import (
-    extract_skills_for_shell,
-    merge_skills_into_shell_tools,
-    tool_to_responses_api,
-)
-from ag2.exceptions import UnsupportedToolError
+from ag2.config import OpenAIResponsesConfig
+from ag2.config.openai.mappers import extract_skills_for_shell, merge_skills_into_shell_tools, tool_to_responses_api
+from ag2.tools.builtin.shell import ContainerAutoEnvironment, ContainerReferenceEnvironment, NetworkPolicy, ShellTool
 from ag2.tools.builtin.skills import Skill, SkillsTool
+from ag2.tools.builtin.web_search import WebSearchTool
+from ag2.tools.schemas import ToolSchema
+
+from .._helpers import MockAPI, ask_client
 
 
 @pytest.mark.asyncio
 async def test_extract_skill_references(context: Context) -> None:
-    tool = SkillsTool("skill_abc", Skill("skill_def", version="2"), Skill("skill_ghi", version="latest"))
-
-    schemas = await tool.schemas(context)
-
+    schemas = await SkillsTool(
+        "skill_abc", Skill("skill_def", version="2"), Skill("skill_ghi", version="latest")
+    ).schemas(context)
     assert extract_skills_for_shell(schemas) == [
         {"type": "skill_reference", "skill_id": "skill_abc"},
-        # version is a string on the wire: a positive integer or "latest"
-        # (openai.types.responses.SkillReferenceParam); omitted means default_version
         {"type": "skill_reference", "skill_id": "skill_def", "version": "2"},
         {"type": "skill_reference", "skill_id": "skill_ghi", "version": "latest"},
     ]
 
 
-def test_merge_into_existing_shell_tool() -> None:
-    tools = [{"type": "shell"}]
-    skills = [{"type": "skill_reference", "skill_id": "skill_abc"}]
+@pytest.mark.asyncio
+async def test_skills_alone_create_a_hosted_shell(
+    context: Context, responses_api: MockAPI, responses_config: OpenAIResponsesConfig
+) -> None:
+    schemas = await SkillsTool("skill_abc").schemas(context)
 
-    merged = merge_skills_into_shell_tools(tools, skills)
+    await ask_client(responses_config.create(), context, tools=schemas)
 
-    assert merged == [
-        {"type": "shell", "environment": {"type": "container_auto", "skills": skills}},
-    ]
-
-
-def test_merge_preserves_container_auto_options() -> None:
-    tools = [
-        {"type": "web_search"},
-        {
-            "type": "shell",
-            "environment": {
-                "type": "container_auto",
-                "network_policy": {"type": "allowlist", "allowed_domains": ["example.com"]},
-            },
-        },
-    ]
-    skills = [{"type": "skill_reference", "skill_id": "skill_abc"}]
-
-    merged = merge_skills_into_shell_tools(tools, skills)
-
-    assert merged[1]["environment"] == {
-        "type": "container_auto",
-        "network_policy": {"type": "allowlist", "allowed_domains": ["example.com"]},
-        "skills": skills,
-    }
-
-
-def test_merge_appends_shell_when_absent() -> None:
-    tools = [{"type": "web_search"}]
-    skills = [{"type": "skill_reference", "skill_id": "skill_abc"}]
-
-    merged = merge_skills_into_shell_tools(tools, skills)
-
-    assert merged == [
-        {"type": "web_search"},
-        {"type": "shell", "environment": {"type": "container_auto", "skills": skills}},
-    ]
-
-
-def test_merge_rejects_container_reference() -> None:
-    tools = [{"type": "shell", "environment": {"type": "container_reference", "container_id": "cont_1"}}]
-    skills = [{"type": "skill_reference", "skill_id": "skill_abc"}]
-
-    with pytest.raises(ValueError, match="container"):
-        merge_skills_into_shell_tools(tools, skills)
-
-
-def test_merge_noop_without_skills() -> None:
-    tools = [{"type": "shell"}]
-
-    assert merge_skills_into_shell_tools(tools, []) == [{"type": "shell"}]
+    assert responses_api.body == IsPartialDict({
+        "tools": [
+            {
+                "type": "shell",
+                "environment": {
+                    "type": "container_auto",
+                    "skills": [{"type": "skill_reference", "skill_id": "skill_abc"}],
+                },
+            }
+        ]
+    })
+    assert "include" not in responses_api.body
 
 
 @pytest.mark.asyncio
-async def test_skills_never_in_tools_array(context: Context) -> None:
-    # Skills never appear directly in the Responses `tools[]` array — the client
-    # extracts them via `extract_skills_for_shell` and merges them into a `shell`
-    # tool's `environment.skills` instead. Mapping a skills schema directly
-    # through `tool_to_responses_api` is therefore intentionally unsupported.
-    tool = SkillsTool("pptx")
+@pytest.mark.parametrize(
+    ("shell", "options"),
+    [
+        (None, {}),
+        (ShellTool(), {}),
+        (
+            ShellTool(
+                environment=ContainerAutoEnvironment(network_policy=NetworkPolicy(allowed_domains=["example.com"]))
+            ),
+            {"network_policy": {"type": "allowlist", "allowed_domains": ["example.com"]}},
+        ),
+    ],
+    ids=["added", "bare", "allowlist"],
+)
+async def test_skills_attach_to_one_hosted_shell(
+    context: Context,
+    responses_api: MockAPI,
+    responses_config: OpenAIResponsesConfig,
+    shell: ShellTool | None,
+    options: dict[str, object],
+) -> None:
+    schemas: list[ToolSchema] = [*await WebSearchTool().schemas(context)]
+    if shell is not None:
+        schemas.extend(await shell.schemas(context))
+    schemas.extend(await SkillsTool("skill_abc", Skill("skill_def", version="2")).schemas(context))
+    await ask_client(responses_config.create(), context, tools=schemas)
+    assert responses_api.body == IsPartialDict({
+        "tools": [
+            {"type": "web_search"},
+            {
+                "type": "shell",
+                "environment": {
+                    "type": "container_auto",
+                    **options,
+                    "skills": [
+                        {"type": "skill_reference", "skill_id": "skill_abc"},
+                        {"type": "skill_reference", "skill_id": "skill_def", "version": "2"},
+                    ],
+                },
+            },
+        ],
+        "include": ["web_search_call.action.sources"],
+    })
 
-    [schema] = await tool.schemas(context)
 
-    with pytest.raises(UnsupportedToolError):
-        tool_to_responses_api(schema)
+@pytest.mark.asyncio
+async def test_skills_reject_existing_container(
+    context: Context, responses_api: MockAPI, responses_config: OpenAIResponsesConfig
+) -> None:
+    shell = ShellTool(environment=ContainerReferenceEnvironment(container_id="cont_1"))
+    schemas: list[ToolSchema] = [*await shell.schemas(context)]
+    schemas.extend(await SkillsTool("skill_abc").schemas(context))
+    with pytest.raises(ValueError, match="ContainerReferenceEnvironment"):
+        await ask_client(responses_config.create(), context, tools=schemas)
+    assert responses_api.requests == []
+
+
+@pytest.mark.asyncio
+async def test_merge_noop_without_skills(context: Context) -> None:
+    [schema] = await ShellTool().schemas(context)
+    assert merge_skills_into_shell_tools([tool_to_responses_api(schema)], []) == [{"type": "shell"}]

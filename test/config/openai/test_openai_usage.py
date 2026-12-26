@@ -2,140 +2,96 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for OpenAI client usage normalization (cache token lifting)."""
-
+import httpx2
+import pytest
 from openai.types.completion_usage import CompletionTokensDetails, CompletionUsage, PromptTokensDetails
 from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails, ResponseUsage
 
+from ag2 import Context
+from ag2.config import OpenAICompletionsConfig, OpenAIResponsesConfig
 from ag2.config.openai.mappers import normalize_responses_usage, normalize_usage
-from ag2.events import Usage
+from ag2.events import ModelMessage, ModelResponse, Usage
+
+from ._helpers import MockAPI, ask_client, completion, message, response
 
 
-class TestNormalizeUsage:
-    def test_lifts_cached_tokens(self):
-        usage = CompletionUsage(
-            prompt_tokens=100,
-            completion_tokens=20,
-            total_tokens=120,
-            prompt_tokens_details=PromptTokensDetails(cached_tokens=80),
-        )
-        result = normalize_usage(usage)
-        assert result == Usage(
-            prompt_tokens=100,
-            completion_tokens=20,
-            total_tokens=120,
-            cache_read_input_tokens=80,
-        )
+@pytest.mark.asyncio
+class TestMissingUsage:
+    async def test_chat_completion_omits_usage(self, context: Context) -> None:
+        payload = completion("Hello")
+        del payload["usage"]
+        api = MockAPI(httpx2.Response(200, json=payload))
+        async with api.client() as http:
+            config = OpenAICompletionsConfig(model="test-model", api_key="test", http_client=http)
+            result = await ask_client(config.create(), context)
 
-    def test_no_details_no_cache_key(self):
-        usage = CompletionUsage(prompt_tokens=50, completion_tokens=10, total_tokens=60)
-        result = normalize_usage(usage)
-        assert result.cache_read_input_tokens is None
+        assert result == ModelResponse(ModelMessage("Hello"), usage=Usage())
 
-    def test_details_with_zero_cached_tokens(self):
-        usage = CompletionUsage(
-            prompt_tokens=50,
-            completion_tokens=10,
-            total_tokens=60,
-            prompt_tokens_details=PromptTokensDetails(cached_tokens=0),
-        )
-        result = normalize_usage(usage)
-        assert result.cache_read_input_tokens == 0
+    async def test_responses_returns_null_usage(self, context: Context) -> None:
+        api = MockAPI(httpx2.Response(200, json=response(message("Hello"), usage=None)))
+        async with api.client() as http:
+            config = OpenAIResponsesConfig(model="gpt-5", api_key="test", http_client=http)
+            result = await ask_client(config.create(), context)
 
-    def test_none_details(self):
-        usage = CompletionUsage(prompt_tokens=50, completion_tokens=10, total_tokens=60, prompt_tokens_details=None)
-        result = normalize_usage(usage)
-        assert result.cache_read_input_tokens is None
+        assert result == ModelResponse(ModelMessage("Hello"), usage=Usage())
 
-    def test_lifts_reasoning_tokens(self):
-        usage = CompletionUsage(
-            prompt_tokens=100,
-            completion_tokens=20,
-            total_tokens=120,
-            completion_tokens_details=CompletionTokensDetails(reasoning_tokens=15),
-        )
-        result = normalize_usage(usage)
-        # reasoning tokens map to thinking_tokens, NOT cache_creation_input_tokens
-        assert result == Usage(
-            prompt_tokens=100,
-            completion_tokens=20,
-            total_tokens=120,
-            thinking_tokens=15,
-        )
-        assert result.cache_creation_input_tokens is None
 
-    def test_chat_completions_lifts_cache_write_tokens(self):
-        usage = CompletionUsage(
-            prompt_tokens=100,
-            completion_tokens=20,
-            total_tokens=120,
-            prompt_tokens_details=PromptTokensDetails(cached_tokens=0, cache_write_tokens=80),
-        )
-        result = normalize_usage(usage)
-        assert result == Usage(
-            prompt_tokens=100,
-            completion_tokens=20,
-            total_tokens=120,
-            cache_read_input_tokens=0,
-            cache_creation_input_tokens=80,
-        )
+@pytest.mark.parametrize(
+    ("prompt", "completion", "read", "write", "thinking"),
+    [
+        (None, None, None, None, None),
+        (PromptTokensDetails(cached_tokens=0), None, 0, None, None),
+        (PromptTokensDetails(cached_tokens=80), None, 80, None, None),
+        (None, CompletionTokensDetails(reasoning_tokens=15), None, None, 15),
+        (PromptTokensDetails(cached_tokens=0, cache_write_tokens=0), None, 0, 0, None),
+        (PromptTokensDetails(cached_tokens=0, cache_write_tokens=80), None, 0, 80, None),
+        (
+            PromptTokensDetails(cached_tokens=60, cache_write_tokens=40),
+            CompletionTokensDetails(reasoning_tokens=15),
+            60,
+            40,
+            15,
+        ),
+    ],
+)
+def test_chat_token_details(
+    prompt: PromptTokensDetails | None,
+    completion: CompletionTokensDetails | None,
+    read: int | None,
+    write: int | None,
+    thinking: int | None,
+) -> None:
+    usage = CompletionUsage(
+        prompt_tokens=100,
+        completion_tokens=20,
+        total_tokens=120,
+        prompt_tokens_details=prompt,
+        completion_tokens_details=completion,
+    )
+    assert normalize_usage(usage) == Usage(
+        prompt_tokens=100,
+        completion_tokens=20,
+        total_tokens=120,
+        cache_read_input_tokens=read,
+        cache_creation_input_tokens=write,
+        thinking_tokens=thinking,
+    )
 
-    def test_responses_lifts_cache_write_tokens(self):
-        usage = ResponseUsage(
-            input_tokens=100,
-            output_tokens=20,
-            total_tokens=120,
-            input_tokens_details=InputTokensDetails(cached_tokens=0, cache_write_tokens=80),
-            output_tokens_details=OutputTokensDetails(reasoning_tokens=0),
-        )
-        result = normalize_responses_usage(usage)
-        assert result == Usage(
-            prompt_tokens=100,
-            completion_tokens=20,
-            total_tokens=120,
-            cache_read_input_tokens=0,
-            cache_creation_input_tokens=80,
-            thinking_tokens=0,
-        )
 
-    def test_chat_completions_details_none_returns_none(self):
-        usage = CompletionUsage(prompt_tokens=50, completion_tokens=10, total_tokens=60, prompt_tokens_details=None)
-        assert normalize_usage(usage).cache_creation_input_tokens is None
-
-    def test_cached_tokens_still_maps_to_cache_read_input_tokens(self):
-        chat_usage = CompletionUsage(
-            prompt_tokens=100,
-            completion_tokens=20,
-            total_tokens=120,
-            prompt_tokens_details=PromptTokensDetails(cached_tokens=80, cache_write_tokens=40),
-        )
-        assert normalize_usage(chat_usage).cache_read_input_tokens == 80
-
-        resp_usage = ResponseUsage(
-            input_tokens=100,
-            output_tokens=20,
-            total_tokens=120,
-            input_tokens_details=InputTokensDetails(cached_tokens=80, cache_write_tokens=40),
-            output_tokens_details=OutputTokensDetails(reasoning_tokens=0),
-        )
-        assert normalize_responses_usage(resp_usage).cache_read_input_tokens == 80
-
-    def test_details_with_zero_cache_write_tokens(self):
-        chat_usage = CompletionUsage(
-            prompt_tokens=50,
-            completion_tokens=10,
-            total_tokens=60,
-            prompt_tokens_details=PromptTokensDetails(cached_tokens=0, cache_write_tokens=0),
-        )
-        result_chat = normalize_usage(chat_usage)
-        assert result_chat.cache_creation_input_tokens == 0
-
-        resp_usage = ResponseUsage(
-            input_tokens=50,
-            output_tokens=10,
-            total_tokens=60,
-            input_tokens_details=InputTokensDetails(cached_tokens=0, cache_write_tokens=0),
-            output_tokens_details=OutputTokensDetails(reasoning_tokens=0),
-        )
-        result_resp = normalize_responses_usage(resp_usage)
-        assert result_resp.cache_creation_input_tokens == 0
+@pytest.mark.parametrize(("read", "write", "thinking"), [(0, 0, 0), (80, 0, 0), (0, 80, 0), (0, 0, 10), (60, 40, 15)])
+def test_responses_token_details(read: int, write: int, thinking: int) -> None:
+    usage = ResponseUsage(
+        input_tokens=100,
+        output_tokens=20,
+        total_tokens=120,
+        input_tokens_details=InputTokensDetails(cached_tokens=read, cache_write_tokens=write),
+        output_tokens_details=OutputTokensDetails(reasoning_tokens=thinking),
+    )
+    assert normalize_responses_usage(usage) == Usage(
+        prompt_tokens=100,
+        completion_tokens=20,
+        total_tokens=120,
+        cache_read_input_tokens=read,
+        cache_creation_input_tokens=write,
+        thinking_tokens=thinking,
+    )

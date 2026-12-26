@@ -6,40 +6,31 @@ import pytest
 
 from ag2 import Context
 from ag2.config.zai.mappers import tool_to_api
-from ag2.tools.builtin.web_search import WebSearchTool
+from ag2.tools.builtin import UserLocation, WebSearchTool
 
 
 @pytest.mark.asyncio
-async def test_defaults(context: Context) -> None:
-    tool = WebSearchTool()
-
+@pytest.mark.parametrize(
+    ("tool", "options"),
+    [
+        pytest.param(WebSearchTool(), {}, id="defaults"),
+        pytest.param(WebSearchTool(search_context_size="high"), {"content_size": "high"}, id="context-size"),
+        pytest.param(
+            WebSearchTool(
+                max_uses=5,
+                user_location=UserLocation(city="Paris"),
+                allowed_domains=["example.com"],
+                blocked_domains=["spam.com"],
+            ),
+            {},
+            id="unsupported-fields-omitted",
+        ),
+    ],
+)
+async def test_web_search(context: Context, tool: WebSearchTool, options: dict[str, str]) -> None:
     [schema] = await tool.schemas(context)
 
     assert tool_to_api(schema) == {
         "type": "web_search",
-        "web_search": {"enable": True, "search_engine": "search-prime"},
-    }
-
-
-@pytest.mark.asyncio
-async def test_search_context_size_maps_to_content_size(context: Context) -> None:
-    tool = WebSearchTool(search_context_size="high")
-
-    [schema] = await tool.schemas(context)
-
-    assert tool_to_api(schema) == {
-        "type": "web_search",
-        "web_search": {"enable": True, "search_engine": "search-prime", "content_size": "high"},
-    }
-
-
-@pytest.mark.asyncio
-async def test_fields_zai_cannot_express_are_ignored(context: Context) -> None:
-    tool = WebSearchTool(max_uses=5, allowed_domains=["example.com"], blocked_domains=["spam.com"])
-
-    [schema] = await tool.schemas(context)
-
-    assert tool_to_api(schema) == {
-        "type": "web_search",
-        "web_search": {"enable": True, "search_engine": "search-prime"},
+        "web_search": {"enable": True, "search_engine": "search-prime", **options},
     }

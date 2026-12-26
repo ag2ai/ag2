@@ -3,13 +3,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from collections.abc import Mapping
 from enum import Enum, IntEnum
-from typing import Any
 
 import pytest
 from dirty_equals import IsPartialDict
-from fast_depends.use import SerializerCls
+from fast_depends.library.serializer import SerializerProto
 from openai.types import Decision
+from openai.types.shared_params import DecisionInputJSON
 
 from ag2.compact import CompactionSummary
 from ag2.config.openai.decisions_mappers import (
@@ -26,6 +27,7 @@ from ag2.events import (
     BinaryType,
     DataInput,
     FileIdInput,
+    Input,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -38,6 +40,9 @@ from ag2.events import (
 )
 from ag2.exceptions import UnsupportedInputError
 from ag2.response import PromptedSchema, ResponseSchema
+from ag2.response.schema import RawSchema
+
+from ._helpers import decision_payload
 
 
 class Department(Enum):
@@ -62,22 +67,14 @@ class Gapped(IntEnum):
     HIGH = 2
 
 
-USAGE = {
-    "input_tokens": 30,
-    "output_tokens": 0,
-    "total_tokens": 30,
-    "input_tokens_details": {"cached_tokens": 4, "cache_write_tokens": 0},
-    "output_tokens_details": {"reasoning_tokens": 0},
-}
+def _decision(*answers: Mapping[str, object]) -> Decision:
+    return Decision.model_validate(decision_payload(*answers, cached_tokens=4))
 
 
-def _decision(*answers: dict[str, Any]) -> Decision:
-    return Decision.model_validate({"model": "gpt-6-luna", "answers": list(answers), "usage": USAGE})
-
-
-PROBABILITY = ResponseSchema.from_schema(
-    {"type": "number", "minimum": 0, "maximum": 1}, name="churn", description="How likely is churn?"
-)
+def _probability_schema() -> RawSchema:
+    return ResponseSchema.from_schema(
+        {"type": "number", "minimum": 0, "maximum": 1}, name="churn", description="How likely is churn?"
+    )
 
 
 class TestQuestion:
@@ -91,10 +88,10 @@ class TestQuestion:
         ids=["without-prompt", "with-prompt"],
     )
     def test_enum_is_a_choice_described_by_member_docstrings(
-        self, embed: bool, instructions: str | None, expected_instructions: str
+        self, serializer: SerializerProto, embed: bool, instructions: str | None, expected_instructions: str
     ) -> None:
         [question] = response_proto_to_questions(
-            ResponseSchema(Department, embed=embed), instructions=instructions, serializer=SerializerCls
+            ResponseSchema(Department, embed=embed), instructions=instructions, serializer=serializer
         )
 
         assert question == {
@@ -107,12 +104,12 @@ class TestQuestion:
             ],
         }
 
-    def test_descriptions_outrank_docstrings(self) -> None:
+    def test_descriptions_outrank_docstrings(self, serializer: SerializerProto) -> None:
         [question] = response_proto_to_questions(
             ResponseSchema(Department),
             instructions=None,
             descriptions={"billing": "Money."},
-            serializer=SerializerCls,
+            serializer=serializer,
         )
 
         assert question == IsPartialDict({
@@ -122,7 +119,7 @@ class TestQuestion:
             ]
         })
 
-    def test_inputs_become_parts_with_the_question_as_a_trailing_text_part(self) -> None:
+    def test_inputs_become_parts_with_the_question_as_a_trailing_text_part(self, serializer: SerializerProto) -> None:
         [question] = response_proto_to_questions(
             ResponseSchema(Department),
             instructions=[
@@ -130,7 +127,7 @@ class TestQuestion:
                 BinaryInput(b"hi", media_type="image/png", kind=BinaryType.IMAGE, vendor_metadata={"detail": "high"}),
                 DataInput({"tenant": "acme"}),
             ],
-            serializer=SerializerCls,
+            serializer=serializer,
         )
 
         assert question == {
@@ -148,14 +145,14 @@ class TestQuestion:
             ],
         }
 
-    def test_sdk_parts_pass_through_next_to_inputs(self) -> None:
+    def test_sdk_parts_pass_through_next_to_inputs(self, serializer: SerializerProto) -> None:
         [question] = response_proto_to_questions(
             ResponseSchema(bool, description="Is it?"),
             instructions=[
-                {"type": "input_json", "data": {"tenant": "acme"}},
+                DecisionInputJSON(type="input_json", data=dict[str, object | None](tenant="acme")),
                 BinaryInput(b"hi", media_type="image/png", kind=BinaryType.IMAGE),
             ],
-            serializer=SerializerCls,
+            serializer=serializer,
         )
 
         assert question["instructions"] == [
@@ -164,11 +161,11 @@ class TestQuestion:
             {"type": "input_text", "text": "Is it?"},
         ]
 
-    def test_hosted_image_url_is_allowed_in_instructions(self) -> None:
+    def test_hosted_image_url_is_allowed_in_instructions(self, serializer: SerializerProto) -> None:
         [question] = response_proto_to_questions(
             ResponseSchema(bool, description="Is it?"),
             instructions=[UrlInput("https://x.test/y.png", kind=BinaryType.IMAGE)],
-            serializer=SerializerCls,
+            serializer=serializer,
         )
 
         assert question["instructions"] == [
@@ -176,23 +173,23 @@ class TestQuestion:
             {"type": "input_text", "text": "Is it?"},
         ]
 
-    def test_unsupported_input_in_instructions_is_refused(self) -> None:
+    def test_unsupported_input_in_instructions_is_refused(self, serializer: SerializerProto) -> None:
         with pytest.raises(UnsupportedInputError):
             response_proto_to_questions(
                 ResponseSchema(bool),
                 instructions=[UrlInput("https://x.test/y.pdf", kind=BinaryType.DOCUMENT)],
-                serializer=SerializerCls,
+                serializer=serializer,
             )
 
-    def test_empty_inputs_without_a_question_are_refused(self) -> None:
+    def test_empty_inputs_without_a_question_are_refused(self, serializer: SerializerProto) -> None:
         with pytest.raises(ValueError, match="needs a question"):
-            response_proto_to_questions(ResponseSchema(bool), instructions=[], serializer=SerializerCls)
+            response_proto_to_questions(ResponseSchema(bool), instructions=[], serializer=serializer)
 
-    def test_int_enum_is_a_score_labelled_by_member_names(self) -> None:
+    def test_int_enum_is_a_score_labelled_by_member_names(self, serializer: SerializerProto) -> None:
         [question] = response_proto_to_questions(
             ResponseSchema(Severity, description="How severe is this issue?"),
             instructions=None,
-            serializer=SerializerCls,
+            serializer=serializer,
         )
 
         assert question == {
@@ -206,41 +203,45 @@ class TestQuestion:
             ],
         }
 
-    def test_score_levels_must_start_at_zero(self) -> None:
+    def test_score_levels_must_start_at_zero(self, serializer: SerializerProto) -> None:
         with pytest.raises(UnsupportedResponseSchemaError, match="numbered from 0"):
             response_proto_to_questions(
-                ResponseSchema(Gapped, description="How bad?"), instructions=None, serializer=SerializerCls
+                ResponseSchema(Gapped, description="How bad?"), instructions=None, serializer=serializer
             )
 
     @pytest.mark.parametrize(
         "schema",
-        [ResponseSchema(bool, description="Is this a refund request?"), PROBABILITY],
+        [ResponseSchema(bool, description="Is this a refund request?"), _probability_schema()],
         ids=["bool", "probability"],
     )
-    def test_bool_and_probability_are_predicates(self, schema: ResponseSchema[Any]) -> None:
-        [question] = response_proto_to_questions(schema, instructions=None, serializer=SerializerCls)
+    def test_bool_and_probability_are_predicates(
+        self, serializer: SerializerProto, schema: ResponseSchema[bool] | RawSchema
+    ) -> None:
+        [question] = response_proto_to_questions(schema, instructions=None, serializer=serializer)
 
-        assert question["type"] == "predicate"
-        assert question["instructions"] in {"Is this a refund request?", "How likely is churn?"}
+        assert question == {"type": "predicate", "name": "answer", "instructions": schema.description}
 
     @pytest.mark.parametrize("embed", [True, False], ids=["embedded", "unembedded"])
-    def test_bool_docstring_is_not_a_question(self, embed: bool) -> None:
+    def test_bool_docstring_is_not_a_question(self, serializer: SerializerProto, embed: bool) -> None:
         with pytest.raises(ValueError, match="needs a question"):
-            response_proto_to_questions(ResponseSchema(bool, embed=embed), instructions=None, serializer=SerializerCls)
+            response_proto_to_questions(ResponseSchema(bool, embed=embed), instructions=None, serializer=serializer)
 
     @pytest.mark.parametrize(
         "schema",
         [None, ResponseSchema(str), ResponseSchema(int), PromptedSchema(Department)],
         ids=["none", "str", "int", "prompted"],
     )
-    def test_non_decision_schemas_are_rejected(self, schema: Any) -> None:
+    def test_non_decision_schemas_are_rejected(
+        self,
+        serializer: SerializerProto,
+        schema: ResponseSchema[str] | ResponseSchema[int] | PromptedSchema[Department] | None,
+    ) -> None:
         with pytest.raises(UnsupportedResponseSchemaError):
-            response_proto_to_questions(schema, instructions="Decide.", serializer=SerializerCls)
+            response_proto_to_questions(schema, instructions="Decide.", serializer=serializer)
 
 
 class TestInput:
-    def test_conversation_is_user_messages(self) -> None:
-        serializer = SerializerCls
+    def test_conversation_is_user_messages(self, serializer: SerializerProto) -> None:
         messages = [
             CompactionSummary(summary="Earlier, the user asked about pricing.", event_count=2),
             ModelRequest([TextInput("Charged twice."), DataInput({"order": 7})]),
@@ -279,16 +280,16 @@ class TestInput:
             },
         ]
 
-    def test_empty_assistant_turn_is_skipped(self) -> None:
-        assert convert_input([ModelResponse(message=ModelMessage(""))], SerializerCls) == []
+    def test_empty_assistant_turn_is_skipped(self, serializer: SerializerProto) -> None:
+        assert convert_input([ModelResponse(message=ModelMessage(""))], serializer) == []
 
-    def test_images_become_data_urls(self) -> None:
+    def test_images_become_data_urls(self, serializer: SerializerProto) -> None:
         image = BinaryInput(
             b"\x89PNG", media_type="image/png", kind=BinaryType.IMAGE, vendor_metadata={"detail": "low"}
         )
         inline = UrlInput("data:image/png;base64,AAAA", kind=BinaryType.IMAGE)
 
-        [message] = convert_input([ModelRequest([image, inline])], SerializerCls)
+        [message] = convert_input([ModelRequest([image, inline])], serializer)
 
         assert message["content"] == [
             {"type": "input_image", "image_url": "data:image/png;base64,iVBORw==", "detail": "low"},
@@ -304,9 +305,9 @@ class TestInput:
         ],
         ids=["hosted-url", "file-id", "document"],
     )
-    def test_unsupported_parts_are_rejected(self, part: Any) -> None:
+    def test_unsupported_parts_are_rejected(self, serializer: SerializerProto, part: Input) -> None:
         with pytest.raises(UnsupportedInputError, match="openai-decisions"):
-            convert_input([ModelRequest([part])], SerializerCls)
+            convert_input([ModelRequest([part])], serializer)
 
 
 class TestAnswer:
@@ -314,13 +315,13 @@ class TestAnswer:
         decision = _decision({"type": "predicate", "name": "answer", "probability": 0.7})
         schema = ResponseSchema(bool, description="Refund?")
 
-        assert answers_to_reply(schema, decision)[0] == '{"data": true}'
-        assert answers_to_reply(schema, decision, boolean_threshold=0.8)[0] == '{"data": false}'
+        assert answers_to_reply(schema, decision) == ('{"data": true}', {"probability": 0.7})
+        assert answers_to_reply(schema, decision, boolean_threshold=0.8) == ('{"data": false}', {"probability": 0.7})
 
     def test_probability_is_raw(self) -> None:
         decision = _decision({"type": "predicate", "name": "answer", "probability": 0.25})
 
-        assert answers_to_reply(PROBABILITY, decision) == ("0.25", {"probability": 0.25})
+        assert answers_to_reply(_probability_schema(), decision) == ("0.25", {"probability": 0.25})
 
     def test_score_snaps_to_nearest_level(self) -> None:
         decision = _decision({

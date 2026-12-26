@@ -2,9 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import dataclass, field
 from email import policy
 from email.parser import BytesParser
-from unittest.mock import Mock
 
 import httpx2
 import pytest
@@ -13,14 +13,16 @@ from ag2.config.anthropic import AnthropicConfig
 from ag2.files import FilesAPI
 from ag2.files.types import FileContent, FileProvider, UploadedFile
 
-_METADATA = {
-    "id": "file-011CNha8",
-    "type": "file",
-    "filename": "output.csv",
-    "mime_type": "text/csv",
-    "size_bytes": 9,
-    "created_at": "2025-01-01T00:00:00Z",
-}
+
+def _metadata(file_id: str = "file-011CNha8") -> dict[str, object]:
+    return {
+        "id": file_id,
+        "type": "file",
+        "filename": "output.csv",
+        "mime_type": "text/csv",
+        "size_bytes": 9,
+        "created_at": "2025-01-01T00:00:00Z",
+    }
 
 
 def _files(http_client: httpx2.AsyncClient) -> FilesAPI:
@@ -46,7 +48,7 @@ def _upload_response(request: httpx2.Request) -> httpx2.Response:
     assert part.get_filename() == "output.csv"
     assert part.get_content_type() == "text/csv"
     assert part.get_payload(decode=True) == b"red,blue\n"
-    return httpx2.Response(200, json=_METADATA)
+    return httpx2.Response(200, json=_metadata())
 
 
 @pytest.mark.asyncio
@@ -60,8 +62,8 @@ async def test_upload_sends_multipart_and_maps_metadata() -> None:
         provider=FileProvider.ANTHROPIC,
         bytes_count=9,
         purpose="analysis",
-        created_at=1735689600.0,
     )
+    assert result.created_at == 1735689600.0
 
 
 def _read_response(request: httpx2.Request) -> httpx2.Response:
@@ -69,7 +71,7 @@ def _read_response(request: httpx2.Request) -> httpx2.Response:
         _assert_stable(request, "GET", "/v1/files/file-011CNha8/content")
         return httpx2.Response(200, content=b"file-data", headers={"content-type": "application/octet-stream"})
     _assert_stable(request, "GET", "/v1/files/file-011CNha8")
-    return httpx2.Response(200, json=_METADATA)
+    return httpx2.Response(200, json=_metadata())
 
 
 @pytest.mark.asyncio
@@ -80,22 +82,27 @@ async def test_read_combines_binary_download_with_file_metadata() -> None:
     assert result == FileContent(name="output.csv", data=b"file-data", media_type="text/csv")
 
 
+@dataclass
+class FilePages:
+    count: int
+    cursors: list[str | None] = field(default_factory=list)
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        _assert_stable(request, "GET", "/v1/files")
+        self.cursors.append(request.url.params.get("page"))
+        page = len(self.cursors)
+        data = [_metadata(f"file-{page}")] if self.count else []
+        return httpx2.Response(
+            200,
+            json={"data": data, "next_page": f"file-{page}" if page < self.count else None},
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("page_count", [0, 1, 3])
 async def test_list_follows_sdk_pages(page_count: int) -> None:
-    cursors: list[str | None] = []
-
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        _assert_stable(request, "GET", "/v1/files")
-        cursors.append(request.url.params.get("page"))
-        page = len(cursors)
-        data = [{**_METADATA, "id": f"file-{page}"}] if page_count else []
-        return httpx2.Response(
-            200,
-            json={"data": data, "next_page": f"file-{page}" if page < page_count else None},
-        )
-
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+    pages = FilePages(page_count)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(pages)) as http_client:
         files = await _files(http_client).list()
 
     assert files == [
@@ -105,22 +112,24 @@ async def test_list_follows_sdk_pages(page_count: int) -> None:
             provider=FileProvider.ANTHROPIC,
             bytes_count=9,
             purpose=None,
-            created_at=1735689600.0,
         )
         for page in range(1, page_count + 1)
     ]
-    assert cursors == [None, *[f"file-{page}" for page in range(1, page_count)]]
+    assert [file.created_at for file in files] == [1735689600.0] * page_count
+    assert pages.cursors == [None, *[f"file-{page}" for page in range(1, page_count)]]
 
 
-def _delete_response(request: httpx2.Request) -> httpx2.Response:
-    _assert_stable(request, "DELETE", "/v1/files/file-011CNha8")
-    return httpx2.Response(200, json={"id": "file-011CNha8", "type": "file_deleted"})
+class FileDeletes(list[httpx2.Request]):
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        self.append(request)
+        return httpx2.Response(200, json={"id": "file-011CNha8", "type": "file_deleted"})
 
 
 @pytest.mark.asyncio
 async def test_delete_uses_stable_endpoint() -> None:
-    handler = Mock(wraps=_delete_response)
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+    requests = FileDeletes()
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(requests)) as http_client:
         await _files(http_client).delete("file-011CNha8")
 
-    handler.assert_called_once()
+    [request] = requests
+    _assert_stable(request, "DELETE", "/v1/files/file-011CNha8")

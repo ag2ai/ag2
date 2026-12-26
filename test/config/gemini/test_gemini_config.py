@@ -2,278 +2,201 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from unittest.mock import MagicMock, patch
+import json
+import subprocess
+import sys
+from pathlib import Path
 
+import httpx
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from dirty_equals import IsPartialDict
+from google import genai
 from google.genai import types
-from google.oauth2 import service_account
 
+from ag2 import Context, MemoryStream
 from ag2.config import GeminiConfig, ModelProvider, VertexAIConfig
 from ag2.config.gemini import GeminiClient
+from ag2.config.gemini.gemini_client import ThinkingLevel
+from ag2.events import ModelMessage, ModelResponse
+
+from ._helpers import GeminiAPI, candidate, generate
 
 
-def test_copy_without_overrides_returns_new_equal_instance() -> None:
-    config = GeminiConfig(model="gemini-3.6-flash", temperature=0.2, streaming=True)
-
+@pytest.mark.parametrize(
+    ("config", "provider"),
+    [
+        (GeminiConfig(model="gemini-3.6-flash"), ModelProvider.GEMINI),
+        (VertexAIConfig(model="gemini-3.6-flash"), ModelProvider.VERTEXAI),
+    ],
+)
+def test_defaults_and_copy(config: GeminiConfig | VertexAIConfig, provider: ModelProvider) -> None:
+    assert config.provider is provider
+    assert (config.streaming, config.temperature, config.max_output_tokens) == (False, None, None)
+    if isinstance(config, GeminiConfig):
+        assert config.api_key is None
+    else:
+        assert (config.project, config.location, config.credentials) == (None, None, None)
     copied = config.copy()
-
     assert copied == config
     assert copied is not config
 
 
 def test_copy_applies_overrides_without_mutating_original() -> None:
-    config = GeminiConfig(model="gemini-3.6-flash", api_key="key", temperature=0.2, streaming=False)
-
-    copied = config.copy(model="gemini-2.5-flash-lite", temperature=0.8, streaming=True, api_key=None)
-
-    assert copied.model == "gemini-2.5-flash-lite"
-    assert copied.temperature == 0.8
-    assert copied.streaming is True
-    assert copied.api_key is None
-
-    assert config.model == "gemini-3.6-flash"
-    assert config.temperature == 0.2
-    assert config.streaming is False
-    assert config.api_key == "key"
-
-
-def test_create_returns_gemini_client() -> None:
-    config = GeminiConfig(model="gemini-3.6-flash", api_key="test-key")
-    client = config.create()
-
-    assert isinstance(client, GeminiClient)
-
-
-def test_vertex_config_create_returns_gemini_client() -> None:
-    config = VertexAIConfig(model="gemini-2.5-flash-lite", project="proj", location="us-central1")
-    client = config.create()
-
-    assert isinstance(client, GeminiClient)
-
-
-def test_defaults() -> None:
-    config = GeminiConfig(model="gemini-3.6-flash")
-    assert config.streaming is False
-    assert config.temperature is None
-    assert config.max_output_tokens is None
-    assert config.api_key is None
-
-
-def test_vertex_config_defaults() -> None:
-    config = VertexAIConfig(model="gemini-2.5-flash-lite")
-    assert config.streaming is False
-    assert config.project is None
-    assert config.location is None
-    assert config.credentials is None
-
-
-def test_provider_labels() -> None:
-    assert GeminiConfig(model="gemini-3.6-flash").provider is ModelProvider.GEMINI
-    assert VertexAIConfig(model="gemini-2.5-flash-lite").provider is ModelProvider.VERTEXAI
-
-
-def test_max_output_tokens_can_be_set() -> None:
-    config = GeminiConfig(model="gemini-3.6-flash", max_output_tokens=8192)
-    assert config.max_output_tokens == 8192
-
-
-@patch("ag2.config.gemini.gemini_client.genai.Client")
-def test_gemini_config_forces_vertexai_false(mock_client) -> None:
-    GeminiConfig(model="gemini-2.5-flash-lite", api_key="key").create()
-
-    _, kwargs = mock_client.call_args
-    assert kwargs["vertexai"] is False
-    assert kwargs["api_key"] == "key"
-    assert kwargs["project"] is None
-    assert kwargs["location"] is None
-    assert kwargs["credentials"] is None
-
-
-@patch("ag2.config.gemini.gemini_client.genai.Client")
-def test_vertex_config_forces_vertexai_true(mock_client) -> None:
-    VertexAIConfig(
-        model="gemini-2.5-flash-lite",
-        project="proj",
-        location="us-central1",
-    ).create()
-
-    _, kwargs = mock_client.call_args
-    assert kwargs["vertexai"] is True
-    assert kwargs["project"] == "proj"
-    assert kwargs["location"] == "us-central1"
-    assert kwargs["api_key"] is None
-
-
-@patch("ag2.config.gemini.gemini_client.genai.Client")
-@patch("ag2.config.gemini.gemini_client.service_account.Credentials.from_service_account_file")
-def test_credentials_string_loads_service_account_file(mock_from_file, mock_client) -> None:
-    loaded = MagicMock(spec=service_account.Credentials)
-    mock_from_file.return_value = loaded
-
-    VertexAIConfig(
-        model="gemini-2.5-flash-lite",
-        project="proj",
-        location="us-central1",
-        credentials="/fake/key.json",
-    ).create()
-
-    mock_from_file.assert_called_once_with(
-        "/fake/key.json",
-        scopes=["https://www.googleapis.com/auth/cloud-platform"],
+    config = GeminiConfig(model="gemini-3.6-flash", api_key="key", temperature=0.2, thinking_level="low")
+    copied = config.copy(
+        model="gemini-2.5-flash-lite", temperature=0.8, streaming=True, api_key=None, thinking_level="high"
     )
-    _, kwargs = mock_client.call_args
-    assert kwargs["credentials"] is loaded
+    assert copied == GeminiConfig(model="gemini-2.5-flash-lite", temperature=0.8, streaming=True, thinking_level="high")
+    assert config == GeminiConfig(model="gemini-3.6-flash", api_key="key", temperature=0.2, thinking_level="low")
 
 
-@patch("ag2.config.gemini.gemini_client.genai.Client")
-@patch("ag2.config.gemini.gemini_client.service_account.Credentials.from_service_account_file")
-def test_credentials_object_passed_through_unchanged(mock_from_file, mock_client) -> None:
-    creds = MagicMock(spec=service_account.Credentials)
+async def check_gemini_routes() -> None:
+    api = GeminiAPI()
+    async with api.http_client:
+        config = api.config
+        options = types.HttpOptions(httpx_async_client=api.http_client)
+        with genai.Client(api_key=config.api_key, http_options=options) as sdk_default:
+            assert sdk_default.vertexai
 
-    VertexAIConfig(
-        model="gemini-2.5-flash-lite",
-        project="proj",
-        location="us-central1",
-        credentials=creds,
-    ).create()
+        api.reply(candidate(types.Part(text="ok")))
+        api.responses.append(httpx.Response(200, json={"files": []}))
+        await generate(config, Context(stream=MemoryStream()))
+        await config.create_files_client().list()
 
-    mock_from_file.assert_not_called()
-    _, kwargs = mock_client.call_args
-    assert kwargs["credentials"] is creds
-
-
-@patch("ag2.config.gemini.gemini_client.genai.Client")
-@patch("ag2.config.gemini.gemini_client.service_account.Credentials.from_service_account_file")
-def test_credentials_none_passes_through(mock_from_file, mock_client) -> None:
-    VertexAIConfig(model="gemini-2.5-flash-lite", project="proj", location="us-central1").create()
-
-    mock_from_file.assert_not_called()
-    _, kwargs = mock_client.call_args
-    assert kwargs["credentials"] is None
+    assert [(r.method, str(r.url)) for r in api.requests] == [
+        ("POST", "https://generativelanguage.googleapis.com/v1/models/gemini-3.6-flash:generateContent"),
+        ("GET", "https://generativelanguage.googleapis.com/v1/files"),
+    ]
 
 
-class TestResponseModalities:
-    def test_default_omits_response_modalities(self) -> None:
-        config = GeminiConfig(model="gemini-3.1-flash-image")
-        assert "response_modalities" not in config._build_create_config()
+def test_gemini_generation_and_files_override_vertex_environment() -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"import asyncio; from {__name__} import check_gemini_routes; asyncio.run(check_gemini_routes())",
+        ],
+        env={"GOOGLE_GENAI_USE_VERTEXAI": "true"},
+        check=True,
+    )
 
-    def test_response_modalities_passes_through(self) -> None:
-        config = GeminiConfig(model="gemini-3.1-flash-image", response_modalities=["TEXT", "IMAGE"])
-        assert config._build_create_config()["response_modalities"] == ["TEXT", "IMAGE"]
 
-    def test_copy_overrides_response_modalities(self) -> None:
-        config = GeminiConfig(model="gemini-3.1-flash-image")
-        copied = config.copy(response_modalities=["TEXT", "IMAGE"])
+def test_vertex_loads_service_account_from_file(tmp_path: Path) -> None:
+    path = tmp_path / "service-account.json"
+    config = VertexAIConfig(model="gemini-3.6-flash", project="example", location="us-central1", credentials=str(path))
+    with pytest.raises(FileNotFoundError):
+        config.create()
 
-        assert copied.response_modalities == ["TEXT", "IMAGE"]
-        assert config.response_modalities is None
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    path.write_text(
+        json.dumps({
+            "type": "service_account",
+            "client_email": "test@example.test",
+            "token_uri": "https://example.test/token",
+            "private_key": key.private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+            ).decode(),
+        })
+    )
+    assert isinstance(config.create(), GeminiClient)
 
-    def test_vertex_response_modalities_passes_through(self) -> None:
-        config = VertexAIConfig(
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vertex", [False, True])
+class TestGenerationConfig:
+    async def test_default_request_and_authentication(self, api: GeminiAPI, context: Context, vertex: bool) -> None:
+        config = api.vertex if vertex else api.config
+        api.reply(candidate(types.Part(text="ok")))
+
+        response = await generate(config, context)
+
+        assert response == ModelResponse(ModelMessage("ok"))
+        assert (response.model, response.provider) == ("gemini-3.6-flash", "google")
+        [request] = api.requests
+        assert request.method == "POST"
+        assert json.loads(request.content) == {
+            "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
+            "generationConfig": {},
+        }
+        if vertex:
+            assert str(request.url) == (
+                "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/test-project/locations/us-central1/"
+                "publishers/google/models/gemini-3.6-flash:generateContent"
+            )
+            assert request.headers["authorization"] == "Bearer vertex-token"
+            assert "x-goog-api-key" not in request.headers
+        else:
+            assert (
+                str(request.url)
+                == "https://generativelanguage.googleapis.com/v1/models/gemini-3.6-flash:generateContent"
+            )
+            assert request.headers["x-goog-api-key"] == "test-key"
+            assert "authorization" not in request.headers
+
+    async def test_generation_options_and_cached_content(self, api: GeminiAPI, context: Context, vertex: bool) -> None:
+        original = api.vertex if vertex else api.config
+        config = original.copy(
             model="gemini-3.1-flash-image",
-            project="proj",
-            location="us-central1",
+            temperature=0,
+            top_p=0.9,
+            top_k=3,
+            max_output_tokens=8192,
+            stop_sequences=["END"],
+            presence_penalty=0.3,
+            frequency_penalty=0.4,
+            seed=1,
             response_modalities=["TEXT", "IMAGE"],
+            image_config=types.ImageConfig(aspect_ratio="16:9", image_size="2K"),
+            cached_content="cachedContents/123",
         )
-        assert config._build_create_config()["response_modalities"] == ["TEXT", "IMAGE"]
+        api.reply(candidate(types.Part(text="ok")))
 
+        await generate(config, context)
 
-class TestImageConfig:
-    def test_default_omits_image_config(self) -> None:
-        config = GeminiConfig(model="gemini-3.1-flash-image")
-        assert "image_config" not in config._build_create_config()
+        assert (original.response_modalities, original.image_config, original.cached_content) == (None, None, None)
+        [request] = api.requests
+        assert request.url.path.endswith("/models/gemini-3.1-flash-image:generateContent")
+        cache_prefix = "projects/test-project/locations/us-central1/" if vertex else ""
+        assert json.loads(request.content) == IsPartialDict({
+            "cachedContent": cache_prefix + "cachedContents/123",
+            "generationConfig": {
+                "temperature": 0,
+                "topP": 0.9,
+                "topK": 3,
+                "maxOutputTokens": 8192,
+                "stopSequences": ["END"],
+                "presencePenalty": 0.3,
+                "frequencyPenalty": 0.4,
+                "seed": 1,
+                "responseModalities": ["TEXT", "IMAGE"],
+                "imageConfig": {"aspectRatio": "16:9", "imageSize": "2K"},
+            },
+        })
 
-    def test_image_config_passes_through(self) -> None:
-        image_config = types.ImageConfig(aspect_ratio="16:9", image_size="2K")
-        config = GeminiConfig(model="gemini-3.1-flash-image", image_config=image_config)
-        assert config._build_create_config()["image_config"] is image_config
-
-    def test_copy_overrides_image_config(self) -> None:
-        image_config = types.ImageConfig(aspect_ratio="1:1")
-        config = GeminiConfig(model="gemini-3.1-flash-image")
-        copied = config.copy(image_config=image_config)
-
-        assert copied.image_config is image_config
-        assert config.image_config is None
-
-    def test_vertex_image_config_passes_through(self) -> None:
-        image_config = types.ImageConfig(aspect_ratio="16:9", image_size="2K")
-        config = VertexAIConfig(
-            model="gemini-3.1-flash-image",
-            project="proj",
-            location="us-central1",
-            image_config=image_config,
-        )
-        assert config._build_create_config()["image_config"] is image_config
-
-
-class TestThinkingConfig:
-    def test_default_omits_thinking_config(self) -> None:
-        config = GeminiConfig(model="gemini-3.1-pro-preview")
-        assert "thinking_config" not in config._build_create_config()
-
-    def test_explicit_thinking_config_passes_through(self) -> None:
-        thinking = types.ThinkingConfig(thinking_level="low")
-        config = GeminiConfig(model="gemini-3.1-pro-preview", thinking_config=thinking)
-        assert config._build_create_config()["thinking_config"] is thinking
-
-    def test_thinking_level_shorthand_builds_config(self) -> None:
-        config = GeminiConfig(model="gemini-3.1-pro-preview", thinking_level="low")
-        built = config._build_create_config()["thinking_config"]
-        assert isinstance(built, types.ThinkingConfig)
-        assert built.thinking_level == types.ThinkingLevel.LOW
-        assert built.thinking_budget is None
-
-    def test_thinking_budget_shorthand_builds_config(self) -> None:
-        config = GeminiConfig(model="gemini-2.5-flash-lite", thinking_budget=1024)
-        built = config._build_create_config()["thinking_config"]
-        assert isinstance(built, types.ThinkingConfig)
-        assert built.thinking_budget == 1024
-        assert built.thinking_level is None
-
-    def test_thinking_level_and_budget_combined(self) -> None:
-        config = GeminiConfig(
-            model="gemini-2.5-flash-lite",
-            thinking_level="medium",
-            thinking_budget=2048,
-        )
-        built = config._build_create_config()["thinking_config"]
-        assert isinstance(built, types.ThinkingConfig)
-        assert built.thinking_level == types.ThinkingLevel.MEDIUM
-        assert built.thinking_budget == 2048
-
-    def test_explicit_thinking_config_wins_over_shorthand(self) -> None:
-        explicit = types.ThinkingConfig(thinking_level="high")
-        config = GeminiConfig(
-            model="gemini-3.1-pro-preview",
-            thinking_config=explicit,
-            thinking_level="low",
-        )
-        assert config._build_create_config()["thinking_config"] is explicit
-
-    def test_vertex_ai_thinking_level_shorthand_builds_config(self) -> None:
-        config = VertexAIConfig(
-            model="gemini-3.1-pro-preview",
-            project="proj",
-            location="us-central1",
-            thinking_level="low",
-        )
-        built = config._build_create_config()["thinking_config"]
-        assert isinstance(built, types.ThinkingConfig)
-        assert built.thinking_level == types.ThinkingLevel.LOW
-
-    def test_vertex_ai_explicit_thinking_config_passes_through(self) -> None:
-        thinking = types.ThinkingConfig(thinking_budget=512)
-        config = VertexAIConfig(
-            model="gemini-2.5-flash-lite",
-            project="proj",
-            location="us-central1",
-            thinking_config=thinking,
-        )
-        assert config._build_create_config()["thinking_config"] is thinking
-
-    def test_copy_overrides_thinking_level(self) -> None:
-        config = GeminiConfig(model="gemini-3.1-pro-preview", thinking_level="low")
-        copied = config.copy(thinking_level="high")
-
-        assert copied.thinking_level == "high"
-        assert config.thinking_level == "low"
+    @pytest.mark.parametrize(
+        ("level", "budget", "explicit", "expected"),
+        [
+            ("low", None, None, {"thinking_level": "LOW"}),
+            (None, 1024, None, {"thinking_budget": 1024}),
+            ("medium", 2048, None, {"thinking_level": "MEDIUM", "thinking_budget": 2048}),
+            (None, None, types.ThinkingConfig(thinking_budget=512), {"thinking_budget": 512}),
+            ("low", 1024, types.ThinkingConfig(thinking_level=types.ThinkingLevel.HIGH), {"thinking_level": "HIGH"}),
+        ],
+    )
+    async def test_thinking_options(
+        self,
+        api: GeminiAPI,
+        context: Context,
+        vertex: bool,
+        level: ThinkingLevel | None,
+        budget: int | None,
+        explicit: types.ThinkingConfig | None,
+        expected: dict[str, int | str],
+    ) -> None:
+        config = api.vertex if vertex else api.config
+        api.reply(candidate(types.Part(text="ok")))
+        await generate(config.copy(thinking_level=level, thinking_budget=budget, thinking_config=explicit), context)
+        [request] = api.requests
+        assert json.loads(request.content) == IsPartialDict({"generationConfig": {"thinkingConfig": expected}})

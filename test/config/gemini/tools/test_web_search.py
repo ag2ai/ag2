@@ -8,7 +8,8 @@ from google.genai import types
 from ag2 import Context
 from ag2.config.gemini.mappers import build_tools
 from ag2.tools.builtin.web_search import WebSearchTool
-from test.config._helpers import make_tool
+
+from .._helpers import get_weather
 
 
 @pytest.mark.asyncio
@@ -36,7 +37,7 @@ async def test_with_blocked_domains(context: Context) -> None:
 @pytest.mark.asyncio
 async def test_mixed_with_function_tool(context: Context) -> None:
     web_tool = WebSearchTool()
-    func_schema = make_tool().schema
+    [func_schema] = await get_weather.schemas(context)
 
     [web_schema] = await web_tool.schemas(context)
 
@@ -44,9 +45,13 @@ async def test_mixed_with_function_tool(context: Context) -> None:
         types.Tool(
             function_declarations=[
                 types.FunctionDeclaration(
-                    name=func_schema.function.name,
-                    description=func_schema.function.description,
-                    parameters_json_schema=func_schema.function.parameters,
+                    name="get_weather",
+                    description="Get the current weather for a city.",
+                    parameters_json_schema={
+                        "type": "object",
+                        "properties": {"city": {"title": "City", "type": "string"}},
+                        "required": ["city"],
+                    },
                 )
             ]
         ),

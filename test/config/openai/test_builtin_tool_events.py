@@ -3,17 +3,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
-from collections.abc import Iterable
-from typing import Any, Literal, get_args, get_origin
+from collections.abc import Mapping
+from typing import Literal, get_args, get_origin
 
 import pytest
+from dirty_equals import IsPartialDict
+from fast_depends.library.serializer import SerializerProto
 from openai.types.responses import (
-    Response,
     ResponseCodeInterpreterToolCall,
     ResponseFileSearchToolCall,
     ResponseFunctionToolCall,
     ResponseFunctionWebSearch,
-    ResponseOutputMessage,
     ResponseReasoningItem,
 )
 from openai.types.responses.response_code_interpreter_tool_call import OutputImage, OutputLogs
@@ -25,22 +25,17 @@ from openai.types.responses.response_function_web_search import (
     ActionSearchSource,
 )
 from openai.types.responses.response_output_item import ImageGenerationCall
-from openai.types.responses.response_output_text import ResponseOutputText
 from openai.types.responses.response_reasoning_item import Summary
 
-from ag2 import Context, MemoryStream
-from ag2.config.openai import OpenAIResponsesClient
-from ag2.config.openai.events import (
-    _IMAGE_GENERATION_MEDIA_TYPES,
-    OpenAIReasoningEvent,
-    OpenAIServerToolCallEvent,
-    OpenAIServerToolResultEvent,
-)
+from ag2 import Context
+from ag2.config.openai.events import OpenAIReasoningEvent, OpenAIServerToolCallEvent, OpenAIServerToolResultEvent
 from ag2.config.openai.mappers import events_to_responses_input
 from ag2.events import (
     BaseEvent,
     BinaryInput,
+    BinaryResult,
     BinaryType,
+    Input,
     ModelMessage,
     ModelResponse,
     TextInput,
@@ -55,79 +50,59 @@ from ag2.tools.builtin.file_search import FILE_SEARCH_TOOL_NAME
 from ag2.tools.builtin.image_generation import IMAGE_GENERATION_TOOL_NAME
 from ag2.tools.builtin.web_search import WEB_SEARCH_TOOL_NAME
 
-
-async def _process(output: Iterable[Any]) -> tuple[ModelResponse, list[BaseEvent]]:
-    client = OpenAIResponsesClient(api_key="test")
-    response = Response.model_construct(
-        id="r1",
-        object="response",
-        model="gpt-5",
-        output=list(output),
-        usage=None,
-    )
-    stream = MemoryStream()
-    context = Context(stream=stream)
-    result = await client._process_response(response, context)
-    return result, list(await stream.history.get_events())
+from ._helpers import ask_client, config, message, response, streaming_config, text_delta
 
 
-def test_image_generation_media_types_cover_openai_sdk_formats() -> None:
-    annotation = ImageGenerationCall.model_fields["output_format"].annotation
-    sdk_formats = {
-        value for member in get_args(annotation) if get_origin(member) is Literal for value in get_args(member)
-    }
-
-    assert sdk_formats, "Expected the OpenAI SDK to declare Literal image generation output formats"
-    missing = sdk_formats - _IMAGE_GENERATION_MEDIA_TYPES.keys()
-    assert not missing, f"Missing MIME types for OpenAI image generation formats: {sorted(missing)}"
+async def _process(
+    context: Context, *items: Mapping[str, object], streaming: bool, text: str | None = None
+) -> tuple[ModelResponse, list[BaseEvent]]:
+    output = [*items, message(text)] if text is not None else list(items)
+    payload = response(*output)
+    if streaming:
+        events: list[dict[str, object]] = [
+            {"type": "response.output_item.done", "sequence_number": i + 1, "output_index": i, "item": item}
+            for i, item in enumerate(items)
+        ]
+        if text is not None:
+            events.append({**text_delta(text, len(events) + 1), "output_index": len(items)})
+        events.append({"type": "response.completed", "sequence_number": len(events) + 1, "response": payload})
+        model = streaming_config(events)
+    else:
+        model = config(payload)
+    result = await ask_client(model.create(), context)
+    return result, list(await context.stream.history.get_events())
 
 
 @pytest.mark.asyncio
-async def test_process_response_routes_all_item_types() -> None:
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_mixed_output_separates_hosted_calls_from_functions(context: Context, streaming: bool) -> None:
     web = ResponseFunctionWebSearch(
-        id="ws_1",
-        action=ActionSearch(type="search", query="bitcoin"),
-        status="completed",
-        type="web_search_call",
+        id="ws_1", action=ActionSearch(type="search", query="bitcoin"), status="completed", type="web_search_call"
     )
     code = ResponseCodeInterpreterToolCall(
-        id="ci_1",
-        code="print(1)",
-        status="completed",
-        type="code_interpreter_call",
-        outputs=None,
-        container_id="c_1",
+        id="ci_1", code="print(1)", status="completed", type="code_interpreter_call", outputs=None, container_id="c_1"
     )
     image = ImageGenerationCall(
-        id="ig_1",
-        status="completed",
-        type="image_generation_call",
-        result="YWJj",  # base64 "abc"
-        revised_prompt=None,
-        output_format="png",
-    )
-    msg = ResponseOutputMessage(
-        id="msg_1",
-        type="message",
-        role="assistant",
-        status="completed",
-        content=[ResponseOutputText(type="output_text", text="Done.", annotations=[])],
+        id="ig_1", status="completed", type="image_generation_call", result="YWJj", output_format="png"
     )
     user_tool = ResponseFunctionToolCall(
-        id="id_1",
-        call_id="call_1",
-        name="multiply",
-        arguments='{"a": 2, "b": 3}',
-        type="function_call",
+        id="id_1", call_id="call_1", name="multiply", arguments='{"a": 2, "b": 3}', type="function_call"
     )
-
-    response, events = await _process([web, code, image, msg, user_tool])
-
-    assert response.message == ModelMessage("Done.")
-    assert response.tool_calls == ToolCallsEvent([
-        ToolCallEvent(id="call_1", name="multiply", arguments='{"a": 2, "b": 3}'),
+    result, events = await _process(
+        context,
+        web.model_dump(),
+        code.model_dump(),
+        image.model_dump(),
+        user_tool.model_dump(),
+        streaming=streaming,
+        text="Done.",
+    )
+    assert result.message == ModelMessage("Done.")
+    assert result.tool_calls == ToolCallsEvent([
+        ToolCallEvent(id="call_1", name="multiply", arguments='{"a": 2, "b": 3}')
     ])
-    assert [f.data for f in response.files] == [b"abc"]
+    metadata = image.model_dump(exclude={"result", "status", "type"})
+    assert result.files == [BinaryResult(b"abc", metadata=metadata)]
     assert events == [
         OpenAIServerToolCallEvent(
             id="ws_1", name=WEB_SEARCH_TOOL_NAME, arguments=web.action.model_dump_json(), item=web
@@ -149,201 +124,66 @@ async def test_process_response_routes_all_item_types() -> None:
         OpenAIServerToolResultEvent(
             parent_id="ig_1",
             name=IMAGE_GENERATION_TOOL_NAME,
-            result=ToolResult(
-                BinaryInput(b"abc", media_type="image/png", kind=BinaryType.IMAGE),
-                metadata=image.model_dump(exclude={"result", "status", "type"}),
-            ),
+            result=ToolResult(BinaryInput(b"abc", media_type="image/png", kind=BinaryType.IMAGE), metadata=metadata),
         ),
     ]
 
 
 @pytest.mark.asyncio
-class TestReasoning:
-    async def test_persisted_in_history(self) -> None:
-        # ModelReasoning is __transient__ by default; the OpenAI subclass must
-        # override it because the Responses API requires the reasoning item to
-        # accompany subsequent server-side tool calls on the next turn.
-        reasoning_item = ResponseReasoningItem(
-            id="rs_1",
-            type="reasoning",
-            summary=[Summary(type="summary_text", text="thinking")],
-        )
-        reasoning = OpenAIReasoningEvent("thinking", item=reasoning_item)
-
-        stream = MemoryStream()
-        context = Context(stream=stream)
-
-        await context.send(reasoning)
-
-        assert list(await stream.history.get_events()) == [reasoning]
-
-    async def test_round_trips_to_responses_api_input(self) -> None:
-        reasoning_item = ResponseReasoningItem(
-            id="rs_1",
-            type="reasoning",
-            summary=[Summary(type="summary_text", text="Looking up bitcoin price")],
-        )
-        web_item = ResponseFunctionWebSearch(
-            id="ws_1",
-            action=ActionSearch(type="search", query="bitcoin"),
-            status="completed",
-            type="web_search_call",
-        )
-        events = [
-            OpenAIReasoningEvent("Looking up bitcoin price", item=reasoning_item),
-            OpenAIServerToolCallEvent(
-                id="ws_1", name=WEB_SEARCH_TOOL_NAME, arguments=web_item.action.model_dump_json(), item=web_item
-            ),
-            OpenAIServerToolResultEvent(parent_id="ws_1", name=WEB_SEARCH_TOOL_NAME, result=ToolResult()),
-        ]
-
-        api_input = events_to_responses_input(events, serializer=None)  # type: ignore[arg-type]
-
-        assert api_input == [
-            reasoning_item.model_dump(exclude_none=True, mode="json"),
-            web_item.model_dump(exclude_none=True, mode="json"),
-        ]
-
-    async def test_survives_conversation_policy(self) -> None:
-        # ConversationPolicy must not strip the reasoning item while keeping the
-        # server-side tool call it is paired with; the API rejects that pairing.
-        reasoning_item = ResponseReasoningItem(
-            id="rs_1",
-            type="reasoning",
-            summary=[Summary(type="summary_text", text="Looking up bitcoin price")],
-        )
-        web_item = ResponseFunctionWebSearch(
-            id="ws_1",
-            action=ActionSearch(type="search", query="bitcoin"),
-            status="completed",
-            type="web_search_call",
-        )
-        events = [
-            OpenAIReasoningEvent("Looking up bitcoin price", item=reasoning_item),
-            OpenAIServerToolCallEvent(
-                id="ws_1", name=WEB_SEARCH_TOOL_NAME, arguments=web_item.action.model_dump_json(), item=web_item
-            ),
-            OpenAIServerToolResultEvent(parent_id="ws_1", name=WEB_SEARCH_TOOL_NAME, result=ToolResult()),
-        ]
-
-        _, filtered = await ConversationPolicy().apply([], events, Context(stream=MemoryStream()))
-
-        assert events_to_responses_input(filtered, serializer=None) == [  # type: ignore[arg-type]
-            reasoning_item.model_dump(exclude_none=True, mode="json"),
-            web_item.model_dump(exclude_none=True, mode="json"),
-        ]
-
-    async def test_window_trim_never_orphans_a_server_tool_call(self) -> None:
-        # The API rejects a replayed web_search_call whose reasoning item is gone.
-        # Here every smaller window is illegal, so the trim keeps the group whole
-        # rather than sending an empty input the API also rejects.
-        reasoning_item = ResponseReasoningItem(
-            id="rs_1",
-            type="reasoning",
-            summary=[Summary(type="summary_text", text="Looking up bitcoin price")],
-        )
-        web_item = ResponseFunctionWebSearch(
-            id="ws_1",
-            action=ActionSearch(type="search", query="bitcoin"),
-            status="completed",
-            type="web_search_call",
-        )
-        events = [
-            OpenAIReasoningEvent("Looking up bitcoin price", item=reasoning_item),
-            OpenAIServerToolCallEvent(
-                id="ws_1", name=WEB_SEARCH_TOOL_NAME, arguments=web_item.action.model_dump_json(), item=web_item
-            ),
-            OpenAIServerToolResultEvent(parent_id="ws_1", name=WEB_SEARCH_TOOL_NAME, result=ToolResult()),
-        ]
-
-        _, trimmed = await SlidingWindowPolicy(max_events=2).apply([], events, Context(stream=MemoryStream()))
-
-        assert events_to_responses_input(trimmed, serializer=None) == [  # type: ignore[arg-type]
-            reasoning_item.model_dump(exclude_none=True, mode="json"),
-            web_item.model_dump(exclude_none=True, mode="json"),
-        ]
-
-    async def test_emits_one_event_per_summary(self) -> None:
-        reasoning_item = ResponseReasoningItem(
-            id="rs_1",
-            type="reasoning",
-            summary=[
-                Summary(type="summary_text", text="step one"),
-                Summary(type="summary_text", text="step two"),
-            ],
-        )
-
-        _, events = await _process([reasoning_item])
-
-        assert events == [
-            OpenAIReasoningEvent("step one", item=reasoning_item),
-            OpenAIReasoningEvent("step two", item=reasoning_item),
-        ]
-
-    async def test_empty_summary_emits_anchor_event(self) -> None:
-        # gpt-5 often returns reasoning with only encrypted_content and no
-        # summary text; the item must still be persisted to keep round-trip.
-        reasoning_item = ResponseReasoningItem(
-            id="rs_1",
-            type="reasoning",
-            summary=[],
-        )
-
-        _, events = await _process([reasoning_item])
-
-        assert events == [OpenAIReasoningEvent("", item=reasoning_item)]
-
-    async def test_per_summary_events_serialise_item_once(self) -> None:
-        # Per-summary events share one underlying item; mapper must dedupe
-        # by id, otherwise the API rejects the duplicate input.
-        reasoning_item = ResponseReasoningItem(
-            id="rs_1",
-            type="reasoning",
-            summary=[
-                Summary(type="summary_text", text="step one"),
-                Summary(type="summary_text", text="step two"),
-            ],
-        )
-        events = [
-            OpenAIReasoningEvent("step one", item=reasoning_item),
-            OpenAIReasoningEvent("step two", item=reasoning_item),
-        ]
-
-        api_input = events_to_responses_input(events, serializer=None)  # type: ignore[arg-type]
-
-        assert api_input == [reasoning_item.model_dump(exclude_none=True, mode="json")]
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_image_without_a_result_never_emits_a_file_or_tool_call(context: Context, streaming: bool) -> None:
+    image = ImageGenerationCall(id="ig_1", status="failed", type="image_generation_call", result=None)
+    reply, events = await _process(context, image.model_dump(), streaming=streaming)
+    assert reply.files == []
+    assert not reply.tool_calls
+    assert events == []
 
 
 @pytest.mark.asyncio
-class TestResultParts:
-    async def test_web_search_search_action_without_sources_is_metadata_only(self) -> None:
-        # Without include=["web_search_call.action.sources"] the API leaves
-        # `sources` as None, so parts stays empty and only metadata describes
-        # the call.
-        web = ResponseFunctionWebSearch(
-            id="ws_1",
-            action=ActionSearch(type="search", query="bitcoin"),
-            status="completed",
-            type="web_search_call",
+@pytest.mark.parametrize("streaming", [False, True])
+class TestReasoning:
+    @pytest.mark.parametrize("summaries", [[], ["step one", "step two"]], ids=["encrypted-only", "multiple-summaries"])
+    async def test_persists_each_summary_but_replays_item_once(
+        self, context: Context, serializer: SerializerProto, streaming: bool, summaries: list[str]
+    ) -> None:
+        item = ResponseReasoningItem(
+            id="rs_1",
+            type="reasoning",
+            encrypted_content="encrypted",
+            summary=[Summary(type="summary_text", text=text) for text in summaries],
         )
+        _, events = await _process(context, item.model_dump(), streaming=streaming)
+        assert events == [OpenAIReasoningEvent(text, item=item) for text in summaries or [""]]
+        assert events_to_responses_input(events, serializer) == [item.model_dump(exclude_none=True, mode="json")]
 
-        _, events = await _process([web])
-
-        assert events == [
-            OpenAIServerToolCallEvent(
-                id="ws_1", name=WEB_SEARCH_TOOL_NAME, arguments=web.action.model_dump_json(), item=web
-            ),
-            OpenAIServerToolResultEvent(
-                parent_id="ws_1",
-                name=WEB_SEARCH_TOOL_NAME,
-                result=ToolResult(metadata={"action_type": "search", "status": "completed"}),
-            ),
-        ]
-
-    async def test_web_search_search_action_emits_url_inputs_from_sources(self) -> None:
+    @pytest.mark.parametrize("policy", [ConversationPolicy(), SlidingWindowPolicy(max_events=2)])
+    async def test_policy_never_orphans_a_hosted_call(
+        self,
+        context: Context,
+        serializer: SerializerProto,
+        streaming: bool,
+        policy: ConversationPolicy | SlidingWindowPolicy,
+    ) -> None:
+        # Trimming inside this group would send an orphan web_search_call, rejected on the next turn.
+        reasoning = ResponseReasoningItem(
+            id="rs_1", type="reasoning", summary=[Summary(type="summary_text", text="Looking up bitcoin price")]
+        )
         web = ResponseFunctionWebSearch(
-            id="ws_2",
-            action=ActionSearch(
+            id="ws_1", action=ActionSearch(type="search", query="bitcoin"), status="completed", type="web_search_call"
+        )
+        _, events = await _process(context, reasoning.model_dump(), web.model_dump(), streaming=streaming)
+        expected = [item.model_dump(exclude_none=True, mode="json") for item in (reasoning, web)]
+        assert events_to_responses_input(events, serializer) == expected
+        _, filtered = await policy.apply([], events, context)
+        assert events_to_responses_input(filtered, serializer) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "expected"),
+    [
+        (
+            ActionSearch(
                 type="search",
                 query="bitcoin",
                 queries=["bitcoin price", "btc usd"],
@@ -352,303 +192,194 @@ class TestResultParts:
                     ActionSearchSource(type="url", url="https://b.example"),
                 ],
             ),
-            status="completed",
-            type="web_search_call",
-        )
-
-        _, events = await _process([web])
-
-        assert events == [
-            OpenAIServerToolCallEvent(
-                id="ws_2", name=WEB_SEARCH_TOOL_NAME, arguments=web.action.model_dump_json(), item=web
+            ToolResult(
+                UrlInput("https://a.example", kind=BinaryType.BINARY),
+                UrlInput("https://b.example", kind=BinaryType.BINARY),
+                metadata={"action_type": "search", "status": "completed", "queries": ["bitcoin price", "btc usd"]},
             ),
-            OpenAIServerToolResultEvent(
-                parent_id="ws_2",
-                name=WEB_SEARCH_TOOL_NAME,
-                result=ToolResult(
-                    UrlInput("https://a.example", kind=BinaryType.BINARY),
-                    UrlInput("https://b.example", kind=BinaryType.BINARY),
-                    metadata={
-                        "action_type": "search",
-                        "status": "completed",
-                        "queries": ["bitcoin price", "btc usd"],
-                    },
-                ),
+        ),
+        (
+            ActionOpenPage(type="open_page", url="https://example.com"),
+            ToolResult(
+                UrlInput("https://example.com", kind=BinaryType.BINARY),
+                metadata={"action_type": "open_page", "status": "completed"},
             ),
-        ]
-
-    async def test_web_search_search_action_skips_sources_with_empty_url(self) -> None:
-        # The API has been observed to return sources with empty url for
-        # synthesised/internal sources; those must not become UrlInput(None).
-        web = ResponseFunctionWebSearch(
-            id="ws_3",
-            action=ActionSearch(
-                type="search",
-                query="bitcoin",
-                sources=[ActionSearchSource.model_construct(type="url", url=None)],
+        ),
+        (
+            ActionOpenPage(type="open_page", url=None),
+            ToolResult(metadata={"action_type": "open_page", "status": "completed"}),
+        ),
+        (
+            ActionFind(type="find_in_page", url="https://example.com", pattern="needle"),
+            ToolResult(
+                UrlInput("https://example.com", kind=BinaryType.BINARY),
+                metadata={"action_type": "find_in_page", "pattern": "needle", "status": "completed"},
             ),
-            status="completed",
-            type="web_search_call",
-        )
+        ),
+    ],
+    ids=["search", "open-page", "open-page-without-url", "find"],
+)
+async def test_web_action_results(
+    context: Context, action: ActionSearch | ActionOpenPage | ActionFind, expected: ToolResult
+) -> None:
+    web = ResponseFunctionWebSearch(id="ws_1", action=action, status="completed", type="web_search_call")
+    _, events = await _process(context, web.model_dump(), streaming=False)
+    assert events == [
+        OpenAIServerToolCallEvent(id="ws_1", name=WEB_SEARCH_TOOL_NAME, arguments=action.model_dump_json(), item=web),
+        OpenAIServerToolResultEvent(parent_id="ws_1", name=WEB_SEARCH_TOOL_NAME, result=expected),
+    ]
 
-        _, events = await _process([web])
 
-        assert events == [
-            OpenAIServerToolCallEvent(
-                id="ws_3", name=WEB_SEARCH_TOOL_NAME, arguments=web.action.model_dump_json(), item=web
-            ),
-            OpenAIServerToolResultEvent(
-                parent_id="ws_3",
-                name=WEB_SEARCH_TOOL_NAME,
-                result=ToolResult(metadata={"action_type": "search", "status": "completed"}),
-            ),
-        ]
+@pytest.mark.asyncio
+async def test_web_search_omits_synthetic_sources_with_null_url(context: Context) -> None:
+    # The API sometimes sends null despite the SDK declaring a required string.
+    web = {
+        "id": "ws_3",
+        "type": "web_search_call",
+        "status": "completed",
+        "action": {"type": "search", "query": "bitcoin", "sources": [{"type": "url", "url": None}]},
+    }
+    _, events = await _process(context, web, streaming=False)
+    call, result = events
+    assert isinstance(call, OpenAIServerToolCallEvent)
+    assert json.loads(call.arguments) == IsPartialDict({"query": "bitcoin", "sources": [{"type": "url", "url": None}]})
+    assert result == OpenAIServerToolResultEvent(
+        parent_id="ws_3",
+        name=WEB_SEARCH_TOOL_NAME,
+        result=ToolResult(metadata={"action_type": "search", "status": "completed"}),
+    )
 
-    async def test_web_search_open_page_emits_url(self) -> None:
-        web = ResponseFunctionWebSearch(
-            id="ws_4",
-            action=ActionOpenPage(type="open_page", url="https://example.com"),
-            status="completed",
-            type="web_search_call",
-        )
 
-        _, events = await _process([web])
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "outputs", "expected"),
+    [
+        ("print('hi')", [OutputLogs(type="logs", logs="hi\n")], [TextInput("hi\n")]),
+        (
+            "plot()",
+            [OutputImage(type="image", url="https://example.com/x.png")],
+            [UrlInput("https://example.com/x.png", kind=BinaryType.IMAGE)],
+        ),
+        (None, None, []),
+    ],
+    ids=["logs", "image", "failed"],
+)
+async def test_code_interpreter_outputs(
+    context: Context, code: str | None, outputs: list[OutputImage | OutputLogs] | None, expected: list[Input]
+) -> None:
+    item = ResponseCodeInterpreterToolCall(
+        id="ci_1",
+        code=code,
+        container_id="c_1",
+        outputs=outputs,
+        status="completed" if code else "failed",
+        type="code_interpreter_call",
+    )
+    _, events = await _process(context, item.model_dump(), streaming=False)
+    assert events == [
+        OpenAIServerToolCallEvent(
+            id="ci_1", name=CODE_EXECUTION_TOOL_NAME, arguments=json.dumps({"code": code}) if code else "{}", item=item
+        ),
+        OpenAIServerToolResultEvent(
+            parent_id="ci_1",
+            name=CODE_EXECUTION_TOOL_NAME,
+            result=ToolResult(parts=expected, metadata={"container_id": "c_1", "status": item.status}),
+        ),
+    ]
 
-        assert events == [
-            OpenAIServerToolCallEvent(
-                id="ws_4", name=WEB_SEARCH_TOOL_NAME, arguments=web.action.model_dump_json(), item=web
-            ),
-            OpenAIServerToolResultEvent(
-                parent_id="ws_4",
-                name=WEB_SEARCH_TOOL_NAME,
-                result=ToolResult(
-                    UrlInput("https://example.com", kind=BinaryType.BINARY),
-                    metadata={"action_type": "open_page", "status": "completed"},
-                ),
-            ),
-        ]
 
-    async def test_web_search_find_in_page_emits_url_and_pattern(self) -> None:
-        web = ResponseFunctionWebSearch(
-            id="ws_5",
-            action=ActionFind(type="find_in_page", url="https://example.com", pattern="needle"),
-            status="completed",
-            type="web_search_call",
-        )
+def _image_formats() -> dict[str, str]:
+    return {
+        "png": "image/png",
+        "jpeg": "image/jpeg",
+        "webp": "image/webp",
+        "gif": "image/gif",
+        "svg": "image/svg+xml",
+    }
 
-        _, events = await _process([web])
 
-        assert events == [
-            OpenAIServerToolCallEvent(
-                id="ws_5", name=WEB_SEARCH_TOOL_NAME, arguments=web.action.model_dump_json(), item=web
-            ),
-            OpenAIServerToolResultEvent(
-                parent_id="ws_5",
-                name=WEB_SEARCH_TOOL_NAME,
-                result=ToolResult(
-                    UrlInput("https://example.com", kind=BinaryType.BINARY),
-                    metadata={"action_type": "find_in_page", "status": "completed", "pattern": "needle"},
-                ),
-            ),
-        ]
+def test_image_cases_cover_all_sdk_formats() -> None:
+    annotation = ImageGenerationCall.model_fields["output_format"].annotation
+    formats = {value for member in get_args(annotation) if get_origin(member) is Literal for value in get_args(member)}
+    assert formats == set(_image_formats())
 
-    async def test_code_interpreter_logs_emit_text_input(self) -> None:
-        code = ResponseCodeInterpreterToolCall(
-            id="ci_1",
-            code="print('hi')",
-            container_id="c_1",
-            outputs=[OutputLogs(logs="hi\n", type="logs")],
-            status="completed",
-            type="code_interpreter_call",
-        )
 
-        _, events = await _process([code])
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("output_format", "media_type"),
+    [*_image_formats().items(), (None, "image/png"), ("avif", "application/octet-stream")],
+)
+async def test_image_result_and_file_share_bytes_and_metadata(
+    context: Context, output_format: str | None, media_type: str
+) -> None:
+    # Unknown future formats must still round-trip their bytes and metadata.
+    image = {
+        "id": "ig_1",
+        "type": "image_generation_call",
+        "status": "completed",
+        "result": "YWJj",
+        "output_format": output_format,
+    }
+    reply, events = await _process(context, image, streaming=False)
+    call, result = events
+    assert isinstance(call, OpenAIServerToolCallEvent)
+    assert isinstance(call.item, ImageGenerationCall)
+    assert (call.id, call.name, call.arguments) == ("ig_1", IMAGE_GENERATION_TOOL_NAME, "")
+    assert isinstance(result, OpenAIServerToolResultEvent)
+    assert (result.parent_id, result.name) == ("ig_1", IMAGE_GENERATION_TOOL_NAME)
+    output = result.result
+    [part] = output.parts
+    assert isinstance(part, BinaryInput)
+    assert part == BinaryInput(b"abc", media_type=media_type, kind=BinaryType.IMAGE)
+    [file] = reply.files
+    assert file.data is part.data
+    assert file.metadata == output.metadata == IsPartialDict({"id": "ig_1", "output_format": output_format})
+    assert {"result", "status", "type"}.isdisjoint(file.metadata)
 
-        assert events == [
-            OpenAIServerToolCallEvent(
-                id="ci_1", name=CODE_EXECUTION_TOOL_NAME, arguments=json.dumps({"code": "print('hi')"}), item=code
-            ),
-            OpenAIServerToolResultEvent(
-                parent_id="ci_1",
-                name=CODE_EXECUTION_TOOL_NAME,
-                result=ToolResult(TextInput("hi\n"), metadata={"container_id": "c_1", "status": "completed"}),
-            ),
-        ]
 
-    async def test_code_interpreter_image_emits_url_input(self) -> None:
-        code = ResponseCodeInterpreterToolCall(
-            id="ci_2",
-            code="plot()",
-            container_id="c_2",
-            outputs=[OutputImage(type="image", url="https://example.com/x.png")],
-            status="completed",
-            type="code_interpreter_call",
-        )
+@pytest.mark.asyncio
+async def test_file_search_without_included_results(context: Context) -> None:
+    item = ResponseFileSearchToolCall(id="fs1", type="file_search_call", status="completed", queries=["docs"])
+    _, events = await _process(context, item.model_dump(), streaming=False)
+    assert events == [
+        OpenAIServerToolCallEvent(
+            id="fs1", name=FILE_SEARCH_TOOL_NAME, arguments=json.dumps({"queries": ["docs"]}), item=item
+        ),
+        OpenAIServerToolResultEvent(
+            parent_id="fs1", name=FILE_SEARCH_TOOL_NAME, result=ToolResult(metadata={"status": "completed"})
+        ),
+    ]
 
-        _, events = await _process([code])
 
-        assert events == [
-            OpenAIServerToolCallEvent(
-                id="ci_2", name=CODE_EXECUTION_TOOL_NAME, arguments=json.dumps({"code": "plot()"}), item=code
-            ),
-            OpenAIServerToolResultEvent(
-                parent_id="ci_2",
-                name=CODE_EXECUTION_TOOL_NAME,
-                result=ToolResult(
-                    UrlInput("https://example.com/x.png", kind=BinaryType.IMAGE),
-                    metadata={"container_id": "c_2", "status": "completed"},
-                ),
-            ),
-        ]
-
-    async def test_code_interpreter_outputs_none_empty_parts(self) -> None:
-        code = ResponseCodeInterpreterToolCall(
-            id="ci_3",
-            code=None,
-            container_id="c_3",
-            outputs=None,
-            status="failed",
-            type="code_interpreter_call",
-        )
-
-        _, events = await _process([code])
-
-        assert events == [
-            OpenAIServerToolCallEvent(id="ci_3", name=CODE_EXECUTION_TOOL_NAME, arguments="{}", item=code),
-            OpenAIServerToolResultEvent(
-                parent_id="ci_3",
-                name=CODE_EXECUTION_TOOL_NAME,
-                result=ToolResult(metadata={"container_id": "c_3", "status": "failed"}),
-            ),
-        ]
-
-    async def test_image_generation_emits_binary_input(self) -> None:
-        image = ImageGenerationCall(
-            id="ig_1",
-            status="completed",
-            type="image_generation_call",
-            result="YWJj",  # base64 "abc"
-            revised_prompt=None,
-            output_format="png",
-        )
-
-        _, events = await _process([image])
-
-        assert events == [
-            OpenAIServerToolCallEvent(id="ig_1", name=IMAGE_GENERATION_TOOL_NAME, arguments="", item=image),
-            OpenAIServerToolResultEvent(
-                parent_id="ig_1",
-                name=IMAGE_GENERATION_TOOL_NAME,
-                result=ToolResult(
-                    BinaryInput(b"abc", media_type="image/png", kind=BinaryType.IMAGE),
-                    metadata=image.model_dump(exclude={"result", "status", "type"}),
-                ),
-            ),
-        ]
-
-    @pytest.mark.parametrize(
-        ("output_format", "media_type"),
-        [
-            ("png", "image/png"),
-            ("jpeg", "image/jpeg"),
-            ("webp", "image/webp"),
-            ("gif", "image/gif"),
-            ("svg", "image/svg+xml"),
-            (None, "image/png"),
+@pytest.mark.asyncio
+async def test_file_search_emits_only_available_text_but_all_result_metadata(context: Context) -> None:
+    item = ResponseFileSearchToolCall(
+        id="fs1",
+        type="file_search_call",
+        status="completed",
+        queries=["deep research"],
+        results=[
+            FileSearchResult(file_id="file-1", filename="doc.md", score=0.9, text="chunk text"),
+            FileSearchResult(file_id="file-2", filename="empty.md", score=0.1, text=None),
         ],
     )
-    @pytest.mark.asyncio
-    async def test_image_generation_labels_media_type_from_output_format(
-        self, output_format: str | None, media_type: str
-    ) -> None:
-        image = ImageGenerationCall(
-            id="ig_1",
-            status="completed",
-            type="image_generation_call",
-            result="YWJj",  # base64 "abc"
-            revised_prompt=None,
-            output_format=output_format,
-        )
-
-        _, events = await _process([image])
-
-        [_, result_event] = events
-        assert isinstance(result_event, OpenAIServerToolResultEvent)
-        [part] = result_event.result.parts
-        assert isinstance(part, BinaryInput)
-        assert part.media_type == media_type
-
-    async def test_image_generation_preserves_unknown_output_format(self) -> None:
-        # The API can return new values before the SDK adds them to its Literal.
-        image = ImageGenerationCall.model_construct(
-            id="ig_1",
-            status="completed",
-            type="image_generation_call",
-            result="YWJj",
-            output_format="avif",
-        )
-
-        response, events = await _process([image])
-
-        [_, result_event] = events
-        assert isinstance(result_event, OpenAIServerToolResultEvent)
-        [part] = result_event.result.parts
-        assert isinstance(part, BinaryInput)
-        assert part.media_type == "application/octet-stream"
-        assert response.files[0].data == part.data == b"abc"
-        assert response.files[0].metadata["output_format"] == "avif"
-
-    async def test_image_generation_response_files_share_bytes(self) -> None:
-        # Single-decode invariant: response.files reuses the bytes from the event,
-        # so the framework only base64-decodes the image once.
-        image = ImageGenerationCall(
-            id="ig_1",
-            status="completed",
-            type="image_generation_call",
-            result="YWJj",
-            revised_prompt=None,
-            output_format="png",
-        )
-
-        response, events = await _process([image])
-
-        [_, result_event] = events
-        assert isinstance(result_event, OpenAIServerToolResultEvent)
-        assert response.files[0].data is result_event.result.parts[0].data
-
-    async def test_file_search_call_emits_text_input_and_metadata(self) -> None:
-        item = ResponseFileSearchToolCall(
-            id="fs1",
-            type="file_search_call",
-            status="completed",
-            queries=["deep research"],
-            results=[
-                FileSearchResult(file_id="file-1", filename="doc.md", score=0.9, text="chunk text"),
-                FileSearchResult(file_id="file-2", filename="empty.md", score=0.1, text=None),
-            ],
-        )
-
-        _, events = await _process([item])
-
-        assert events == [
-            OpenAIServerToolCallEvent(
-                id="fs1",
-                name=FILE_SEARCH_TOOL_NAME,
-                arguments=json.dumps({"queries": ["deep research"]}),
-                item=item,
+    _, events = await _process(context, item.model_dump(), streaming=False)
+    assert events == [
+        OpenAIServerToolCallEvent(
+            id="fs1", name=FILE_SEARCH_TOOL_NAME, arguments=json.dumps({"queries": ["deep research"]}), item=item
+        ),
+        OpenAIServerToolResultEvent(
+            parent_id="fs1",
+            name=FILE_SEARCH_TOOL_NAME,
+            result=ToolResult(
+                TextInput("chunk text"),
+                metadata={
+                    "status": "completed",
+                    "results": [
+                        {"file_id": "file-1", "filename": "doc.md", "score": 0.9},
+                        {"file_id": "file-2", "filename": "empty.md", "score": 0.1},
+                    ],
+                },
             ),
-            OpenAIServerToolResultEvent(
-                parent_id="fs1",
-                name=FILE_SEARCH_TOOL_NAME,
-                result=ToolResult(
-                    TextInput("chunk text"),
-                    metadata={
-                        "status": "completed",
-                        "results": [
-                            {"file_id": "file-1", "filename": "doc.md", "score": 0.9},
-                            {"file_id": "file-2", "filename": "empty.md", "score": 0.1},
-                        ],
-                    },
-                ),
-            ),
-        ]
+        ),
+    ]

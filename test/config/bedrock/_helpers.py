@@ -5,27 +5,30 @@
 import binascii
 import json
 import struct
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TypeVar, TypedDict
 
 from aiohttp import web
 from fast_depends.pydantic import PydanticSerializer
 from multidict import CIMultiDictProxy
+from typing_extensions import Unpack
 
-from ag2 import Context, MemoryStream
+from ag2 import Context
 from ag2.config import BedrockConfig
+from ag2.config.bedrock.config import BedrockConfigOverrides
 from ag2.events import BaseEvent, ModelRequest, ModelResponse, TextInput
 from ag2.response import ResponseProto
 from ag2.testing import Gate
 from ag2.tools.schemas import ToolSchema
+from test.config._helpers import EventRecorder
 
 
 def make_converse_response(
-    content: list[dict[str, Any]] | None = None,
+    content: Sequence[Mapping[str, object]] | None = None,
     stop_reason: str = "end_turn",
-    usage: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+    usage: dict[str, int] | None = None,
+) -> dict[str, object]:
     """Build a canned Converse API response."""
     return {
         "output": {
@@ -39,11 +42,31 @@ def make_converse_response(
     }
 
 
+class RequestBody(TypedDict):
+    messages: list[dict[str, object]]
+
+
 @dataclass(slots=True)
 class BedrockRequest:
     path: str
     headers: CIMultiDictProxy[str]
-    body: dict[str, Any]
+    body: RequestBody
+
+    @property
+    def messages(self) -> list[dict[str, object]]:
+        return self.body["messages"]
+
+
+StreamFrame = tuple[str, dict[str, object]]
+
+
+def text_stream(text: str) -> list[StreamFrame]:
+    return [
+        ("messageStart", {"role": "assistant"}),
+        ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": text}}),
+        ("contentBlockStop", {"contentBlockIndex": 0}),
+        ("messageStop", {"stopReason": "end_turn"}),
+    ]
 
 
 class FakeBedrock:
@@ -57,28 +80,23 @@ class FakeBedrock:
         self.url = ""
         self.requests: list[BedrockRequest] = []
         self.response = make_converse_response()
-        self.stream_events: list[tuple[str, dict[str, Any]]] = [
-            ("messageStart", {"role": "assistant"}),
-            ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "ok"}}),
-            ("contentBlockStop", {"contentBlockIndex": 0}),
-            ("messageStop", {"stopReason": "end_turn"}),
-        ]
+        self.stream_events = text_stream("ok")
+        self.follow_up_responses: list[dict[str, object]] = []
+        self.final_text = "ok"
         self.status = 200
         self.gate: Gate | None = None
 
-    def config(self, **overrides: Any) -> BedrockConfig:
-        options: dict[str, Any] = {
-            "model": "m1",
-            "region_name": "us-east-1",
-            "aws_access_key_id": "AKIDTEST",
-            "aws_secret_access_key": "secret",
-            "endpoint_url": self.url,
-            **overrides,
-        }
-        return BedrockConfig(**options)
+    def config(self, **overrides: Unpack[BedrockConfigOverrides]) -> BedrockConfig:
+        return BedrockConfig(
+            model="m1",
+            region_name="us-east-1",
+            aws_access_key_id="AKIDTEST",
+            aws_secret_access_key="secret",
+            endpoint_url=self.url,
+        ).copy(**overrides)
 
     @property
-    def body(self) -> dict[str, Any]:
+    def body(self) -> RequestBody:
         [request] = self.requests
         return request.body
 
@@ -97,20 +115,27 @@ class FakeBedrock:
         return None
 
     async def _converse(self, request: web.Request) -> web.StreamResponse:
-        return await self._record(request) or web.json_response(self.response)
+        if error := await self._record(request):
+            return error
+        if len(self.requests) == 1:
+            return web.json_response(self.response)
+        if self.follow_up_responses:
+            return web.json_response(self.follow_up_responses.pop(0))
+        return web.json_response(make_converse_response([{"text": self.final_text}]))
 
     async def _converse_stream(self, request: web.Request) -> web.StreamResponse:
         if error := await self._record(request):
             return error
         response = web.StreamResponse(headers={"content-type": "application/vnd.amazon.eventstream"})
         await response.prepare(request)
-        for event_type, payload in self.stream_events:
+        frames = self.stream_events if len(self.requests) == 1 else text_stream(self.final_text)
+        for event_type, payload in frames:
             await response.write(eventstream_frame(event_type, payload))
         await response.write_eof()
         return response
 
 
-def eventstream_frame(event_type: str, payload: dict[str, Any]) -> bytes:
+def eventstream_frame(event_type: str, payload: dict[str, object]) -> bytes:
     """One AWS eventstream message: prelude, headers, JSON payload, each CRC32-guarded."""
     headers = b"".join(
         _string_header(name, value)
@@ -138,32 +163,24 @@ def _string_header(name: str, value: str) -> bytes:
     )
 
 
-def recording(stream: MemoryStream) -> list[BaseEvent]:
-    """Every event sent on `stream`, transient ones included — history keeps none of those."""
-    captured: list[BaseEvent] = []
-
-    async def capture(event: BaseEvent) -> None:
-        captured.append(event)
-
-    stream.subscribe(capture)
-    return captured
+T = TypeVar("T")
 
 
 async def ask(
     config: BedrockConfig,
+    context: Context,
     *,
-    prompt: Sequence[str] = (),
     tools: Iterable[ToolSchema] = (),
-    response_schema: ResponseProto | None = None,
+    response_schema: ResponseProto[T] | None = None,
 ) -> tuple[ModelResponse, list[BaseEvent]]:
     """One client call; returns the response and every event the client sent."""
-    stream = MemoryStream()
-    events = recording(stream)
-    response = await config.create()(
-        messages=[ModelRequest([TextInput("hello")])],
-        context=Context(stream=stream, prompt=list(prompt)),
-        tools=tools,
-        response_schema=response_schema,
-        serializer=PydanticSerializer(),
-    )
-    return response, events
+    recorder = EventRecorder()
+    with context.stream.sub_scope(recorder.capture):
+        response = await config.create()(
+            messages=[ModelRequest([TextInput("hello")])],
+            context=context,
+            tools=tools,
+            response_schema=response_schema,
+            serializer=PydanticSerializer(),
+        )
+    return response, recorder.events
