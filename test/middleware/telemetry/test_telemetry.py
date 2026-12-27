@@ -217,13 +217,14 @@ class TestHumanInputSpans:
 
 @pytest.mark.asyncio
 class TestUsageSpans:
-    async def test_model_call_and_usage_include_cache_breakdown(self, trace: _Trace) -> None:
+    @pytest.mark.parametrize("extended", [0, 4])
+    async def test_model_call_and_usage_include_cache_breakdown(self, trace: _Trace, extended: int) -> None:
         usage = Usage(
             prompt_tokens=10,
             completion_tokens=5,
             total_tokens=15,
             cache_creation_input_tokens=7,
-            cache_creation_extended_input_tokens=4,
+            cache_creation_extended_input_tokens=extended,
             cache_read_input_tokens=3,
         )
         agent = Agent(
@@ -240,14 +241,14 @@ class TestUsageSpans:
             "gen_ai.usage.cache_write.input_tokens": 7,
             "gen_ai.usage.cache_creation.input_tokens": 7,
             "gen_ai.usage.cache_creation_input_tokens": 7,
-            "gen_ai.usage.cache_creation_extended_input_tokens": 4,
+            "ag2.usage.cache_creation_extended_input_tokens": extended,
+            "gen_ai.usage.cache_creation_extended_input_tokens": extended,
             "gen_ai.usage.cache_read.input_tokens": 3,
             "gen_ai.usage.cache_read_input_tokens": 3,
         }
-        assert _attrs(trace.one("llm")) == IsPartialDict({**counts, "ag2.usage.cache_creation_extended_input_tokens": 4})
+        assert _attrs(trace.one("llm")) == IsPartialDict(counts)
         assert _attrs(trace.one("usage")) == IsPartialDict({
             **counts,
-            "ag2.usage.cache_creation_extended_input_tokens": 4,
             "ag2.usage.kind": "model_call",
             "ag2.usage.total_tokens": 15,
         })
