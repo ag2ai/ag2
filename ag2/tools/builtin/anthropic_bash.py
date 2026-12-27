@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING, Final, Literal
 
 from ag2.annotations import Context
 from ag2.events import ToolCallEvent, ToolErrorEvent, ToolResultEvent
-from ag2.middleware import BaseMiddleware, ToolExecution, ToolMiddleware, ToolResultType
+from ag2.middleware import BaseMiddleware, ToolExecution
+from ag2.tools._outcome import execute_and_publish, register_host, wrap_middleware
 from ag2.tools.schemas import ToolSchema
 from ag2.tools.tool import Tool
 
@@ -104,21 +105,13 @@ class AnthropicBashTool(Tool):
         *,
         middleware: Iterable["BaseMiddleware"] = (),
     ) -> None:
-        def wrap(hook: "ToolMiddleware", inner: "ToolExecution") -> "ToolExecution":
-            async def call(event: "ToolCallEvent", context: "Context") -> "ToolResultType":
-                return await hook(inner, event, context)
-
-            return call
-
         # This tool runs model-authored shell commands, so the agent's governance
         # and telemetry hooks have to wrap it like any other executing tool.
         execution: ToolExecution = self
         for mw in middleware:
-            execution = wrap(mw.on_tool_execution, execution)
+            execution = wrap_middleware(mw.on_tool_execution, execution)
 
         async def execute(event: "ToolCallEvent", context: "Context") -> None:
-            await context.send(await execution(event, context))
+            await execute_and_publish(context, event, execution)
 
-        stack.enter_context(
-            context.stream.where(ToolCallEvent.name == ANTHROPIC_BASH_TOOL_NAME).sub_scope(execute),
-        )
+        register_host(stack, context, ANTHROPIC_BASH_TOOL_NAME, execute)

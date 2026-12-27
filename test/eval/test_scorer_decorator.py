@@ -133,8 +133,8 @@ class TestSignatureInjection:
         assert feedback == [Feedback(key="constant", score=True)]
 
 
+@pytest.mark.asyncio
 class TestReturnNormalization:
-    @pytest.mark.asyncio
     async def test_bool_true_becomes_pass_feedback(self) -> None:
         @scorer
         def passes() -> bool:
@@ -142,7 +142,6 @@ class TestReturnNormalization:
 
         assert await _run(passes) == [Feedback(key="passes", score=True)]
 
-    @pytest.mark.asyncio
     async def test_bool_false_becomes_fail_feedback(self) -> None:
         @scorer
         def fails() -> bool:
@@ -150,7 +149,6 @@ class TestReturnNormalization:
 
         assert await _run(fails) == [Feedback(key="fails", score=False)]
 
-    @pytest.mark.asyncio
     async def test_int_becomes_numeric_score(self) -> None:
         @scorer
         def count() -> int:
@@ -158,7 +156,6 @@ class TestReturnNormalization:
 
         assert await _run(count) == [Feedback(key="count", score=5)]
 
-    @pytest.mark.asyncio
     async def test_float_becomes_numeric_score(self) -> None:
         @scorer
         def ratio() -> float:
@@ -166,7 +163,6 @@ class TestReturnNormalization:
 
         assert await _run(ratio) == [Feedback(key="ratio", score=0.75)]
 
-    @pytest.mark.asyncio
     async def test_str_becomes_categorical_value(self) -> None:
         @scorer
         def termination_reason() -> str:
@@ -174,7 +170,6 @@ class TestReturnNormalization:
 
         assert await _run(termination_reason) == [Feedback(key="termination_reason", value="completed")]
 
-    @pytest.mark.asyncio
     async def test_feedback_returned_directly(self) -> None:
         feedback = Feedback(key="custom_key", score=0.9, comment="great")
 
@@ -184,7 +179,6 @@ class TestReturnNormalization:
 
         assert await _run(manual) == [feedback]
 
-    @pytest.mark.asyncio
     async def test_list_of_feedback_emits_each(self) -> None:
         @scorer
         def many() -> list[Feedback]:
@@ -198,7 +192,6 @@ class TestReturnNormalization:
             Feedback(key="b", value="completed"),
         ]
 
-    @pytest.mark.asyncio
     async def test_none_returns_empty_list(self) -> None:
         @scorer
         def skip() -> None:
@@ -206,7 +199,6 @@ class TestReturnNormalization:
 
         assert await _run(skip) == []
 
-    @pytest.mark.asyncio
     async def test_unsupported_return_raises(self) -> None:
         @scorer
         def bad() -> dict[str, int]:
@@ -215,7 +207,6 @@ class TestReturnNormalization:
         with pytest.raises(ScorerReturnTypeError, match="unsupported type dict"):
             await _run(bad)
 
-    @pytest.mark.asyncio
     async def test_list_with_non_feedback_raises(self) -> None:
         @scorer
         def bad() -> list[Any]:
@@ -225,8 +216,8 @@ class TestReturnNormalization:
             await _run(bad)
 
 
+@pytest.mark.asyncio
 class TestExceptionCapture:
-    @pytest.mark.asyncio
     async def test_exception_becomes_no_score_feedback(self) -> None:
         @scorer
         def boom() -> bool:
@@ -240,18 +231,15 @@ class TestExceptionCapture:
             comment="scorer raised: ValueError: kapow",
         )
 
-    @pytest.mark.asyncio
     async def test_exception_does_not_propagate(self) -> None:
         @scorer
         def boom() -> bool:
             raise RuntimeError("kaboom")
 
         # The act of awaiting must not raise.
-        feedback = await _run(boom)
-        assert len(feedback) == 1
-        assert feedback[0].score is None
+        [feedback] = await _run(boom)
+        assert feedback.score is None
 
-    @pytest.mark.asyncio
     async def test_async_exception_captured(self) -> None:
         @scorer
         async def aboom() -> bool:

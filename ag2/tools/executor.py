@@ -3,14 +3,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-from collections.abc import Callable, Iterable
-from contextlib import AsyncExitStack, ExitStack
+import json
+from collections.abc import AsyncGenerator, Callable, Iterable
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
+from contextvars import ContextVar
 from copy import copy
+from dataclasses import replace
 from typing import Any, cast
 
 from fast_depends.library.serializer import SerializerProto
 
 from ag2.annotations import Context
+from ag2.context import _ToolScope
 from ag2.events import (
     ClientToolCallEvent,
     ClientToolHandoff,
@@ -25,12 +29,14 @@ from ag2.events import (
     ToolResult,
     ToolResultEvent,
     ToolResultsEvent,
+    is_nested_tool_event,
 )
 from ag2.exceptions import HumanInputError, ToolNotFoundError
 from ag2.history import FINAL_TURN_SKIPPED_TOOL_RESULT
 from ag2.middleware import BaseMiddleware
 from ag2.stream import EventHandler
 
+from ._outcome import NestedFinal
 from .tool import Tool
 
 
@@ -45,8 +51,12 @@ class ToolExecutor:
         *,
         tools: Iterable["Tool"] = (),
         known_tools: Iterable[str] = (),
+        nested_targets: dict[str, tuple[object, ...]] | None = None,
         middleware: Iterable["BaseMiddleware"] = (),
     ) -> None:
+        stack.callback(setattr, context, "_tool_scope", context._tool_scope)
+        context._tool_scope = _ToolScope(nested_targets or {}, ContextVar("nested_input"))
+        stack.callback(context._tool_scope.close)
         stack.enter_context(context.stream.where(ToolCallsEvent).sub_scope(EventHandler(self.execute_tools)))
 
         for tool in tools:
@@ -54,10 +64,14 @@ class ToolExecutor:
 
         # fallback subscriber to raise NotFound event
         stack.enter_context(
-            context.stream.where(ToolCallEvent).sub_scope(EventHandler(_tool_not_found(known_tools))),
+            context.stream.where(ToolCallEvent).sub_scope(
+                EventHandler(_tool_not_found(known_tools, context._tool_scope))
+            ),
         )
 
     async def execute_tools(self, event: ToolCallsEvent, context: Context) -> None:
+        if is_nested_tool_event(event):
+            raise ValueError("A model batch cannot dispatch nested operations")
         results: list[ToolErrorEvent | ToolResultEvent] = []
         client_calls: list[ClientToolCallEvent] = []
 
@@ -177,6 +191,102 @@ def _client_call_for_response(call: ToolCallEvent, outcome: ClientToolCallEvent)
     return response_call
 
 
+class _NestedDispatch:
+    def __init__(self, context: Context, allowed: Iterable[Tool], group: asyncio.TaskGroup) -> None:
+        scope = context._tool_scope
+        if context.tool_call_id is None or not scope or scope.owner is not asyncio.current_task() or not scope.active:
+            raise RuntimeError("Nested dispatch requires an active invoking tool")
+        self._outer_call_id = context.tool_call_id
+        self._context: Context | None = context
+        grants = {tool._registration_key for tool in allowed}
+        self._allowed = {name for name, keys in scope.targets.items() if not grants.isdisjoint(keys)}
+        self._group = group
+        self._running: set[asyncio.Task[ToolResultEvent]] = set()
+
+    def close(self) -> None:
+        self._context = None
+        for task in self._running:
+            if not task.cancelling():
+                task.cancel()
+
+    async def __call__(self, name: str, arguments: dict[str, Any]) -> ToolResultEvent:
+        context = self._context
+        if context is None:
+            raise RuntimeError("Nested dispatch has closed")
+        if (caller := asyncio.current_task()) and caller.cancelling():
+            raise asyncio.CancelledError
+        scope = context._tool_scope
+        if not scope or not scope.active:
+            raise RuntimeError("Nested dispatch has closed")
+        if name not in self._allowed:
+            raise ToolNotFoundError(name)
+        if name not in scope.hosts:
+            raise TypeError(f"No nested host handler for {name!r}")
+        call = ToolCallEvent(name, arguments=json.dumps(arguments), outer_call_id=self._outer_call_id)
+        task = self._group.create_task(self._run(context, scope, call))
+        self._running.add(task)
+        task.add_done_callback(self._running.discard)
+        # The group owns execution. Waiting on the task directly would let a
+        # cancelling caller interrupt cleanup a second time during group exit.
+        try:
+            await asyncio.wait((task,))
+        except asyncio.CancelledError:
+            if not task.cancelling():
+                task.cancel()
+            if scope.active:
+                await asyncio.wait((task,))
+            raise
+        # Closing the dispatcher cancels unfinished work, not the invoking tool.
+        if task.cancelled() and self._context is not None and scope.owner and scope.active:
+            scope.owner.cancel()
+        if task.cancelled() or task.exception() is not None:
+            raise asyncio.CancelledError  # TaskGroup delivers terminal signals to the owner.
+        return task.result()
+
+    async def _run(self, context: Context, scope: _ToolScope, call: ToolCallEvent) -> ToolResultEvent:
+        child = replace(context, tool_call_id=call.id, _nested_hitl=self._outer_call_id)
+        token = scope.current_input.set(self._outer_call_id)
+        try:
+            # Register only the selected handler for this ID, after the run's
+            # observers. They see the call even if execution is cancelled.
+            handler = EventHandler(scope.hosts[call.name])
+            with child.stream.where(ToolCallEvent.id == call.id).sub_scope(handler):
+                outcome = await _execute_call(child, call)
+            if isinstance(outcome, ClientToolCallEvent):
+                raise TypeError("Nested calls cannot hand off to a client")
+            if not isinstance(outcome, ToolErrorEvent) and outcome.result.final:
+                raise NestedFinal(outcome.result)
+            return outcome
+        finally:
+            scope.current_input.reset(token)
+
+
+@asynccontextmanager
+async def nested_dispatch(context: Context, *, allowed: Iterable[Tool]) -> AsyncGenerator[_NestedDispatch]:
+    """Bind registered host handlers to one invocation. Only the outer call emits a batch."""
+    try:
+        async with asyncio.TaskGroup() as group:
+            dispatch = _NestedDispatch(context, allowed, group)
+            try:
+                yield dispatch
+            finally:
+                dispatch.close()
+    except BaseExceptionGroup as errors:
+        # TaskGroup stops siblings and joins them. Preserve the normal AG2
+        # channel failure and final-result signals at the invocation boundary.
+        signal = errors.subgroup(HumanInputError) or errors.subgroup(NestedFinal)
+        if signal is not None:
+            error: BaseException = signal
+            while isinstance(error, BaseExceptionGroup):
+                error = error.exceptions[0]
+            if isinstance(error, NestedFinal) and (owner := asyncio.current_task()) and owner.cancelling():
+                raise asyncio.CancelledError from None
+            raise error from None
+        if len(errors.exceptions) == 1:
+            raise errors.exceptions[0] from None
+        raise
+
+
 async def _execute_call(
     context: Context, call: ToolCallEvent
 ) -> ToolErrorEvent | ToolResultEvent | ClientToolCallEvent:
@@ -187,6 +297,10 @@ async def _execute_call(
     ) as result:
         try:
             await context.send(call)
+            # A nested host call must settle during send. It cannot wait for
+            # a client to resume the program after an intercepted call.
+            if call.outer_call_id is not None and not result.done():
+                raise TypeError(f"No host handler for nested tool {call.name!r}")
             # The condition above names the three types this can settle as;
             # `Stream.get` is typed for any event, since its filter is a runtime
             # object the checker cannot read.
@@ -198,13 +312,22 @@ async def _execute_call(
         except HumanInputError:
             raise
 
-        # tool-level middleware could leads to execution exceptions
         except Exception as e:
-            return ToolErrorEvent.from_call(call, e)
+            error = ToolErrorEvent.from_call(call, e)
+            # A middleware exception can bypass the handler's publication.
+            # Nested calls have no later batch to carry that failure.
+            if call.outer_call_id is not None:
+                if result.done():
+                    return cast("ToolResultEvent", result.result())
+                await context.send(error)
+            return error
 
 
-def _tool_not_found(known_tools: Iterable[str]) -> Callable[..., Any]:
+def _tool_not_found(known_tools: Iterable[str], scope: _ToolScope) -> Callable[..., Any]:
     async def _tool_not_found(event: "ToolCallEvent", context: "Context") -> None:
+        # Another live session on the stream may have a different catalog.
+        if event.outer_call_id is not None or (context._tool_scope and context._tool_scope.hosts is not scope.hosts):
+            return
         if event.name not in known_tools:
             err = ToolNotFoundError(event.name)
             # Build via from_call so the event always carries a populated

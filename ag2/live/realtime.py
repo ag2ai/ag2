@@ -10,6 +10,7 @@ from fast_depends.library.serializer import SerializerProto
 
 from ag2.context import ConversationContext, Stream
 from ag2.events import HumanInputRequest, ModelRequest, ObserverCompleted, ObserverStarted
+from ag2.events.conditions import Condition
 from ag2.hitl import HumanHook, wrap_hitl
 from ag2.middleware.base import BaseMiddleware, MiddlewareFactory
 from ag2.observers import Observer
@@ -20,6 +21,18 @@ from ag2.tools.precedence import resolve_tools
 from ag2.tools.schemas import ToolSchema
 from ag2.tools.tool import Tool
 from ag2.usage import UsageReport
+
+
+class _SessionQuestions(Condition):
+    """An open session must not answer another invocation's nested approval."""
+
+    def __init__(self, context: ConversationContext) -> None:
+        self.context = context
+
+    def __call__(self, event: Any) -> bool:
+        return isinstance(event, HumanInputRequest) and (
+            event.outer_call_id is None or self.context._input_origin == event.outer_call_id
+        )
 
 
 class RealtimeConfig(Protocol):
@@ -139,10 +152,9 @@ class LiveAgent(PluginTarget):
         async with AsyncExitStack() as s:
             if active_hitl is not None:
                 s.enter_context(
-                    stream.where(HumanInputRequest).sub_scope(
-                        active_hitl(middleware_instances),
-                        interrupt=True,
-                    ),
+                    stream.where(_SessionQuestions(context)).sub_scope(
+                        active_hitl(middleware_instances), interrupt=True
+                    )
                 )
 
             resolved_tools = await resolve_tools(all_tools, context)
@@ -153,6 +165,7 @@ class LiveAgent(PluginTarget):
                     context,
                     tools=resolved_tools.tools,
                     known_tools=resolved_tools.known_tools,
+                    nested_targets=resolved_tools.nested_targets,
                     middleware=middleware_instances,
                 )
 

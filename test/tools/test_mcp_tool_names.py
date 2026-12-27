@@ -10,6 +10,7 @@ serving on a socket needs ``uvicorn``, and its skip guard would take the rest do
 
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
 import pytest
 
@@ -20,7 +21,7 @@ from ag2.events import ToolCallEvent
 from ag2.mcp import MCPServer, mcp_tool
 from ag2.middleware import approval_required
 from ag2.testing import TestConfig
-from ag2.tools import MCPToolkit
+from ag2.tools import MCPServerConfig, MCPToolkit
 from test._helpers import ScriptedHuman
 from test._serving import serving
 
@@ -41,6 +42,17 @@ async def serving_tool(name: str, runs: list[str]) -> AsyncGenerator[str]:
     served = MCPServer(Agent("served", config=TestConfig("unused")), tools=[remote], path="/mcp")
     async with serving(served) as base_url:
         yield f"{base_url}/mcp/"
+
+
+async def _ping_across_turns(first: MCPServerConfig, second: MCPServerConfig) -> int:
+    """Keep the conversation and tool name fixed; only change the connection."""
+    human = ScriptedHuman("always")
+    agent = Agent("", config=TestConfig(ToolCallEvent("ping"), "done", ToolCallEvent("ping"), "done"))
+    reply = await agent.ask("Ping", tools=[MCPToolkit(first, middleware=[approval_required()])], hitl_hook=human)
+    assert "private-" not in str(reply.context.variables)
+    human.answer = "n"
+    await reply.ask("Ping again", tools=[MCPToolkit(second, middleware=[approval_required()])], hitl_hook=human)
+    return human.questions
 
 
 @pytest.mark.asyncio
@@ -158,3 +170,36 @@ class TestMCPToolSharingAName:
 
         assert runs == ["local"]
         assert human.questions == 2
+
+    @pytest.mark.parametrize("change", ["token", "header", "query", "userinfo"])
+    async def test_always_asks_again_when_http_connection_changes(self, change: str) -> None:
+        runs: list[str] = []
+        async with serving_tool("ping", runs) as url:
+            address = f"{url}?tenant=private-query"
+            first = MCPServerConfig(
+                server_url=address,
+                authorization_token="private-token",
+                headers={"X-Tenant": "private-header"},
+            )
+            second = {
+                "token": replace(first, authorization_token="other-token"),
+                "header": replace(first, headers={"X-Tenant": "other-header"}),
+                "query": replace(first, server_url=f"{url}?tenant=other-query"),
+                "userinfo": replace(first, server_url=address.replace("://", "://other-user@")),
+            }[change]
+            questions = await _ping_across_turns(first, second)
+
+        assert questions == 2
+        assert runs == ["ping"]
+
+    async def test_always_recognizes_equivalent_http_headers(self) -> None:
+        runs: list[str] = []
+        async with serving_tool("ping", runs) as url:
+            first = MCPServerConfig(server_url=url, authorization_token="private-token", headers={"X-Tenant": "one"})
+            second = MCPServerConfig(
+                server_url=url, headers={"authorization": "Bearer private-token", "x-tenant": "one"}
+            )
+            questions = await _ping_across_turns(first, second)
+
+        assert questions == 1
+        assert runs == ["ping", "ping"]

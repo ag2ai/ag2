@@ -2,13 +2,14 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import re
 from copy import copy
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from typing import Any, Self, Union
 from uuid import uuid4
 
-from .base import BaseEvent, Field
+from .base import BaseEvent, Field, _ToolScopedEvent
 from .delegation import InertEvent
 from .tool_events import ToolCallsEvent
 
@@ -274,12 +275,15 @@ class ModelMessageChunk(ModelEvent):
     content: str = Field(kw_only=False)
 
 
-class HumanInputRequest(BaseEvent):
+class HumanInputRequest(_ToolScopedEvent):
     """Event requesting input from a human user.
 
     ``timeout`` is how long the asking call waits, in seconds, or ``None`` for
     indefinitely. It rides on the event so a transport routing the question to a
     remote human can tell them when it stops being worth answering.
+
+    Reply to the published request's opaque ``id``. Nested tools publish a copy
+    with a fresh AG2-owned ID, even when the caller supplied a custom one.
     """
 
     id: str = Field(default_factory=lambda: str(uuid4()), compare=False)
@@ -291,6 +295,23 @@ class HumanInputRequest(BaseEvent):
     Stamped by ``run_task`` as it forwards a sub-task's question to its parent,
     so a transport can say which delegation is asking.
     """
+
+    def reply(self, answer: object) -> "HumanMessage":
+        """Turn a hook's answer into a message correlated with this request.
+
+        Protocol-specific requests can also accept their SDK's native result.
+        """
+        if not isinstance(answer, (str, HumanMessage)):
+            raise TypeError(f"{type(self).__name__} expected a string or HumanMessage, got {type(answer).__name__}")
+        return HumanMessage.ensure_message(answer, parent_id=self.id)
+
+    def _nested(self, outer_call_id: str) -> Self:
+        # A late reply may carry only this ID. Mark it without exposing any
+        # provider or application identifier to the transport.
+        request = copy(self)
+        request.id = f"ag2:nested:{uuid4().hex}"
+        request.outer_call_id = outer_call_id
+        return request
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,11 +343,15 @@ class ToolApprovalRequest(HumanInputRequest):
     choices: list[ApprovalChoice] = Field(default_factory=list)
 
 
-class HumanMessage(BaseEvent):
+class HumanMessage(_ToolScopedEvent):
     """Event representing a human user's response."""
 
     parent_id: str = Field(default="", compare=False)
     content: str = Field(kw_only=False)
+
+    @property
+    def _is_nested_reply(self) -> bool:
+        return isinstance(self.parent_id, str) and re.fullmatch(r"ag2:nested:[0-9a-f]{32}", self.parent_id) is not None
 
     @classmethod
     def ensure_message(cls, content: "str | HumanMessage", parent_id: str) -> "HumanMessage":

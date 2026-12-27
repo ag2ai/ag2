@@ -2,20 +2,29 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from unittest.mock import MagicMock
+from collections.abc import Generator
 
+import httpx
 import pytest
+from fast_depends.library.serializer import SerializerProto
+from fast_depends.use import SerializerCls
+
+from ag2.config import ZAIConfig
+from test.config.zai._helpers import Exchange
 
 
 @pytest.fixture
-def zai_config() -> MagicMock:
-    config = MagicMock()
-    config.api_key = "test-key"
-    config.base_url = None
-    config.timeout = None
-    config.max_retries = 3
-    config.http_client = None
-    config.custom_headers = None
-    config.disable_token_cache = True
-    config.source_channel = None
-    return config
+def serializer() -> SerializerProto:
+    assert SerializerCls is not None
+    return SerializerCls
+
+
+@pytest.fixture
+def exchange() -> Exchange:
+    return Exchange()
+
+
+@pytest.fixture
+def zai_config(exchange: Exchange) -> Generator[ZAIConfig]:
+    with httpx.Client(transport=httpx.MockTransport(exchange.handle)) as client:
+        yield ZAIConfig(model="glm-5.2", api_key="test-key", http_client=client, max_retries=0)
