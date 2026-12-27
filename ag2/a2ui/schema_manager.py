@@ -794,12 +794,12 @@ class A2UISchemaManager:
             if rules_parts:
                 sections.append("\n\n## Component Rules\n\n" + "\n\n".join(rules_parts))
 
-        if actions:
+        if visible_actions := [action for action in actions or () if action.declare]:
             action_lines = ["\n\n## Available Actions\n"]
             action_lines.append("The following actions can be triggered by buttons in the UI:\n")
 
             action_lines.append("### Server Events\n")
-            for a in actions:
+            for a in visible_actions:
                 desc = f": {a.description}" if a.description else ""
                 action_lines.append(f"- `{a.name}`{desc}")
                 if a.example_context:
