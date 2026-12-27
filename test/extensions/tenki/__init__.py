@@ -4,4 +4,4 @@
 
 import pytest
 
-tenki = pytest.importorskip("tenki")
+pytest.importorskip("tenki")

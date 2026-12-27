@@ -2,289 +2,271 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Offline unit tests for BoxdEnvironment; the boxd SDK is fully mocked."""
-
 import asyncio
 from copy import deepcopy
-from functools import partial
 from pathlib import PurePosixPath
-from types import SimpleNamespace
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
 
+import grpc
 import pytest
-from boxd import APIConnectionError, AuthenticationError
-from boxd import ExecResult as BoxdExecResult
+from boxd import AuthenticationError
 
-from ag2 import Context, Variable
+from ag2 import Agent, Context, Variable
+from ag2.events import (
+    ModelRequest,
+    TextInput,
+    ToolCallEvent,
+)
 from ag2.extensions.boxd import BoxdEnvironment, BoxdResources
 from ag2.extensions.boxd.sandbox import BoxdSandbox
-from ag2.testing import Gate
+from ag2.testing import Gate, TestConfig, TrackingConfig
 from ag2.tools import SandboxCodeTool, SandboxShellTool
 from ag2.tools.sandbox import ExecResult, SandboxFactory, WorkdirAware
-from test.extensions.boxd._helpers import create_machine_after_release
+from test.extensions._helpers import assert_tool_round
+from test.extensions.boxd._helpers import BoxdApi, Output, in_workdir
+from test.extensions.boxd._helpers import boxd_api as boxd_api
 
 
-def _fake_client(machine_id: str = "m-1") -> Any:
-    return SimpleNamespace(
-        base_url="https://boxd.sh:9443",
-        region=None,
-        machines=SimpleNamespace(
-            create=AsyncMock(return_value=SimpleNamespace(id=machine_id, name="ag2-test")),
-            wait_until_ready=AsyncMock(return_value=None),
-            exec=AsyncMock(return_value=BoxdExecResult(stdout="ok\n", stderr="", exit_code=0)),
-            delete=AsyncMock(return_value=None),
-            fs=SimpleNamespace(write=AsyncMock(return_value=None)),
-        ),
-        close=AsyncMock(return_value=None),
-    )
-
-
-def _patch_async_boxd(*clients: Any) -> Any:
-    return patch("ag2.extensions.boxd.environment.AsyncBoxd", side_effect=clients)
-
-
-async def _run_ls(factory: BoxdEnvironment) -> ExecResult:
-    async with factory.open() as sandbox:
+async def run_ls(factory: BoxdEnvironment, context: Context | None = None) -> ExecResult:
+    async with factory.open(context) as sandbox:
         return await sandbox.exec(["ls"])
 
 
-def test_satisfies_factory_protocol() -> None:
-    factory: SandboxFactory = BoxdEnvironment(api_key="test")
-    assert isinstance(factory, SandboxFactory)
+class TestConstruction:
+    def test_invalid_durations_rejected(self, api: BoxdApi) -> None:
+        with pytest.raises(ValueError, match="timeout"):
+            BoxdEnvironment(api_key="test", base_url=api.url, region="fra", timeout=0)
+        with pytest.raises(ValueError, match="delete_after"):
+            BoxdEnvironment(api_key="test", base_url=api.url, region="fra", delete_after=0)
 
+    def test_factory_declares_workdir_to_shell_tool(self, api: BoxdApi) -> None:
+        factory = BoxdEnvironment(api_key="test", base_url=api.url, region="fra", workdir="/home/boxd/project")
+        assert isinstance(factory, SandboxFactory)
+        assert isinstance(factory, WorkdirAware)
+        assert factory.workdir == PurePosixPath("/home/boxd/project")
+        assert SandboxShellTool(factory).workdir == factory.workdir
 
-def test_invalid_durations_rejected() -> None:
-    with pytest.raises(ValueError, match="timeout"):
-        BoxdEnvironment(timeout=0)
-    with pytest.raises(ValueError, match="delete_after"):
-        BoxdEnvironment(delete_after=0)
-
-
-def test_declares_its_workdir_to_the_shell_tool() -> None:
-    # A boxd machine runs as user `boxd` out of /home/boxd, not /workspace.
-    env = BoxdEnvironment(api_key="test", workdir="/home/boxd/project")
-
-    assert isinstance(env, WorkdirAware)
-    assert env.workdir == PurePosixPath("/home/boxd/project")
-    assert SandboxShellTool(env).workdir == PurePosixPath("/home/boxd/project")
-
-
-def test_default_workdir_is_the_boxd_home() -> None:
-    assert SandboxShellTool(BoxdEnvironment(api_key="test")).workdir == PurePosixPath("/home/boxd")
+    def test_deepcopy_preserves_factory_and_default_workdir(self, api: BoxdApi) -> None:
+        factory = BoxdEnvironment(api_key="test", base_url=api.url, region="fra")
+        assert deepcopy(factory) is factory
+        tool = deepcopy(SandboxShellTool(factory))
+        assert isinstance(tool, SandboxShellTool)
+        assert tool.workdir == PurePosixPath("/home/boxd")
 
 
 @pytest.mark.asyncio
 class TestOpen:
-    async def test_open_yields_boxd_sandbox_with_bounded_lifecycle(self) -> None:
-        client = _fake_client()
-        with _patch_async_boxd(client) as boxd_cls:
-            factory = BoxdEnvironment(
-                api_key="test",
-                region="fra",
-                name="my-sandbox",
-                labels={"team": "data"},
+    async def test_resolved_creation_options_and_command_environment(self, api: BoxdApi, context: Context) -> None:
+        context.variables.update({
+            "key": "tenant-key",
+            "endpoint": api.url,
+            "region": "fra",
+            "name": "my-sandbox",
+            "image": "ubuntu:24.04",
+            "env": {"APP_ENV": "sandbox", "MODE": "a"},
+            "labels": {"created-by": "someone-else", "team": "data"},
+        })
+        async with (
+            BoxdEnvironment(
+                api_key=Variable("key"),
+                base_url=Variable("endpoint"),
+                region=Variable("region"),
+                name=Variable("name"),
+                image=Variable("image"),
+                env_vars=Variable("env"),
+                labels=Variable("labels"),
                 resources=BoxdResources(vcpu=4, memory="16G", disk="50G"),
                 delete_after=600,
-            )
-            async with factory.open() as sandbox:
-                assert isinstance(sandbox, BoxdSandbox)
-            await factory.aclose()
+            ) as factory,
+            factory.open(context) as sandbox,
+        ):
+            assert isinstance(sandbox, BoxdSandbox)
+            await sandbox.exec(["env"], env={"MODE": "b"})
+            await sandbox.exec(["env"])
 
-        boxd_cls.assert_called_once_with(api_key="test", base_url=None, region="fra")
-        client.machines.create.assert_awaited_once_with(
-            name="my-sandbox",
-            image=None,
-            labels={"created-by": "ag2", "team": "data"},
-            vcpu=4,
-            memory="16G",
-            disk="50G",
-            isolated=True,
-            delete_after=600,
-        )
-        client.machines.delete.assert_awaited_once_with("m-1")
+        assert api.region_requests == [{}]
+        assert api.credentials == ["Bearer tenant-key"]
+        assert api.creates == [
+            {
+                "name": "my-sandbox",
+                "image_ref": "ubuntu:24.04",
+                "restart_policy": "always",
+                "labels": {"created-by": "ag2", "team": "data"},
+                "config": {"vcpu": 4, "memory_bytes": str(16 * 1024**3), "disk_bytes": str(50 * 1024**3)},
+                "isolated": True,
+                "delete_after_secs": "600",
+            }
+        ]
+        assert api.commands[-2:] == [
+            {"vm_id": "m-1", "command": in_workdir("/home/boxd", "env", env="APP_ENV=sandbox MODE=b")},
+            {"vm_id": "m-1", "command": in_workdir("/home/boxd", "env", env="APP_ENV=sandbox MODE=a")},
+        ]
+        assert api.deletes == ["m-1"]
 
-    async def test_defaults_let_boxd_pick_name_and_size(self) -> None:
-        client = _fake_client()
-        with _patch_async_boxd(client):
-            factory = BoxdEnvironment()
-            async with factory.open():
-                pass
-            await factory.aclose()
+    async def test_defaults_let_boxd_pick_name_and_size(self, api: BoxdApi) -> None:
+        async with (
+            BoxdEnvironment(api_key="test", base_url=api.url, region="fra") as factory,
+            factory.open() as sandbox,
+        ):
+            assert sandbox.workdir == factory.workdir == PurePosixPath("/home/boxd")
 
-        client.machines.create.assert_awaited_once_with(
-            name=None,
-            image=None,
-            labels={"created-by": "ag2"},
-            vcpu=None,
-            memory=None,
-            disk=None,
-            isolated=True,
-            delete_after=3600,
-        )
+        assert api.creates == [
+            {
+                "restart_policy": "always",
+                "labels": {"created-by": "ag2"},
+                "isolated": True,
+                "delete_after_secs": "3600",
+            }
+        ]
 
-    async def test_env_vars_reach_every_command_under_per_call_env(self) -> None:
-        # `env_vars` are sent with every command, under the per-call `env`.
-        client = _fake_client()
-        with _patch_async_boxd(client):
-            factory = BoxdEnvironment(env_vars={"APP_ENV": "sandbox", "MODE": "a"})
-            async with factory.open() as sandbox:
-                await sandbox.exec(["env"], env={"MODE": "b"})
-            await factory.aclose()
+    async def test_can_disable_isolation_and_delete_timer(self, api: BoxdApi) -> None:
+        async with (
+            BoxdEnvironment(
+                api_key="test", base_url=api.url, region="fra", isolated=False, delete_after=None
+            ) as factory,
+            factory.open() as sandbox,
+        ):
+            assert sandbox.machine_id == "m-1"
 
-        assert "env" not in client.machines.create.await_args.kwargs
-        assert client.machines.exec.await_args.kwargs["env"] == {"APP_ENV": "sandbox", "MODE": "b"}
+        assert api.creates == [{"restart_policy": "always", "labels": {"created-by": "ag2"}}]
+        assert api.deletes == ["m-1"]
 
-    async def test_open_resolves_variables_from_context(self) -> None:
-        client = _fake_client()
-        context = Context(
-            stream=MagicMock(),
-            variables={"boxd_key": "test", "tenant": {"tenant": "acme"}},
-        )
-        with _patch_async_boxd(client) as boxd_cls:
-            factory = BoxdEnvironment(api_key=Variable("boxd_key"), labels=Variable("tenant"))
-            async with factory.open(context):
-                pass
-            await factory.aclose()
+    async def test_missing_variable(self, api: BoxdApi, context: Context) -> None:
+        async with BoxdEnvironment(
+            api_key="test", base_url=api.url, region="fra", image=Variable("tenant_image")
+        ) as factory:
+            with pytest.raises(KeyError, match="tenant_image"):
+                await run_ls(factory, context)
+        assert api.creates == []
 
-        boxd_cls.assert_called_once_with(api_key="test", base_url=None, region=None)
-        assert client.machines.create.await_args.kwargs["labels"] == {"created-by": "ag2", "tenant": "acme"}
+    async def test_unresolved_credentials_never_reach_the_client(self, api: BoxdApi, context: Context) -> None:
+        context.variables["key"] = Variable("unresolved")
+        async with BoxdEnvironment(api_key=Variable("key"), base_url=api.url, region="fra") as factory:
+            with pytest.raises(RuntimeError, match="Variable"):
+                await run_ls(factory, context)
+        assert api.creates == []
 
-    async def test_open_missing_variable_raises_key_error(self) -> None:
-        context = Context(stream=MagicMock(), variables={})
-        factory = BoxdEnvironment(api_key="test", image=Variable("tenant_image"))
-        with pytest.raises(KeyError, match="tenant_image"):
-            async with factory.open(context):
-                pass
+    async def test_missing_context(self, api: BoxdApi) -> None:
+        async with BoxdEnvironment(api_key=Variable("key"), base_url=api.url, region="fra") as factory:
+            with pytest.raises(RuntimeError, match="Variable but no Context"):
+                await run_ls(factory)
+        assert api.creates == []
 
-    async def test_missing_context_for_variable_raises(self) -> None:
-        factory = BoxdEnvironment(api_key=Variable("boxd_key"))
-        with pytest.raises(RuntimeError, match="Variable but no Context"):
-            async with factory.open():
-                pass
+    async def test_invalid_env_var_name_is_refused_before_creation(self, api: BoxdApi, context: Context) -> None:
+        context.variables["env"] = {"A; B": "x"}
+        async with BoxdEnvironment(api_key="test", base_url=api.url, region="fra", env_vars=Variable("env")) as factory:
+            with pytest.raises(ValueError, match="environment variable name"):
+                await run_ls(factory, context)
+        assert api.creates == []
 
-    async def test_create_error_propagates_and_close_releases_the_client(self) -> None:
-        client = _fake_client()
-        client.machines.create = AsyncMock(
-            side_effect=AuthenticationError("API key not recognized", code="unauthenticated", reason="invalid_token")
-        )
-        with _patch_async_boxd(client):
-            factory = BoxdEnvironment(api_key="wrong")
-            with pytest.raises(AuthenticationError, match="not recognized"):
-                async with factory.open():
-                    pass
-            await factory.aclose()
+    async def test_create_error_propagates_without_deleting_a_machine(self, api: BoxdApi) -> None:
+        async with BoxdEnvironment(api_key="wrong", base_url=api.url, region="fra") as factory:
+            with pytest.raises(AuthenticationError, match="API key not recognized"):
+                await run_ls(factory)
+        assert api.credentials == ["Bearer wrong"]
+        assert api.reads == []
+        assert api.commands == []
+        assert api.deletes == []
 
-        client.close.assert_awaited_once()
-        client.machines.delete.assert_not_awaited()
 
-    async def test_open_reuses_sandbox_until_environment_close(self) -> None:
-        client = _fake_client()
-        with _patch_async_boxd(client):
-            factory = BoxdEnvironment(api_key="test")
+@pytest.mark.asyncio
+class TestLifecycle:
+    async def test_reuses_sandbox_until_environment_close(self, api: BoxdApi) -> None:
+        async with BoxdEnvironment(api_key="test", base_url=api.url, region="fra") as factory:
             async with factory.open() as first:
-                pass
+                assert first.machine_id == "m-1"
             async with factory.open() as second:
                 assert second is first
-            client.machines.delete.assert_not_awaited()
+            assert api.deletes == []
+        await factory.aclose()
+        assert first.closed and first.machine_id is None
+        assert len(api.creates) == 1
+        assert api.deletes == ["m-1"]
+
+    async def test_each_tenant_gets_its_own_machine(self, api: BoxdApi, context: Context) -> None:
+        async with BoxdEnvironment(api_key=Variable("key"), base_url=api.url, region="fra") as factory:
+            context.variables["key"] = "tenant-a"
+            async with factory.open(context) as first:
+                assert first.machine_id == "m-1"
+            context.variables["key"] = "tenant-b"
+            async with factory.open(context) as second:
+                assert second.machine_id == "m-2"
+                assert second is not first
+            context.variables["key"] = "tenant-a"
+            async with factory.open(context) as reused:
+                assert reused is first
+
+        assert first.machine_id is None and second.machine_id is None
+        assert api.credentials == ["Bearer tenant-a", "Bearer tenant-b"]
+        assert api.deletes == ["m-1", "m-2"]
+
+    async def test_close_retries_a_machine_it_failed_to_delete(self, api: BoxdApi) -> None:
+        # The SDK retries UNAVAILABLE on its own. Use a non-retryable RPC error
+        # so the first aclose actually has to retain the undeleted machine.
+        api.delete_errors = [grpc.StatusCode.PERMISSION_DENIED]
+        async with BoxdEnvironment(api_key="test", base_url=api.url, region="fra") as factory:
+            async with factory.open() as sandbox:
+                assert sandbox.machine_id == "m-1"
             await factory.aclose()
-            await factory.aclose()
+            assert sandbox.machine_id == "m-1"
+            assert api.deletes == ["m-1"]
 
-        client.machines.create.assert_awaited_once()
-        client.machines.delete.assert_awaited_once()
+        assert sandbox.machine_id is None
+        assert api.deletes == ["m-1", "m-1"]
 
-    async def test_created_by_label_cannot_be_overridden(self) -> None:
-        client = _fake_client()
-        with _patch_async_boxd(client):
-            factory = BoxdEnvironment(labels={"created-by": "someone-else", "team": "data"})
-            async with factory.open():
-                pass
-            await factory.aclose()
+    async def test_cancelled_open_leaves_a_machine_another_open_is_creating(self, api: BoxdApi) -> None:
+        api.create_gate = Gate()
+        api.results = [Output(), Output(b"ok\n")]
+        async with BoxdEnvironment(api_key="test", base_url=api.url, region="fra") as factory:
+            async with asyncio.TaskGroup() as group:
+                creating = group.create_task(run_ls(factory))
+                await api.create_gate.wait_until_running()
+                waiting = group.create_task(run_ls(factory))
+                await asyncio.sleep(0)  # Let the second open contend for the same machine.
+                waiting.cancel()
+                api.create_gate.release()
+            assert waiting.cancelled()
+            assert creating.result() == ExecResult(output="ok", exit_code=0)
+            assert api.deletes == []
 
-        assert client.machines.create.await_args.kwargs["labels"] == {"created-by": "ag2", "team": "data"}
-
-    async def test_invalid_env_var_name_is_refused_before_a_client_exists(self) -> None:
-        context = Context(stream=MagicMock(), variables={"env": {"A; rm -rf ~; B": "x"}})
-        with _patch_async_boxd(_fake_client()) as boxd_cls:
-            factory = BoxdEnvironment(env_vars=Variable("env"))
-            with pytest.raises(ValueError, match="environment variable name"):
-                async with factory.open(context):
-                    pass
-
-        boxd_cls.assert_not_called()
-
-    async def test_each_tenant_gets_its_own_machine(self) -> None:
-        first, second = _fake_client("m-a"), _fake_client("m-b")
-        with _patch_async_boxd(first, second) as boxd_cls:
-            factory = BoxdEnvironment(api_key=Variable("key"))
-            async with factory.open(Context(stream=MagicMock(), variables={"key": "a"})) as sandbox_a:
-                pass
-            async with factory.open(Context(stream=MagicMock(), variables={"key": "b"})) as sandbox_b:
-                pass
-            await factory.aclose()
-
-        assert (sandbox_a.machine_id, sandbox_b.machine_id) == (None, None)
-        assert sandbox_a is not sandbox_b
-        assert boxd_cls.call_count == 2
-        first.machines.delete.assert_awaited_once_with("m-a")
-        second.machines.delete.assert_awaited_once_with("m-b")
-
-    async def test_close_retries_a_machine_it_failed_to_delete(self) -> None:
-        client = _fake_client()
-        client.machines.delete = AsyncMock(side_effect=[APIConnectionError("unreachable"), None])
-        with _patch_async_boxd(client):
-            factory = BoxdEnvironment()
-            async with factory.open():
-                pass
-            await factory.aclose()
-            client.close.assert_not_awaited()
-            await factory.aclose()
-
-        assert client.machines.delete.await_count == 2
-        client.close.assert_awaited_once()
-
-    async def test_cancelled_open_leaves_a_machine_another_open_is_creating(self) -> None:
-        client = _fake_client()
-        gate = Gate()
-        client.machines.create = AsyncMock(side_effect=partial(create_machine_after_release, gate))
-        with _patch_async_boxd(client):
-            factory = BoxdEnvironment()
-            creating = asyncio.create_task(_run_ls(factory))
-            await gate.wait_until_running()
-            waiting = asyncio.create_task(_run_ls(factory))
-            await asyncio.sleep(0)  # Let the second open contend for the same machine.
-            waiting.cancel()
-            gate.release()
-            result, cancelled = await asyncio.gather(creating, waiting, return_exceptions=True)
-            client.machines.delete.assert_not_awaited()
-            client.close.assert_not_awaited()
-            await factory.aclose()
-
-        assert result == ExecResult(output="ok", exit_code=0)
-        assert isinstance(cancelled, asyncio.CancelledError)
-        client.machines.create.assert_awaited_once()
-
-    async def test_code_tool_runs_python(self) -> None:
-        client = _fake_client()
-        with _patch_async_boxd(client):
-            factory = BoxdEnvironment(api_key="test")
-            tool = SandboxCodeTool(factory)
-            result = await tool.environment.run("print('ok')", "python")
-            await factory.aclose()
-
-        assert result.output == "ok"
-        assert client.machines.exec.await_args.args == ("m-1", ["python", "-c", "print('ok')"])
+        assert len(api.creates) == 1
+        assert api.deletes == ["m-1"]
 
 
-class TestDeepcopy:
-    def test_environment_deepcopy_returns_same_instance(self) -> None:
-        env = BoxdEnvironment(api_key="test")
-        assert deepcopy(env) is env
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call", "output", "command", "expected"),
+    [
+        (
+            ToolCallEvent(name="run_code", arguments='{"code":"print(42)","language":"python"}'),
+            Output(b"42\n"),
+            "python -c 'print(42)'",
+            "42",
+        ),
+        (
+            ToolCallEvent(name="run_shell_command", arguments='{"command":"cat missing"}'),
+            Output(stderr=b"not found\n", exit_code=1),
+            "sh -c 'cat missing'",
+            "not found\n[exit code: 1]",
+        ),
+    ],
+    ids=["python", "shell-failure"],
+)
+async def test_agent_receives_boxd_tool_result(
+    api: BoxdApi, context: Context, call: ToolCallEvent, output: Output, command: str, expected: str
+) -> None:
+    api.results = [Output(), output]
+    config = TrackingConfig(TestConfig(call, "done"))
+    async with BoxdEnvironment(api_key=Variable("key"), base_url=api.url, region="fra", workdir="/srv") as factory:
+        code, shell = SandboxCodeTool(factory), SandboxShellTool(factory)
+        schemas = (*await code.schemas(context), *await shell.schemas(context))
+        agent = Agent("tester", config=config, tools=[code, shell])
+        reply = await agent.ask("Run it", variables={"key": "agent-key"})
 
-    def test_sandbox_deepcopy_returns_same_instance(self) -> None:
-        sandbox = BoxdSandbox(client=_fake_client(), create_options={})
-        assert deepcopy(sandbox) is sandbox
-
-    def test_tool_backed_by_environment_is_deepcopyable(self) -> None:
-        tool = SandboxShellTool(BoxdEnvironment(api_key="test"))
-        assert isinstance(deepcopy(tool), SandboxShellTool)
+    assert reply.body == "done"
+    first, follow_up = config.calls
+    assert first.tools == follow_up.tools == schemas
+    assert first.messages == (ModelRequest([TextInput("Run it")]),)
+    assert_tool_round(first, follow_up, call, expected)
+    assert api.credentials == ["Bearer agent-key"]
+    assert api.commands[-1] == {"vm_id": "m-1", "command": in_workdir("/srv", command)}
+    assert api.deletes == ["m-1"]

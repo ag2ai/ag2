@@ -461,7 +461,7 @@ files = [
     "test/dynamic",
     "test/eval",
     "test/events",
-    "test/extensions/nlip",
+    "test/extensions",
     "test/files",
     "test/knowledge",
     "test/mcp",

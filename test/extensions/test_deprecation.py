@@ -2,34 +2,14 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-import subprocess
-import sys
+from pathlib import Path
+
+from test.extensions._helpers import run_module
 
 
-def test_only_migrated_extensions_warn_on_import() -> None:
-    # Other tests may already have imported these packages during collection.
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-Walways::DeprecationWarning",
-            "-c",
-            """
-from ag2.extensions import daytona, docker, nlip, tools
-from ag2.extensions.boxd import BoxdEnvironment
-from ag2.extensions.compaction_verifier import CompactionVerifier
-from ag2.extensions.e2b import E2BEnvironment
-from ag2.extensions.mi4afa import Conversation
-from ag2.extensions.monty import MontyEnvironment
-from ag2.extensions.tealtiger import TealTigerMiddleware
-from ag2.extensions.tenki import TenkiEnvironment
-""",
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-
-    warnings = [line for line in result.stderr.splitlines() if "DeprecationWarning: ag2.extensions" in line]
+def test_only_migrated_extensions_warn_at_the_callers_import() -> None:
+    stderr = run_module("test.extensions._imports", env={"PYTHONWARNINGS": "always::DeprecationWarning"})
+    warnings = [line for line in stderr.splitlines() if "DeprecationWarning: ag2.extensions" in line]
     packages = {
         "boxd": "ag2-extensions[boxd]",
         "compaction_verifier": "ag2-extensions",
@@ -39,10 +19,14 @@ from ag2.extensions.tenki import TenkiEnvironment
         "tealtiger": "ag2-extensions",
         "tenki": "ag2-extensions[tenki]",
     }
+    caller = Path(__file__).with_name("_imports.py")
+    imports = caller.read_text(encoding="utf-8").splitlines()
     assert len(warnings) == len(packages)
-    for name, package in packages.items():
-        [warning] = [line for line in warnings if f"ag2.extensions.{name} " in line]
-        assert warning.startswith("<string>:")
-        assert "removed in 1.6.0" in warning
-        assert f'"{package}"' in warning
-        assert f"ag2_extensions.{name}" in warning
+    assert warnings == [
+        f"{caller}:{number}: DeprecationWarning: ag2.extensions.{name} is deprecated and will be removed in 1.6.0. "
+        f'The replacement is ag2_extensions.{name} in "{package}". '
+        "See https://github.com/ag2ai/ag2-extensions for availability and installation."
+        for name, package in packages.items()
+        for number, line in enumerate(imports, 1)
+        if line.startswith(f"from ag2.extensions.{name} import ")
+    ]
