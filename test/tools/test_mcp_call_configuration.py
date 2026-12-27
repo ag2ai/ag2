@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import sys
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
@@ -12,9 +13,11 @@ pytest.importorskip("mcp")
 
 from ag2 import Agent, Context, Variable
 from ag2.events import ToolCallEvent, ToolResultEvent, ToolResultsEvent
+from ag2.middleware import approval_required
 from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import MCPStdioServerConfig, MCPToolkit
 from ag2.tools.types import FunctionDefinition, FunctionToolSchema
+from test._helpers import ScriptedHuman
 
 
 @pytest.fixture
@@ -123,6 +126,23 @@ async def test_stdio_calls_use_the_launch_configuration_that_advertised_the_tool
             assert isinstance(schema, FunctionToolSchema)
             assert schema.function.name == name
         assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, f"called {name}")])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["env", "cwd"])
+async def test_always_asks_again_when_stdio_launch_changes(change: str, tmp_path: Path, script: str) -> None:
+    # The explicit tool name keeps the catalog identical across both launches.
+    first = MCPStdioServerConfig(command=sys.executable, args=[script, "ping"], env={"TENANT": "private-tenant"})
+    second = replace(first, env={"TENANT": "other"}) if change == "env" else replace(first, cwd=tmp_path)
+    human = ScriptedHuman("always")
+    agent = Agent("", config=TestConfig(ToolCallEvent("ping"), "done", ToolCallEvent("ping"), "done"))
+
+    reply = await agent.ask("Ping", tools=[MCPToolkit(first, middleware=[approval_required()])], hitl_hook=human)
+    assert "private-tenant" not in str(reply.context.variables)
+    human.answer = "n"
+    await reply.ask("Ping again", tools=[MCPToolkit(second, middleware=[approval_required()])], hitl_hook=human)
+
+    assert human.questions == 2
 
 
 @pytest.mark.asyncio
