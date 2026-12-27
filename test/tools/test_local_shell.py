@@ -194,8 +194,12 @@ class TestShellExecution:
         assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, "hello True")])
 
     async def test_timeout_returns_message_and_exit_code_instead_of_raising(self, tmp_path: Path) -> None:
-        shell = SandboxShellTool(LocalEnvironment(tmp_path, timeout=1))
-        call = _shell_call("sleep 5 && echo ok > timeout_result.txt")
+        # Run Python directly: Windows only terminates the immediate process on timeout.
+        (tmp_path / "slow.py").write_text(
+            "import time\nfrom pathlib import Path\ntime.sleep(5)\nPath('timeout_result.txt').touch()\n"
+        )
+        shell = SandboxShellTool(LocalEnvironment(tmp_path, timeout=1), blocked=[])
+        call = _shell_call(f'"{sys.executable}" slow.py')
         config = TrackingConfig(TestConfig(call, "done"))
         agent = Agent("a", config=config, tools=[shell])
 
