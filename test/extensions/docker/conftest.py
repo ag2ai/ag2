@@ -5,12 +5,18 @@
 import asyncio
 import os
 import socket
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Callable, Generator
 
 import pytest
 import pytest_asyncio
 
 from test.extensions.docker._engine import Engine
+
+
+def pytest_asyncio_loop_factories() -> dict[str, Callable[[], asyncio.AbstractEventLoop]]:
+    # Windows cannot attach duplicates of the same listening socket to
+    # successive proactor loops. Selectors don't bind the socket to an IOCP.
+    return {"selector": asyncio.SelectorEventLoop}
 
 
 @pytest.fixture(scope="session")

@@ -14,6 +14,7 @@ from ag2.events import TextInput, ToolCallEvent, ToolErrorEvent, ToolResultEvent
 from ag2.extensions.tealtiger import GovernanceDecision, GovernanceMode, GovernancePolicy, TealTigerMiddleware
 from ag2.testing import Gate, TestConfig, TrackingConfig
 from ag2.tools import tool
+from test.extensions._helpers import lazy_modules
 
 from ._helpers import assert_denied, results_sent_to_model
 
@@ -134,7 +135,7 @@ class TestRateLimitScopes:
         governance = TealTigerMiddleware([short, long] if short_first else [long, short])
 
         # Advance beyond the short window on every clock read, independent of OS clock resolution.
-        with freeze_time(real_asyncio=True, auto_tick_seconds=1, ignore=["daytona", "torch", "transformers"]):
+        with freeze_time(real_asyncio=True, auto_tick_seconds=1, ignore=lazy_modules()):
             await check_limits(governance, ["search"] * 4, ["ALLOW", "ALLOW", "ALLOW", "DENY"])
 
     async def test_monitor_counts_a_would_be_denial_towards_the_global_limit(self) -> None:

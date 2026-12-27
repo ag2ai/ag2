@@ -8,6 +8,7 @@ import sys
 from collections.abc import Mapping
 from importlib.util import find_spec
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 from xml.etree import ElementTree
 
@@ -16,6 +17,16 @@ from coverage import Coverage
 
 from ag2.events import ModelResponse, ToolCallEvent, ToolCallsEvent, ToolResultEvent, ToolResultsEvent
 from ag2.testing import ModelCall
+
+
+def lazy_modules() -> list[str]:
+    # Freezegun inspects module attributes on entry. Loading lazy SDK models
+    # under FakeDatetime can fail schema generation and leave time frozen.
+    return [
+        name
+        for name, module in list(sys.modules.items())
+        if module is not None and ("__getattr__" in vars(module) or hasattr(type(module), "__getattr__"))
+    ]
 
 
 def requires_tracing() -> pytest.MarkDecorator:
@@ -68,9 +79,14 @@ def run_module(module: str, *args: str, env: Mapping[str, str] | None = None) ->
         # Start before imports and stop after SDK atexit handlers. pytest-cov combines child data.
         child_env["COVERAGE_PROCESS_START"] = str(Path("pyproject.toml").resolve())
         child_env["COVERAGE_FILE"] = f"{os.environ.get('COVERAGE_FILE', '.coverage')}.{uuid4().hex}"
-    result = subprocess.run(
-        [sys.executable, "-m", module, *args], env=child_env, capture_output=True, text=True, timeout=40
-    )
+    # SDK imports call Path.home(). Windows needs USERPROFILE even when the
+    # interpreter is launched by absolute path. Never expose the user's config.
+    with TemporaryDirectory() as home:
+        child_env.setdefault("USERPROFILE", home)
+        child_env.setdefault("HOME", home)
+        result = subprocess.run(
+            [sys.executable, "-m", module, *args], env=child_env, capture_output=True, encoding="utf-8", timeout=40
+        )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Exception ignored" not in result.stderr, result.stderr
     return result.stderr

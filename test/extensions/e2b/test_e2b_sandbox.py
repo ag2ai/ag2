@@ -20,7 +20,7 @@ from freezegun.api import FrozenDateTimeFactory
 from ag2.extensions.e2b.sandbox import E2BSandbox
 from ag2.tools.code import CodeRunResult
 from ag2.tools.sandbox import CodeAdapter, ExecResult
-from test.extensions._helpers import run_module
+from test.extensions._helpers import lazy_modules, run_module
 
 from ._helpers import E2BApi, command_error, command_output, error, process
 from ._helpers import api as api
@@ -107,7 +107,7 @@ class TestExec:
 class TestKeepAlive:
     async def test_refreshes_once_when_half_the_lifetime_has_passed(self, sandbox: E2BSandbox, api: E2BApi) -> None:
         # Advance the public clock, leaving the loop's transport deadlines alone.
-        with freeze_time(real_asyncio=True, ignore=["daytona", "torch", "transformers"]) as clock:
+        with freeze_time(real_asyncio=True, ignore=lazy_modules()) as clock:
             assert isinstance(clock, FrozenDateTimeFactory)
             assert await sandbox.exec(["true"]) == ExecResult("ok", 0)
             clock.tick(149)
