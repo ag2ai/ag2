@@ -28,6 +28,8 @@ pytest.importorskip("mcp")
 from mcp.client import Client
 from mcp.client.session import ClientRequestContext
 from mcp.server.lowlevel import Server
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from mcp.shared.exceptions import MCPError
 from mcp.types import (
     CallToolRequestParams,
     CallToolResult,
@@ -37,6 +39,8 @@ from mcp.types import (
     ElicitRequest,
     ElicitRequestFormParams,
     ElicitResult,
+    ElicitationCapability,
+    FormElicitationCapability,
     ImageContent,
     InputRequest,
     InputRequiredResult,
@@ -48,16 +52,20 @@ from mcp.types import (
 )
 from mcp.types import Tool as MCPTool
 from mcp_types.version import LATEST_MODERN_VERSION
+from starlette.applications import Starlette
+from starlette.routing import Mount
 
 from ag2 import Agent, Context
 from ag2.events import HumanInputRequest, HumanMessage, TextInput, ToolCallEvent, ToolErrorEvent, ToolResultEvent
 from ag2.exceptions import HumanInputNotProvidedError
+from ag2.hitl import HumanHook
 from ag2.stream import MemoryStream
 from ag2.testing import TestConfig
-from ag2.tools import MCPAnswerPolicy, MCPStdioServerConfig, MCPToolkit
+from ag2.tools import MCPAnswerPolicy, MCPElicitationRequest, MCPServerConfig, MCPStdioServerConfig, MCPToolkit
 from ag2.tools.toolkits.mcp_server import toolkit as _toolkit_module
 from ag2.tools.toolkits.mcp_server.answering import InputRequestAnswerer
 from ag2.utils import MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY
+from test._serving import serving
 
 TOOL = "needs_input"
 
@@ -222,6 +230,100 @@ def text_of(result: ToolResultEvent) -> str:
     return "".join(p.content for p in result.result.parts if isinstance(p, TextInput))
 
 
+def submit_false(event: MCPElicitationRequest) -> ElicitResult:
+    assert event.server == "preferences"
+    assert event.content == event.params.message == "Receive updates?"
+    assert isinstance(event.params, ElicitRequestFormParams)
+    assert event.params.requested_schema["properties"] == {"subscribe": {"type": "boolean"}}
+    return ElicitResult(action="accept", content={"subscribe": False})
+
+
+class FormHook:
+    def __init__(self, answer: ElicitResult) -> None:
+        self.answer = answer
+
+    async def __call__(self, event: HumanInputRequest) -> ElicitResult:
+        assert isinstance(event, MCPElicitationRequest)
+        return self.answer
+
+
+def submit_text(event: HumanInputRequest) -> str:
+    return "no"
+
+
+@pytest.mark.asyncio
+class TestFormActions:
+    @asynccontextmanager
+    async def preferences(
+        self, hook: HumanHook, properties: dict[str, Any] | None = None
+    ) -> AsyncGenerator[tuple[Agent, ThirdPartyServer]]:
+        if properties is None:
+            properties = {"subscribe": {"type": "boolean"}}
+        request = ElicitRequest(
+            params=ElicitRequestFormParams(
+                message="Receive updates?",
+                requested_schema={"type": "object", "properties": properties, "required": list(properties)},
+            )
+        )
+        server = ThirdPartyServer({"q": request})
+        manager = StreamableHTTPSessionManager(server.server, json_response=True)
+        app = Starlette(routes=[Mount("/", app=manager.asgi_app)])
+        async with manager.run(), serving(app) as url:
+            toolkit = MCPToolkit(
+                MCPServerConfig(server_url=f"{url}/", server_label="preferences", protocol_mode="auto"),
+                answering=MCPAnswerPolicy(elicitation="ask"),
+            )
+            agent = Agent(
+                "caller", config=TestConfig(ToolCallEvent(name=TOOL), "done"), tools=[toolkit], hitl_hook=hook
+            )
+            yield agent, server
+
+    async def test_false_is_a_form_value_not_a_refusal(self) -> None:
+        async with self.preferences(submit_false) as (agent, server):
+            await agent.ask("go")
+        assert server.received == [{"q": {"action": "accept", "content": {"subscribe": False}}}]
+
+    @pytest.mark.parametrize("action", ["decline", "cancel"])
+    async def test_no_form_data_is_sent_without_acceptance(self, action: str) -> None:
+        hook = FormHook(ElicitResult(action=action, content={"subscribe": True}))
+        async with self.preferences(hook) as (agent, server):
+            await agent.ask("go")
+        assert server.received == [{"q": {"action": action}}]
+
+    async def test_approval_only_requires_an_explicit_empty_submission(self) -> None:
+        hook = FormHook(ElicitResult(action="accept", content={}))
+        async with self.preferences(hook, {}) as (agent, server):
+            await agent.ask("go")
+        assert server.received == [{"q": {"action": "accept", "content": {}}}]
+
+    async def test_text_does_not_approve_an_empty_form(self) -> None:
+        async with self.preferences(submit_text, {}) as (agent, server):
+            await agent.ask("go")
+        assert server.received == [{"q": {"action": "decline"}}]
+
+    async def test_multiple_fields_retain_their_names_and_types(self) -> None:
+        fields = {"subscribe": {"type": "boolean"}, "name": {"type": "string"}}
+        hook = FormHook(ElicitResult(action="accept", content={"subscribe": True, "name": "Ana"}))
+        async with self.preferences(hook, fields) as (agent, server):
+            await agent.ask("go")
+        assert server.received == [{"q": {"action": "accept", "content": {"subscribe": True, "name": "Ana"}}}]
+
+    @pytest.mark.parametrize(
+        "hook",
+        [
+            submit_text,
+            FormHook(ElicitResult(action="accept")),
+            FormHook(ElicitResult(action="accept", content={})),
+            FormHook(ElicitResult(action="accept", content={"subscribe": True, "extra": 1})),
+        ],
+    )
+    async def test_invalid_submissions_never_reach_the_server(self, hook: HumanHook) -> None:
+        async with self.preferences(hook) as (agent, server):
+            with pytest.raises(MCPError, match="does not match the requested MCP form schema"):
+                await agent.ask("go")
+        assert server.received == []
+
+
 @pytest.mark.asyncio
 class TestAnsweringAQuestion:
     async def test_the_agents_human_answers_and_the_call_completes(self, calling_agent: CallingAgent) -> None:
@@ -230,7 +332,7 @@ class TestAnsweringAQuestion:
 
         result = await calling_agent.call(server, answering=MCPAnswerPolicy(elicitation="ask"), human=human)
 
-        assert human.asked == ["What colour?"], "the server's question never reached the agent's human"
+        assert human.asked == ["What colour?"]
         assert server.received == [{"q": {"action": "accept", "content": {"answer": "blue"}}}]
         assert isinstance(result, ToolResultEvent), f"the call did not complete: {result}"
         assert text_of(result) == "served after 1 answers"
@@ -254,7 +356,7 @@ class TestAnsweringAQuestion:
 
         result = await calling_agent.call(server, answering=MCPAnswerPolicy(elicitation="ask"), human=human)
 
-        assert human.asked == [], "an unanswerable form still reached the human"
+        assert human.asked == ["Name and address?"]
         assert server.received == [{"q": {"action": "decline"}}]
         assert isinstance(result, ToolResultEvent), "a decline is an answer; the call should still complete"
 
@@ -285,7 +387,9 @@ class TestAnsweringAQuestion:
         that the callback is not wired at all, so there is no route through a
         conforming session to reach this.
         """
-        answerer = InputRequestAnswerer(MCPAnswerPolicy(elicitation="decline"), Context(stream=MemoryStream()))
+        answerer = InputRequestAnswerer(
+            MCPAnswerPolicy(elicitation="decline"), Context(stream=MemoryStream()), server="test"
+        )
 
         answer = await answerer.on_elicitation(
             ClientRequestContext(session=None, request_id="q", meta=None),  # type: ignore[arg-type]
@@ -318,7 +422,7 @@ class TestWhatIsAdvertised:
         await calling_agent.call(server, answering=MCPAnswerPolicy(elicitation="ask"), human=Human())
 
         assert server.capabilities is not None
-        assert server.capabilities.elicitation is not None
+        assert server.capabilities.elicitation == ElicitationCapability(form=FormElicitationCapability())
         assert server.capabilities.sampling is None
         assert server.capabilities.roots is None
 

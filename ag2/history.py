@@ -20,6 +20,7 @@ from .events import (
     ToolResultEvent,
     ToolResultsEvent,
     UnknownEvent,
+    is_nested_tool_event,
 )
 from .events.conditions import Condition, TypeCondition
 
@@ -80,6 +81,8 @@ class History:
         self.stream_id = stream_id
         self.storage = storage
         self._decode_history = decode_history
+        # Only active questions, shared by all responders on this stream.
+        self._pending_questions: dict[str, str | None] = {}
 
     async def get_events(self) -> Iterable[BaseEvent]:
         events = await self.storage.get_history(self.stream_id)
@@ -263,6 +266,7 @@ def unanswered_tool_calls(events: "Sequence[BaseEvent]") -> set[str]:
     loose result counts as an answer here precisely because it is the thing
     that distinguishes "finished without a wrapper" from "died mid-call".
     """
+    events = [event for event in events if not is_nested_tool_event(event)]
     answered = {e.parent_id for e in events if isinstance(e, ToolResultEvent)}
     answered.update(r.parent_id for e in events if isinstance(e, ToolResultsEvent) for r in e.results)
     return {call.id for batch in _tool_call_batches(events) for call in batch.calls if call.id not in answered}
@@ -286,7 +290,8 @@ async def close_unanswered_tool_calls(history: "History", *, result: str) -> int
     a ``ToolResultsEvent`` on the stream is what drives the next model call —
     repairing a dead turn must not start another one.
     """
-    events = list(await history.get_events())
+    original = list(await history.get_events())
+    events = [event for event in original if not is_nested_tool_event(event)]
 
     # A batch counts as settled only once a ``ToolResultsEvent`` covers it —
     # that wrapper is what providers serialize. A loose ``ToolResultEvent`` left
@@ -322,5 +327,5 @@ async def close_unanswered_tool_calls(history: "History", *, result: str) -> int
     if not repaired:
         return 0
 
-    await history.replace([*events, *repaired])
+    await history.replace([*original, *repaired])
     return closed

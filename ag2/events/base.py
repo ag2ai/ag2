@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, TypeAlias, get_a
 
 from typing_extensions import dataclass_transform
 
+import ag2
+
 from ._serialization import deserialize_event_fields, event_to_dict
 from .conditions import Condition, NotCondition, OpCondition, OrCondition, TypeCondition, check_eq
 
@@ -39,6 +41,23 @@ def truncate_repr(value: Any, max_len: int = _REPR_MAX_LEN) -> str:
     return repr(value)
 
 
+def is_nested_tool_event(event: object) -> bool:
+    """A host operation or its human input, observable but never replayed to the model."""
+    # The dispatcher emits only single events. Reject malformed replay
+    # containers as a whole rather than executing or exposing their children.
+    if isinstance(event, ag2.events.ModelResponse):
+        event = event.tool_calls
+    if isinstance(event, ag2.events.ToolCallsEvent):
+        return any(call.outer_call_id is not None for call in event.calls)
+    if isinstance(event, ag2.events.ToolResultsEvent):
+        return any(result.outer_call_id is not None for result in event.results)
+    if isinstance(event, ag2.events.HumanMessage) and event.outer_call_id is None:
+        # Retention can remove the call as well as the question. The reply
+        # remains private even when its exact outer provenance is unavailable.
+        return event._is_nested_reply
+    return isinstance(event, _ToolScopedEvent) and event.outer_call_id is not None
+
+
 def is_conversational(event: Any) -> bool:
     """True for events that drive history management (compaction, summary input).
 
@@ -47,6 +66,8 @@ def is_conversational(event: Any) -> bool:
     observations. Model visibility is independent: retained status observations
     can be replayed without counting as conversation.
     """
+    if is_nested_tool_event(event):
+        return False
     cls = type(event)
     return not getattr(cls, "__transient__", False) and getattr(cls, "__conversational__", True)
 
@@ -343,3 +364,16 @@ class BaseEvent(metaclass=_ConditionMeta):
         If an annotation cannot be resolved at runtime, only that field is left as-is.
         """
         return cls(**deserialize_event_fields(cls, data, field_decoders))
+
+
+class _ToolScopedEvent(BaseEvent):
+    """A call, result or human exchange that may belong to a nested operation."""
+
+    outer_call_id: str | None = Field(default=None, repr=False)
+    """Host invocation that dispatched this child. Results and replies keep their own parent_id."""
+
+    def to_dict(self) -> dict[str, Any]:
+        data = super().to_dict()
+        if self.outer_call_id is None:
+            data.pop("outer_call_id", None)
+        return data

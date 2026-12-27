@@ -7,6 +7,8 @@ from copy import copy, deepcopy
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from ag2.annotations import Context
+from ag2.events import ToolResult
+from ag2.events.delegation import _DelegationOutcome
 from ag2.middleware.base import ToolMiddleware
 from ag2.stream import Stream
 from ag2.tools.final import FunctionTool, tool
@@ -83,7 +85,7 @@ def subagent_tool(
         ctx: Context,
         objective: str,
         context: str = "",
-    ) -> str:
+    ) -> ToolResult:
         task_stream = stream_factory(agent, ctx) if stream_factory else None
 
         result = await run_task(
@@ -94,11 +96,13 @@ def subagent_tool(
             stream=task_stream,
         )
 
-        if result.cancelled:
-            return f"Sub-task '{agent.name}' cancelled: {result.error}"
-        if not result.completed:
-            return f"Sub-task '{agent.name}' failed: {result.error}"
-        return result.result or ""
+        if result.completed:
+            outcome = _DelegationOutcome(agent.name, "completed")
+            text = result.result or ""
+        else:
+            outcome = _DelegationOutcome(agent.name, "cancelled" if result.cancelled else "failed")
+            text = f"Sub-task '{agent.name}' {outcome.status}: {result.error}"
+        return ToolResult(text, metadata=outcome.as_metadata())
 
     return SubagentTool(agent, delegate)
 

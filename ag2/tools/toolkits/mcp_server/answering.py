@@ -3,18 +3,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Answer a third-party MCP server's requests for input from the agent's own resources.
 
-An *elicitation* goes to the agent's own ``context.input()``, a *sampling*
+An *elicitation* goes to the agent's own human-input hook, a *sampling*
 request runs on its own model, and a *roots* request is answered from directories
 the operator named. All three are opt-in, and each is advertised only when
 enabled — the ``mcp`` client derives its declared capabilities from which
 callbacks were supplied, so not enabling one *is* how it goes unadvertised.
 
 Refusal looks different per request type, and only one kind reaches the server.
-Elicitation has a ``decline`` action, so a question this agent will not answer is
-declined on the wire. Sampling and roots have no such arm: the ``ErrorData``
-returned for one aborts the ``ClientSession``'s request loop, so the *tool call*
-fails with that message instead. A conforming server never provokes either; the
-arms exist for one that asks anyway.
+An agent or its human can decline an elicitation. A human can also dismiss it
+without deciding (``cancel``). Sampling and roots have no such actions: the
+``ErrorData`` returned for one aborts the ``ClientSession``'s request loop, so
+the *tool call* fails with that message instead.
 """
 
 import base64
@@ -28,6 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from fast_depends.pydantic import PydanticSerializer
+from jsonschema import Draft202012Validator
 from mcp.client.session import ClientRequestContext
 from mcp.types import (
     INVALID_PARAMS,
@@ -35,19 +35,34 @@ from mcp.types import (
     AudioContent,
     CreateMessageRequestParams,
     CreateMessageResult,
+    ElicitRequestFormParams,
     ElicitRequestParams,
     ElicitResult,
+    ElicitationCapability,
     ErrorData,
+    FormElicitationCapability,
     ImageContent,
     ListRootsResult,
     Root,
     SamplingMessage,
     TextContent,
 )
+from referencing import Registry
 
 from ag2.annotations import Context
 from ag2.context import ConversationContext
-from ag2.events import BaseEvent, BinaryInput, BinaryType, Input, ModelMessage, ModelRequest, TextInput
+from ag2.events import (
+    BaseEvent,
+    BinaryInput,
+    BinaryType,
+    HumanInputRequest,
+    HumanMessage,
+    Input,
+    ModelMessage,
+    ModelRequest,
+    TextInput,
+)
+from ag2.exceptions import HumanInputError
 from ag2.hitl import ElicitationPolicy
 from ag2.stream import MemoryStream
 from ag2.utils import MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY
@@ -59,10 +74,27 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# What AG2's own served side names its answer field; preferred so an AG2-to-AG2
-# round trip answers on it, with any other single-property form answered on
-# whatever property it names.
-_AG2_ANSWER_FIELD = "answer"
+
+class MCPElicitationRequest(HumanInputRequest):
+    """An MCP form sent to the calling agent's ``hitl_hook``.
+
+    Show ``server`` and the question in ``content``, render the SDK form in
+    ``params.requested_schema``, and return an ``mcp.types.ElicitResult``.
+    A plain text reply can only answer a form with one field.
+    """
+
+    server: str
+    params: ElicitRequestFormParams
+
+    def reply(self, answer: object) -> HumanMessage:
+        """Carry the SDK result through the human-input stream without flattening it to text."""
+        if isinstance(answer, ElicitResult):
+            return _MCPFormMessage("", parent_id=self.id, result=answer)
+        return super().reply(answer)
+
+
+class _MCPFormMessage(HumanMessage):
+    result: ElicitResult
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,8 +109,9 @@ class MCPAnswerPolicy:
     elicitation: ElicitationPolicy = "decline"
     """Whether a server's question reaches your own human.
 
-    ``"ask"`` routes it to the agent's ``context.input()``; ``"decline"`` (the
-    default) advertises no elicitation capability at all.
+    ``"ask"`` sends an :class:`~ag2.tools.MCPElicitationRequest` to the human
+    input hook. Return an ``mcp.types.ElicitResult`` to submit, decline, or dismiss the form.
+    ``"decline"`` (the default) advertises no elicitation capability.
     """
 
     sampling: bool = False
@@ -114,11 +147,13 @@ class InputRequestAnswerer:
     agent's human and the agent's model both are.
     """
 
-    __slots__ = ("_policy", "_context")
+    __slots__ = ("_policy", "_context", "_server", "human_error")
 
-    def __init__(self, policy: MCPAnswerPolicy, context: Context) -> None:
+    def __init__(self, policy: MCPAnswerPolicy, context: Context, *, server: str) -> None:
         self._policy = policy
         self._context = context
+        self._server = server
+        self.human_error: HumanInputError | None = None
 
     def session_kwargs(self) -> dict[str, Any]:
         """The ``ClientSession`` callbacks for the enabled request types, and only those.
@@ -129,6 +164,7 @@ class InputRequestAnswerer:
         kwargs: dict[str, Any] = {}
         if self._policy.elicitation == "ask":
             kwargs["elicitation_callback"] = self.on_elicitation
+            kwargs["elicitation_capabilities"] = ElicitationCapability(form=FormElicitationCapability())
         if self._policy.sampling:
             kwargs["sampling_callback"] = self.on_sampling
         if self._policy.roots:
@@ -140,25 +176,49 @@ class InputRequestAnswerer:
     ) -> ElicitResult | ErrorData:
         """Put a server's question to the agent's own human.
 
-        A ``HumanInputError`` is deliberately **not** caught: an absent channel is
-        not a refusal, and reporting it as one would hand the server a decline
-        the operator never made.
+        A ``HumanInputError`` is not a refusal. Retain the local failure for
+        the duration of this call: the legacy back-channel converts callback
+        exceptions to protocol errors, which the peer can return as tool data.
         """
         if self._policy.elicitation != "ask":
             return _declined()
         if params.mode != "form":
-            # ``context.input()`` is a text channel and cannot confirm that an
-            # out-of-band browser flow happened, so declining beats accepting on
-            # a promise.
+            # A form response cannot confirm an out-of-band browser flow.
             logger.debug("declining a %r-mode MCP elicitation: no rendering for it", params.mode)
             return _declined()
-        field = _sole_field(params.requested_schema)
-        if field is None:
-            # Splitting one free-text answer across fields is fabricating data.
-            logger.debug("declining an MCP elicitation whose form is not a single property")
+        properties = params.requested_schema.get("properties")
+        if not isinstance(properties, dict):
             return _declined()
-        answer = await self._context.input(params.message)
-        return ElicitResult(action="accept", content={field: answer})
+        request = MCPElicitationRequest(params.message, server=self._server, params=params)
+        try:
+            reply = await self._context.ask_message(request)
+        except HumanInputError as exc:
+            self.human_error = exc
+            raise
+
+        if isinstance(reply, _MCPFormMessage):
+            result = reply.result
+            if result.action != "accept":
+                # Never forward form data on refusal or dismissal.
+                return ElicitResult(action=result.action)
+        elif len(properties) == 1:
+            # Keep text hooks working without reserving any words as commands.
+            (field,) = properties
+            result = ElicitResult(action="accept", content={field: reply.content})
+        else:
+            # Text cannot establish approval of an empty form or fill multiple fields.
+            return _declined()
+
+        # An empty object is a valid approval. Missing data is not. JSON Schema
+        # permits extra keys by default; only submit fields the server requested.
+        content = result.content
+        if (
+            content is None
+            or not content.keys() <= properties.keys()
+            or not Draft202012Validator(params.requested_schema, registry=Registry()).is_valid(content)
+        ):
+            return ErrorData(code=INVALID_PARAMS, message="The answer does not match the requested MCP form schema.")
+        return result
 
     async def on_sampling(
         self, context: ClientRequestContext, params: CreateMessageRequestParams
@@ -217,15 +277,6 @@ def _declined() -> ElicitResult:
     """A fresh decline each time: the SDK is handed this and may hold or mutate
     it, and ``ElicitResult`` is not frozen."""
     return ElicitResult(action="decline")
-
-
-def _sole_field(requested_schema: Any) -> str | None:
-    """The name of the form's single property, or ``None`` when it has anything else."""
-    properties = requested_schema.get("properties") if isinstance(requested_schema, dict) else None
-    if not isinstance(properties, dict) or len(properties) != 1:
-        return None
-    (name,) = properties
-    return _AG2_ANSWER_FIELD if name == _AG2_ANSWER_FIELD else str(name)
 
 
 def _to_events(messages: Sequence[SamplingMessage]) -> list[BaseEvent]:
@@ -287,4 +338,4 @@ def _model_name(config: "ModelConfig") -> str:
     return "unknown"
 
 
-__all__ = ("InputRequestAnswerer", "MCPAnswerPolicy")
+__all__ = ("InputRequestAnswerer", "MCPAnswerPolicy", "MCPElicitationRequest")

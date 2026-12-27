@@ -37,12 +37,13 @@ from ag_ui.core import (
 )
 from dirty_equals import IsStr
 
-from ag2 import Agent, Context
+from ag2 import Agent, Context, tool
 from ag2.ag_ui import AGUIStream
 from ag2.config.gemini.events import GeminiToolCallEvent
 from ag2.events import ModelReasoning, TaskCompleted, TaskStarted, ToolCallEvent
 from ag2.task import Task, TaskSpec
 from ag2.testing import TestConfig, Turn
+from ag2.tools.executor import nested_dispatch
 from test.ag_ui.harness import dispatch_events, each, kinds_of, run_input, sole, weather_tool, wire
 
 pytestmark = pytest.mark.asyncio
@@ -197,6 +198,23 @@ class TestSubagents:
         finished = {event.subagent_run_id for event in each(events, SubagentFinishedEvent)}
         assert len(started) == 2
         assert finished == started
+
+    async def test_nested_delegation_does_not_reference_an_unannounced_tool_call(self) -> None:
+        worker = Agent("worker", config=TestConfig("researched"))
+        delegate = worker.as_tool(description="Research")
+
+        @tool
+        async def report(context: Context) -> str:
+            async with nested_dispatch(context, allowed=[delegate]) as dispatch:
+                await dispatch(delegate.name, {"objective": "look into it"})
+            return "done"
+
+        outer = ToolCallEvent("report")
+        events = await _run(Agent("assistant", config=TestConfig(outer, "done"), tools=[report, delegate]))
+        assert sole(events, ToolCallStartEvent).tool_call_id == outer.id
+        started = sole(events, SubagentStartedEvent)
+        assert "parentToolCallId" not in wire(started)
+        assert sole(events, SubagentFinishedEvent).subagent_run_id == started.subagent_run_id
 
     async def test_parallel_delegations_name_their_spawning_tool_calls(self) -> None:
         events = await _run(_delegating(Agent("worker", config=TestConfig("researched")), "first", "second"))
