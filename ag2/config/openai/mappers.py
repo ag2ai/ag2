@@ -814,6 +814,11 @@ def responses_api_includes(tools: Iterable[ToolSchema]) -> list[ResponseIncludab
     return includes
 
 
+def extract_completion_text(source: ChatCompletionMessage | ChoiceDelta) -> str | None:
+    """Chat Completions sends a refusal instead of content, including in stream deltas."""
+    return source.content or source.refusal
+
+
 def extract_reasoning(source: ChatCompletionMessage | ChoiceDelta) -> str | None:
     """Reasoning text of a Chat Completions message or stream delta, if any.
 

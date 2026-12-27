@@ -67,14 +67,21 @@ from ag2._telemetry_consts import (
     ATTR_RESPONSE_TEXT,
     ATTR_SPAN_TYPE,
     ATTR_TOOL_RESULT_TRUNCATED,
+    ATTR_USAGE_EVENT_ID,
+    ATTR_USAGE_INPUT,
     ATTR_USAGE_KIND,
     ATTR_USAGE_LABEL,
+    ATTR_USAGE_OUTPUT,
     ATTR_USAGE_TOTAL,
     SPAN_TYPE_AGENT,
     SPAN_TYPE_HUMAN_INPUT,
     SPAN_TYPE_LLM,
     SPAN_TYPE_TOOL,
     SPAN_TYPE_USAGE,
+    USAGE_CACHE_READ_KEYS,
+    USAGE_CACHE_WRITE_KEYS,
+    USAGE_EXTENDED_CACHE_WRITE_KEYS,
+    USAGE_REASONING_KEYS,
 )
 from ag2.events import (
     BaseEvent,
@@ -110,15 +117,6 @@ __all__ = (
 
 logger = logging.getLogger(__name__)
 
-# gen_ai semantic-convention attribute keys. ``TelemetryMiddleware`` emits these
-# inline (single producer site), so they are not in ``_telemetry_consts``; the
-# adapter mirrors them here. Stable OTel GenAI semconv names.
-_ATTR_USAGE_INPUT = "gen_ai.usage.input_tokens"
-_ATTR_USAGE_OUTPUT = "gen_ai.usage.output_tokens"
-_ATTR_USAGE_CACHE_CREATE = "gen_ai.usage.cache_creation_input_tokens"
-_ATTR_USAGE_CACHE_CREATE_EXTENDED = "gen_ai.usage.cache_creation_extended_input_tokens"
-_ATTR_USAGE_CACHE_READ = "gen_ai.usage.cache_read_input_tokens"
-_ATTR_USAGE_THINKING = "gen_ai.usage.thinking_tokens"
 _ATTR_OUTPUT_MESSAGES = "gen_ai.output.messages"
 _ATTR_RESPONSE_MODEL = "gen_ai.response.model"
 _ATTR_REQUEST_MODEL = "gen_ai.request.model"
@@ -632,19 +630,32 @@ def spans_to_trace(
 
 
 # ── GenAI dialect readers (ag2.span.type + gen_ai.*) ────────────────────────
+def _token_count(attributes: Mapping[str, Any], keys: tuple[str, ...]) -> float | None:
+    """A measured zero takes precedence over any legacy value."""
+    for key in keys:
+        count: float | None = attributes.get(key)
+        if count is not None:
+            return count
+    return None
+
+
+def _usage_from_attributes(attributes: Mapping[str, Any], *, total_tokens: float | None = None) -> Usage:
+    return Usage(
+        prompt_tokens=attributes.get(ATTR_USAGE_INPUT),
+        completion_tokens=attributes.get(ATTR_USAGE_OUTPUT),
+        total_tokens=total_tokens,
+        cache_creation_input_tokens=_token_count(attributes, USAGE_CACHE_WRITE_KEYS),
+        cache_creation_extended_input_tokens=_token_count(attributes, USAGE_EXTENDED_CACHE_WRITE_KEYS),
+        cache_read_input_tokens=_token_count(attributes, USAGE_CACHE_READ_KEYS),
+        thinking_tokens=_token_count(attributes, USAGE_REASONING_KEYS),
+    )
+
+
 def _llm_span_to_response(span: SpanData) -> ModelResponse:
     a = span.attributes
-    usage = Usage(
-        prompt_tokens=a.get(_ATTR_USAGE_INPUT),
-        completion_tokens=a.get(_ATTR_USAGE_OUTPUT),
-        cache_creation_input_tokens=a.get(_ATTR_USAGE_CACHE_CREATE),
-        cache_creation_extended_input_tokens=a.get(_ATTR_USAGE_CACHE_CREATE_EXTENDED),
-        cache_read_input_tokens=a.get(_ATTR_USAGE_CACHE_READ),
-        thinking_tokens=a.get(_ATTR_USAGE_THINKING),
-    )
     return ModelResponse(
         message=_message_from_output(a.get(_ATTR_OUTPUT_MESSAGES)),
-        usage=usage,
+        usage=_usage_from_attributes(a),
         model=a.get(_ATTR_RESPONSE_MODEL) or a.get(_ATTR_REQUEST_MODEL),
         provider=a.get(_ATTR_PROVIDER),
         finish_reason=_first_finish_reason(a.get(_ATTR_FINISH_REASONS)),
@@ -658,18 +669,9 @@ def _usage_span_to_event(span: SpanData) -> UsageEvent:
     produces both spans, so counting each would double every direct model call.
     """
     a = span.attributes
-    usage = Usage(
-        prompt_tokens=a.get(_ATTR_USAGE_INPUT),
-        completion_tokens=a.get(_ATTR_USAGE_OUTPUT),
-        total_tokens=a.get(ATTR_USAGE_TOTAL),
-        cache_creation_input_tokens=a.get(_ATTR_USAGE_CACHE_CREATE),
-        cache_creation_extended_input_tokens=a.get(_ATTR_USAGE_CACHE_CREATE_EXTENDED),
-        cache_read_input_tokens=a.get(_ATTR_USAGE_CACHE_READ),
-        thinking_tokens=a.get(_ATTR_USAGE_THINKING),
-    )
     return UsageEvent(
-        usage,
-        event_id=a.get("ag2.usage.event_id") or span.span_id,
+        _usage_from_attributes(a, total_tokens=a.get(ATTR_USAGE_TOTAL)),
+        event_id=a.get(ATTR_USAGE_EVENT_ID) or span.span_id,
         kind=a.get(ATTR_USAGE_KIND, "model_call"),
         # ``None``, not ``""`` — the live event documents ``None`` for anything
         # that is not a sub-task rollup, and callers test it with ``is None``.

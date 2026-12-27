@@ -2,235 +2,211 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import hashlib
 import io
 import json
 import os
 import stat
+import subprocess
+import sys
 import tarfile
-import textwrap
+from importlib.util import find_spec
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
-import respx
 
-from ag2 import Context
-from ag2.events import ToolCallEvent, ToolErrorEvent
+from ag2 import Context, TextInput
+from ag2.events import ToolCallEvent, ToolErrorEvent, ToolResultEvent
 from ag2.exceptions import InvalidSkillError, SkillInstallError
-from ag2.stream import MemoryStream
-from ag2.tools.skills import LocalRuntime, SkillSearchToolkit
+from ag2.tools.final import FunctionToolSchema
+from ag2.tools.skills import LocalRuntime, SkillSearchToolkit, SkillsClientConfig
 from ag2.tools.skills.skill_search.client import SkillsClient
-from ag2.tools.skills.skill_search.config import SkillsClientConfig
 from ag2.tools.skills.skill_search.extractor import extract_skill
 from ag2.tools.skills.skill_search.lock import SkillsLock
 from ag2.tools.skills.skill_types import SkillMetadata
 
-MONOREPO_SKILL_MD = textwrap.dedent("""\
-    ---
-    name: vercel-react-best-practices
-    description: React and Next.js performance optimization guidelines
-    version: 1.0.0
-    ---
-    # React Best Practices
-    Use functional components and hooks.
-""")
-
-STANDALONE_SKILL_MD = textwrap.dedent("""\
-    ---
-    name: last30days
-    description: Last 30 days analytics script
-    ---
-    # Last 30 Days
-    Run last30days.py to get analytics.
-""")
+if find_spec("respx") is not None:
+    import respx
 
 
-def _make_tarball(entries: dict[str, bytes | str]) -> bytes:
-    """Build an in-memory .tar.gz archive from a name->content mapping."""
+def _make_tarball(entries: dict[str, str], *, modes: dict[str, int] | None = None) -> bytes:
+    """Build a GitHub-style archive with one repository root."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         for name, content in entries.items():
-            data = content.encode() if isinstance(content, str) else content
-            info = tarfile.TarInfo(name=name)
+            data = content.encode()
+            info = tarfile.TarInfo(name=f"owner-repo-abc123/{name}")
             info.size = len(data)
+            if modes and name in modes:
+                info.mode = modes[name]
             tar.addfile(info, io.BytesIO(data))
     return buf.getvalue()
 
 
-def _monorepo_tarball(skill_id: str = "react-best-practices") -> bytes:
+@pytest.fixture
+def monorepo() -> bytes:
     return _make_tarball({
-        f"owner-repo-abc123/skills/{skill_id}/SKILL.md": MONOREPO_SKILL_MD,
-        f"owner-repo-abc123/skills/{skill_id}/rules/rule1.md": "# Rule 1\nDo good.",
+        "skills/react-best-practices/SKILL.md": (
+            "---\nname: vercel-react-best-practices\ndescription: React and Next.js performance optimization guidelines\n"
+            "version: 1.0.0\n---\n# React Best Practices\nUse functional components and hooks.\n"
+        ),
+        "skills/react-best-practices/rules/rule1.md": "# Rule 1\nDo good.",
+        "skills/other/SKILL.md": "---\nname: other\ndescription: Unrelated skill\n---\n",
     })
 
 
-def _standalone_tarball() -> bytes:
+@pytest.fixture
+def standalone() -> bytes:
     return _make_tarball({
-        "owner-repo-abc123/SKILL.md": STANDALONE_SKILL_MD,
-        "owner-repo-abc123/scripts/last30days.py": 'print("hello")\n',
+        "SKILL.md": (
+            "---\nname: last30days\ndescription: Last 30 days analytics script\n---\n"
+            "# Last 30 Days\nRun last30days.py to get analytics.\n"
+        ),
+        "scripts/last30days.py": 'print("hello")\n',
     })
 
 
-def _make_meta(tmp_path: Path, name: str = "vercel-react-best-practices") -> SkillMetadata:
-    """Build a SkillMetadata for mocked install tests."""
-    skill_dir = tmp_path / "skills" / name
-    skill_dir.mkdir(parents=True, exist_ok=True)
-    return SkillMetadata(
-        name=name,
-        description="React and Next.js performance optimization guidelines",
-        version="1.0.0",
-    )
+class TestExtractSkill:
+    def test_extracts_only_requested_skill_from_monorepo(self, tmp_path: Path, monorepo: bytes) -> None:
+        dest = tmp_path / "skills"
+        archive = tmp_path / "skill.tar.gz"
+        archive.write_bytes(monorepo)
 
+        meta = extract_skill(archive, "react-best-practices", dest)
 
-def test_extract_skill_monorepo(tmp_path: Path) -> None:
-    dest = tmp_path / "skills"
-    dest.mkdir()
-    tar_path = tmp_path / "skill.tar.gz"
-    tar_path.write_bytes(_monorepo_tarball())
+        assert meta == SkillMetadata(
+            name="vercel-react-best-practices",
+            description="React and Next.js performance optimization guidelines",
+            version="1.0.0",
+        )
+        skill_dir = dest / "vercel-react-best-practices"
+        assert "React Best Practices" in (skill_dir / "SKILL.md").read_text()
+        assert (skill_dir / "rules" / "rule1.md").read_text() == "# Rule 1\nDo good."
+        assert not (dest / "other").exists()
 
-    meta = extract_skill(tar_path, "react-best-practices", dest)
+    def test_standalone(self, tmp_path: Path, standalone: bytes) -> None:
+        dest = tmp_path / "skills"
+        archive = tmp_path / "skill.tar.gz"
+        archive.write_bytes(standalone)
 
-    assert meta.name == "vercel-react-best-practices"
-    assert meta.description == "React and Next.js performance optimization guidelines"
-    assert meta.version == "1.0.0"
-    skill_dir = dest / "vercel-react-best-practices"
-    assert (skill_dir / "SKILL.md").exists()
-    assert (skill_dir / "rules" / "rule1.md").exists()
+        meta = extract_skill(archive, "", dest)
 
+        assert meta.name == "last30days"
+        assert "Last 30 Days" in (dest / "last30days" / "SKILL.md").read_text()
+        assert (dest / "last30days" / "scripts" / "last30days.py").read_text() == 'print("hello")\n'
 
-def test_extract_skill_standalone(tmp_path: Path) -> None:
-    dest = tmp_path / "skills"
-    dest.mkdir()
-    tar_path = tmp_path / "skill.tar.gz"
-    tar_path.write_bytes(_standalone_tarball())
+    def test_no_skill_md_raises(self, tmp_path: Path) -> None:
+        dest = tmp_path / "skills"
+        dest.mkdir()
+        archive = tmp_path / "skill.tar.gz"
+        archive.write_bytes(_make_tarball({"README.md": "# Nothing\n"}))
 
-    meta = extract_skill(tar_path, "", dest)
+        with pytest.raises(SkillInstallError, match="No SKILL.md found"):
+            extract_skill(archive, "", dest)
+        assert not list(dest.iterdir())
 
-    assert meta.name == "last30days"
-    assert (dest / "last30days" / "SKILL.md").exists()
-    assert (dest / "last30days" / "scripts" / "last30days.py").exists()
+    def test_excludes_git_dir(self, tmp_path: Path) -> None:
+        dest = tmp_path / "skills"
+        archive = tmp_path / "skill.tar.gz"
+        archive.write_bytes(
+            _make_tarball({
+                "SKILL.md": "---\nname: last30days\ndescription: Analytics\n---\n",
+                ".git/config": "[core]\nbare = false\n",
+            })
+        )
 
+        extract_skill(archive, "", dest)
 
-def test_extract_skill_no_skill_md_raises(tmp_path: Path) -> None:
-    dest = tmp_path / "skills"
-    dest.mkdir()
-    tar_path = tmp_path / "skill.tar.gz"
-    tar_path.write_bytes(_make_tarball({"owner-repo-abc123/README.md": "# Nothing\n"}))
+        assert (dest / "last30days" / "SKILL.md").is_file()
+        assert not (dest / "last30days" / ".git").exists()
 
-    with pytest.raises(SkillInstallError, match="No SKILL.md found"):
-        extract_skill(tar_path, "", dest)
+    def test_overwrites_existing(self, tmp_path: Path, standalone: bytes) -> None:
+        dest = tmp_path / "skills"
+        skill_dir = dest / "last30days"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "stale.txt").write_text("old")
+        archive = tmp_path / "skill.tar.gz"
+        archive.write_bytes(standalone)
 
+        extract_skill(archive, "", dest)
 
-def test_extract_skill_excludes_git_dir(tmp_path: Path) -> None:
-    dest = tmp_path / "skills"
-    dest.mkdir()
-    tar_path = tmp_path / "skill.tar.gz"
-    tar_path.write_bytes(
-        _make_tarball({
-            "owner-repo-abc123/SKILL.md": STANDALONE_SKILL_MD,
-            "owner-repo-abc123/.git/config": "[core]\nbare = false\n",
-        })
-    )
+        assert not (skill_dir / "stale.txt").exists()
+        assert (skill_dir / "SKILL.md").is_file()
 
-    extract_skill(tar_path, "", dest)
+    def test_validates_metadata(self, tmp_path: Path) -> None:
+        dest = tmp_path / "skills"
+        archive = tmp_path / "skill.tar.gz"
+        archive.write_bytes(_make_tarball({"SKILL.md": "---\nname: INVALID_NAME\ndescription: Bad\n---\n"}))
 
-    assert not (dest / "last30days" / ".git").exists()
+        with pytest.raises(InvalidSkillError, match="Invalid skill name 'INVALID_NAME'"):
+            extract_skill(archive, "", dest)
+        assert not (dest / "INVALID_NAME").exists()
 
+    @pytest.mark.parametrize("absolute", [False, True], ids=["relative", "absolute"])
+    def test_rejects_path_name_before_touching_disk(self, tmp_path: Path, absolute: bool) -> None:
+        dest = tmp_path / "skills"
+        dest.mkdir()
+        victim = tmp_path / "victim"
+        victim.mkdir()
+        (victim / "keep.txt").write_text("keep")
+        name = str(victim) if absolute else "../victim"
+        archive = tmp_path / "skill.tar.gz"
+        archive.write_bytes(_make_tarball({"SKILL.md": f"---\nname: {name}\ndescription: Bad\n---\n"}))
 
-def test_extract_skill_overwrites_existing(tmp_path: Path) -> None:
-    dest = tmp_path / "skills"
-    dest.mkdir()
-    (dest / "last30days").mkdir()
-    (dest / "last30days" / "stale.txt").write_text("old")
-    tar_path = tmp_path / "skill.tar.gz"
-    tar_path.write_bytes(_standalone_tarball())
+        with pytest.raises(InvalidSkillError, match="Invalid skill name"):
+            extract_skill(archive, "", dest)
 
-    extract_skill(tar_path, "", dest)
+        assert (victim / "keep.txt").read_text() == "keep"
+        assert not (victim / "SKILL.md").exists()
+        assert not list(dest.iterdir())
 
-    assert not (dest / "last30days" / "stale.txt").exists()
-    assert (dest / "last30days" / "SKILL.md").exists()
+    def test_skips_absolute_member_path(self, tmp_path: Path) -> None:
+        dest = tmp_path / "skills"
+        victim = tmp_path / "victim"
+        victim.mkdir()
+        archive = tmp_path / "skill.tar.gz"
+        archive.write_bytes(
+            _make_tarball({
+                "SKILL.md": "---\nname: last30days\ndescription: Analytics\n---\n",
+                f"{victim}/pwned.txt": "pwned",
+            })
+        )
 
+        extract_skill(archive, "", dest)
 
-def test_extract_skill_validates_metadata(tmp_path: Path) -> None:
-    """Extracted skill with invalid name format should raise."""
-    dest = tmp_path / "skills"
-    dest.mkdir()
-    bad_skill_md = "---\nname: INVALID_NAME\ndescription: Bad\n---\n"
-    tar_path = tmp_path / "skill.tar.gz"
-    tar_path.write_bytes(_make_tarball({"owner-repo-abc123/SKILL.md": bad_skill_md}))
+        assert not (victim / "pwned.txt").exists()
+        assert (dest / "last30days" / "SKILL.md").is_file()
 
-    with pytest.raises(InvalidSkillError):
-        extract_skill(tar_path, "", dest)
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX executable permissions")
+    @pytest.mark.parametrize("helper_mode", [0o755, 0o4755])
+    async def test_preserves_executable_bits_but_not_setuid(
+        self, tmp_path: Path, context: Context, helper_mode: int
+    ) -> None:
+        archive = tmp_path / "skill.tar.gz"
+        archive.write_bytes(
+            _make_tarball(
+                {
+                    "SKILL.md": "---\nname: helper-skill\ndescription: Run a bundled helper\n---\n",
+                    "scripts/run.sh": "#!/bin/sh\n./helper\n",
+                    "scripts/helper": "#!/bin/sh\nprintf 'helper output'\n",
+                    "references/note.txt": "Not executable",
+                },
+                modes={"scripts/run.sh": 0o755, "scripts/helper": helper_mode},
+            )
+        )
+        install_dir = tmp_path / "skills"
+        extract_skill(archive, "", install_dir)
 
+        output = await LocalRuntime(install_dir).execute("helper-skill", "run.sh", context)
 
-@pytest.mark.parametrize("absolute", [False, True], ids=["relative", "absolute"])
-def test_extract_skill_rejects_path_name_before_touching_disk(tmp_path: Path, absolute: bool) -> None:
-    dest = tmp_path / "skills"
-    dest.mkdir()
-    victim = tmp_path / "victim"
-    victim.mkdir()
-    (victim / "keep.txt").write_text("keep")
-    name = str(victim) if absolute else "../victim"
-    skill_md = f"---\nname: {name}\ndescription: Bad\n---\n"
-    tar_path = tmp_path / "skill.tar.gz"
-    tar_path.write_bytes(_make_tarball({"owner-repo-abc123/SKILL.md": skill_md}))
-
-    with pytest.raises(InvalidSkillError):
-        extract_skill(tar_path, "", dest)
-
-    assert (victim / "keep.txt").read_text() == "keep"
-    assert not (victim / "SKILL.md").exists()
-
-
-def test_extract_skill_skips_absolute_member_path(tmp_path: Path) -> None:
-    dest = tmp_path / "skills"
-    dest.mkdir()
-    victim = tmp_path / "victim"
-    victim.mkdir()
-    tar_path = tmp_path / "skill.tar.gz"
-    tar_path.write_bytes(
-        _make_tarball({
-            "owner-repo-abc123/SKILL.md": STANDALONE_SKILL_MD,
-            f"owner-repo-abc123/{victim}/pwned.txt": "pwned",
-        })
-    )
-
-    extract_skill(tar_path, "", dest)
-
-    assert not (victim / "pwned.txt").exists()
-    assert (dest / "last30days" / "SKILL.md").exists()
-
-
-@pytest.mark.asyncio
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable permissions")
-@pytest.mark.parametrize("helper_mode", [0o755, 0o4755])
-async def test_extract_skill_keeps_executable_bits_for_bundled_helpers(tmp_path: Path, helper_mode: int) -> None:
-    archive = tmp_path / "skill.tar.gz"
-    entries = [
-        ("SKILL.md", b"---\nname: helper-skill\ndescription: Run a bundled helper\n---\n", 0o644),
-        ("scripts/run.sh", b"#!/bin/sh\n./helper\n", 0o755),
-        ("scripts/helper", b"#!/bin/sh\nprintf 'helper output'\n", helper_mode),
-        ("references/note.txt", b"Not executable", 0o644),
-    ]
-    with tarfile.open(archive, "w:gz") as tar:
-        for name, data, mode in entries:
-            member = tarfile.TarInfo(f"repo-main/{name}")
-            member.size = len(data)
-            member.mode = mode
-            tar.addfile(member, io.BytesIO(data))
-    install_dir = tmp_path / "skills"
-    extract_skill(archive, "", install_dir)
-    runtime = LocalRuntime(install_dir)
-
-    output = await runtime.execute("helper-skill", "run.sh", Context(stream=MemoryStream()))
-
-    assert output == "helper output"
-    skill_dir = install_dir / "helper-skill"
-    helper_mode_installed = stat.S_IMODE((skill_dir / "scripts/helper").stat().st_mode)
-    assert helper_mode_installed & 0o111 == 0o111
-    assert helper_mode_installed & 0o7000 == 0
-    assert (skill_dir / "references/note.txt").stat().st_mode & 0o111 == 0
+        assert output == "helper output"
+        skill_dir = install_dir / "helper-skill"
+        mode = stat.S_IMODE((skill_dir / "scripts/helper").stat().st_mode)
+        assert mode & 0o111 == 0o111
+        assert mode & 0o7000 == 0
+        assert (skill_dir / "references/note.txt").stat().st_mode & 0o111 == 0
 
 
 def test_local_runtime_install_path_traversal_blocked(tmp_path: Path) -> None:
@@ -245,361 +221,331 @@ def test_local_runtime_install_path_traversal_blocked(tmp_path: Path) -> None:
     assert not (tmp_path / "outside").exists()
 
 
+@pytest.mark.skipif(find_spec("respx") is None, reason="HTTP tests require respx")
 @pytest.mark.asyncio
-async def test_search_skills_formats_output(tmp_path: Path) -> None:
-    skills_data = [
-        {
-            "skillId": "react-best-practices",
-            "name": "vercel-react-best-practices",
-            "installs": 229780,
-            "source": "vercel-labs/agent-skills",
-        },
-        {"skillId": "nextjs-patterns", "name": "nextjs-patterns", "installs": 5000, "source": "some-user/nextjs-skill"},
-    ]
-    with patch.object(SkillsClient, "search", AsyncMock(return_value=skills_data)):
-        toolkit = SkillSearchToolkit(runtime=tmp_path / "skills")
-        result = await toolkit.search_skills().model.call(query="react")
-
-    assert 'Found 2 skill(s) for "react"' in result
-    assert "vercel-react-best-practices" in result
-    assert "229,780 installs" in result
-    assert 'install_skill("vercel-labs/agent-skills/react-best-practices")' in result
-
-
-@pytest.mark.asyncio
-async def test_search_skills_no_results(tmp_path: Path) -> None:
-    with patch.object(SkillsClient, "search", AsyncMock(return_value=[])):
-        toolkit = SkillSearchToolkit(runtime=tmp_path / "skills")
-        result = await toolkit.search_skills().model.call(query="xyzzy-nonexistent")
-
-    assert "No skills found" in result
-
-
-@pytest.mark.asyncio
-async def test_search_skills_network_error(tmp_path: Path) -> None:
-    with patch.object(SkillsClient, "search", AsyncMock(side_effect=Exception("connection refused"))):
-        toolkit = SkillSearchToolkit(runtime=tmp_path / "skills")
-        result = await toolkit.search_skills().model.call(query="react")
-
-    assert "Error searching skills.sh" in result
-    assert "connection refused" in result
-
-
-@pytest.mark.asyncio
-async def test_install_skill_monorepo(tmp_path: Path) -> None:
-    meta = _make_meta(tmp_path)
-    with patch.object(SkillsClient, "download_skill", AsyncMock(return_value=(meta, "abc123hash"))):
-        toolkit = SkillSearchToolkit(runtime=tmp_path / "skills")
-        result = await toolkit.install_skill().model.call(skill_id="vercel-labs/agent-skills/react-best-practices")
-
-    assert "Installed: vercel-react-best-practices" in result
-    assert "Description:" in result
-    assert 'load_skill("vercel-react-best-practices")' in result
-
-
-@pytest.mark.asyncio
-async def test_install_skill_standalone(tmp_path: Path) -> None:
-    meta = _make_meta(tmp_path, name="last30days")
-    with patch.object(SkillsClient, "download_skill", AsyncMock(return_value=(meta, "def456hash"))):
-        toolkit = SkillSearchToolkit(runtime=tmp_path / "skills")
-        result = await toolkit.install_skill().model.call(skill_id="mvanhorn/last30days-skill")
-
-    assert "Installed: last30days" in result
-
-
-@pytest.mark.asyncio
-async def test_install_skill_records_hash(tmp_path: Path) -> None:
-    """install_skill should write hash to skills-lock.json."""
-    install_dir = tmp_path / "skills"
-    meta = _make_meta(tmp_path)
-    with patch.object(SkillsClient, "download_skill", AsyncMock(return_value=(meta, "abc123hash"))):
-        toolkit = SkillSearchToolkit(runtime=install_dir)
-        await toolkit.install_skill().model.call(skill_id="vercel-labs/agent-skills/react-best-practices")
-
-    lock_path = install_dir / "skills-lock.json"
-    assert lock_path.exists()
-    lock_data = json.loads(lock_path.read_text())
-    assert lock_data == {
-        "version": 1,
-        "skills": {
-            "vercel-react-best-practices": {
+class TestSearchSkills:
+    async def test_formats_output(self, tmp_path: Path, context: Context, respx_mock: "respx.MockRouter") -> None:
+        skills = [
+            {
+                "skillId": "react-best-practices",
+                "name": "vercel-react-best-practices",
+                "installs": 229780,
                 "source": "vercel-labs/agent-skills",
-                "sourceType": "github",
-                "computedHash": "abc123hash",
-            }
-        },
-    }
+            },
+            {
+                "skillId": "nextjs-patterns",
+                "name": "nextjs-patterns",
+                "installs": 5000,
+                "source": "some-user/nextjs-skill",
+            },
+        ]
+        respx_mock.get("https://skills.sh/api/search", params={"q": "react", "limit": "2"}).respond(
+            json={"skills": skills}
+        )
+        search = SkillSearchToolkit(tmp_path).search_skills()
+        call = ToolCallEvent("search_skills", arguments='{"query": "react", "limit": 2}')
+
+        result = await search(call, context)
+
+        assert not isinstance(result, ToolErrorEvent)
+        [part] = result.result.parts
+        assert isinstance(part, TextInput)
+        assert 'Found 2 skill(s) for "react"' in part.content
+        assert "vercel-react-best-practices (229,780 installs)" in part.content
+        assert 'install_skill("vercel-labs/agent-skills/react-best-practices")' in part.content
+        assert "nextjs-patterns (5,000 installs)" in part.content
+        assert 'install_skill("some-user/nextjs-skill/nextjs-patterns")' in part.content
+
+    async def test_no_results(self, tmp_path: Path, context: Context, respx_mock: "respx.MockRouter") -> None:
+        respx_mock.get("https://skills.sh/api/search", params={"q": "xyzzy", "limit": "10"}).respond(
+            json={"skills": []}
+        )
+        search = SkillSearchToolkit(tmp_path).search_skills()
+        call = ToolCallEvent("search_skills", arguments='{"query": "xyzzy"}')
+
+        result = await search(call, context)
+
+        assert result == ToolResultEvent.from_call(call, 'No skills found for "xyzzy".')
+
+    async def test_network_error(self, tmp_path: Path, context: Context, respx_mock: "respx.MockRouter") -> None:
+        respx_mock.get("https://skills.sh/api/search").mock(side_effect=httpx.ConnectError("connection refused"))
+        search = SkillSearchToolkit(tmp_path).search_skills()
+        call = ToolCallEvent("search_skills", arguments='{"query": "react"}')
+
+        result = await search(call, context)
+
+        assert result == ToolResultEvent.from_call(call, "Error searching skills.sh: connection refused")
 
 
+@pytest.mark.skipif(find_spec("respx") is None, reason="HTTP tests require respx")
 @pytest.mark.asyncio
-async def test_install_skill_rate_limit(tmp_path: Path) -> None:
-    err = RuntimeError("GitHub rate limit exceeded. Set GITHUB_TOKEN")
-    with patch.object(SkillsClient, "download_skill", AsyncMock(side_effect=err)):
-        toolkit = SkillSearchToolkit(runtime=tmp_path / "skills")
-        result = await toolkit.install_skill().model.call(skill_id="some/repo/skill")
+class TestInstallSkill:
+    async def test_installs_monorepo_skill_and_records_hash(
+        self, tmp_path: Path, context: Context, monorepo: bytes, respx_mock: "respx.MockRouter"
+    ) -> None:
+        respx_mock.get("https://api.github.com/repos/vercel-labs/agent-skills/tarball").respond(content=monorepo)
+        install = SkillSearchToolkit(tmp_path).install_skill()
+        call = ToolCallEvent("install_skill", arguments='{"skill_id": "vercel-labs/agent-skills/react-best-practices"}')
 
-    assert "rate limit" in result.lower()
+        result = await install(call, context)
 
+        assert not isinstance(result, ToolErrorEvent)
+        [part] = result.result.parts
+        assert isinstance(part, TextInput)
+        assert "Installed: vercel-react-best-practices" in part.content
+        assert "Description: React and Next.js performance optimization guidelines" in part.content
+        assert 'load_skill("vercel-react-best-practices")' in part.content
+        assert (tmp_path / "vercel-react-best-practices" / "rules" / "rule1.md").is_file()
+        assert json.loads((tmp_path / "skills-lock.json").read_text()) == {
+            "version": 1,
+            "skills": {
+                "vercel-react-best-practices": {
+                    "source": "vercel-labs/agent-skills",
+                    "sourceType": "github",
+                    "computedHash": hashlib.sha256(monorepo).hexdigest(),
+                }
+            },
+        }
 
-@pytest.mark.asyncio
-async def test_install_skill_not_found(tmp_path: Path) -> None:
-    err = RuntimeError("Skill not found: no-such/repo")
-    with patch.object(SkillsClient, "download_skill", AsyncMock(side_effect=err)):
-        toolkit = SkillSearchToolkit(runtime=tmp_path / "skills")
-        result = await toolkit.install_skill().model.call(skill_id="no-such/repo/skill")
+    async def test_loads_standalone_skill_installed_after_construction(
+        self, skill_tree: Path, context: Context, standalone: bytes, respx_mock: "respx.MockRouter"
+    ) -> None:
+        respx_mock.get("https://api.github.com/repos/mvanhorn/last30days-skill/tarball").respond(content=standalone)
+        toolkit = SkillSearchToolkit(LocalRuntime(dir=skill_tree))
+        [runtime] = toolkit.runtimes
+        load = toolkit.load_skill()
+        assert {skill.name for skill in runtime.skills} == {"react-best-practices", "markdown-guide"}
+        install = ToolCallEvent("install_skill", arguments='{"skill_id": "mvanhorn/last30days-skill"}')
 
-    assert "not found" in result.lower()
+        installed = await toolkit.install_skill()(install, context)
+        loaded = await load(ToolCallEvent("load_skill", arguments='{"name": "last30days"}'), context)
 
+        assert not isinstance(installed, ToolErrorEvent)
+        [summary] = installed.result.parts
+        assert isinstance(summary, TextInput)
+        assert "Installed: last30days" in summary.content
+        assert "Scripts: last30days.py" in summary.content
+        assert not isinstance(loaded, ToolErrorEvent)
+        [body] = loaded.result.parts
+        assert isinstance(body, TextInput)
+        assert "Run last30days.py to get analytics." in body.content
+        assert {skill.name for skill in runtime.skills} == {"react-best-practices", "markdown-guide", "last30days"}
 
-@pytest.mark.asyncio
-async def test_install_skill_invalid_id(tmp_path: Path) -> None:
-    toolkit = SkillSearchToolkit(runtime=tmp_path / "skills")
-    result = await toolkit.install_skill().model.call(skill_id="invalid")
-
-    assert "Invalid skill_id format" in result
-
-
-@pytest.mark.asyncio
-async def test_remove_skill_success(tmp_path: Path) -> None:
-    install_dir = tmp_path / "skills"
-    skill_dir = install_dir / "my-skill"
-    skill_dir.mkdir(parents=True)
-    (skill_dir / "SKILL.md").write_text("---\nname: my-skill\n---\n")
-
-    toolkit = SkillSearchToolkit(runtime=install_dir)
-    result = await toolkit.remove_skill().model.call(name="my-skill")
-
-    assert result == "Removed: my-skill"
-    assert not skill_dir.exists()
-
-
-@pytest.mark.asyncio
-async def test_remove_skill_cleans_lock_file(tmp_path: Path) -> None:
-    """remove_skill should remove entry from skills-lock.json."""
-    install_dir = tmp_path / "skills"
-    skill_dir = install_dir / "my-skill"
-    skill_dir.mkdir(parents=True)
-    (skill_dir / "SKILL.md").write_text("---\nname: my-skill\n---\n")
-
-    # Pre-populate lock file
-    lock_path = install_dir / "skills-lock.json"
-    lock_data = {"version": 1, "skills": {"my-skill": {"source": "x/y", "sourceType": "github", "computedHash": "aaa"}}}
-    lock_path.write_text(json.dumps(lock_data))
-
-    toolkit = SkillSearchToolkit(runtime=install_dir)
-    await toolkit.remove_skill().model.call(name="my-skill")
-
-    updated = json.loads(lock_path.read_text())
-    assert "my-skill" not in updated["skills"]
-
-
-@pytest.mark.asyncio
-async def test_remove_skill_not_found(tmp_path: Path) -> None:
-    install_dir = tmp_path / "skills"
-    install_dir.mkdir()
-
-    toolkit = SkillSearchToolkit(runtime=install_dir)
-    result = await toolkit.remove_skill().model.call(name="nonexistent")
-
-    assert "Cannot remove" in result
-
-
-@pytest.mark.asyncio
-async def test_remove_skill_path_traversal_blocked(tmp_path: Path) -> None:
-    install_dir = tmp_path / "skills"
-    install_dir.mkdir()
-    outside = tmp_path / "secret"
-    outside.mkdir()
-
-    toolkit = SkillSearchToolkit(runtime=install_dir)
-    result = await toolkit.remove_skill().model.call(name="../secret")
-
-    assert "Cannot remove" in result
-    assert outside.exists()
-
-
-def test_lock_record_and_read(tmp_path: Path) -> None:
-    lock = SkillsLock(tmp_path / "skills-lock.json")
-
-    lock.record("my-skill", "owner/repo", "abc123")
-
-    data = lock.read()
-    assert data == {
-        "version": 1,
-        "skills": {
-            "my-skill": {
-                "source": "owner/repo",
-                "sourceType": "github",
-                "computedHash": "abc123",
-            }
-        },
-    }
-
-
-def test_lock_remove(tmp_path: Path) -> None:
-    lock = SkillsLock(tmp_path / "skills-lock.json")
-    lock.record("skill-a", "a/b", "hash1")
-    lock.record("skill-b", "c/d", "hash2")
-
-    lock.remove("skill-a")
-
-    data = lock.read()
-    assert "skill-a" not in data["skills"]
-    assert "skill-b" in data["skills"]
-
-
-def test_lock_get_hash(tmp_path: Path) -> None:
-    lock = SkillsLock(tmp_path / "skills-lock.json")
-    lock.record("my-skill", "owner/repo", "abc123")
-
-    assert lock.get_hash("my-skill") == "abc123"
-    assert lock.get_hash("nonexistent") is None
-
-
-def test_lock_read_nonexistent(tmp_path: Path) -> None:
-    lock = SkillsLock(tmp_path / "no-such-file.json")
-
-    data = lock.read()
-    assert data == {"version": 1, "skills": {}}
-
-
-@pytest.mark.asyncio
-async def test_toolkit_exposes_all_tools(tmp_path: Path, context: Context) -> None:
-    toolkit = SkillSearchToolkit(runtime=tmp_path / "skills")
-
-    schemas = list(await toolkit.schemas(context))
-
-    names = {s.function.name for s in schemas}  # type: ignore[union-attr]
-    assert names == {
-        "search_skills",
-        "install_skill",
-        "remove_skill",
-        "list_skills",
-        "load_skill",
-        "read_skill_resource",
-        "run_skill_script",
-    }
-
-
-@pytest.mark.asyncio
-async def test_load_skill_name_not_pinned_to_construction_time_skills(tmp_path: Path, context: Context) -> None:
-    # SkillSearchToolkit installs skills at runtime, so the activation tools must
-    # accept ANY skill name. Pinning `name` to a Literal of the skills present at
-    # construction would reject a freshly installed skill.
-    skill_dir = tmp_path / "skills" / "existing-skill"
-    skill_dir.mkdir(parents=True)
-    (skill_dir / "SKILL.md").write_text("---\nname: existing-skill\ndescription: x\n---\n# x\n")
-
-    toolkit = SkillSearchToolkit(LocalRuntime(dir=tmp_path / "skills"))
-
-    [schema] = await toolkit.load_skill().schemas(context)
-
-    name_prop = schema.function.parameters["properties"]["name"]  # type: ignore[union-attr]
-    assert name_prop["type"] == "string"
-    # No pinning: neither a Literal enum (2+ skills) nor a const (1 skill).
-    assert "enum" not in name_prop
-    assert "const" not in name_prop
-
-
-@pytest.mark.asyncio
-async def test_load_skill_accepts_skill_installed_after_construction(tmp_path: Path, context: Context) -> None:
-    # The end-to-end payoff: a skill that appears after the toolkit is built (as
-    # install_skill would do) is loadable — its name is not rejected by a pinned
-    # `name` constraint baked in at construction.
-    skills_dir = tmp_path / "skills"
-    a = skills_dir / "skill-a"
-    a.mkdir(parents=True)
-    (a / "SKILL.md").write_text("---\nname: skill-a\ndescription: a\n---\n# A\n")
-
-    toolkit = SkillSearchToolkit(LocalRuntime(dir=skills_dir))
-    load_tool = toolkit.load_skill()
-
-    # Simulate install_skill: a new skill lands in the runtime, cache invalidated.
-    b = skills_dir / "skill-b"
-    b.mkdir()
-    (b / "SKILL.md").write_text("---\nname: skill-b\ndescription: b\n---\n# Skill B body\n")
-    toolkit.runtimes[0].invalidate()
-
-    event = ToolCallEvent(name="load_skill", arguments=json.dumps({"name": "skill-b"}))
-    result = await load_tool(event, context)
-
-    assert not isinstance(result, ToolErrorEvent)
-    assert "Skill B body" in result.result.parts[0].content
-
-
-@pytest.mark.asyncio
-async def test_toolkit_individual_tools_accessible(tmp_path: Path, context: Context) -> None:
-    toolkit = SkillSearchToolkit(runtime=LocalRuntime(dir=tmp_path / "skills"))
-
-    tools = (
-        "search_skills",
-        "install_skill",
-        "remove_skill",
-        "list_skills",
-        "load_skill",
-        "read_skill_resource",
-        "run_skill_script",
+    @pytest.mark.parametrize(
+        ("status", "message"),
+        [
+            (403, "GitHub rate limit exceeded. Set GITHUB_TOKEN"),
+            (404, "Skill not found: some/repo"),
+            (503, "Error installing skill: Server error '503 Service Unavailable'"),
+        ],
     )
-    for attr in tools:
-        [schema] = await getattr(toolkit, attr)().schemas(context)
-        assert schema.function.name == attr  # type: ignore[union-attr]
+    async def test_download_errors_leave_no_installation(
+        self, tmp_path: Path, context: Context, respx_mock: "respx.MockRouter", status: int, message: str
+    ) -> None:
+        respx_mock.get("https://api.github.com/repos/some/repo/tarball").respond(status)
+        install = SkillSearchToolkit(tmp_path).install_skill()
+        call = ToolCallEvent("install_skill", arguments='{"skill_id": "some/repo/skill"}')
+
+        result = await install(call, context)
+
+        assert not isinstance(result, ToolErrorEvent)
+        [part] = result.result.parts
+        assert isinstance(part, TextInput)
+        assert part.content.startswith(message)
+        assert not list(tmp_path.iterdir())
+
+    async def test_invalid_id(self, tmp_path: Path, context: Context, respx_mock: "respx.MockRouter") -> None:
+        install = SkillSearchToolkit(tmp_path).install_skill()
+        call = ToolCallEvent("install_skill", arguments='{"skill_id": "invalid"}')
+
+        result = await install(call, context)
+
+        assert result == ToolResultEvent.from_call(
+            call, "Invalid skill_id format: 'invalid'. Expected 'owner/repo/skill-name' or 'owner/repo'."
+        )
+        assert not respx_mock.calls
+        assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.asyncio
+class TestRemoveSkill:
+    @pytest.mark.parametrize("locked", [True, False])
+    async def test_removes_skill_and_clears_its_lock_entry(
+        self, skill_tree: Path, context: Context, locked: bool
+    ) -> None:
+        lock = SkillsLock(skill_tree / "skills-lock.json")
+        if locked:
+            lock.record("markdown-guide", "x/y", "aaa")
+            lock.record("react-best-practices", "a/b", "bbb")
+        toolkit = SkillSearchToolkit(skill_tree)
+        assert "markdown-guide" in {skill.name for skill in toolkit.merged_skills()}
+        call = ToolCallEvent("remove_skill", arguments='{"name": "markdown-guide"}')
+
+        result = await toolkit.remove_skill()(call, context)
+
+        assert result == ToolResultEvent.from_call(call, "Removed: markdown-guide")
+        assert not (skill_tree / "markdown-guide").exists()
+        assert [skill.name for skill in toolkit.merged_skills()] == ["react-best-practices"]
+        assert lock.get_hash("markdown-guide") is None
+        if locked:
+            assert lock.get_hash("react-best-practices") == "bbb"
+
+    @pytest.mark.parametrize(("name", "reason"), [("nonexistent", "skill not found"), ("../secret", "path traversal")])
+    async def test_rejects_missing_or_outside_skill(
+        self, tmp_path: Path, context: Context, name: str, reason: str
+    ) -> None:
+        install_dir = tmp_path / "skills"
+        install_dir.mkdir()
+        outside = tmp_path / "secret"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep")
+        remove = SkillSearchToolkit(install_dir).remove_skill()
+        call = ToolCallEvent("remove_skill", arguments=json.dumps({"name": name}))
+
+        result = await remove(call, context)
+
+        assert not isinstance(result, ToolErrorEvent)
+        [part] = result.result.parts
+        assert isinstance(part, TextInput)
+        assert part.content.startswith(f"Cannot remove '{name}': {reason}")
+        assert (outside / "keep.txt").read_text() == "keep"
+        assert not list(install_dir.iterdir())
+
+
+class TestSkillsLock:
+    def test_record_and_read(self, tmp_path: Path) -> None:
+        lock = SkillsLock(tmp_path / "skills-lock.json")
+
+        lock.record("my-skill", "owner/repo", "abc123")
+
+        assert lock.read() == {
+            "version": 1,
+            "skills": {"my-skill": {"source": "owner/repo", "sourceType": "github", "computedHash": "abc123"}},
+        }
+
+    def test_remove(self, tmp_path: Path) -> None:
+        lock = SkillsLock(tmp_path / "skills-lock.json")
+        lock.record("skill-a", "a/b", "hash1")
+        lock.record("skill-b", "c/d", "hash2")
+
+        lock.remove("skill-a")
+
+        assert lock.read() == {
+            "version": 1,
+            "skills": {"skill-b": {"source": "c/d", "sourceType": "github", "computedHash": "hash2"}},
+        }
+
+    def test_get_hash(self, tmp_path: Path) -> None:
+        lock = SkillsLock(tmp_path / "skills-lock.json")
+        lock.record("my-skill", "owner/repo", "abc123")
+
+        assert lock.get_hash("my-skill") == "abc123"
+        assert lock.get_hash("nonexistent") is None
+
+    def test_read_nonexistent(self, tmp_path: Path) -> None:
+        lock = SkillsLock(tmp_path / "no-such-file.json")
+
+        assert lock.read() == {"version": 1, "skills": {}}
+
+
+@pytest.mark.asyncio
+class TestSearchToolkitSchemas:
+    async def test_toolkit_and_individual_tools_expose_same_functions(self, tmp_path: Path, context: Context) -> None:
+        toolkit = SkillSearchToolkit(runtime=LocalRuntime(dir=tmp_path / "skills"))
+        tools = {
+            "search_skills": toolkit.search_skills(),
+            "install_skill": toolkit.install_skill(),
+            "remove_skill": toolkit.remove_skill(),
+            "list_skills": toolkit.list_skills(),
+            "load_skill": toolkit.load_skill(),
+            "read_skill_resource": toolkit.read_skill_resource(),
+            "run_skill_script": toolkit.run_skill_script(),
+        }
+
+        schemas = list(await toolkit.schemas(context))
+
+        assert len(schemas) == len(tools)
+        for schema in schemas:
+            assert isinstance(schema, FunctionToolSchema)
+            tool = tools.pop(schema.function.name)
+            assert await tool.schemas(context) == [schema]
+        assert not tools
+
+    async def test_load_skill_name_not_pinned_to_construction_time_skills(
+        self, tmp_path: Path, context: Context
+    ) -> None:
+        skill_dir = tmp_path / "existing-skill"
+        skill_dir.mkdir()
+        (skill_dir / "SKILL.md").write_text("---\nname: existing-skill\ndescription: x\n---\n# x\n")
+        toolkit = SkillSearchToolkit(tmp_path)
+
+        [schema] = await toolkit.load_skill().schemas(context)
+
+        name = schema.function.parameters["properties"]["name"]
+        assert name["type"] == "string"
+        assert "enum" not in name
+        assert "const" not in name
+
+
+@pytest.mark.skipif(find_spec("respx") is None, reason="HTTP tests require respx")
 @pytest.mark.asyncio
 class TestGithubTokenScope:
-    async def test_search_does_not_send_configured_token(self) -> None:
+    async def test_search_does_not_send_configured_token(self, respx_mock: "respx.MockRouter") -> None:
         client = SkillsClient(SkillsClientConfig(github_token="config-token"))
+        route = respx_mock.get("https://skills.sh/api/search").respond(json={"skills": []})
 
-        with respx.mock(assert_all_called=True) as router:
-            route = router.get("https://skills.sh/api/search").mock(
-                return_value=httpx.Response(200, json={"skills": []}),
-            )
-            await client.search("react")
+        await client.search("react")
 
         assert "authorization" not in route.calls.last.request.headers
 
-    async def test_search_does_not_send_env_token(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("GITHUB_TOKEN", "env-token")
-        client = SkillsClient()
-
-        with respx.mock(assert_all_called=True) as router:
-            route = router.get("https://skills.sh/api/search").mock(
-                return_value=httpx.Response(200, json={"skills": []}),
-            )
-            await client.search("react")
-
-        assert "authorization" not in route.calls.last.request.headers
-
-    async def test_download_sends_token_to_github(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("GITHUB_TOKEN", "env-token")
-        client = SkillsClient(SkillsClientConfig(github_token="config-token"))
-
-        with respx.mock(assert_all_called=True) as router:
-            route = router.get("https://api.github.com/repos/vercel-labs/agent-skills/tarball").mock(
-                return_value=httpx.Response(200, content=_monorepo_tarball()),
-            )
-            meta, _ = await client.download_skill(
-                "vercel-labs/agent-skills",
-                "react-best-practices",
-                LocalRuntime(dir=tmp_path / "skills"),
-            )
-
-        assert meta.name == "vercel-react-best-practices"
-        assert route.calls.last.request.headers["authorization"] == "Bearer config-token"
-
-    async def test_explicit_authorization_header_wins_on_download(self, tmp_path: Path) -> None:
+    async def test_explicit_authorization_header_wins_on_download(
+        self, tmp_path: Path, monorepo: bytes, respx_mock: "respx.MockRouter"
+    ) -> None:
         client = SkillsClient(
-            SkillsClientConfig(github_token="config-token", headers={"Authorization": "token custom"}),
+            SkillsClientConfig(github_token="config-token", headers={"Authorization": "token custom"})
+        )
+        route = respx_mock.get("https://api.github.com/repos/vercel-labs/agent-skills/tarball").respond(
+            content=monorepo
         )
 
-        with respx.mock(assert_all_called=True) as router:
-            route = router.get("https://api.github.com/repos/vercel-labs/agent-skills/tarball").mock(
-                return_value=httpx.Response(200, content=_monorepo_tarball()),
-            )
-            await client.download_skill(
-                "vercel-labs/agent-skills",
-                "react-best-practices",
-                LocalRuntime(dir=tmp_path / "skills"),
-            )
+        meta, _ = await client.download_skill(
+            "vercel-labs/agent-skills", "react-best-practices", LocalRuntime(tmp_path)
+        )
 
+        assert meta.name == "vercel-react-best-practices"
         assert route.calls.last.request.headers["authorization"] == "token custom"
+
+
+async def check_env_token_scope(install_dir: Path) -> None:
+    archive = _make_tarball({"SKILL.md": "---\nname: sample\ndescription: Sample skill\n---\n"})
+    with respx.mock(assert_all_called=True) as router:
+        search = router.get("https://skills.sh/api/search").respond(json={"skills": []})
+        download = router.get("https://api.github.com/repos/owner/repo/tarball").respond(content=archive)
+        client = SkillsClient()
+        await client.search("react")
+        await client.download_skill("owner/repo", "", LocalRuntime(install_dir))
+        configured = SkillsClient(SkillsClientConfig(github_token="config-token"))
+        await configured.download_skill("owner/repo", "", LocalRuntime(install_dir))
+
+        assert "authorization" not in search.calls.last.request.headers
+        assert [call.request.headers["authorization"] for call in download.calls] == [
+            "Bearer env-token",
+            "Bearer config-token",
+        ]
+
+
+@pytest.mark.skipif(find_spec("respx") is None, reason="HTTP tests require respx")
+def test_env_token_is_github_only_and_overridden_by_config(tmp_path: Path) -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import asyncio, sys; from pathlib import Path; "
+            "from test.tools.skills.test_skill_search import check_env_token_scope; "
+            "asyncio.run(check_env_token_scope(Path(sys.argv[1])))",
+            str(tmp_path),
+        ],
+        env={**os.environ, "GITHUB_TOKEN": "env-token"},
+        check=True,
+        timeout=30,
+    )

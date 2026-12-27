@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import AsyncGenerator
-from typing import Annotated, Any
+from typing import Annotated
 
 import pytest
 from fast_depends import Provider
@@ -39,7 +39,7 @@ async def test_nested_dependencies_bind_public_inputs_and_keep_their_lifetime(co
 @pytest.mark.asyncio
 async def test_ordinary_variadic_input(context: Context) -> None:
     @tool
-    def echo(*items: Any, title: str, **extras: Any) -> str:
+    def echo(*items: object, title: str, **extras: object) -> str:
         return f"{title}: {items}, {extras['detail']}"
 
     call = ToolCallEvent(name=echo.name, arguments='{"title": "sample", "detail": "more"}')
@@ -53,7 +53,8 @@ async def test_normalized_extra_keywords_coexist_with_dependencies(context: Cont
 
     @tool
     def caption(
-        label: Annotated[str, Depends(get_label)], **extras: dict[Annotated[str, StringConstraints(to_lower=True)], Any]
+        label: Annotated[str, Depends(get_label)],
+        **extras: dict[Annotated[str, StringConstraints(to_lower=True)], object],
     ) -> str:
         return f"{label}: {extras['detail']}"
 
@@ -66,13 +67,13 @@ async def test_normalized_extra_keywords_cannot_replace_a_dependency(context: Co
     def get_label() -> str:
         return "sample"
 
-    def add_default_label(extras: dict[str, Any]) -> dict[str, Any]:
+    def add_default_label(extras: dict[str, object]) -> dict[str, object]:
         return {"label": "default", **extras}
 
     @tool
     def caption(
         label: Annotated[str, Depends(get_label)],
-        **extras: Annotated[dict[str, Any], AfterValidator(add_default_label)],
+        **extras: Annotated[dict[str, object], AfterValidator(add_default_label)],
     ) -> str:
         pytest.fail("A collision must be rejected before the tool body runs")
 
@@ -159,10 +160,10 @@ async def test_variadic_definition_cannot_share_a_dependency_binding(
 
     dependency = Depends(base if override else formatted)
 
-    def positional(shown: Annotated[str, dependency], *options: Any) -> str:
+    def positional(shown: Annotated[str, dependency], *options: str) -> str:
         return shown
 
-    def keyword(shown: Annotated[str, dependency], **options: Any) -> str:
+    def keyword(shown: Annotated[str, dependency], **options: str) -> str:
         return shown
 
     # The tool receives no caller arguments in either case.
@@ -211,7 +212,7 @@ async def test_tools_reject_caller_names_owned_by_di(context: Context, nested: b
     result = await exposed(call, context)
     assert isinstance(result, ToolErrorEvent)
     assert isinstance(result.error, ValueError)
-    assert "reserved parameter names" in str(result.error)
+    assert "reserved parameter names: label" in str(result.error)
 
 
 @pytest.mark.asyncio
@@ -238,12 +239,13 @@ async def test_dependency_binding_cannot_use_an_alternate_validation_alias(conte
 
 
 @pytest.mark.asyncio
-async def test_arguments_must_be_an_object(context: Context) -> None:
+@pytest.mark.parametrize("arguments", ["[]", "null", "42"])
+async def test_arguments_must_be_an_object(context: Context, arguments: str) -> None:
     @tool
     def label() -> str:
         return "label"
 
-    call = ToolCallEvent(name=label.name, arguments="[]")
+    call = ToolCallEvent(name=label.name, arguments=arguments)
     result = await label(call, context)
     assert isinstance(result, ToolErrorEvent)
     assert str(result.error) == "Invocation arguments must be a mapping with string keys"

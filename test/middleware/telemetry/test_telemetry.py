@@ -217,13 +217,14 @@ class TestHumanInputSpans:
 
 @pytest.mark.asyncio
 class TestUsageSpans:
-    async def test_model_call_and_usage_include_cache_breakdown(self, trace: _Trace) -> None:
+    @pytest.mark.parametrize("extended", [0, 4])
+    async def test_model_call_and_usage_include_cache_breakdown(self, trace: _Trace, extended: int) -> None:
         usage = Usage(
             prompt_tokens=10,
             completion_tokens=5,
             total_tokens=15,
             cache_creation_input_tokens=7,
-            cache_creation_extended_input_tokens=4,
+            cache_creation_extended_input_tokens=extended,
             cache_read_input_tokens=3,
         )
         agent = Agent(
@@ -237,8 +238,12 @@ class TestUsageSpans:
         counts = {
             "gen_ai.usage.input_tokens": 10,
             "gen_ai.usage.output_tokens": 5,
+            "gen_ai.usage.cache_write.input_tokens": 7,
+            "gen_ai.usage.cache_creation.input_tokens": 7,
             "gen_ai.usage.cache_creation_input_tokens": 7,
-            "gen_ai.usage.cache_creation_extended_input_tokens": 4,
+            "ag2.usage.cache_creation_extended_input_tokens": extended,
+            "gen_ai.usage.cache_creation_extended_input_tokens": extended,
+            "gen_ai.usage.cache_read.input_tokens": 3,
             "gen_ai.usage.cache_read_input_tokens": 3,
         }
         assert _attrs(trace.one("llm")) == IsPartialDict(counts)
@@ -255,19 +260,29 @@ class TestUsageSpans:
                 "anthropic",
                 "claude-sonnet-5",
                 Usage(100, 20, cache_creation_input_tokens=80, cache_read_input_tokens=0),
-                {"gen_ai.usage.cache_creation_input_tokens": 80},
+                {
+                    "gen_ai.usage.cache_write.input_tokens": 80,
+                    "gen_ai.usage.cache_creation.input_tokens": 80,
+                    "gen_ai.usage.cache_creation_input_tokens": 80,
+                },
             ),
             (
                 "anthropic",
                 "claude-sonnet-5",
                 Usage(100, 20, cache_creation_input_tokens=0, cache_read_input_tokens=75),
-                {"gen_ai.usage.cache_read_input_tokens": 75},
+                {
+                    "gen_ai.usage.cache_read.input_tokens": 75,
+                    "gen_ai.usage.cache_read_input_tokens": 75,
+                },
             ),
             (
                 "google",
                 "gemini-3.1-pro-preview",
                 Usage(100, 20, thinking_tokens=296),
-                {"gen_ai.usage.thinking_tokens": 296},
+                {
+                    "gen_ai.usage.reasoning.output_tokens": 296,
+                    "gen_ai.usage.thinking_tokens": 296,
+                },
             ),
             ("google", "gemini-3.1-pro-preview", Usage(100, 20, thinking_tokens=0), {}),
         ],
@@ -299,8 +314,11 @@ class TestUsageSpans:
         for kind in ("llm", "usage"):
             attrs = _attrs(trace.one(kind))
             assert attrs == IsPartialDict({
+                "gen_ai.usage.cache_write.input_tokens": 7,
+                "gen_ai.usage.cache_creation.input_tokens": 7,
                 "gen_ai.usage.cache_creation_input_tokens": 7,
                 "gen_ai.usage.cache_creation_extended_input_tokens": 4,
+                "ag2.usage.cache_creation_extended_input_tokens": 4,
             })
             assert "gen_ai.usage.output_tokens" not in attrs
 

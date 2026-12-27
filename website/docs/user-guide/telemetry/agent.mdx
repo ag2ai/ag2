@@ -88,26 +88,31 @@ Every span includes an `ag2.span.type` attribute:
 |---|---|---|
 | `agent` | `invoke_agent` | `on_turn` -- wraps the full agent turn |
 | `llm` | `chat` | `on_llm_call` -- each LLM API call |
+| `usage` | `record_usage {kind}` | Each `UsageEvent`, including work outside the main model loop |
 | `tool` | `execute_tool` | `on_tool_execution` -- each tool invocation |
 | `human_input` | `await_human_input` | `on_human_input` -- human-in-the-loop |
 
 ## Semantic Attributes
 
-Spans carry standard [OpenTelemetry GenAI attributes](https://opentelemetry.io/docs/specs/semconv/gen-ai/){.external-link target="_blank"}:
+Spans use [OpenTelemetry GenAI attributes](https://opentelemetry.io/docs/specs/semconv/gen-ai/){.external-link target="_blank"} and `ag2.*` attributes for data without a standard key.
+
+To calculate token totals, use `usage` spans and count each `ag2.usage.event_id` once. A parent and its worker can both record the same event. Don't add `llm` spans to the total: they repeat the model call's token counts.
 
 | Attribute | Span types | Description |
 |---|---|---|
-| `gen_ai.operation.name` | All | Operation: `invoke_agent`, `chat`, `execute_tool`, `await_human_input` |
+| `gen_ai.operation.name` | agent, llm, tool, human_input | Operation: `invoke_agent`, `chat`, `execute_tool`, `await_human_input` |
 | `gen_ai.agent.name` | agent, human_input | Agent name |
-| `gen_ai.provider.name` | agent, llm | LLM provider (e.g. `openai`, `anthropic`) -- auto-detected |
+| `gen_ai.provider.name` | agent, llm, usage | LLM provider (e.g. `openai`, `anthropic`) -- auto-detected |
 | `gen_ai.request.model` | agent, llm | Model name (e.g. `gpt-4o-mini`) -- auto-detected |
-| `gen_ai.response.model` | llm | Resolved model name from response |
+| `gen_ai.response.model` | llm, usage | Resolved model name from response |
 | `gen_ai.response.finish_reasons` | llm | Finish reasons (e.g. `["stop"]`, `["tool_calls"]`) |
-| `gen_ai.usage.input_tokens` | llm | Prompt token count, including tokens read from and written to the prompt cache |
-| `gen_ai.usage.output_tokens` | llm | Completion token count |
-| `gen_ai.usage.cache_creation_input_tokens` | llm | Part of `input_tokens` written to the prompt cache (Anthropic, Bedrock, OpenAI) |
-| `gen_ai.usage.cache_creation_extended_input_tokens` | llm | Part of `cache_creation_input_tokens` written with extended [prompt cache retention](/docs/user-guide/model_configuration#openai-prompt-cache-retention) (OpenAI 12h, Anthropic 1h); absent when the provider reports no per-retention breakdown |
-| `gen_ai.usage.cache_read_input_tokens` | llm | Part of `input_tokens` read from the prompt cache (Anthropic, Bedrock, OpenAI, Gemini, Mistral, xAI, Z.ai) |
+| `ag2.usage.event_id` | usage | Identifier of the original usage event, preserved when a worker forwards it to its parent |
+| `gen_ai.usage.input_tokens` | llm, usage | Prompt token count, including tokens read from and written to the prompt cache |
+| `gen_ai.usage.output_tokens` | llm, usage | Completion token count |
+| `gen_ai.usage.cache_write.input_tokens` | llm, usage | Part of `input_tokens` written to the prompt cache (Anthropic, Bedrock, OpenAI) |
+| `ag2.usage.cache_creation_extended_input_tokens` | llm, usage | Part of `cache_write.input_tokens` written with extended [prompt cache retention](/docs/user-guide/model_configuration#openai-prompt-cache-retention) (OpenAI 12h, Anthropic 1h); absent when the provider reports no per-retention breakdown |
+| `gen_ai.usage.cache_read.input_tokens` | llm, usage | Part of `input_tokens` read from the prompt cache (Anthropic, Bedrock, OpenAI, Gemini, Mistral, xAI, Z.ai) |
+| `gen_ai.usage.reasoning.output_tokens` | llm, usage | Part of `output_tokens` used for reasoning |
 | `gen_ai.tool.name` | tool | Tool function name |
 | `gen_ai.tool.call.id` | tool | Tool call ID |
 | `gen_ai.tool.type` | tool | Tool type (always `function`) |
@@ -120,6 +125,8 @@ Spans carry standard [OpenTelemetry GenAI attributes](https://opentelemetry.io/d
 `#!python Agent.as_tool()` and `#!python subagent_tool()` record the worker outcome even if the tool result is truncated. These two delegation fields are the only `#!python ToolResult.metadata` entries copied to the span. If argument validation fails before the worker starts, the tool span records an error instead.
 
 Evaluation keeps nested worker operations in `#!python ChildEvent` observations. On older traces without a delegation path, check the span hierarchy before sending a trace to a judge: if parent and worker spans are siblings, the judge may see private worker messages.
+
+For one release, AG2 also writes the previous cache and reasoning keys so existing dashboards keep working. For cache writes, `gen_ai.usage.cache_creation.input_tokens` (earlier OpenTelemetry Python conventions) and `gen_ai.usage.cache_creation_input_tokens` (older AG2 versions) are aliases of `gen_ai.usage.cache_write.input_tokens`. Use the keys in the table rather than summing aliases. The eval reader still accepts older traces.
 
 ## Content Capture
 

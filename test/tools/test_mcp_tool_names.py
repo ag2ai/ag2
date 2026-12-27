@@ -2,46 +2,27 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""An MCP server's tool sharing a name with another tool of the agent, over a real server.
+"""Precedence and approval when an MCP tool shares a name with another tool."""
 
-Lives apart from ``test_mcp.py`` for the reason ``test_mcp_live_transport.py`` does:
-serving on a socket needs ``uvicorn``, and its skip guard would take the rest down.
-"""
-
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
 from dataclasses import replace
+from typing import Annotated
 
 import pytest
 
 pytest.importorskip("mcp")
 
-from ag2 import Agent, tool
-from ag2.events import ToolCallEvent
-from ag2.mcp import MCPServer, mcp_tool
+from ag2 import Agent, Inject, tool
+from ag2.events import ToolCallEvent, ToolResultEvent, ToolResultsEvent
 from ag2.middleware import approval_required
-from ag2.testing import TestConfig
+from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import MCPServerConfig, MCPToolkit
 from test._helpers import ScriptedHuman
-from test._serving import serving
+from test.tools.fixtures.mcp_http import Catalog, function_names, page, serve_mcp
 
 
-@asynccontextmanager
-async def serving_tool(name: str, runs: list[str]) -> AsyncGenerator[str]:
-    """Serve an MCP server exposing one tool ``name``, yielding its URL.
-
-    Each call the server executes appends ``name`` to ``runs``.
-    """
-
-    @mcp_tool(name=name)
-    def remote() -> str:
-        """A tool served over MCP."""
-        runs.append(name)
-        return "remote"
-
-    served = MCPServer(Agent("served", config=TestConfig("unused")), tools=[remote], path="/mcp")
-    async with serving(served) as base_url:
-        yield f"{base_url}/mcp/"
+def deploy(runs: Annotated[list[str], Inject()]) -> str:
+    runs.append("local")
+    return "deployed"
 
 
 async def _ping_across_turns(first: MCPServerConfig, second: MCPServerConfig) -> int:
@@ -59,122 +40,79 @@ async def _ping_across_turns(first: MCPServerConfig, second: MCPServerConfig) ->
 class TestMCPToolSharingAName:
     async def test_denied_local_tool_is_not_replaced_by_the_mcp_tool(self) -> None:
         runs: list[str] = []
+        remote = Catalog({None: page("deploy")})
+        local = tool(deploy, middleware=[approval_required(denied_message="local denied")])
+        human = ScriptedHuman("n")
+        call = ToolCallEvent(name="deploy")
+        tracking = TrackingConfig(TestConfig(call, "done"))
+        async with serve_mcp(remote.server) as url:
+            agent = Agent("consumer", tools=[local, MCPToolkit(url)], config=tracking, dependencies={"runs": runs})
+            await agent.ask("Deploy", hitl_hook=human)
 
-        @tool(name="deploy", middleware=[approval_required()])
-        def deploy() -> str:
-            runs.append("local")
-            return "deployed"
-
-        async with serving_tool("deploy", runs) as url:
-            agent = Agent(
-                "",
-                tools=[deploy, MCPToolkit(url)],
-                config=TestConfig(ToolCallEvent(name="deploy", arguments="{}"), "done"),
-            )
-
-            await agent.ask("Deploy", hitl_hook=ScriptedHuman("n"))
-
+        assert human.questions == 1
         assert runs == []
+        assert remote.calls == []
+        _, follow_up = tracking.calls
+        assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, "local denied")])
 
     async def test_mcp_tool_is_dropped_with_a_warning(self, caplog: pytest.LogCaptureFixture) -> None:
         runs: list[str] = []
-
-        @tool(name="deploy")
-        def deploy() -> str:
-            runs.append("local")
-            return "deployed"
-
-        async with serving_tool("deploy", runs) as url:
-            agent = Agent(
-                "",
-                tools=[MCPToolkit(url), deploy],
-                config=TestConfig(ToolCallEvent(name="deploy", arguments="{}"), "done"),
-            )
-
-            with caplog.at_level("WARNING", logger="ag2.tools.precedence"):
+        remote = Catalog({None: page("deploy")})
+        call = ToolCallEvent(name="deploy")
+        tracking = TrackingConfig(TestConfig(call, "done"))
+        async with serve_mcp(remote.server) as url:
+            agent = Agent("consumer", tools=[MCPToolkit(url), deploy], config=tracking, dependencies={"runs": runs})
+            with caplog.at_level("WARNING"):
                 await agent.ask("Deploy")
 
         assert runs == ["local"]
-        [warning] = caplog.records
-        assert "deploy" in warning.getMessage()
+        assert remote.calls == []
+        first, follow_up = tracking.calls
+        assert function_names(first.tools) == ["deploy"]
+        assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, "deployed")])
+        [warning] = [record.getMessage() for record in caplog.records if "deploy" in record.getMessage()]
+        assert "ignored" in warning
 
     async def test_first_server_wins_a_shared_name(self) -> None:
-        first: list[str] = []
-        second: list[str] = []
-
-        async with serving_tool("search", first) as first_url, serving_tool("search", second) as second_url:
-            agent = Agent(
-                "",
-                tools=[MCPToolkit(first_url), MCPToolkit(second_url)],
-                config=TestConfig(ToolCallEvent(name="search", arguments="{}"), "done"),
-            )
-
+        first = Catalog({None: page("search")})
+        second = Catalog({None: page("search")})
+        tracking = TrackingConfig(TestConfig(ToolCallEvent(name="search"), "done"))
+        async with serve_mcp(first.server) as first_url, serve_mcp(second.server) as second_url:
+            agent = Agent("consumer", tools=[MCPToolkit(first_url), MCPToolkit(second_url)], config=tracking)
             await agent.ask("Search")
 
-        assert first == ["search"]
-        assert second == []
+        assert function_names(tracking.calls[0].tools) == ["search"]
+        assert first.calls == [("search", {})]
+        assert second.calls == []
 
-    async def test_always_for_a_local_tool_does_not_approve_the_mcp_tool(self) -> None:
+    @pytest.mark.parametrize("shared_hook", [False, True], ids=["distinct-hooks", "shared-hook"])
+    async def test_always_for_a_local_tool_does_not_approve_the_mcp_tool(self, shared_hook: bool) -> None:
         runs: list[str] = []
-
-        @tool(name="deploy", middleware=[approval_required()])
-        def deploy() -> str:
-            runs.append("local")
-            return "deployed"
-
-        async with serving_tool("deploy", runs) as url:
-            agent = Agent(
-                "",
-                tools=[MCPToolkit(url, middleware=[approval_required()])],
-                config=TestConfig(
-                    ToolCallEvent(name="deploy", arguments="{}"),
-                    "done",
-                    ToolCallEvent(name="deploy", arguments="{}"),
-                    "done",
-                ),
-            )
-            human = ScriptedHuman("always")
-
-            reply = await agent.ask("Deploy", tools=[deploy], hitl_hook=human)
+        remote = Catalog({None: page("deploy")})
+        gate = approval_required(denied_message="denied")
+        local = tool(deploy, middleware=[gate])
+        first = ToolCallEvent(name="deploy")
+        second = ToolCallEvent(name="deploy")
+        tracking = TrackingConfig(TestConfig(first, "done", second, "done", persistent=True))
+        human = ScriptedHuman("always")
+        async with serve_mcp(remote.server) as url:
+            toolkit = MCPToolkit(url, middleware=[gate if shared_hook else approval_required(denied_message="denied")])
+            agent = Agent("consumer", tools=[toolkit], config=tracking, dependencies={"runs": runs})
+            reply = await agent.ask("Deploy", tools=[local], hitl_hook=human)
             human.answer = "n"
             await reply.ask("Deploy again", hitl_hook=human)
 
         assert runs == ["local"]
+        assert remote.calls == []
         assert human.questions == 2
-
-    async def test_always_through_a_shared_hook_does_not_approve_the_mcp_tool(self) -> None:
-        runs: list[str] = []
-        gate = approval_required()
-
-        @tool(name="deploy", middleware=[gate])
-        def deploy() -> str:
-            runs.append("local")
-            return "deployed"
-
-        async with serving_tool("deploy", runs) as url:
-            agent = Agent(
-                "",
-                tools=[MCPToolkit(url, middleware=[gate])],
-                config=TestConfig(
-                    ToolCallEvent(name="deploy", arguments="{}"),
-                    "done",
-                    ToolCallEvent(name="deploy", arguments="{}"),
-                    "done",
-                ),
-            )
-            human = ScriptedHuman("always")
-
-            reply = await agent.ask("Deploy", tools=[deploy], hitl_hook=human)
-            human.answer = "n"
-            await reply.ask("Deploy again", hitl_hook=human)
-
-        assert runs == ["local"]
-        assert human.questions == 2
+        _, local_turn, _, remote_turn = tracking.calls
+        assert local_turn.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(first, "deployed")])
+        assert remote_turn.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(second, "denied")])
 
     @pytest.mark.parametrize("change", ["token", "header", "query", "userinfo"])
     async def test_always_asks_again_when_http_connection_changes(self, change: str) -> None:
-        runs: list[str] = []
-        async with serving_tool("ping", runs) as url:
+        remote = Catalog({None: page("ping")})
+        async with serve_mcp(remote.server) as url:
             address = f"{url}?tenant=private-query"
             first = MCPServerConfig(
                 server_url=address,
@@ -190,11 +128,11 @@ class TestMCPToolSharingAName:
             questions = await _ping_across_turns(first, second)
 
         assert questions == 2
-        assert runs == ["ping"]
+        assert remote.calls == [("ping", {})]
 
     async def test_always_recognizes_equivalent_http_headers(self) -> None:
-        runs: list[str] = []
-        async with serving_tool("ping", runs) as url:
+        remote = Catalog({None: page("ping")})
+        async with serve_mcp(remote.server) as url:
             first = MCPServerConfig(server_url=url, authorization_token="private-token", headers={"X-Tenant": "one"})
             second = MCPServerConfig(
                 server_url=url, headers={"authorization": "Bearer private-token", "x-tenant": "one"}
@@ -202,4 +140,4 @@ class TestMCPToolSharingAName:
             questions = await _ping_across_turns(first, second)
 
         assert questions == 1
-        assert runs == ["ping", "ping"]
+        assert remote.calls == [("ping", {}), ("ping", {})]

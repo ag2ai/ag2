@@ -110,15 +110,31 @@ ATTR_EXPECTATION_VIOLATORS = "ag2.expectation.violators"
 ATTR_INBOX_PENDING = "ag2.inbox.pending"
 ATTR_INBOX_CAP = "ag2.inbox.cap"
 
-# ── Usage capture (``ag2.usage.*``) ──────────────────────────────────────────
+# ── Usage capture ─────────────────────────────────────────────────────────────
+# Both LLM and usage spans carry these counts. Readers prefer the first key
+# and keep accepting aliases for archived traces. Writers emit the aliases
+# for one release so existing dashboards can migrate to GenAI v0.1.0.
+ATTR_USAGE_INPUT = "gen_ai.usage.input_tokens"
+ATTR_USAGE_OUTPUT = "gen_ai.usage.output_tokens"
+USAGE_CACHE_WRITE_KEYS = (
+    "gen_ai.usage.cache_write.input_tokens",
+    "gen_ai.usage.cache_creation.input_tokens",  # Earlier OTel Python conventions
+    "gen_ai.usage.cache_creation_input_tokens",  # Original AG2 spelling
+)
+USAGE_EXTENDED_CACHE_WRITE_KEYS = (
+    "ag2.usage.cache_creation_extended_input_tokens",
+    "gen_ai.usage.cache_creation_extended_input_tokens",
+)
+USAGE_CACHE_READ_KEYS = ("gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_read_input_tokens")
+USAGE_REASONING_KEYS = ("gen_ai.usage.reasoning.output_tokens", "gen_ai.usage.thinking_tokens")
+
 # ``UsageEvent`` — the framework's accounting record — carried onto its own
-# span by ``TelemetryMiddleware`` and read back by the eval reconstructor. The
-# token counts themselves reuse the OTel ``gen_ai.usage.*`` keys; only the
-# attribution that has no gen_ai equivalent lives under ``ag2.usage.*``.
+# span by ``TelemetryMiddleware`` and read back by the eval reconstructor.
 #
 # This span is the only route by which spend that never becomes an LLM span —
 # a sub-task rollup, history compaction, memory aggregation, a live session —
 # reaches a trace.
+ATTR_USAGE_EVENT_ID = "ag2.usage.event_id"
 ATTR_USAGE_KIND = "ag2.usage.kind"  # "model_call" / "subtask" / "compaction" / "aggregation"
 ATTR_USAGE_LABEL = "ag2.usage.label"  # attribution, e.g. the worker's name on a subtask rollup
 ATTR_USAGE_TOTAL = "ag2.usage.total_tokens"  # provider-reported total; gen_ai semconv has no key for it

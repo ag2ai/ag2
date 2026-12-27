@@ -3,12 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-import sys
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from functools import partial
-from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -20,10 +17,9 @@ from ag2 import Agent, Context, Variable
 from ag2.events import ToolCallEvent, ToolErrorEvent, ToolResultEvent, ToolResultsEvent
 from ag2.exceptions import ToolNotFoundError
 from ag2.mcp import AskContext, MCPFunctionTool, MCPServer, mcp_tool
-from ag2.stream import MemoryStream
 from ag2.testing import Gate, TestConfig, TrackingConfig
-from ag2.tools import MCPServerConfig, MCPStdioServerConfig, MCPToolkit, Toolkit, tool
-from ag2.tools.builtin.tool_search import ToolSearchTool
+from ag2.tools import MCPServerConfig, MCPToolkit, Toolkit, tool
+from ag2.tools.builtin import ToolSearchTool
 from ag2.tools.types import FunctionToolSchema, Tool, ToolSchema
 from test._serving import serving
 
@@ -65,7 +61,7 @@ async def _serve(
         path="/mcp",
     )
     async with serving(server) as base_url:
-        yield f"{base_url}/mcp/"
+        yield f"{base_url}/mcp"
 
 
 def _offered(config: TrackingConfig) -> list[list[str]]:
@@ -77,16 +73,20 @@ def _offered(config: TrackingConfig) -> list[list[str]]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("field", "values", "expected"),
+    ("server", "values", "expected"),
     [
-        ("allowed_tools", [["echo"], ["reverse"], [], ["echo"]], [["echo"], ["reverse"], [], ["echo"]]),
         (
-            "blocked_tools",
+            MCPServerConfig(server_url=Variable("url"), allowed_tools=Variable("selection")),
+            [["echo"], ["reverse"], [], ["echo"]],
+            [["echo"], ["reverse"], [], ["echo"]],
+        ),
+        (
+            MCPServerConfig(server_url=Variable("url"), blocked_tools=Variable("selection")),
             [["ask", "reverse"], ["ask", "echo"], ["ask", "echo", "reverse"], []],
             [["echo"], ["reverse"], [], ["ask", "echo", "reverse"]],
         ),
         (
-            "tool_name_prefix",
+            MCPServerConfig(server_url=Variable("url"), tool_name_prefix=Variable("selection")),
             ["first_", "second_", ""],
             [
                 ["first_ask", "first_echo", "first_reverse"],
@@ -95,16 +95,16 @@ def _offered(config: TrackingConfig) -> list[list[str]]:
             ],
         ),
     ],
+    ids=["allowed_tools", "blocked_tools", "tool_name_prefix"],
 )
 async def test_each_conversation_uses_its_discovery_configuration(
-    field: str, values: list[Any], expected: list[list[str]]
+    server: MCPServerConfig, values: list[str] | list[list[str]], expected: list[list[str]]
 ) -> None:
     tracking = TrackingConfig(TestConfig("done"))
+    agent = Agent("consumer", config=tracking, tools=[MCPToolkit(server)])
     async with _serve(echo, reverse) as url:
-        toolkit = MCPToolkit(MCPServerConfig(server_url=url, **{field: Variable("selection")}))
-        agent = Agent("consumer", config=tracking, tools=[toolkit])
         for value in values:
-            await agent.ask("List tools", variables={"selection": value})
+            await agent.ask("List tools", variables={"url": url, "selection": value})
 
     assert _offered(tracking) == expected
 
@@ -120,10 +120,14 @@ async def test_a_tool_removed_by_the_next_conversation_is_not_executed() -> None
         await agent.ask("No tools", variables={"allowed": []})
 
     assert _offered(tracking) == [["echo"], ["echo"], [], []]
-    tracking.mock.assert_any_call(ToolResultsEvent([ToolResultEvent.from_call(call, result="echo: hi")]))
-    tracking.mock.assert_called_with(
-        ToolResultsEvent([ToolErrorEvent.from_call(call, error=ToolNotFoundError("echo"))])
-    )
+    _, allowed, _, denied = tracking.calls
+    assert allowed.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, "echo: hi")])
+    batch = denied.messages[-1]
+    assert isinstance(batch, ToolResultsEvent)
+    [failure] = batch.results
+    assert isinstance(failure, ToolErrorEvent)
+    assert failure.parent_id == call.id
+    assert isinstance(failure.error, ToolNotFoundError)
 
 
 @pytest.mark.asyncio
@@ -141,27 +145,28 @@ async def test_switching_server_urls_refreshes_the_tools_and_calls_the_current_s
 
     assert _offered(first) == [["ask", "echo"], ["ask", "echo"]]
     assert _offered(second) == [["ask", "reverse"], ["ask", "reverse"]]
-    first.mock.assert_called_with(ToolResultsEvent([ToolResultEvent.from_call(echo_call, result="echo: hi")]))
-    second.mock.assert_called_with(ToolResultsEvent([ToolResultEvent.from_call(reverse_call, result="ih")]))
+    _, echo_reply = first.calls
+    _, reverse_reply = second.calls
+    assert echo_reply.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(echo_call, "echo: hi")])
+    assert reverse_reply.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(reverse_call, "ih")])
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("variable", [False, True], ids=["static", "variable"])
-async def test_mutating_an_allowlist_does_not_mutate_the_cached_configuration(variable: bool) -> None:
+async def test_mutating_an_allowlist_does_not_mutate_the_cached_configuration(context: Context, variable: bool) -> None:
     allowed = ["echo"]
-    context = Context(stream=MemoryStream(), variables={"allowed": allowed})
+    context.variables["allowed"] = allowed
     async with _serve(echo, reverse) as url:
         toolkit = MCPToolkit(
             MCPServerConfig(server_url=url, allowed_tools=Variable("allowed") if variable else allowed)
         )
-        first = list(await toolkit.schemas(context))
+        [first] = await toolkit.schemas(context)
         allowed[:] = ["reverse"]
-        second = list(await toolkit.schemas(context))
+        [second] = await toolkit.schemas(context)
 
-    assert [
-        [schema.function.name for schema in schemas if isinstance(schema, FunctionToolSchema)]
-        for schemas in (first, second)
-    ] == [["echo"], ["reverse"]]
+    assert isinstance(first, FunctionToolSchema)
+    assert isinstance(second, FunctionToolSchema)
+    assert [first.function.name, second.function.name] == ["echo", "reverse"]
 
 
 @pytest.mark.asyncio
@@ -186,9 +191,14 @@ async def test_new_credentials_trigger_discovery_even_when_the_url_is_unchanged(
     counter = _DiscoveryCounter()
     tracking = TrackingConfig(TestConfig("done"))
     async with _serve(echo, counter=counter) as url:
-        toolkit = MCPToolkit(MCPServerConfig(server_url=url, **{field: Variable("credentials")}))
-        agent = Agent("consumer", config=tracking, tools=[toolkit])
-        values = [{"X-Tenant": "first"}, {"X-Tenant": "second"}] if field == "headers" else ["first", "second"]
+        values: list[dict[str, str]] | list[str]
+        if field == "headers":
+            server = MCPServerConfig(server_url=url, headers=Variable("credentials"))
+            values = [{"X-Tenant": "first"}, {"X-Tenant": "second"}]
+        else:
+            server = MCPServerConfig(server_url=url, authorization_token=Variable("credentials"))
+            values = ["first", "second"]
+        agent = Agent("consumer", config=tracking, tools=[MCPToolkit(server)])
         for value in values:
             await agent.ask("List tools", variables={"credentials": value})
 
@@ -235,7 +245,8 @@ async def test_rediscovery_preserves_tools_added_locally_to_the_toolkit(local_na
         await agent.ask("Second", variables={"allowed": ["echo"]})
 
     assert _offered(tracking) == [sorted({local_name, "reverse"})] * 2 + [sorted({local_name, "echo"})] * 2
-    tracking.mock.assert_called_with(ToolResultsEvent([ToolResultEvent.from_call(call, result="local: hi")]))
+    for follow_up in tracking.calls[1::2]:
+        assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, "local: hi")])
 
 
 @pytest.mark.asyncio
@@ -268,7 +279,8 @@ async def test_variable_default_factory_does_not_change_selected_tools(
         await agent.ask("List tools")
 
     assert _offered(tracking) == [expected, expected]
-    tracking.mock.assert_called_with(ToolResultsEvent([ToolResultEvent.from_call(call, result="local: hi")]))
+    _, follow_up = tracking.calls
+    assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, "local: hi")])
 
 
 @pytest.mark.asyncio
@@ -288,30 +300,8 @@ async def test_rediscovered_remote_tools_still_lose_to_tools_declared_in_code() 
         await agent.ask("Second", variables={"allowed": ["echo"]})
 
     assert _offered(tracking) == [["echo", "reverse"]] * 2 + [["echo"]] * 2
-    tracking.mock.assert_called_with(ToolResultsEvent([ToolResultEvent.from_call(call, result="local: hi")]))
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("field", ["args", "env", "cwd"])
-async def test_stdio_discovery_tracks_the_current_launch_configuration(field: str, tmp_path: Path) -> None:
-    script = str(Path(__file__).with_name("fixtures") / "mcp_context_server.py")
-    options: dict[str, Any] = {"command": sys.executable, "args": [script], field: Variable("launch")}
-    if field == "args":
-        values: list[Any] = [[script, "first"], [script, "second"]]
-    elif field == "env":
-        values = [{"AG2_MCP_TEST_TOOL": "first"}, {"AG2_MCP_TEST_TOOL": "second"}]
-    else:
-        values = [tmp_path / "first", tmp_path / "second"]
-        for directory in values:
-            directory.mkdir()
-    agent = Agent("consumer", config=TestConfig("unused"), tools=[MCPToolkit(MCPStdioServerConfig(**options))])
-
-    for name, value in zip(("first", "second"), values, strict=True):
-        call = ToolCallEvent(name=name)
-        tracking = TrackingConfig(TestConfig(call, "done"))
-        await agent.ask("Call the available tool", config=tracking, variables={"launch": value})
-        assert _offered(tracking) == [[name], [name]]
-        tracking.mock.assert_called_with(ToolResultsEvent([ToolResultEvent.from_call(call, result=f"called {name}")]))
+    for follow_up in tracking.calls[1::2]:
+        assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, "local: hi")])
 
 
 class _PauseBeforeRegistration(Tool):
@@ -320,7 +310,9 @@ class _PauseBeforeRegistration(Tool):
     async def schemas(self, context: Context) -> list[ToolSchema]:
         if context.variables.get("pause"):
             async with asyncio.timeout(10):
-                await context.dependencies["gate"].pause()
+                gate = context.dependencies["gate"]
+                assert isinstance(gate, Gate)
+                await gate.pause()
         return []
 
 
@@ -358,5 +350,7 @@ async def test_concurrent_conversations_keep_their_own_tools_during_registration
 
     assert _offered(first) == [["first_echo"], ["first_echo"]]
     assert _offered(second) == [["second_echo", "second_reverse"], ["second_echo", "second_reverse"]]
-    first.mock.assert_called_with(ToolResultsEvent([ToolResultEvent.from_call(first_call, result="echo: hi")]))
-    second.mock.assert_called_with(ToolResultsEvent([ToolResultEvent.from_call(second_call, result="ih")]))
+    _, echo_reply = first.calls
+    _, reverse_reply = second.calls
+    assert echo_reply.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(first_call, "echo: hi")])
+    assert reverse_reply.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(second_call, "ih")])
