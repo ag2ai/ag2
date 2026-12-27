@@ -3,8 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from dirty_equals import IsPartialDict
-from fast_depends.use import SerializerCls
+from fast_depends.library.serializer import SerializerProto
 
 from ag2 import TextInput
 from ag2.config.zai.mappers import convert_messages
@@ -13,13 +12,18 @@ from test.config._helpers import status_model_inputs
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("persist", [False, True])
-async def test_status_follows_the_tool_result_in_zai(persist: bool) -> None:
+async def test_status_follows_the_tool_result_in_zai(persist: bool, serializer: SerializerProto) -> None:
     messages = await status_model_inputs(TextInput("saved"), persist=persist)
 
-    converted = convert_messages([], list(messages), SerializerCls)
-
     status = {"role": "user", "content": "saved"}
-    head = [{"role": "user", "content": "start"}, *([status] if persist else [])]
-    assert converted[: len(head)] == head
-    assert converted[-2:] == [IsPartialDict({"role": "tool", "content": "tool output"}), status]
-    assert converted.count(status) == (2 if persist else 1)
+    assert convert_messages([], messages, serializer) == [
+        {"role": "user", "content": "start"},
+        *([status] if persist else []),
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "echo", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "call-1", "content": "tool output"},
+        status,
+    ]

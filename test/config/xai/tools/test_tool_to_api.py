@@ -4,25 +4,26 @@
 
 import json
 
-from xai_sdk.chat import chat_pb2
+import pytest
+from dirty_equals import IsPartialDict
 
+from ag2 import Context, tool
 from ag2.config.xai.mappers import tool_to_api
-from test.config._helpers import make_tool
+from test.config._helpers import search_docs
 
 
-def test_function_tool_to_api() -> None:
-    api_tool = tool_to_api(make_tool().schema)
+@pytest.mark.asyncio
+async def test_function_tool_to_api(context: Context) -> None:
+    [schema] = await tool(search_docs).schemas(context)
 
-    assert isinstance(api_tool, chat_pb2.Tool)
-    assert api_tool.function.name == "search_docs"
-    assert api_tool.function.description == "Search documentation by query."
+    function = tool_to_api(schema).function
 
-    params = json.loads(api_tool.function.parameters)
-    assert params == {
+    assert (function.name, function.description) == ("search_docs", "Search documentation by query.")
+    assert json.loads(function.parameters) == {
         "type": "object",
         "properties": {
-            "query": {"type": "string"},
-            "limit": {"type": "integer", "minimum": 1},
+            "query": IsPartialDict({"type": "string"}),
+            "limit": IsPartialDict({"type": "integer", "minimum": 1, "default": 5}),
         },
         "required": ["query"],
         "additionalProperties": False,

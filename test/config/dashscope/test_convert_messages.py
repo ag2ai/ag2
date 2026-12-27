@@ -2,11 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-import base64
-
 import pytest
 from fast_depends.pydantic import PydanticSerializer
-from fast_depends.use import SerializerCls
 
 from ag2 import ToolResult
 from ag2.compact import CompactionSummary
@@ -15,9 +12,11 @@ from ag2.events import (
     AudioInput,
     BaseEvent,
     BinaryInput,
+    DataInput,
     DocumentInput,
     FileIdInput,
     ImageInput,
+    Input,
     ModelRequest,
     ModelResponse,
     MultipartModelMessage,
@@ -32,61 +31,72 @@ from ag2.events import (
 from ag2.exceptions import ToolNotFoundError, UnsupportedInputError
 
 
-def test_audio_url_input_raises() -> None:
-    with pytest.raises(UnsupportedInputError, match="UrlInput.*dashscope"):
-        convert_messages([], [ModelRequest([AudioInput(url="https://example.com/audio.wav")])], SerializerCls)
+def _tool_results(parts: list[Input]) -> ToolResultsEvent:
+    return ToolResultsEvent([ToolResultEvent(parent_id="tc_1", name="lookup", result=ToolResult(parts=parts))])
 
 
-def test_document_url_input_raises() -> None:
-    with pytest.raises(UnsupportedInputError, match="UrlInput.*dashscope"):
-        convert_messages([], [ModelRequest([DocumentInput(url="https://example.com/doc.pdf")])], SerializerCls)
+@pytest.mark.parametrize(
+    ("parts", "expected"),
+    [
+        pytest.param([TextInput("hello")], "hello", id="text"),
+        pytest.param([DataInput({"city": "Tokyo"})], '{"city":"Tokyo"}', id="data"),
+        pytest.param([TextInput("a"), TextInput("b")], [{"text": "a"}, {"text": "b"}], id="two-text-blocks"),
+        pytest.param(
+            [ImageInput(url="https://example.com/image.png")], [{"image": "https://example.com/image.png"}], id="url"
+        ),
+        pytest.param(
+            [ImageInput(data=b"\x89PNG\r\n", media_type="image/png")],
+            [{"image": "data:image/png;base64,iVBORw0K"}],
+            id="inline-image",
+        ),
+        pytest.param(
+            [TextInput("describe"), ImageInput(url="https://example.com/image.png")],
+            [{"text": "describe"}, {"image": "https://example.com/image.png"}],
+            id="text-and-image",
+        ),
+    ],
+)
+class TestContentBlocks:
+    def test_user_message(self, parts: list[Input], expected: str | list[dict[str, str]]) -> None:
+        messages = convert_messages([], [ModelRequest(parts)], PydanticSerializer())
+
+        assert messages == [{"role": "user", "content": expected}]
+
+    def test_tool_result(self, parts: list[Input], expected: str | list[dict[str, str]]) -> None:
+        messages = convert_messages([], [_tool_results(parts)], PydanticSerializer())
+
+        assert messages == [{"role": "tool", "tool_call_id": "tc_1", "content": expected}]
 
 
-def test_file_id_input_raises() -> None:
-    with pytest.raises(UnsupportedInputError, match="FileIdInput.*dashscope"):
-        convert_messages([], [ModelRequest([FileIdInput(file_id="file-abc123")])], SerializerCls)
+@pytest.mark.parametrize(
+    "part",
+    [
+        pytest.param(AudioInput(url="https://example.com/audio.wav"), id="audio-url"),
+        pytest.param(DocumentInput(url="https://example.com/doc.pdf"), id="document-url"),
+        pytest.param(DocumentInput(data=b"%PDF", media_type="application/pdf"), id="document-bytes"),
+        pytest.param(FileIdInput(file_id="file-abc123"), id="file-id"),
+        pytest.param(BinaryInput(data=b"data", media_type="application/octet-stream"), id="binary"),
+    ],
+)
+class TestUnsupportedInput:
+    def test_user_message(self, part: Input) -> None:
+        with pytest.raises(UnsupportedInputError, match=f"`{type(part).__name__}`.*`dashscope`"):
+            convert_messages([], [ModelRequest([part])], PydanticSerializer())
+
+    def test_tool_result(self, part: Input) -> None:
+        with pytest.raises(UnsupportedInputError, match=f"`{type(part).__name__}`.*`dashscope`"):
+            convert_messages([], [_tool_results([part])], PydanticSerializer())
 
 
-def test_non_image_binary_raises() -> None:
-    """BinaryInput with the default (binary) kind is still unsupported."""
-    with pytest.raises(UnsupportedInputError, match="BinaryInput.*dashscope"):
-        convert_messages(
-            [],
-            [ModelRequest([BinaryInput(data=b"data", media_type="application/octet-stream")])],
-            SerializerCls,
-        )
+def test_skips_empty_request_between_system_prompt_and_summary() -> None:
+    summary = CompactionSummary(summary="Looked up Paris and Tokyo.", event_count=6)
 
+    messages = convert_messages(["Be brief."], [ModelRequest([]), summary], PydanticSerializer())
 
-class TestQwenVLImage:
-    """Qwen-VL multimodal content block format."""
-
-    IMG_URL = "https://example.com/image.png"
-    PNG = b"\x89PNG\r\n"
-
-    def test_text_only_stays_string(self) -> None:
-        result = convert_messages([], [ModelRequest([TextInput("hello")])], SerializerCls)
-
-        assert result == [{"role": "user", "content": "hello"}]
-
-    def test_image_url(self) -> None:
-        result = convert_messages([], [ModelRequest([ImageInput(url=self.IMG_URL)])], SerializerCls)
-
-        assert result == [{"role": "user", "content": [{"image": self.IMG_URL}]}]
-
-    def test_image_binary(self) -> None:
-        result = convert_messages(
-            [], [ModelRequest([ImageInput(data=self.PNG, media_type="image/png")])], SerializerCls
-        )
-
-        b64 = base64.b64encode(self.PNG).decode()
-        assert result == [{"role": "user", "content": [{"image": f"data:image/png;base64,{b64}"}]}]
-
-    def test_text_plus_image(self) -> None:
-        result = convert_messages(
-            [], [ModelRequest([TextInput("describe"), ImageInput(url=self.IMG_URL)])], SerializerCls
-        )
-
-        assert result == [{"role": "user", "content": [{"text": "describe"}, {"image": self.IMG_URL}]}]
+    assert messages == [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "[Summary of earlier conversation]\nLooked up Paris and Tokyo."},
+    ]
 
 
 def test_replay_multipart_assistant_preserves_blocks_and_tool_call() -> None:
@@ -94,8 +104,9 @@ def test_replay_multipart_assistant_preserves_blocks_and_tool_call() -> None:
     call = ToolCallEvent(id="tc_1", name="echo", arguments=arguments)
     response = ModelResponse(MultipartModelMessage(["First. ", "Second."]), tool_calls=ToolCallsEvent([call]))
     tool_result = ToolResultsEvent(results=[ToolResultEvent(parent_id="tc_1", name="echo", result=ToolResult("ok"))])
+    final = ModelResponse(MultipartModelMessage(["All ", "done."]))
 
-    messages = convert_messages([], [response, tool_result], PydanticSerializer())
+    messages = convert_messages([], [response, tool_result, final], PydanticSerializer())
 
     assert messages == [
         {
@@ -104,6 +115,7 @@ def test_replay_multipart_assistant_preserves_blocks_and_tool_call() -> None:
             "tool_calls": [{"id": "tc_1", "type": "function", "function": {"name": "echo", "arguments": arguments}}],
         },
         {"role": "tool", "tool_call_id": "tc_1", "content": "ok"},
+        {"role": "assistant", "content": [{"text": "All "}, {"text": "done."}]},
     ]
 
 
@@ -113,7 +125,7 @@ def test_replay_preserves_malformed_arguments_and_their_tool_error() -> None:
     response = ModelResponse(tool_calls=ToolCallsEvent([call]))
     error = ToolErrorEvent.from_call(call, ValueError("Invalid arguments"))
 
-    messages = convert_messages([], [response, ToolResultsEvent([error])], SerializerCls)
+    messages = convert_messages([], [response, ToolResultsEvent([error])], PydanticSerializer())
 
     assert messages == [
         {
@@ -127,84 +139,11 @@ def test_replay_preserves_malformed_arguments_and_their_tool_error() -> None:
     ]
 
 
-class TestToolResult:
-    """Tool results support text and image blocks (DashScope multimodal tool messages)."""
-
-    IMG_URL = "https://example.com/image.png"
-    PNG = b"\x89PNG\r\n"
-
-    def test_text_only_stays_string(self) -> None:
-        event = ToolResultsEvent(results=[ToolResultEvent(parent_id="tc_1", name="t", result=ToolResult("hello"))])
-        result = convert_messages([], [event], SerializerCls)
-
-        assert result == [{"role": "tool", "tool_call_id": "tc_1", "content": "hello"}]
-
-    def test_image_url(self) -> None:
-        event = ToolResultsEvent(
-            results=[ToolResultEvent(parent_id="tc_1", name="t", result=ToolResult(ImageInput(url=self.IMG_URL)))]
-        )
-        result = convert_messages([], [event], SerializerCls)
-
-        assert result == [{"role": "tool", "tool_call_id": "tc_1", "content": [{"image": self.IMG_URL}]}]
-
-    def test_image_binary(self) -> None:
-        event = ToolResultsEvent(
-            results=[
-                ToolResultEvent(
-                    parent_id="tc_1",
-                    name="t",
-                    result=ToolResult(ImageInput(data=self.PNG, media_type="image/png")),
-                )
-            ]
-        )
-        result = convert_messages([], [event], SerializerCls)
-
-        b64 = base64.b64encode(self.PNG).decode()
-        assert result == [
-            {"role": "tool", "tool_call_id": "tc_1", "content": [{"image": f"data:image/png;base64,{b64}"}]}
-        ]
-
-    def test_mixed_text_and_image(self) -> None:
-        event = ToolResultsEvent(
-            results=[
-                ToolResultEvent(
-                    parent_id="tc_1",
-                    name="t",
-                    result=ToolResult("here", ImageInput(url=self.IMG_URL)),
-                )
-            ]
-        )
-        result = convert_messages([], [event], SerializerCls)
-
-        assert result == [
-            {
-                "role": "tool",
-                "tool_call_id": "tc_1",
-                "content": [{"text": "here"}, {"image": self.IMG_URL}],
-            }
-        ]
-
-    def test_document_in_tool_result_raises(self) -> None:
-        """DashScope Generation tool message accepts only text and images."""
-        event = ToolResultsEvent(
-            results=[
-                ToolResultEvent(
-                    parent_id="tc_1",
-                    name="t",
-                    result=ToolResult(DocumentInput(data=b"%PDF", media_type="application/pdf")),
-                )
-            ]
-        )
-        with pytest.raises(UnsupportedInputError, match="BinaryInput.*dashscope"):
-            convert_messages([], [event], SerializerCls)
-
-
 def test_hallucinated_tool_call_maps_with_error_text() -> None:
-    # Regression: a not-found tool call used to leave result=None and crash on r.result.parts.
     call = ToolCallEvent(id="tc_1", name="ghost_tool")
     event = ToolResultsEvent(results=[ToolNotFoundEvent.from_call(call, ToolNotFoundError("ghost_tool"))])
 
-    result = convert_messages([], [event], SerializerCls)
+    result = convert_messages([], [event], PydanticSerializer())
 
     assert result == [
         {
@@ -215,17 +154,9 @@ def test_hallucinated_tool_call_maps_with_error_text() -> None:
     ]
 
 
-def test_compaction_summary_renders_as_user_turn() -> None:
-    summary = CompactionSummary(summary="Looked up Paris and Tokyo.", event_count=6)
-
-    result = convert_messages([], [summary], SerializerCls)
-
-    assert result == [{"role": "user", "content": "[Summary of earlier conversation]\nLooked up Paris and Tokyo."}]
-
-
 def test_final_tool_history_replays_each_result_once(final_turn_history: list[BaseEvent]) -> None:
     """A ``final=True`` turn replays both results of its batch exactly once."""
-    assert convert_messages([], final_turn_history, SerializerCls) == [
+    assert convert_messages([], final_turn_history, PydanticSerializer()) == [
         {"role": "user", "content": "first turn"},
         {
             "role": "assistant",

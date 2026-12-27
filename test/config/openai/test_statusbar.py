@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from fast_depends.use import SerializerCls
+from fast_depends.library.serializer import SerializerProto
 
 from ag2 import DataInput, ImageInput, TextInput, VideoInput
 from ag2.config.openai.mappers import convert_messages, events_to_responses_input
@@ -13,7 +13,9 @@ from test.config._helpers import status_model_inputs
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("persist", [False, True])
-async def test_status_uses_completions_input_parts_and_preserves_tool_links(persist: bool) -> None:
+async def test_status_uses_completions_input_parts_and_preserves_tool_links(
+    persist: bool, serializer: SerializerProto
+) -> None:
     messages = await status_model_inputs(
         TextInput("status"), DataInput({"step": 1}), ImageInput("https://host/image.png"), persist=persist
     )
@@ -38,12 +40,14 @@ async def test_status_uses_completions_input_parts_and_preserves_tool_links(pers
     ]
     if persist:
         expected.insert(2, expected[-1])
-    assert convert_messages([], messages, SerializerCls) == expected
+    assert convert_messages([], messages, serializer) == expected
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("persist", [False, True])
-async def test_status_uses_responses_input_parts_and_preserves_tool_links(persist: bool) -> None:
+async def test_status_uses_responses_input_parts_and_preserves_tool_links(
+    persist: bool, serializer: SerializerProto
+) -> None:
     messages = await status_model_inputs(
         TextInput("status"), DataInput({"step": 1}), ImageInput("https://host/image.png"), persist=persist
     )
@@ -58,16 +62,19 @@ async def test_status_uses_responses_input_parts_and_preserves_tool_links(persis
     ]
     if persist:
         expected[1:1] = expected[-3:]
-    assert events_to_responses_input(messages, SerializerCls) == expected
+    assert events_to_responses_input(messages, serializer) == expected
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("responses", [False, True])
-async def test_dynamic_status_retains_normal_unsupported_media_error(responses: bool) -> None:
+async def test_dynamic_status_retains_normal_unsupported_media_error(
+    responses: bool, serializer: SerializerProto
+) -> None:
     messages = await status_model_inputs(VideoInput(data=b"video", media_type="video/mp4"))
 
-    with pytest.raises(UnsupportedInputError):
+    provider = "openai-responses" if responses else "openai-completions"
+    with pytest.raises(UnsupportedInputError, match=f"video.*{provider}"):
         if responses:
-            events_to_responses_input(messages, SerializerCls)
+            events_to_responses_input(messages, serializer)
         else:
-            convert_messages([], messages, SerializerCls)
+            convert_messages([], messages, serializer)

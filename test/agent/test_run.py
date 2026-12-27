@@ -43,22 +43,44 @@ from ag2.testing import Gate, TestConfig, TrackingConfig
 from ag2.tools.types import ClientTool
 
 
-def _texts(event: BaseEvent) -> list[str]:
-    """Text parts of a ``ModelRequest``-like event (empty for anything else)."""
-    return [p.content for p in getattr(event, "parts", []) if isinstance(p, TextInput)]
-
-
 @pytest.mark.asyncio
 class TestResult:
-    async def test_returns_reply_body(self) -> None:
-        agent = Agent("runner", config=TestConfig("hello"))
+    async def test_reply_run_continues_conversation(self) -> None:
+        config = TrackingConfig(TestConfig("first", "second"))
+        agent = Agent("runner", config=config)
 
         async with agent.run("Hi!") as run:
-            result = await run.result()
+            first = await run.result()
+        assert first.body == "first"
 
-        assert result.body == "hello"
+        async with first.run("again") as run2:
+            second = await run2.result()
 
-    async def test_is_idempotent(self) -> None:
+        assert second.body == "second"
+        assert second.context is first.context
+        _, follow_up = config.calls
+        assert follow_up.messages == (
+            ModelRequest.ensure_request(["Hi!"]),
+            first.response,
+            ModelRequest.ensure_request(["again"]),
+        )
+
+    async def test_cancelling_result_cancels_turn_inline(self) -> None:
+        gate = Gate()
+        agent = Agent("runner", config=TestConfig(ToolCallEvent(name="pause"), "unreachable"), tools=[gate.pause])
+
+        async with agent.run("Hi!") as run:
+            # result() drives the turn inline; cancel it only once the tool is in
+            # flight, so the assertion is about propagation, not turn-startup speed.
+            result_task = asyncio.ensure_future(run.result())
+            await gate.wait_until_running()
+            result_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await result_task
+
+            assert gate.cancelled, "result() cancellation must propagate before the run scope exits"
+
+    async def test_returns_the_same_reply_on_repeated_awaits(self) -> None:
         agent = Agent("runner", config=TestConfig("hello"))
 
         async with agent.run("Hi!") as run:
@@ -66,6 +88,7 @@ class TestResult:
             second = await run.result()
 
         assert first is second
+        assert first.body == "hello"
 
     async def test_reraises_turn_failure(self) -> None:
         @tool
@@ -103,89 +126,6 @@ class TestResult:
 
 
 @pytest.mark.asyncio
-async def test_reply_run_continues_conversation() -> None:
-    agent = Agent(
-        "runner",
-        config=TestConfig(
-            "first",
-            "second",
-        ),
-    )
-
-    async with agent.run("Hi!") as run:
-        first = await run.result()
-    assert first.body == "first"
-
-    async with first.run("again") as run2:
-        second = await run2.result()
-
-    assert second.body == "second"
-    # Continuation: same context/stream, history accumulates across both turns.
-    assert second.context is first.context
-
-
-@pytest.mark.asyncio
-async def test_events_are_observable_on_stream_while_driving() -> None:
-    tool_call = ToolCallEvent(name="ping", arguments="{}")
-    agent = Agent(
-        "runner",
-        config=TestConfig(tool_call, "done"),
-        tools=[tool(lambda: "pong", name="ping")],
-    )
-
-    seen: list = []
-
-    async def capture(event) -> None:
-        seen.append(event)
-
-    async with agent.run("Hi!") as run:
-        run.stream.subscribe(capture)  # subscribe before driving
-        result = await run.result()  # callbacks fire inline as the turn drives
-
-    assert [e for e in seen if isinstance(e, ToolCallEvent)] == [tool_call]
-    assert any(isinstance(e, ModelResponse) for e in seen)
-    assert result.body == "done"
-
-
-@pytest.mark.asyncio
-async def test_stream_is_exposed() -> None:
-    stream = MemoryStream()
-    agent = Agent("runner", config=TestConfig(ModelResponse(ModelMessage("hi"))))
-
-    async with agent.run("Hi!", stream=stream) as run:
-        assert run.stream is stream
-        await run.result()
-
-
-@pytest.mark.asyncio
-async def test_turn_runs_on_result_not_on_enter() -> None:
-    stream = MemoryStream()
-    agent = Agent("runner", config=TestConfig(ModelResponse(ModelMessage("hi"))))
-
-    async with agent.run("Hi!", stream=stream) as run:
-        await asyncio.sleep(0.05)  # a background task, if any, would drive the turn here
-        before = await stream.history.get_events()
-        assert not any(isinstance(e, ModelResponse) for e in before), "no model call before result()"
-        result = await run.result()
-        after = await stream.history.get_events()
-
-    assert any(isinstance(e, ModelResponse) for e in after)
-    assert result.body == "hi"
-
-
-@pytest.mark.asyncio
-async def test_turn_never_runs_without_result() -> None:
-    stream = MemoryStream()
-    agent = Agent("runner", config=TestConfig(ModelResponse(ModelMessage("hi"))))
-
-    async with agent.run("Hi!", stream=stream):
-        await asyncio.sleep(0.05)  # a background task, if any, would drive the turn here
-
-    events = await stream.history.get_events()
-    assert not any(isinstance(e, ModelResponse) for e in events), "an undriven run must not call the model"
-
-
-@pytest.mark.asyncio
 class TestEnqueue:
     async def test_forwards_to_stream_inbox(self) -> None:
         agent = Agent("runner", config=TestConfig("ok"))
@@ -205,28 +145,25 @@ class TestEnqueue:
             run.enqueue("extra context")
             result = await run.result()
 
-        first_seen = config.mock.call_args_list[0].args[0]
-        assert _texts(first_seen) == ["extra context", "Hi!"]
+        [first] = config.calls
+        assert first.messages == (ModelRequest.ensure_request(["extra context", "Hi!"]),)
         assert result.body == "answer"
 
     async def test_during_turn_is_consumed_by_the_same_turn(self) -> None:
-        config = TrackingConfig(TestConfig(ToolCallEvent(name="ping", arguments="{}"), "r1", "r2", "r3"))
+        config = TrackingConfig(TestConfig(ToolCallEvent(name="ping"), "done"))
         agent = Agent("runner", config=config, tools=[tool(lambda: "pong", name="ping")])
 
-        injected = False
         async with agent.run("Hi!") as run:
 
             @run.stream.where(ToolResultEvent).subscribe
-            async def inject(_event: BaseEvent) -> None:
-                nonlocal injected
-                if not injected:
-                    injected = True
-                    run.enqueue("injected message")
+            async def inject(_event: ToolResultEvent) -> None:
+                run.enqueue("injected message")
 
             await run.result()
 
-        seen = [text for call in config.mock.call_args_list for text in _texts(call.args[0])]
-        assert "injected message" in seen, "a message enqueued mid-turn must reach a model call in that turn"
+        first, follow_up = config.calls
+        assert first.input_texts == ("Hi!",)
+        assert follow_up.input_texts == ("Hi!", "injected message")
 
     async def test_during_a_final_tool_result_waits_for_the_next_turn(self) -> None:
         @tool
@@ -246,11 +183,12 @@ class TestEnqueue:
             reply = await run.result()
 
         assert reply.body == "Ticket escalated."
-        assert config.mock.call_count == 1
+        assert len(config.calls) == 1
 
         await reply.ask("Thanks!")
 
-        assert _texts(config.mock.call_args.args[0]) == ["What about my order?", "Thanks!"]
+        _, follow_up = config.calls
+        assert follow_up.messages[-1] == ModelRequest.ensure_request(["What about my order?", "Thanks!"])
 
     async def test_during_a_client_handoff_waits_for_the_client_result(self) -> None:
         pick_file = ClientTool(
@@ -285,9 +223,10 @@ class TestEnqueue:
         [call] = resumed_config.calls
         *_, client_result, queued = call.messages
         assert client_result == picked
-        assert _texts(queued) == ["What about my order?"]
+        assert isinstance(queued, ModelRequest)
+        assert queued.parts == [TextInput("What about my order?")]
 
-    async def test_announces_the_message(self) -> None:
+    async def test_announces_the_message_without_persisting_the_announcement(self) -> None:
         agent = Agent("runner", config=TestConfig("ok"))
         announced = asyncio.Event()
 
@@ -299,7 +238,10 @@ class TestEnqueue:
 
             run.enqueue("queued")
             await asyncio.wait_for(announced.wait(), timeout=1.0)
-            await run.result()
+            reply = await run.result()
+
+        events = await reply.history.get_events()
+        assert not any(isinstance(e, MessageEnqueued) for e in events)
 
     async def test_announces_from_a_sync_tool(self) -> None:
         stream = MemoryStream()
@@ -325,34 +267,6 @@ class TestEnqueue:
         await asyncio.wait_for(announced.wait(), timeout=1.0)
 
         assert reply.body == "done"
-
-    async def test_announcement_stays_out_of_history(self) -> None:
-        agent = Agent("runner", config=TestConfig("ok"))
-
-        async with agent.run("Hi!") as run:
-            run.enqueue("queued")
-            reply = await run.result()
-            await asyncio.sleep(0)
-
-        events = await reply.context.stream.history.get_events()
-        assert not any(isinstance(e, MessageEnqueued) for e in events)
-
-
-@pytest.mark.asyncio
-async def test_cancelling_result_cancels_turn_inline() -> None:
-    gate = Gate()
-    agent = Agent("runner", config=TestConfig(ToolCallEvent(name="pause"), "unreachable"), tools=[gate.pause])
-
-    async with agent.run("Hi!") as run:
-        # result() drives the turn inline; cancel it only once the tool is in
-        # flight, so the assertion is about propagation, not turn-startup speed.
-        result_task = asyncio.ensure_future(run.result())
-        await gate.wait_until_running()
-        result_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await result_task
-
-    assert gate.cancelled, "cancelling the result() await must cancel the in-flight turn"
 
 
 @pytest.mark.asyncio
@@ -390,7 +304,8 @@ class TestStart:
         assert first.body == "hello"
 
     async def test_start_is_idempotent(self) -> None:
-        agent = Agent("runner", config=TestConfig("hello"))
+        config = TrackingConfig(TestConfig("hello"))
+        agent = Agent("runner", config=config)
 
         async with agent.run("Hi!") as run:
             run.start()
@@ -398,6 +313,7 @@ class TestStart:
             reply = await run.result()
 
         assert reply.body == "hello"
+        assert len(config.calls) == 1
 
     async def test_leaving_block_cancels_started_turn(self) -> None:
         gate = Gate()
@@ -414,5 +330,52 @@ class TestStart:
         agent = Agent("runner", config=TestConfig("hello"))
         run = agent.run("Hi!")
 
-        with pytest.raises(RuntimeError):
+        with pytest.raises(RuntimeError, match="outside"):
             run.start()
+
+
+@pytest.mark.asyncio
+class TestRunScope:
+    async def test_events_are_observable_on_stream_while_driving(self) -> None:
+        tool_call = ToolCallEvent(name="ping", arguments="{}")
+        agent = Agent(
+            "runner",
+            config=TestConfig(tool_call, "done"),
+            tools=[tool(lambda: "pong", name="ping")],
+        )
+
+        seen: list[BaseEvent] = []
+
+        async def capture(event: BaseEvent) -> None:
+            seen.append(event)
+
+        stream = MemoryStream()
+        async with agent.run("Hi!", stream=stream) as run:
+            assert run.stream is stream
+            run.stream.subscribe(capture)
+            result = await run.result()
+
+            assert [e for e in seen if isinstance(e, ToolCallEvent)] == [tool_call]
+            assert result.response in seen
+            assert result.body == "done"
+
+    async def test_turn_runs_on_result_not_on_enter(self) -> None:
+        config = TrackingConfig(TestConfig(ModelResponse(ModelMessage("hi"))))
+        agent = Agent("runner", config=config)
+
+        async with agent.run("Hi!") as run:
+            await asyncio.sleep(0)  # Give any eagerly scheduled driver a turn.
+            assert config.calls == []
+            result = await run.result()
+
+        assert len(config.calls) == 1
+        assert result.body == "hi"
+
+    async def test_turn_never_runs_without_result(self) -> None:
+        config = TrackingConfig(TestConfig("unused"))
+        agent = Agent("runner", config=config)
+
+        async with agent.run("Hi!"):
+            await asyncio.sleep(0)
+
+        assert config.calls == []
