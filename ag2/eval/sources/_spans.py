@@ -52,15 +52,17 @@ niche, AG2-specific.
 
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from itertools import chain
+from operator import itemgetter
 from typing import Any, Protocol, runtime_checkable
 
 from ag2._telemetry_consts import (
-    ATTR_AGENT_TURN_PATH,
+    ATTR_DELEGATION_PATH,
     ATTR_HUMAN_INPUT_PROMPT,
     ATTR_HUMAN_INPUT_RESPONSE,
-    ATTR_RESPONSE_FORCE,
+    ATTR_OUTER_TURN_SPAN_ID,
     ATTR_RESPONSE_HAS_CONTENT,
     ATTR_RESPONSE_TEXT,
     ATTR_SPAN_TYPE,
@@ -84,7 +86,6 @@ from ag2.events import (
     ModelResponse,
     TextInput,
     ToolCallEvent,
-    ToolCallsEvent,
     ToolErrorEvent,
     ToolResult,
     ToolResultEvent,
@@ -302,135 +303,119 @@ def _adapt_convention(convention: SpanConvention, spans: Sequence[SpanData]) -> 
     return convention
 
 
-@dataclass(slots=True)
-class _Turn:
-    """Only a recognized outer turn can supply an answer or a crash."""
-
-    events: list[BaseEvent] | None = None
-    error: Exception | None = None
-    has_answer: bool | None = None
-    text: str | None = None
-
-
 class _SpanTree:
-    """Parent/child structure of one trace's spans, for ancestry questions."""
+    """Parent/child structure of one trace's spans, for ancestry questions.
+
+    Exists so the walk below has a home and its two lookup tables stop being
+    passed around together as a pair.
+    """
 
     def __init__(self, spans: Sequence[SpanData]) -> None:
         self._by_id = {s.span_id: s for s in spans}
-        self._agent_ids = {s.span_id for s in spans if _is_agent_span(s)}
-        # A stacked exporter has its own agent span, but the worker's OTel parent
-        # may be a tool span recorded only by the primary exporter.
-        self._turns = {span_id: span_id for span_id in self._agent_ids}
-        self._ancestors: dict[str, Sequence[str]] = {}
-        for span in spans:
-            path = span.attributes.get(ATTR_AGENT_TURN_PATH)
-            if not isinstance(path, (tuple, list)) or not path or not all(isinstance(t, str) for t in path):
-                continue
-            if span.span_id in self._agent_ids:
-                self._turns.setdefault(path[-1], span.span_id)
-                path = path[:-1]
-            self._ancestors[span.span_id] = path
+        # Before outer span IDs, stacked AG2 telemetry produced two nested chat
+        # spans under the inner invoke_agent. A nested agent alone isn't evidence.
+        stacked_chat_owners = {
+            parent.parent_id
+            for s in spans
+            if s.attributes.get(ATTR_SPAN_TYPE) == SPAN_TYPE_LLM
+            and s.parent_id is not None
+            and (parent := self._by_id.get(s.parent_id)) is not None
+            and parent.attributes.get(ATTR_SPAN_TYPE) == SPAN_TYPE_LLM
+        }
+        # Only discard a duplicate if the outer recording is also in this export.
+        self._agent_ids = {
+            s.span_id
+            for s in spans
+            if _is_agent_span(s) and not self._is_duplicate_turn(s, s.span_id in stacked_chat_owners)
+        }
 
-        # Earlier tool-only exports have no turn path. A recorded delegation
-        # enclosing an agent is still a boundary, even without its caller's span.
-        for agent_id in self._agent_ids:
-            parent_id = self._by_id[agent_id].parent_id
-            parent = self._by_id.get(parent_id) if parent_id is not None else None
-            if (
-                parent is not None
-                and parent.attributes.get(ATTR_SPAN_TYPE) == SPAN_TYPE_TOOL
-                and _DelegationOutcome.from_metadata(parent.attributes) is not None
-                and not self.is_nested_agent(agent_id)
-            ):
-                self._ancestors[agent_id] = (parent.span_id,)
+    def _is_duplicate_turn(self, span: SpanData, stacked: bool) -> bool:
+        outer_id = span.attributes.get(ATTR_OUTER_TURN_SPAN_ID)
+        legacy_stack = (
+            stacked
+            and span.attributes.get(ATTR_SPAN_TYPE) == SPAN_TYPE_AGENT
+            and ATTR_RESPONSE_HAS_CONTENT not in span.attributes
+        )
+        if outer_id is None and ("ag2.eval.task_id" in span.attributes or legacy_stack):
+            outer_id = span.parent_id
+        outer = self._by_id.get(outer_id) if isinstance(outer_id, str) else None
+        return outer is not None and _is_agent_span(outer)
+
+    def is_turn(self, span: SpanData) -> bool:
+        return span.span_id in self._agent_ids
 
     @property
     def agent_count(self) -> int:
         return len(self._agent_ids)
 
+    def _ancestors(self, span: SpanData) -> Iterator[SpanData]:
+        seen = {span.span_id}
+        while span.parent_id is not None and span.parent_id not in seen:
+            parent = self._by_id.get(span.parent_id)
+            if parent is None:
+                break
+            yield parent
+            seen.add(parent.span_id)
+            span = parent
+
     def nearest_agent_ancestor(self, span: SpanData) -> str | None:
         """Span id of the closest enclosing agent span, or ``None`` at the top."""
-        seen: set[str] = set()
-        current = span.parent_id
-        while current is not None and current not in seen:
-            if current in self._agent_ids:
-                return current
-            seen.add(current)
-            parent = self._by_id.get(current)
-            current = parent.parent_id if parent is not None else None
-        for turn_id in reversed(self._ancestors.get(span.span_id, ())):
-            if turn_id in self._turns:
-                return self._turns[turn_id]
-        return None
+        return next((s.span_id for s in self._ancestors(span) if s.span_id in self._agent_ids), None)
 
     def is_nested_agent(self, span_id: str) -> bool:
         """True when this agent span itself runs under another agent span."""
-        # A recorded parent turn is still a parent even if its span was dropped.
-        if self._ancestors.get(span_id):
-            return True
         span = self._by_id.get(span_id)
         return span is not None and self.nearest_agent_ancestor(span) is not None
 
-    def map_events(
-        self, spans: Sequence[SpanData], conventions: Sequence[SpanConvention]
-    ) -> tuple[list[BaseEvent], _Turn]:
-        """Keep the trajectory, but grade only the last recognized outer turn."""
-        events: list[BaseEvent] = []
-        by_agent: dict[str, list[BaseEvent]] = {}
-        turn = _Turn()
-        for span in spans:
-            for convention in conventions:
-                mapped = convention.to_events(span)
-                if mapped is None:
-                    continue
-                if _is_agent_span(span) and not self.is_nested_agent(span.span_id):
-                    turn = _Turn(by_agent.setdefault(span.span_id, []), _root_exception(span))
-                    if isinstance(convention, AG2GenAIConvention):
-                        flag = span.attributes.get(ATTR_RESPONSE_HAS_CONTENT)
-                        text = span.attributes.get(ATTR_RESPONSE_TEXT)
-                        turn.has_answer = flag if isinstance(flag, bool) else None
-                        turn.text = text if isinstance(text, str) else None
-                if mapped:
-                    path = self.operation_path(span)
-                    if len(path) == 1:
-                        local = by_agent.setdefault(path[0], [])
-                        # Conditional instrumentation identifies a turn by its
-                        # first operation when there is no invoke_agent span.
-                        if not local and path[0] not in self._agent_ids:
-                            turn = _Turn(local)
-                        local.extend(mapped)
-                    events.extend(self.scoped_events(span, mapped, path[1:]) if len(path) > 1 else mapped)
-                break
-        return events, turn
+    def delegation_path(self, span: SpanData) -> tuple[str, ...]:
+        """Use the worker's task IDs, falling back to enclosing agent spans on older traces."""
+        # Third-party spans can omit the path. Keep any nested agents below the
+        # nearest recorded path, even if only the worker's chat or tool span survives.
+        agents: list[str] = []
+        for owner in chain((span,), self._ancestors(span)):
+            # A provider may export its own spans directly under the delegation
+            # tool. Two recordings of the same tool call are not another worker.
+            if owner is not span and _is_tool_span(owner) and _DelegationOutcome.from_metadata(owner.attributes):
+                call_id = span.attributes.get(_ATTR_TOOL_CALL_ID)
+                if not agents and (not call_id or call_id != owner.attributes.get(_ATTR_TOOL_CALL_ID)):
+                    agents.append(owner.span_id)
+                if agents:
+                    return tuple(reversed(agents))
+            path = owner.attributes.get(ATTR_DELEGATION_PATH)
+            if isinstance(path, (tuple, list)) and path and all(isinstance(item, str) for item in path):
+                return (*path, *reversed(agents))
+            if self.is_turn(owner):
+                agents.append(owner.span_id)
 
-    def operation_path(self, span: SpanData) -> tuple[str, ...]:
-        # Preserve missing intermediate turns: the nearest *exported* agent may
-        # be the worker's parent, not the owner of this operation.
-        path = self._ancestors.get(span.span_id, ())
-        if path:
-            return tuple(self._turns.get(turn_id, turn_id) for turn_id in path)
-        # Older AG2 and OpenInference operations may have only OTel parent links.
-        ancestors: list[str] = []
+        # Without a delegation link, the outermost agent is local.
+        return tuple(reversed(agents[:-1]))
+
+    def local_worker_depth(self, root: SpanData | None) -> int:
+        """Strip the invocation prefix only for an export of worker turns and their descendants."""
+        if root is None or not _is_agent_span(root) or not (path := self.delegation_path(root)):
+            return 0
+
+        # Repeated calls can have different parent task IDs. Require an agent
+        # span at the export's root depth for each invocation and its descendants.
+        depth = len(path)
+        turns = (self.delegation_path(self._by_id[span_id]) for span_id in self._agent_ids)
+        local = {turn for turn in turns if len(turn) == depth}
+        if all(self.delegation_path(span)[:depth] in local for span in self._by_id.values()):
+            return depth
+        return 0
+
+    def child_events(self, span: SpanData, events: list[BaseEvent], path: tuple[str, ...]) -> list[BaseEvent]:
+        """Match live forwarding: observe worker operations without grading them as the parent's."""
         owner = self.nearest_agent_ancestor(span)
-        while owner is not None and owner not in ancestors:
-            ancestors.append(owner)
-            if parent_path := self._ancestors.get(owner):
-                ancestors.extend(self._turns.get(t, t) for t in reversed(parent_path))
-                break
-            owner = self.nearest_agent_ancestor(self._by_id[owner])
-        return tuple(reversed(ancestors))
-
-    def scoped_events(self, span: SpanData, events: list[BaseEvent], path: tuple[str, ...]) -> list[BaseEvent]:
-        """Keep worker operations observable without treating them as the parent's own."""
-        worker = path[-1]
+        name = self.agent_name(owner) if owner else None
         return [
             event
             if isinstance(event, (InertEvent, ChildEvent))
             else ChildEvent(
                 inner=event,
-                task_id=worker,
+                task_id=path[-1],
                 path=path,
-                agent_name=self.agent_name(worker) or _AGENT_NAME_UNSET,
+                agent_name=name or _AGENT_NAME_UNSET,
                 origin_event_id=f"{span.span_id}:{index}",
             )
             for index, event in enumerate(events)
@@ -559,7 +544,8 @@ def spans_to_trace(
     auto-detected per span). ``duration_ms`` defaults to the root span's wall-clock;
     pass an explicit value to override (e.g. the producer's measured ``ask`` duration).
     """
-    ordered = sorted(spans, key=lambda s: s.start_ns)
+    # Exporters can deliver children first when timestamps tie. Open the turn first.
+    ordered = sorted(spans, key=lambda s: (s.start_ns, not _is_agent_span(s)))
     active = (
         _default_conventions(ordered)
         if conventions is None
@@ -567,10 +553,38 @@ def spans_to_trace(
     )
 
     tree = _SpanTree(ordered)
-    events, turn = tree.map_events(ordered, active)
-    if turn.error is not None and turn.has_answer is None:
-        # A turn can crash before its first chat span. Never reuse a previous turn's answer.
-        turn.has_answer = False
+    root = _root_span(ordered)
+    local_depth = tree.local_worker_depth(root)
+    events: list[BaseEvent] = []
+    turn: SpanData | None = None
+    turn_events: list[tuple[int, BaseEvent]] = []
+    has_answer: bool | None = None
+    answer: str | None = None
+    for span in ordered:
+        for convention in active:
+            mapped = convention.to_events(span)
+            if mapped is None:
+                continue
+            path = tree.delegation_path(span)[local_depth:]
+            if path:
+                mapped = tree.child_events(span, mapped, path)
+            elif tree.is_turn(span):
+                # Preserve the full trajectory, but attribute only the last outer turn.
+                turn = span
+                turn_events.clear()
+                attrs = span.attributes if isinstance(convention, AG2GenAIConvention) else {}
+                flag, text = attrs.get(ATTR_RESPONSE_HAS_CONTENT), attrs.get(ATTR_RESPONSE_TEXT)
+                has_answer = flag if isinstance(flag, bool) else None
+                answer = text if isinstance(text, str) else None
+            # With two exporters the parent may exist only in the other export.
+            elif turn is not None and tree.nearest_agent_ancestor(span) in (None, turn.span_id):
+                # ACP gateway tools run inside the chat span, before its reply.
+                # Keep the public trajectory in span-start order for decisive_step.
+                for event in mapped:
+                    timestamp = span.end_ns if isinstance(event, ModelResponse) else span.start_ns
+                    turn_events.append((timestamp, event))
+            events.extend(mapped)
+            break
 
     # Settled here rather than inside a convention: whether a rollup duplicates
     # a nested agent's own accounting is a fact about the whole span tree, and
@@ -601,19 +615,19 @@ def spans_to_trace(
             "/".join(type(c).__name__ for c in active) or "(no conventions)",
         )
 
-    root = _root_span(ordered)
     resolved_duration = duration_ms if duration_ms is not None else _root_duration_ms(root)
     # A partial export can start at a worker or a handled tool error. Only
     # an enclosing request can add a crash to the selected turn's outcome.
-    if root is not None and not (_is_agent_span(root) or _is_tool_span(root) or tree.operation_path(root)):
-        turn.error = turn.error or _root_exception(root)
+    error = _root_exception(turn)
+    if root is not None and not (_is_agent_span(root) or _is_tool_span(root) or tree.delegation_path(root)):
+        error = error or _root_exception(root)
     return Trace(
         events=events,
-        exception=turn.error,
+        exception=error,
         duration_ms=resolved_duration,
-        has_final_answer=turn.has_answer,
-        _turn_text=turn.text,
-        _turn_events=turn.events,
+        has_final_answer=has_answer,
+        _turn_text=answer,
+        _turn_events=[event for _, event in sorted(turn_events, key=itemgetter(0))] if turn is not None else None,
     )
 
 
@@ -628,11 +642,8 @@ def _llm_span_to_response(span: SpanData) -> ModelResponse:
         cache_read_input_tokens=a.get(_ATTR_USAGE_CACHE_READ),
         thinking_tokens=a.get(_ATTR_USAGE_THINKING),
     )
-    message, calls = _message_and_calls_from_output(a.get(_ATTR_OUTPUT_MESSAGES))
     return ModelResponse(
-        message=message,
-        tool_calls=ToolCallsEvent(calls),
-        response_force=a.get(ATTR_RESPONSE_FORCE) is True,
+        message=_message_from_output(a.get(_ATTR_OUTPUT_MESSAGES)),
         usage=usage,
         model=a.get(_ATTR_RESPONSE_MODEL) or a.get(_ATTR_REQUEST_MODEL),
         provider=a.get(_ATTR_PROVIDER),
@@ -668,28 +679,17 @@ def _usage_span_to_event(span: SpanData) -> UsageEvent:
     )
 
 
-def _message_and_calls_from_output(raw: Any) -> tuple[ModelMessage | None, list[ToolCallEvent]]:
+def _message_from_output(raw: Any) -> ModelMessage | None:
     if not raw or not isinstance(raw, str):
-        return None, []
+        return None
     try:
         messages = json.loads(raw)
     except ValueError:
-        return None, []
-    if not isinstance(messages, list) or not messages or not isinstance(messages[0], dict):
-        return None, []
+        return None
+    if not messages or not isinstance(messages[0], dict):
+        return None
     content = messages[0].get("content")
-    # Text accompanying a tool request is a plan, not an answer, even when
-    # the exporter omitted the corresponding execute_tool span.
-    calls: list[ToolCallEvent] = []
-    raw_calls = messages[0].get("tool_calls")
-    if isinstance(raw_calls, list):
-        for call in raw_calls:
-            if not isinstance(call, dict) or not isinstance(function := call.get("function"), dict):
-                continue
-            name, arguments, call_id = function.get("name"), function.get("arguments", "{}"), call.get("id")
-            if isinstance(name, str) and isinstance(arguments, str) and isinstance(call_id, str):
-                calls.append(ToolCallEvent(name, id=call_id, arguments=arguments))
-    return ModelMessage(content) if isinstance(content, str) else None, calls
+    return ModelMessage(content) if isinstance(content, str) else None
 
 
 def _first_finish_reason(value: Any) -> str | None:

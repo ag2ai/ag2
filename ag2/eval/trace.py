@@ -21,7 +21,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TypeVar
 
-from ag2.events import BaseEvent, ModelResponse, ToolCallEvent, ToolResultEvent
+from ag2.events import BaseEvent, ModelRequest, ModelResponse, ToolCallEvent, ToolResultEvent
 from ag2.usage import UsageReport
 
 __all__ = (
@@ -67,7 +67,7 @@ class Trace:
     ``ag2`` itself — it is an eval-only view object.
     """
 
-    __slots__ = ("_events", "_exception", "_duration_ms", "_has_final_answer", "_final_text", "_turn_steps")
+    __slots__ = ("_events", "_exception", "_duration_ms", "_has_final_answer", "_final_text", "_turn_events")
 
     def __init__(
         self,
@@ -82,25 +82,28 @@ class Trace:
         self._events: tuple[BaseEvent, ...] = tuple(events)
         self._exception = exception
         self._duration_ms = duration_ms
-        # An empty last turn is distinct from a trace without turn boundaries.
-        local = self._events if _turn_events is None else _turn_events
-        # Keep global step numbers even after usage deduplication. Different turns
-        # can contain equal events, so match the actual mapped objects by identity.
-        self._turn_steps: Sequence[int] = range(len(self._events))
-        if _turn_events is not None:
-            local_ids = {id(event) for event in local}
-            self._turn_steps = tuple(i for i, event in enumerate(self._events) if id(event) in local_ids)
-        self._final_text = None if has_final_answer is False else _turn_text or self._reply_text(local)
+        if _turn_events is None:
+            # An inbox drain continues the current turn, even when sent by a user.
+            start = 0
+            for i, event in enumerate(self._events):
+                if isinstance(event, ModelRequest) and event.starts_turn:
+                    start = i
+            _turn_events = self._events[start:]
+        self._turn_events = tuple(_turn_events)
+        self._final_text = _turn_text if _turn_text is not None else self._reply_text(has_final_answer)
+        if has_final_answer is False and self._final_text:
+            # Discard intermediate text, but keep a captured empty string distinct from missing content.
+            self._final_text = None
         self._has_final_answer = bool(self._final_text) if has_final_answer is None else has_final_answer
 
-    @staticmethod
-    def _reply_text(events: Sequence[BaseEvent]) -> str | None:
+    def _reply_text(self, has_final_answer: bool | None) -> str | None:
         """Only a local reply can answer the turn. Never project a worker's private response."""
-        for event in reversed(events):
+        for event in reversed(self._turn_events):
             if isinstance(event, ModelResponse):
                 return event.content if not event.tool_calls or event.response_force else None
-            if isinstance(event, (ToolCallEvent, ToolResultEvent)):
-                # The last recorded response was intermediate, even if it had text.
+            # Only infer an intermediate reply from event order on older traces.
+            # An observer can run a tool after the agent has already answered.
+            if has_final_answer is None and isinstance(event, (ToolCallEvent, ToolResultEvent)):
                 break
         return None
 

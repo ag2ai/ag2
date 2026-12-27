@@ -8,15 +8,15 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from ag2._telemetry_consts import ATTR_DELEGATION_PATH
 from ag2.annotations import Context
 from ag2.events import Usage
 from ag2.exceptions import HumanInputError
 from ag2.scopes import derive_child_variables
 from ag2.stream import MemoryStream, Stream
-from ag2.task import TaskState
 from ag2.utils import CONFIGURED_DEPENDENCIES_CONTEXT_KEY
 
-from ._forwarding import DelegationRegistry, Forwarder
+from ._forwarding import PARENT_CANCELLED, DelegationRegistry, Forwarder
 
 if TYPE_CHECKING:
     from ag2.agent import Agent
@@ -33,9 +33,6 @@ class TaskResult:
     """Cumulative stream snapshot for inspection, never an additive record."""
     error: Exception | None = None
     cancelled: bool = False
-    terminal_state: TaskState | None = None
-    """The lifecycle may have adopted an external terminal before ask() settled."""
-    terminal_adopted: bool = False
 
 
 def _inherited_dependencies(parent: Mapping[Any, Any], worker_keys: Collection[Any]) -> dict[Any, Any]:
@@ -84,6 +81,8 @@ async def run_task(
     registry.register(forwarder)
     dependencies = _inherited_dependencies(parent_context.dependencies, agent.dependencies.keys())
     dependencies[Forwarder] = forwarder
+    # A worker may export spans separately from its parent. Keep its ownership explicit.
+    dependencies[ATTR_DELEGATION_PATH] = forwarder.path
     try:
         reply = await agent.ask(
             prompt,
@@ -93,26 +92,23 @@ async def run_task(
         )
     except asyncio.CancelledError as exc:
         await forwarder.reject(exc)
-        reason = forwarder.halt_reason
+        origin = forwarder.origin
+        reason = origin.reason if origin is not None and origin.halted else PARENT_CANCELLED
         usage = await forwarder.usage()
         task = asyncio.current_task()
         cancelling = getattr(task, "cancelling", None)
-        if reason is None or cancelling is not None and cancelling():
+        if origin is None or not origin.halted or cancelling is not None and cancelling():
             raise
-        result = TaskResult(task_id, objective, None, False, task_stream, usage, RuntimeError(reason), cancelled=True)
+        return TaskResult(task_id, objective, None, False, task_stream, usage, RuntimeError(reason), cancelled=True)
     except Exception as exc:
         await forwarder.reject(exc)
         usage = await forwarder.usage()
         if isinstance(exc, HumanInputError):
             raise
-        result = TaskResult(task_id, objective, None, False, task_stream, usage, exc)
+        return TaskResult(task_id, objective, None, False, task_stream, usage, exc)
     else:
         usage = await forwarder.usage()
-        result = TaskResult(task_id, objective, reply.body, True, task_stream, usage)
+        return TaskResult(task_id, objective, reply.body, True, task_stream, usage)
     finally:
         forwarder.close()
         registry.unregister(task_id)
-    if forwarder.task is not None:
-        result.terminal_state = forwarder.task.state
-        result.terminal_adopted = forwarder.task._terminal_adopted
-    return result

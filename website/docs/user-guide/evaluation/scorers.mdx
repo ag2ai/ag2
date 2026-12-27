@@ -36,7 +36,7 @@ A scorer can declare any subset of these five parameters, by name:
 | `trace` | `Trace` | Typed events, tokens, duration, and exception. `#!python trace.has_final_answer` tells you whether the traced agent returned non-empty text, even when [content capture](/docs/user-guide/telemetry/agent#content-capture) was disabled. |
 | `task` | `Task` | The task record (id, tags, metadata). |
 
-A [final tool reply](/docs/user-guide/telemetry/agent#content-capture) supplies `outputs` just like a model answer. If the answer was not captured, `outputs` is empty. Judges and pairwise comparisons show `(not captured)` when the trace records that the agent answered but has no text to grade.
+A [final tool reply](/docs/user-guide/telemetry/agent#content-capture) supplies `#!python outputs` just like a model answer. If the answer was not captured, `#!python outputs` is empty.
 
 Declare only what you use:
 
@@ -124,7 +124,7 @@ Start with these deterministic checks from `ag2.eval.scorers`. The sections belo
 | Scorer | Question | Type | When to use |
 |---|---|---|---|
 | `tool_called(name, *, exactly=None)` | Did the agent call this tool? | bool | Most tool-use scenarios. `exactly=N` for strict count. |
-| `#!python no_tool_errors()` | Were there zero `ToolErrorEvent`s? | bool | Catch tools that raised, timed out, or rejected arguments. |
+| `#!python no_tool_errors()` | Did the run finish without a `#!python ToolErrorEvent`? | bool | Catch tools that raised, timed out, or rejected arguments. |
 | `#!python no_subagent_failures()` | Were there zero failures among direct delegations? | bool | Catch failed workers even when the parent recovered. |
 | `final_answer_matches(field, matcher)` | Does the answer match `reference_outputs[field]`? | bool | Closed-form correctness. Matcher: `"exact"`, `"casefold"`, `"contains"`. |
 | `token_budget(max_tokens)` | Did the run stay under `max_tokens` total? | bool | Cost discipline as a pass/fail signal. |
@@ -151,17 +151,17 @@ scorers = [
 
 ### Tool errors vs sub-agent failures
 
-A delegation tool can run correctly and report that its worker failed. For example, a worker hits a rate limit and the parent answers from a cache. The parent still sees the readable error in a `ToolResultEvent`. The two checks tell you what happened even after recovery:
+A delegation tool can run correctly and report that its worker failed. For example, a worker hits a rate limit and the parent answers from a cache. The parent still sees the readable error in a `#!python ToolResultEvent`. The two checks tell you what happened even after recovery:
 
 | What happened | `#!python no_tool_errors()` | `#!python no_subagent_failures()` |
 |---|---|---|
-| A tool raised, or invalid arguments prevented delegation (`ToolErrorEvent`) | `False` | `True` |
-| The worker failed (`TaskFailed`) | `True` | `False` |
-| The worker was intentionally stopped (`TaskCancelled`) or completed | `True` | `True` |
+| A tool raised, or invalid arguments prevented delegation (`#!python ToolErrorEvent`) | `#!python False` | `#!python True` |
+| The delegation reported a failed worker | `#!python True` | `#!python False` |
+| The worker was intentionally stopped or completed | `#!python True` | `#!python True` |
 
 Each row assumes no other errors. The task events are visible on the live stream. For evaluation, `#!python Agent.as_tool()` and `#!python subagent_tool()` put the worker's name and status in the result's [delegation metadata](/docs/user-guide/telemetry/agent#semantic-attributes).
 
-`#!python no_subagent_failures()` checks **direct delegations**. If a worker delegates again and recovers from that failure, the parent's check passes. Evaluate the worker's own trace to check its delegations. `#!python no_tool_errors()` still checks every recorded `ToolErrorEvent`, including those in child observations.
+`#!python no_subagent_failures()` checks **direct delegations**. If a worker delegates again and recovers from that failure, the parent's check passes. Evaluate the worker's own trace to check its delegations. `#!python no_tool_errors()` still checks every recorded `#!python ToolErrorEvent`, including those in child observations.
 
 !!! note "Older traces"
     Without `ag2.subagent.status`, a passing check means **no worker failure was recorded**, not that every worker succeeded. Scorers never guess the outcome from the tool name or result text.
@@ -228,18 +228,11 @@ scorers = [failure_attribution(key="failure_mode")]
 # result.value_counts("failure_mode")  ->  {"none": 41, "tool_failure": 4, "subagent_failure": 2, "crash": 3}
 ```
 
-Without a judge, attribution follows these rules in order:
+A crash takes precedence. If the parent recovered and answered, deterministic attribution returns `none` even when `#!python no_subagent_failures()` failed. This does not verify the answer's correctness.
 
-1. If the run raised an exception, the mode is `crash`.
-2. If the parent gave a non-empty final answer, including through `#!python ToolResult(final=True)`, the mode is `none`. This does not verify the answer's correctness.
-3. Otherwise, the **first** tool error or failed delegation among the parent's own calls in the final turn wins in trace order. The mode is `tool_failure` or `subagent_failure`. `decisive_step` is the zero-based index of that event in `#!python trace.events`. For a failed delegation, `responsible_agent` names the worker when available.
-4. With neither an answer nor a recorded failure, the mode is `no_answer`. Cancellation alone is not a failure.
+Without an answer, the first direct tool error or failed delegation in the final turn determines `tool_failure` or `subagent_failure`. For a failed delegation, `responsible_agent` names the worker and `decisive_step` indexes its result in `#!python trace.events`. With neither failure, the mode is `no_answer`. Cancellation alone is not a failure.
 
-If a request contains several turns, attribution uses the last outer turn recognized by the selected span conventions. Earlier failures still count toward `#!python no_tool_errors()` and `#!python no_subagent_failures()`. Without turn boundaries, attribution considers the whole trace.
-
-For parallel calls, trace order can differ between sources. Live results arrive as calls finish. Span reconstruction orders calls by start time and places each result next to its call.
-
-Pass a `config` to ask an **LLM attributor** about semantic failures when the deterministic checks find none. It sees direct delegation outcomes and captured failure text. It does not see the contents of `ChildEvent` observations. A successful verdict always maps to `none`. A failed verdict with mode `none` maps to `other`. The same applies if the judge reports `tool_failure` or `subagent_failure` without pointing to a matching error or failed delegation in the final turn.
+Pass a `#!python config` to ask an **LLM attributor** about semantic failures when the deterministic checks find none. It sees direct delegation outcomes and captured failure text, but not the contents of `#!python ChildEvent` observations.
 
 ```python linenums="1"
 failure_attribution(OpenAICompletionsConfig(model="gpt-4o-mini"), key="failure_mode")
