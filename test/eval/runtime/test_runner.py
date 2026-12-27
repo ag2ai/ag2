@@ -12,7 +12,6 @@ to ``store_dir`` when requested.
 
 import asyncio
 import json
-from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -37,8 +36,7 @@ from ag2.eval import (
     run_agent,
     scorer,
 )
-from ag2.events import BaseEvent, Input, ModelResponse, ToolCallEvent
-from ag2.middleware.base import MiddlewareFactory
+from ag2.events import BaseEvent, Input, ModelMessage, ModelResponse, ToolCallEvent, Usage
 from ag2.observers import observer
 from ag2.testing import TestConfig
 from ag2.types import SendableMessage
@@ -376,7 +374,7 @@ async def test_run_duration_is_recorded(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_reply_ask_continuations_are_captured(tmp_path: Path) -> None:
-    """Forward the runner's per-turn middleware so the scorer sees both answers."""
+    """A reply.ask() continuation lands in the same trace without manual forwarding."""
 
     cassette = TestConfig(
         # turn 1 — model picks the tool
@@ -388,15 +386,9 @@ async def test_reply_ask_continuations_are_captured(tmp_path: Path) -> None:
     )
 
     class TwoTurnWeather(Agent):
-        async def ask(
-            self,
-            *msg: SendableMessage | Input,
-            middleware: Iterable[MiddlewareFactory] = (),
-            **kwargs: Any,
-        ) -> AgentReply[Any, str]:
-            middleware = tuple(middleware)
-            reply: AgentReply[Any, str] = await super().ask(*msg, middleware=middleware, **kwargs)
-            return await reply.ask("And how warm is it?", middleware=middleware)
+        async def ask(self, *msg: SendableMessage | Input, **kwargs: Any) -> AgentReply[Any, str]:
+            reply: AgentReply[Any, str] = await super().ask(*msg, **kwargs)
+            return await reply.ask("And how warm is it?")
 
     @scorer
     def saw_both_answers(trace: Trace) -> bool:
@@ -415,6 +407,37 @@ async def test_reply_ask_continuations_are_captured(tmp_path: Path) -> None:
     [task_result] = result.tasks
     assert task_result.trace.exception is None
     assert task_result.feedback == (Feedback(key="saw_both_answers", score=True),)
+
+
+@pytest.mark.asyncio
+async def test_reply_ask_chain_records_every_response_and_its_tokens(tmp_path: Path) -> None:
+    """Each continuation in a chain is traced, so scorers grade the final answer."""
+
+    class ThreeTurnWeather(Agent):
+        async def ask(self, *msg: SendableMessage | Input, **kwargs: Any) -> AgentReply[Any, str]:
+            reply: AgentReply[Any, str] = await super().ask(*msg, **kwargs)
+            reply = await reply.ask("Follow-up")
+            return await reply.ask("One more")
+
+    cassette = TestConfig(
+        ModelResponse(ModelMessage("first"), usage=Usage(prompt_tokens=100, completion_tokens=20)),
+        ModelResponse(ModelMessage("second"), usage=Usage(prompt_tokens=200, completion_tokens=30)),
+        ModelResponse(ModelMessage("final"), usage=Usage(prompt_tokens=500, completion_tokens=80)),
+    )
+
+    result = await run_agent(
+        Suite.from_list([{"task_id": "t1", "inputs": {"input": "Weather?"}}]),
+        agent=ThreeTurnWeather("weather"),
+        model_config={"t1": cassette},
+        store_dir=tmp_path,
+        concurrency=1,
+    )
+
+    [task_result] = result.tasks
+    assert task_result.trace.exception is None
+    answers = [response.content for response in task_result.trace.events_of(ModelResponse)]
+    assert answers == ["first", "second", "final"]
+    assert (task_result.trace.tokens.input, task_result.trace.tokens.output) == (800, 130)
 
 
 @pytest.mark.asyncio
