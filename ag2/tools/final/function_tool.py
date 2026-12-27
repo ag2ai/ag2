@@ -3,16 +3,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-import inspect
 from collections.abc import Callable, Iterable
 from contextlib import AsyncExitStack, ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from typing import Annotated, Any, TypeAlias, get_args, get_origin, overload
+from typing import Any, TypeAlias, get_origin, overload
 
 from fast_depends.core import CallModel
 from fast_depends.pydantic.schema import get_schema
-from fast_depends.utils import collect_outer_stack_locals, get_typed_annotation
+from fast_depends.utils import get_typed_signature
 
 from ag2._invocation import guarded_call
 from ag2.annotations import Context
@@ -24,6 +23,7 @@ from ag2.middleware import (
     ToolExecution,
     ToolMiddleware,
 )
+from ag2.response.schema import strip_annotated
 from ag2.tools._outcome import NestedFinal, execute_and_publish, register_host, wrap_middleware
 from ag2.tools.schemas import ToolSchema
 from ag2.tools.tool import Tool
@@ -41,7 +41,9 @@ class FunctionDefinition:
     output_schema: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
-        self.parameters.pop("title", None)
+        if "title" in self.parameters:
+            self.parameters = self.parameters.copy()
+            self.parameters.pop("title")
 
 
 @dataclass(slots=True)
@@ -286,17 +288,17 @@ def _infer_output_schema(call_model: CallModel) -> dict[str, Any] | None:
     if call_model.serializer is None:
         return None
     try:
-        # With validation off the serializer's runtime response type is unset.
-        # Resolve only the return annotation so we don't re-evaluate parameters.
-        annotation = inspect.signature(call_model.call).return_annotation
-        if not isinstance(annotation, type):
-            function = inspect.unwrap(call_model.call)
-            annotation = get_typed_annotation(
-                annotation, getattr(function, "__globals__", {}), collect_outer_stack_locals()
-            )
-        if get_origin(annotation) is Annotated:
-            annotation = get_args(annotation)[0]
-        if isinstance(annotation, type) and issubclass(annotation, (Input, ToolResult)):
+        # FastDepends 3.1 keeps the resolved annotation separately from the
+        # runtime response type when validation is off. Reuse it to avoid
+        # evaluating forward references twice. Other serializers may omit it.
+        resolved = getattr(call_model.serializer, "_response_annotation", None)
+        annotation = resolved.value if resolved is not None else get_typed_signature(call_model.call)[1]
+        result = strip_annotated(annotation)
+        # A quoted PEP 695 alias can still wrap the resolved return type.
+        if not isinstance(result, type):
+            result = strip_annotated(getattr(result, "__value__", result))
+        origin = get_origin(result) or result
+        if isinstance(origin, type) and issubclass(origin, (Input, ToolResult)):
             return None
         return call_model.serializer.get_response_schema()
     except Exception:

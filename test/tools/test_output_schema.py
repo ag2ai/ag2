@@ -2,9 +2,10 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Generic, Never, TypeVar
 
 import pytest
+from dirty_equals import IsPartialDict
 from pydantic import BaseModel, Field
 
 from ag2 import Agent, Context, DataInput, Inject, ToolResult, Toolkit, tool
@@ -24,10 +25,11 @@ def test_infers_result_separately_from_public_parameters() -> None:
 
     definition = lookup.schema.function
     assert set(definition.parameters["properties"]) == {"index"}
-    assert definition.output_schema is not None
-    assert definition.output_schema["type"] == "object"
-    assert definition.output_schema["properties"]["displayName"]["type"] == "string"
-    assert definition.output_schema["required"] == ["displayName"]
+    assert definition.output_schema == IsPartialDict({
+        "type": "object",
+        "properties": {"displayName": IsPartialDict({"type": "string"})},
+        "required": ["displayName"],
+    })
 
 
 def test_unknown_result_does_not_prevent_registration() -> None:
@@ -46,40 +48,73 @@ def test_unknown_result_does_not_prevent_registration() -> None:
     assert unannotated.schema.function.output_schema is None
 
 
-@pytest.fixture
-def forbid_inference(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fail_if_called(self: Any) -> None:
+class ForbidInference:
+    @classmethod
+    def __get_pydantic_json_schema__(cls, schema: Any, handler: Any) -> Never:
         pytest.fail("The result serializer should not be asked for a schema")
 
-    serializer = tool(lambda: 0).model.serializer
-    assert serializer is not None
-    monkeypatch.setattr(type(serializer), "get_response_schema", fail_if_called)
 
+def test_result_wrappers_skip_inference() -> None:
+    T = TypeVar("T")
 
-def test_result_wrappers_skip_inference(forbid_inference: None) -> None:
+    class TypedData(DataInput, Generic[T]):
+        pass
+
     @tool
-    def message() -> Input:
+    def message() -> Annotated[Input, ForbidInference]:
         return DataInput(42)
 
     @tool
-    def data() -> "DataInput":
+    def data() -> "Annotated[DataInput, ForbidInference]":
         return DataInput(42)
 
     @tool
-    def result() -> ToolResult:
+    def result() -> Annotated[ToolResult, ForbidInference]:
         return ToolResult(42)
 
-    for wrapper in (message, data, result):
+    @tool
+    def typed_data() -> Annotated[TypedData[int], ForbidInference]:
+        return TypedData(42)
+
+    for wrapper in (message, data, result, typed_data):
         assert wrapper.schema.function.output_schema is None
 
 
-@pytest.mark.parametrize("schema", [None, {}, {"title": "Count", "type": "integer"}])
-def test_explicit_schema_bypasses_serializer(schema: dict[str, Any] | None, forbid_inference: None) -> None:
-    def count() -> int:
+def test_inference_reuses_the_resolved_return_annotation() -> None:
+    calls = 0
+
+    def metadata() -> Any:
+        nonlocal calls
+        calls += 1
+        return Field(ge=0)
+
+    @tool
+    def count() -> "Annotated[int, metadata()]":
         return 42
 
+    assert count.schema.function.output_schema == {"type": "integer", "minimum": 0}
+    assert calls == 1
+
+
+@pytest.mark.parametrize("schema", [None, {}, {"title": "Count", "type": "integer"}])
+def test_explicit_schema_bypasses_serializer(schema: dict[str, Any] | None) -> None:
+    def count() -> Annotated[int, ForbidInference]:
+        return 42
+
+    expected = schema.copy() if schema is not None else None
     for decorate in (tool, Agent("test").tool, Toolkit().tool):
-        assert decorate(output_schema=schema)(count).schema.function.output_schema == schema
+        assert decorate(output_schema=schema)(count).schema.function.output_schema == expected
+
+
+def test_input_normalization_preserves_shared_output_schema() -> None:
+    shape = {"title": "Record", "type": "object"}
+
+    @tool(schema=shape, output_schema=shape)
+    def echo(**record: str) -> dict[str, str]:
+        return record
+
+    assert echo.schema.function.parameters == {"type": "object"}
+    assert echo.schema.function.output_schema == {"title": "Record", "type": "object"}
 
 
 def test_manual_schema_describes_data_input_payload() -> None:
