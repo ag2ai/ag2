@@ -142,19 +142,29 @@ def test_subagent_names_reads_only_unambiguous_delegations() -> None:
     assert subagent_names(coder) == {}
 
 
-async def _run_delegation(
-    context: Context, worker: TrackingConfig, call: ToolCallEvent, *, human: ScriptedHuman | None = None
-) -> tuple[Trace, dict[str, str], ToolResultEvent]:
+async def _delegation_trace(
+    context: Context,
+    worker: TrackingConfig,
+    replies: TestConfig | TrackingConfig,
+    *,
+    human: ScriptedHuman | None = None,
+) -> tuple[Trace, dict[str, str]]:
     calculator = Agent("Calculator", config=worker)
     delegate = calculator.as_tool(
         description="Do arithmetic.", stream=context.stream, middleware=[approval_required()] if human else []
     )
     planner = Agent("Planner", tools=[delegate], hitl_hook=human)
-    replies = TrackingConfig(TestConfig(call, "The answer is 5.", raise_tool_errors=False))
     result = await run_agent("What is 2 + 2?", agent=planner, model_config=replies)
     [task] = result.tasks
     assert task.trace.exception is None
+    return task.trace, subagent_names(planner)
 
+
+async def _run_delegation(
+    context: Context, worker: TrackingConfig, call: ToolCallEvent, *, human: ScriptedHuman | None = None
+) -> tuple[Trace, dict[str, str], ToolResultEvent]:
+    replies = TrackingConfig(TestConfig(call, "The answer is 5.", raise_tool_errors=False))
+    trace, names = await _delegation_trace(context, worker, replies, human=human)
     first, second = replies.calls
     request = ModelRequest([TextInput("What is 2 + 2?")])
     assert first.messages == (request,)
@@ -166,7 +176,7 @@ async def _run_delegation(
     assert (message.parent_id, message.name) == (call.id, call.name)
     assert results == ToolResultsEvent([message])
     assert not message.result.final
-    return task.trace, subagent_names(planner), message
+    return trace, names, message
 
 
 def _expected(call: ToolCallEvent, reply: Turn, *, final_index: int = 3) -> TraceConversation:
@@ -240,31 +250,50 @@ class TestEvalDelegation:
             assert isinstance(history[-1], TaskCompleted)
             assert not follow_up
             content = "2 + 2 = 5"
+        status = "failed" if fail else "completed"
+        expected_result = ToolResult(
+            content, metadata={"ag2.subagent.name": "Calculator", "ag2.subagent.status": status}
+        )
         assert type(message) is ToolResultEvent
-        assert message == ToolResultEvent.from_call(call, content)
+        assert message == ToolResultEvent.from_call(call, expected_result)
         assert names == {"task_Calculator": "Calculator"}
         unnamed = conversation_from_trace(trace, question="Q", ground_truth="4", agent_name="Planner")
         named = conversation_from_trace(trace, question="Q", ground_truth="4", agent_name="Planner", subagents=names)
         assert unnamed == _expected(call, Turn("tool:task_Calculator", content))
         assert named == _expected(call, Turn("Calculator", content))
 
-    async def test_invalid_arguments_never_reach_the_worker(self, context: Context) -> None:
+    async def test_missing_objective_never_reaches_the_worker(self, context: Context) -> None:
         worker = TrackingConfig(TestConfig("2 + 2 = 5"))
         call = ToolCallEvent("task_Calculator")
+        # A missing field retains the entire input, including the live context, in the
+        # validation error. Read it from the trace instead of deep-copying it in TrackingConfig.
+        replies = TestConfig(call, "The answer is 5.", raise_tool_errors=False)
+        trace, names = await _delegation_trace(context, worker, replies)
+
+        assert worker.calls == []
+        assert await context.stream.history.get_events() == []
+        [rejection] = trace.events_of(ToolErrorEvent)
+        assert "objective" in str(rejection.error)
+        assert "Field required" in str(rejection.error)
+        converted = conversation_from_trace(
+            trace, question="Q", ground_truth="4", agent_name="Planner", subagents=names
+        )
+        assert converted == _expected(call, Turn("tool:task_Calculator", f"error: {rejection.error}"))
+
+    async def test_invalid_arguments_never_reach_the_worker(self, context: Context) -> None:
+        worker = TrackingConfig(TestConfig("2 + 2 = 5"))
+        call = ToolCallEvent("task_Calculator", arguments='{"objective": null}')
         trace, names, message = await _run_delegation(context, worker, call)
 
         assert worker.calls == []
         assert await context.stream.history.get_events() == []
         assert type(message) is ToolErrorEvent
         assert "objective" in str(message.error)
-        assert "Field required" in str(message.error)
+        assert "valid string" in str(message.error)
         converted = conversation_from_trace(
             trace, question="Q", ground_truth="4", agent_name="Planner", subagents=names
         )
-        # The span carries the original validation message, not the deep-copied context in TrackingConfig.
-        [rejection] = trace.events_of(ToolErrorEvent)
-        assert "objective" in str(rejection.error)
-        assert converted == _expected(call, Turn("tool:task_Calculator", f"error: {rejection.error}"))
+        assert converted == _expected(call, Turn("tool:task_Calculator", f"error: {message.error}"))
 
     async def test_denial_belongs_to_tool_not_worker(self, context: Context) -> None:
         worker = TrackingConfig(TestConfig("2 + 2 = 5"))

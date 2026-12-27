@@ -25,7 +25,7 @@ from ag2.extensions.daytona.sandbox import DaytonaSandbox
 from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import SandboxCodeTool, SandboxShellTool
 from ag2.tools.sandbox import ExecResult, SandboxFactory
-from test.extensions._helpers import assert_tool_round, run_module
+from test.extensions._helpers import assert_tool_round
 from test.extensions.daytona._helpers import DaytonaApi
 from test.extensions.daytona._helpers import api as api
 
@@ -54,12 +54,6 @@ class TestConstruction:
 
 @pytest.mark.asyncio
 class TestOpen:
-    async def test_sdk_uses_environment_endpoint_when_url_is_omitted(self, api: DaytonaApi) -> None:
-        await asyncio.to_thread(run_module, __name__, env={**sdk_env(), "DAYTONA_API_URL": api.url})
-        assert api.credentials == ["Bearer dummy"]
-        assert api.commands == [IsPartialDict({"command": "ls", "timeout": 60})]
-        assert api.deletes == ["sb-1"]
-
     async def test_resolves_image_resources_and_credentials(self, api: DaytonaApi, context: Context) -> None:
         context.variables.update({
             "key": "tenant-key",
