@@ -330,6 +330,10 @@ That is also why the callbacks your `answering` policy implies are supplied per 
 
 ### `MCPToolkit(server, *, middleware=(), answering=None)`
 
+To inspect a remote tool before using it, call `#!python await toolkit.schemas(context)` and read `#!python schema.function.output_schema` on each returned function schema. AG2 copies the server's `outputSchema` from `tools/list` without calling the tool. A missing declaration gives `#!python None`. On the modern protocol, an explicit `{}` stays empty.
+
+The schema describes the server's structured result. When a response includes both text and `structuredContent`, the agent still receives the text content block.
+
 | parameter | what it is for |
 |---|---|
 | `server` | a URL string, an `MCPServerConfig`, or an `MCPStdioServerConfig` |
