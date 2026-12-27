@@ -37,7 +37,14 @@ from ag2.exceptions import UnsupportedToolError
 from ag2.response import ResponseProto
 from ag2.tools.schemas import ToolSchema
 
-from .mappers import convert_messages, extract_reasoning, normalize_usage, response_proto_to_schema, tool_to_api
+from .mappers import (
+    convert_messages,
+    extract_completion_text,
+    extract_reasoning,
+    normalize_usage,
+    response_proto_to_schema,
+    tool_to_api,
+)
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh"]
 Modality = Literal["text", "audio"]
@@ -162,8 +169,8 @@ class OpenAIClient(LLMClient):
             if r := extract_reasoning(msg):
                 await context.send(ModelReasoning(r))
 
-            if c := msg.content:
-                model_msg = ModelMessage(c)
+            if text := extract_completion_text(msg):
+                model_msg = ModelMessage(text)
                 await context.send(model_msg)
 
             for call in msg.tool_calls or ():
@@ -220,9 +227,9 @@ class OpenAIClient(LLMClient):
                 if r := extract_reasoning(delta):
                     await context.send(ModelReasoning(r))
 
-                if c := delta.content:
-                    full_content += c
-                    await context.send(ModelMessageChunk(c))
+                if text := extract_completion_text(delta):
+                    full_content += text
+                    await context.send(ModelMessageChunk(text))
 
                 for tc in delta.tool_calls or []:
                     ix = tc.index
