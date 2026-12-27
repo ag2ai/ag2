@@ -4,11 +4,13 @@
 
 import pytest
 
+from ag2 import Agent, Context, tool
+from ag2.events import ToolCallEvent, ToolResultEvent
 from ag2.exceptions import ToolConflictError
-from ag2.tools import tool
+from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools.builtin import ToolSearchTool
-from ag2.tools.builtin.tool_search import TOOL_SEARCH_TOOL_NAME, ToolSearchToolSchema
-from ag2.tools.final import FunctionToolSchema
+from ag2.tools.builtin.tool_search import ToolSearchToolSchema
+from ag2.tools.types import FunctionToolSchema
 
 
 @tool
@@ -24,39 +26,55 @@ def get_stock_price(ticker: str) -> str:
 
 
 @pytest.mark.asyncio
-async def test_tool_search_default_mode_is_regex():
-    [search, *_] = await ToolSearchTool(get_weather).schemas(context=None)
-    assert isinstance(search, ToolSearchToolSchema)
-    assert search.type == TOOL_SEARCH_TOOL_NAME
-    assert search.mode == "regex"
+class TestToolSearchSchemas:
+    async def test_default_mode_is_regex(self, context: Context) -> None:
+        [search, _] = await ToolSearchTool(get_weather).schemas(context)
+
+        assert isinstance(search, ToolSearchToolSchema)
+        assert search.type == "tool_search"
+        assert search.mode == "regex"
+
+    async def test_bm25_mode(self, context: Context) -> None:
+        [search, _] = await ToolSearchTool(get_weather, mode="bm25").schemas(context)
+
+        assert isinstance(search, ToolSearchToolSchema)
+        assert search.mode == "bm25"
+
+    async def test_wrapped_tools_are_marked_deferred(self, context: Context) -> None:
+        [search, *wrapped] = await ToolSearchTool(get_weather, get_stock_price).schemas(context)
+
+        assert isinstance(search, ToolSearchToolSchema)
+        names: list[str] = []
+        for schema in wrapped:
+            assert isinstance(schema, FunctionToolSchema)
+            assert schema.defer_loading is True
+            names.append(schema.function.name)
+        assert sorted(names) == ["get_stock_price", "get_weather"]
 
 
-@pytest.mark.asyncio
-async def test_tool_search_bm25_mode():
-    [search, *_] = await ToolSearchTool(get_weather, mode="bm25").schemas(context=None)
-    assert search.mode == "bm25"
+def test_tool_search_name() -> None:
+    assert ToolSearchTool(get_weather).name == "tool_search"
 
 
-def test_tool_search_name():
-    assert ToolSearchTool(get_weather).name == TOOL_SEARCH_TOOL_NAME
-
-
-def test_tool_search_requires_at_least_one_tool():
+def test_tool_search_requires_at_least_one_tool() -> None:
     with pytest.raises(ValueError, match="at least one tool"):
         ToolSearchTool()
 
 
-@pytest.mark.asyncio
-async def test_wrapped_tools_are_marked_deferred():
-    schemas = await ToolSearchTool(get_weather, get_stock_price).schemas(context=None)
-
-    # first schema is the search tool itself, the rest are the deferred wrapped tools
-    assert isinstance(schemas[0], ToolSearchToolSchema)
-    wrapped = schemas[1:]
-    assert {s.function.name for s in wrapped} == {"get_weather", "get_stock_price"}
-    assert all(isinstance(s, FunctionToolSchema) and s.defer_loading for s in wrapped)
-
-
-def test_duplicate_wrapped_tool_names_raise():
-    with pytest.raises(ToolConflictError):
+def test_duplicate_wrapped_tool_names_raise() -> None:
+    with pytest.raises(ToolConflictError, match="get_weather"):
         ToolSearchTool(get_weather, get_weather)
+
+
+@pytest.mark.asyncio
+async def test_deferred_tool_can_still_be_called_by_name() -> None:
+    call = ToolCallEvent("get_weather", arguments='{"city": "Tokyo"}')
+    config = TrackingConfig(TestConfig(call, "Done"))
+    agent = Agent("weather", config=config, tools=[ToolSearchTool(get_weather, get_stock_price)])
+
+    await agent.ask("Weather in Tokyo?")
+
+    [initial, final] = config.calls
+    deferred = [schema for schema in initial.tools if isinstance(schema, FunctionToolSchema) and schema.defer_loading]
+    assert sorted(schema.function.name for schema in deferred) == ["get_stock_price", "get_weather"]
+    assert ToolResultEvent.from_call(call, "Tokyo: sunny") in final.messages
