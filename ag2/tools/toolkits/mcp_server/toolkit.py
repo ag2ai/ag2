@@ -180,7 +180,7 @@ async def _retry_call(
 class _MCPProxyTool(Tool):
     """A function-tool-shaped proxy that forwards calls to a remote MCP server."""
 
-    __slots__ = ("name", "schema", "_config", "_middleware", "_answering", "_remote_name")
+    __slots__ = ("name", "schema", "_config", "_middleware", "_answering", "_remote_name", "_source")
 
     declared_in_code = False
 
@@ -189,6 +189,7 @@ class _MCPProxyTool(Tool):
         config: AnyMCPConfig,
         raw_tool: MCPTool,
         *,
+        endpoint: str,
         tool_name_prefix: str = "",
         middleware: tuple[ToolMiddleware, ...] = (),
         answering: MCPAnswerPolicy,
@@ -199,6 +200,7 @@ class _MCPProxyTool(Tool):
         # Two names for one tool: the remote one the server knows, and the
         # (possibly prefixed) local one the agent and the LLM see.
         self._remote_name = raw_tool.name
+        self._source = f"mcp:{endpoint}:{raw_tool.name}"
         self.name = f"{tool_name_prefix}{raw_tool.name}"
         self.schema = FunctionToolSchema(
             function=FunctionDefinition(
@@ -225,8 +227,7 @@ class _MCPProxyTool(Tool):
             execution = _wrap_middleware(mw.on_tool_execution, execution)
 
         async def execute(event: "ToolCallEvent", context: "Context") -> None:
-            source = f"mcp:{_endpoint(_resolve_config(self._config, context))}:{self._remote_name}"
-            result = await execution(event.handled_by(source), context)
+            result = await execution(event.handled_by(self._source), context)
             await context.send(result)
 
         # ``Event.field == value`` builds a Condition at runtime; mypy sees ``bool``.
@@ -234,9 +235,8 @@ class _MCPProxyTool(Tool):
 
     async def __call__(self, event: "ToolCallEvent", context: "Context") -> "ToolResultEvent | ToolErrorEvent":
         try:
-            resolved = _resolve_config(self._config, context)
             answerer = InputRequestAnswerer(self._answering, context)
-            async with _mcp_session(resolved, **answerer.session_kwargs()) as session:
+            async with _mcp_session(self._config, **answerer.session_kwargs()) as session:
                 result = await self._call(session, event, answerer)
 
         except Exception as e:
@@ -387,7 +387,8 @@ class MCPToolkit(Toolkit):
             if runaway is not None:
                 raise RuntimeError(runaway)
 
-            # All already resolved (Variable -> concrete) by _resolve_config above.
+            # The approval source and every call use the same discovery snapshot.
+            endpoint = _endpoint(resolved)
             allowed = resolved.allowed_tools
             blocked = set(resolved.blocked_tools or [])  # type: ignore[arg-type]
             prefix: str = resolved.tool_name_prefix  # type: ignore[assignment]
@@ -404,6 +405,7 @@ class MCPToolkit(Toolkit):
                 proxy = _MCPProxyTool(
                     config=resolved,
                     raw_tool=raw,
+                    endpoint=endpoint,
                     tool_name_prefix=prefix,
                     middleware=self._middleware,
                     answering=self.answering,
@@ -519,46 +521,33 @@ def _resolve_value(value: Any, context: "Context") -> Any:
 
 
 def _endpoint(config: AnyMCPConfig) -> str:
-    """Which server a resolved ``config`` reaches, without the secrets a URL, headers, or env may carry.
+    """Identify the resolved connection, not its display name or tool filters.
 
-    An HTTP server is its URL minus credentials and query, plus a digest when
-    credentials, headers, query parameters, or proxy settings distinguish it.
-    A stdio server is its command plus a digest of its arguments, working
-    directory, and environment variables.
+    Fingerprint even plain HTTP connections: a legacy URL-only approval cannot
+    be attributed to a particular set of credentials after an upgrade.
     """
     if isinstance(config, MCPStdioServerConfig):
-        argv = config.args if isinstance(config.args, list) else []
-        cwd = str(config.cwd) if config.cwd is not None else None
-        env = sorted(config.env.items()) if isinstance(config.env, dict) else None
-        payload = json.dumps({"args": argv, "cwd": cwd, "env": env}, separators=(",", ":"))
-        digest = hashlib.sha256(payload.encode()).hexdigest()[:16]
-        return f"{config.command}#{digest}"
+        base = str(config.command)
+        settings: dict[str, object] = {
+            "args": config.args,
+            "cwd": str(config.cwd) if config.cwd is not None else None,
+            "env": config.env,
+        }
+    else:
+        url = urlsplit(str(config.server_url))
+        userinfo, _, hostport = url.netloc.rpartition("@")
+        base = f"{url.scheme}://{hostport}{url.path}"
+        # _resolve_config has already applied the Authorization header precedence.
+        headers = config.headers if isinstance(config.headers, dict) else {}
+        settings = {
+            "userinfo": userinfo,
+            "query": url.query,
+            "headers": sorted((name.lower(), value) for name, value in headers.items()),
+            "proxy": config.proxy,
+        }
 
-    url = urlsplit(str(config.server_url))
-    userinfo, _, hostport = url.netloc.rpartition("@")
-    base = f"{url.scheme}://{hostport}{url.path}"
-
-    headers: dict[str, str] = {}
-    if isinstance(config.headers, dict):
-        headers = {k.lower(): v for k, v in config.headers.items()}
-    if isinstance(config.authorization_token, str) and config.authorization_token and "authorization" not in headers:
-        headers["authorization"] = f"Bearer {config.authorization_token}"
-
-    extra: dict[str, Any] = {}
-    if userinfo:
-        extra["userinfo"] = userinfo
-    if url.query:
-        extra["query"] = url.query
-    if headers:
-        extra["headers"] = sorted(headers.items())
-    if config.proxy:
-        extra["proxy"] = config.proxy
-
-    if not extra:
-        return base
-    payload = json.dumps(extra, sort_keys=True, separators=(",", ":"))
-    digest = hashlib.sha256(payload.encode()).hexdigest()[:16]
-    return f"{base}#{digest}"
+    payload = json.dumps(settings, sort_keys=True, separators=(",", ":"))
+    return f"{base}#{hashlib.sha256(payload.encode()).hexdigest()}"
 
 
 def _resolve_config(config: AnyMCPConfig, context: "Context") -> AnyMCPConfig:

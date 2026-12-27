@@ -10,6 +10,7 @@ serving on a socket needs ``uvicorn``, and its skip guard would take the rest do
 
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
 import pytest
 
@@ -20,8 +21,7 @@ from ag2.events import ToolCallEvent
 from ag2.mcp import MCPServer, mcp_tool
 from ag2.middleware import approval_required
 from ag2.testing import TestConfig
-from ag2.tools import MCPServerConfig, MCPStdioServerConfig, MCPToolkit
-from ag2.tools.toolkits.mcp_server.toolkit import _endpoint
+from ag2.tools import MCPServerConfig, MCPToolkit
 from test._helpers import ScriptedHuman
 from test._serving import serving
 
@@ -42,6 +42,17 @@ async def serving_tool(name: str, runs: list[str]) -> AsyncGenerator[str]:
     served = MCPServer(Agent("served", config=TestConfig("unused")), tools=[remote], path="/mcp")
     async with serving(served) as base_url:
         yield f"{base_url}/mcp/"
+
+
+async def _ping_across_turns(first: MCPServerConfig, second: MCPServerConfig) -> int:
+    """Keep the conversation and tool name fixed; only change the connection."""
+    human = ScriptedHuman("always")
+    agent = Agent("", config=TestConfig(ToolCallEvent("ping"), "done", ToolCallEvent("ping"), "done"))
+    reply = await agent.ask("Ping", tools=[MCPToolkit(first, middleware=[approval_required()])], hitl_hook=human)
+    assert "private-" not in str(reply.context.variables)
+    human.answer = "n"
+    await reply.ask("Ping again", tools=[MCPToolkit(second, middleware=[approval_required()])], hitl_hook=human)
+    return human.questions
 
 
 @pytest.mark.asyncio
@@ -160,61 +171,35 @@ class TestMCPToolSharingAName:
         assert runs == ["local"]
         assert human.questions == 2
 
-    async def test_always_for_one_mcp_token_does_not_approve_another_token_on_same_url(self) -> None:
+    @pytest.mark.parametrize("change", ["token", "header", "query", "userinfo"])
+    async def test_always_asks_again_when_http_connection_changes(self, change: str) -> None:
         runs: list[str] = []
-
-        async with serving_tool("run_sql", runs) as url:
-            dev_kit = MCPToolkit(
-                MCPServerConfig(server_url=url, authorization_token="dev-token", tool_name_prefix="dev_"),
-                middleware=[approval_required()],
+        async with serving_tool("ping", runs) as url:
+            address = f"{url}?tenant=private-query"
+            first = MCPServerConfig(
+                server_url=address,
+                authorization_token="private-token",
+                headers={"X-Tenant": "private-header"},
             )
-            prod_kit = MCPToolkit(
-                MCPServerConfig(server_url=url, authorization_token="prod-token", tool_name_prefix="prod_"),
-                middleware=[approval_required()],
-            )
-            agent = Agent(
-                "",
-                tools=[dev_kit, prod_kit],
-                config=TestConfig(
-                    ToolCallEvent(name="dev_run_sql", arguments="{}"),
-                    ToolCallEvent(name="prod_run_sql", arguments="{}"),
-                    "done",
-                ),
-            )
-            answers = iter(["always", "n"])
-            questions = 0
+            second = {
+                "token": replace(first, authorization_token="other-token"),
+                "header": replace(first, headers={"X-Tenant": "other-header"}),
+                "query": replace(first, server_url=f"{url}?tenant=other-query"),
+                "userinfo": replace(first, server_url=address.replace("://", "://other-user@")),
+            }[change]
+            questions = await _ping_across_turns(first, second)
 
-            def human(_event: object) -> str:
-                nonlocal questions
-                questions += 1
-                return next(answers)
-
-            await agent.ask("Run SQL", hitl_hook=human)
-
-        assert runs == ["run_sql"]
         assert questions == 2
+        assert runs == ["ping"]
 
+    async def test_always_recognizes_equivalent_http_headers(self) -> None:
+        runs: list[str] = []
+        async with serving_tool("ping", runs) as url:
+            first = MCPServerConfig(server_url=url, authorization_token="private-token", headers={"X-Tenant": "one"})
+            second = MCPServerConfig(
+                server_url=url, headers={"authorization": "Bearer private-token", "x-tenant": "one"}
+            )
+            questions = await _ping_across_turns(first, second)
 
-def test_mcp_endpoint_distinguishes_env_cwd_headers_and_tokens_without_leaking_secrets() -> None:
-    stdio_dev = _endpoint(MCPStdioServerConfig(command="python", args=["srv.py"], env={"DB": "dev-secret"}))
-    stdio_prod = _endpoint(MCPStdioServerConfig(command="python", args=["srv.py"], env={"DB": "prod-secret"}))
-    stdio_cwd = _endpoint(
-        MCPStdioServerConfig(command="python", args=["srv.py"], env={"DB": "dev-secret"}, cwd="/srv/prod")
-    )
-    assert stdio_dev != stdio_prod
-    assert stdio_dev != stdio_cwd
-    assert "dev-secret" not in stdio_dev
-    assert "prod-secret" not in stdio_prod
-
-    http_dev = _endpoint(MCPServerConfig(server_url="https://mcp.example.com/mcp", authorization_token="dev-tok"))
-    http_prod = _endpoint(MCPServerConfig(server_url="https://mcp.example.com/mcp", authorization_token="prod-tok"))
-    http_hdr = _endpoint(MCPServerConfig(server_url="https://mcp.example.com/mcp", headers={"X-Tenant": "acme"}))
-    http_same_hdr_case = _endpoint(
-        MCPServerConfig(server_url="https://mcp.example.com/mcp", headers={"authorization": "Bearer dev-tok"})
-    )
-    assert http_dev != http_prod
-    assert http_dev != http_hdr
-    assert http_dev == http_same_hdr_case
-    assert "dev-tok" not in http_dev
-    assert "prod-tok" not in http_prod
-    assert "acme" not in http_hdr
+        assert questions == 1
+        assert runs == ["ping", "ping"]
