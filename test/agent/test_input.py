@@ -4,25 +4,19 @@
 
 import pytest
 
-from ag2 import Agent
-from ag2.events import TextInput
-from ag2.testing import TestConfig
+from ag2 import Agent, TextInput
+from ag2.events import ModelRequest
+from ag2.testing import TestConfig, TrackingConfig
 
 
-@pytest.mark.asyncio()
-async def test_agent_ask_accepts_text_input() -> None:
-    agent = Agent("", config=TestConfig("result"))
+@pytest.mark.asyncio
+async def test_agent_and_reply_forward_text_input_with_metadata() -> None:
+    config = TrackingConfig(TestConfig("first", "second"))
+    agent = Agent("chat", config=config)
 
-    reply = await agent.ask(TextInput("Hi!"))
+    reply = await agent.ask(TextInput("Hi!", metadata={"language": "en"}))
+    await reply.ask(TextInput("Bonjour!", metadata={"language": "fr"}))
 
-    assert reply.body == "result"
-
-
-@pytest.mark.asyncio()
-async def test_turn_ask_accepts_text_input() -> None:
-    agent = Agent("", config=TestConfig("first", "second"))
-
-    reply = await agent.ask("Hi!")
-    reply = await reply.ask(TextInput("Follow up"))
-
-    assert reply.body == "second"
+    first, second = config.calls
+    assert first.messages == (ModelRequest([TextInput("Hi!", metadata={"language": "en"})]),)
+    assert second.messages[-1] == ModelRequest([TextInput("Bonjour!", metadata={"language": "fr"})])
