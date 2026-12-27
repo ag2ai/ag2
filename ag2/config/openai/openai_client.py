@@ -162,7 +162,8 @@ class OpenAIClient(LLMClient):
             if r := extract_reasoning(msg):
                 await context.send(ModelReasoning(r))
 
-            if c := msg.content:
+            # A Structured Outputs refusal comes with no content; it is the reply.
+            if c := msg.content or msg.refusal:
                 model_msg = ModelMessage(c)
                 await context.send(model_msg)
 
@@ -220,7 +221,7 @@ class OpenAIClient(LLMClient):
                 if r := extract_reasoning(delta):
                     await context.send(ModelReasoning(r))
 
-                if c := delta.content:
+                if c := delta.content or delta.refusal:
                     full_content += c
                     await context.send(ModelMessageChunk(c))
 

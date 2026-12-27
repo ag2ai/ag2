@@ -22,8 +22,10 @@ from openai.types.responses import (
     ResponseIncompleteEvent,
     ResponseOutputItemDoneEvent,
     ResponseOutputMessage,
+    ResponseOutputRefusal,
     ResponseOutputText,
     ResponseReasoningItem,
+    ResponseRefusalDeltaEvent,
     ResponseShellCallCommandDeltaEvent,
     ResponseShellCallOutputContentDeltaEvent,
     ResponseStreamEvent,
@@ -270,6 +272,10 @@ class OpenAIResponsesClient(LLMClient):
                     if isinstance(part, ResponseOutputText) and part.text:
                         model_msg = ModelMessage(part.text)
                         await context.send(model_msg)
+                    # A Structured Outputs refusal carries no output_text; it is the reply.
+                    elif isinstance(part, ResponseOutputRefusal) and part.refusal:
+                        model_msg = ModelMessage(part.refusal)
+                        await context.send(model_msg)
 
             elif isinstance(item, ResponseFunctionToolCall):
                 calls.append(
@@ -347,7 +353,7 @@ class OpenAIResponsesClient(LLMClient):
         shell_calls = ShellCallTracker()
 
         async for event in response_stream:
-            if isinstance(event, ResponseTextDeltaEvent):
+            if isinstance(event, ResponseTextDeltaEvent | ResponseRefusalDeltaEvent):
                 full_content += event.delta
                 await context.send(ModelMessageChunk(event.delta))
 
