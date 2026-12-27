@@ -7,7 +7,7 @@
 import contextvars
 import logging
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,11 +15,11 @@ from a2a.server.agent_execution import RequestContext
 from a2a.server.events import EventQueue
 from a2a.types import Message, Part, TaskState
 
+from ag2._peer_variables import export_peer_variables
 from ag2.a2a.executor import AgentExecutor, _TaskWriter
 from ag2.a2a.extension import CONTEXT_UPDATE_METADATA_KEY
 from ag2.a2a.mappers import ParsedMessage, struct_to_dict
 from ag2.agent import Agent
-from ag2.context import strip_reserved_variables
 from ag2.events import BaseEvent
 from ag2.stream import MemoryStream
 
@@ -320,7 +320,7 @@ class A2UIAgentExecutor(AgentExecutor):
         writer: _TaskWriter,
         prose_text: str,
         a2ui_messages: list[ServerToClientMessage],
-        final_variables: dict[str, Any],
+        final_variables: Mapping[str, Any],
     ) -> Message | None:
         """Build a finalization message that splits prose from A2UI messages.
 
@@ -337,7 +337,7 @@ class A2UIAgentExecutor(AgentExecutor):
         if a2ui_messages:
             parts.extend(create_a2ui_parts(a2ui_messages))
 
-        outgoing = strip_reserved_variables(final_variables, source="an outgoing A2UI response", warn=False)
+        outgoing = export_peer_variables(final_variables)
         if not parts and not outgoing:
             return None
 

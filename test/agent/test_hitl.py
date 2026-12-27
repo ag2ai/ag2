@@ -6,20 +6,12 @@ import asyncio
 import copy
 import pickle
 import threading
-import time
-from collections.abc import Awaitable, Callable
-from unittest.mock import MagicMock
+from collections.abc import Callable
 
 import pytest
 
-from ag2 import Agent, Context
-from ag2.events import (
-    HumanInputRequest,
-    HumanMessage,
-    ToolCallEvent,
-    ToolCallsEvent,
-    ToolResultsEvent,
-)
+from ag2 import Agent, Context, MemoryStream, tool
+from ag2.events import HumanInputRequest, HumanMessage, ToolCallEvent, ToolCallsEvent, ToolResultEvent, ToolResultsEvent
 from ag2.exceptions import (
     HumanInputError,
     HumanInputFailedError,
@@ -27,543 +19,261 @@ from ag2.exceptions import (
     HumanInputTimeoutError,
 )
 from ag2.history import HUMAN_INPUT_ABANDONED_TOOL_RESULT
+from ag2.hitl import HumanHook
 from ag2.middleware import approval_required
-from ag2.stream import MemoryStream
-from ag2.testing import TestConfig
-from ag2.tools import tool
+from ag2.testing import Gate, TestConfig, TrackingConfig
 from ag2.tools.subagents import subagent_tool
 
 
-@pytest.fixture()
-def test_config() -> TestConfig:
-    return TestConfig(
-        ToolCallEvent(name="my_tool"),
-        "result",
-    )
+async def ask_human(ctx: Context) -> str:
+    return await ctx.input("Proceed?", timeout=1.0)
 
 
-@pytest.mark.asyncio()
-async def test_sync_hitl(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    async def my_tool(ctx: Context) -> str:
-        mock(await ctx.input("Say smth", timeout=1.0))
-        return ""
+def answer(event: HumanInputRequest) -> HumanMessage:
+    return HumanMessage(f"Answer to {event.content}")
 
-    def hitl_hook(event: HumanInputRequest) -> HumanMessage:
-        mock.hitl(event.content)
-        return HumanMessage("answer")
 
-    agent = Agent(
-        "",
-        config=test_config,
-        tools=[my_tool],
-        hitl_hook=hitl_hook,
-    )
+async def async_answer(event: HumanInputRequest) -> HumanMessage:
+    return answer(event)
 
-    await agent.ask("Hi!")
 
-    mock.assert_called_once_with("answer")
-    mock.hitl.assert_called_once_with("Say smth")
-
-
-@pytest.mark.asyncio()
-async def test_async_hitl(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    async def my_tool(ctx: Context) -> str:
-        mock(await ctx.input("Say smth", timeout=1.0))
-        return ""
-
-    async def hitl_hook(event: HumanInputRequest) -> HumanMessage:
-        return HumanMessage("answer")
-
-    agent = Agent(
-        "",
-        config=test_config,
-        tools=[my_tool],
-        hitl_hook=hitl_hook,
-    )
-
-    await agent.ask("Hi!")
-
-    mock.assert_called_once_with("answer")
-
-
-@pytest.mark.asyncio()
-async def test_hitl_decorator(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    async def my_tool(ctx: Context) -> str:
-        mock(await ctx.input("Say smth", timeout=1.0))
-        return ""
-
-    agent = Agent(
-        "",
-        config=test_config,
-        tools=[my_tool],
-    )
-
-    @agent.hitl_hook
-    def hitl_hook(event: HumanInputRequest) -> HumanMessage:
-        return HumanMessage("answer")
-
-    await agent.ask("Hi!")
-
-    mock.assert_called_once_with("answer")
-
-
-@pytest.mark.asyncio()
-async def test_hitl_decorator_override(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    async def my_tool(ctx: Context) -> str:
-        mock(await ctx.input("Say smth", timeout=1.0))
-        return ""
-
-    agent = Agent(
-        "",
-        config=test_config,
-        tools=[my_tool],
-    )
-
-    @agent.hitl_hook
-    def overridden_hook(event: HumanInputRequest) -> HumanMessage:
-        return HumanMessage("wrong")
-
-    with pytest.warns(RuntimeWarning):
-
-        @agent.hitl_hook
-        def hitl_hook(event: HumanInputRequest) -> HumanMessage:
-            return HumanMessage("answer")
-
-    await agent.ask("Hi!")
-
-    mock.assert_called_once_with("answer")
-
-
-@pytest.mark.asyncio()
-async def test_hitl_not_set(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    async def my_tool(ctx: Context) -> str:
-        try:
-            await ctx.input("Say smth", timeout=1.0)
-        except HumanInputNotProvidedError:
-            mock()
-        return ""
-
-    agent = Agent(
-        "",
-        config=test_config,
-        tools=[my_tool],
-    )
-
-    await agent.ask("Hi!")
-
-    mock.assert_called_once()
-
-
-# Timeouts the tests below rely on. Small enough that the suite pays
-# milliseconds for them, and far enough apart that a slow CI box does not
-# flip which one wins.
-IMPATIENT = 0.05
-SLOWER_THAN_TIMEOUT = 1.0
-
-
-class ApprovalQueueDownError(RuntimeError):
-    """Stands in for the application's own machinery failing."""
-
-
-def _lenient(tool_name: str, arguments: str = "{}") -> TestConfig:
-    """One tool call, then an answer, from a double that does not re-raise.
-
-    ``TestConfig`` re-raises any ``ToolErrorEvent`` in the history by default, so
-    a turn appears to fail under it whenever anything on the tool path raises —
-    which hides whether *this* failure ends the turn or is quietly recorded as a
-    tool result and answered around.
-    """
-    return TestConfig(
-        ToolCallEvent(name=tool_name, arguments=arguments),
-        "done",
-        raise_tool_errors=False,
-    )
-
-
-@pytest.mark.asyncio()
-class TestChannelFailureEndsTheTurn:
-    """A question that never reached a human is not a tool that failed.
-
-    Tool execution records a raising tool as a ``ToolErrorEvent`` and lets the
-    turn carry on. Doing that to a human-input failure hands the model a
-    traceback where an answer should be, and the caller a turn that reports
-    success — so the model is free to route around an approval nobody was
-    actually asked for.
-    """
-
-    async def test_a_missing_hook_ends_the_turn(self) -> None:
-        executed = MagicMock()
-
-        async def my_tool(ctx: Context) -> str:
-            await ctx.input("Say smth", timeout=1.0)
-            executed()
-            return ""
-
-        agent = Agent("", config=_lenient("my_tool"), tools=[my_tool])
-
-        with pytest.raises(HumanInputNotProvidedError):
-            await agent.ask("Hi!")
-
-        executed.assert_not_called()
-
-    async def test_a_failing_hook_ends_the_turn_carrying_its_cause(self) -> None:
-        """One type out, the hook's own exception kept on ``cause``.
-
-        Callers branch on what broke without every catch site downstream having
-        to recognise an exception type it has never heard of.
-        """
-
-        async def my_tool(ctx: Context) -> str:
-            return await ctx.input("Say smth", timeout=1.0)
-
-        def hitl_hook(event: HumanInputRequest) -> HumanMessage:
-            raise ApprovalQueueDownError("approval queue unreachable")
-
-        agent = Agent("", config=_lenient("my_tool"), tools=[my_tool], hitl_hook=hitl_hook)
-
-        with pytest.raises(HumanInputFailedError) as caught:
-            await agent.ask("Hi!")
-
-        assert isinstance(caught.value.cause, ApprovalQueueDownError)
-        assert isinstance(caught.value.__cause__, ApprovalQueueDownError)
-
-    async def test_nobody_answering_in_time_ends_the_turn(self) -> None:
-        """A hook that never answers is nobody answering, not a slow tool.
-
-        The hook runs inline inside the send, so a timeout that only covers the
-        waiting never fires at all — and a hook that hangs hangs the turn.
-        """
-        executed = MagicMock()
-
-        async def my_tool(ctx: Context) -> str:
-            await ctx.input("Say smth", timeout=IMPATIENT)
-            executed()
-            return ""
-
-        async def hitl_hook(event: HumanInputRequest) -> HumanMessage:
-            # Longer than the timeout, short enough that a regression costs a
-            # second rather than hanging CI.
-            await asyncio.sleep(SLOWER_THAN_TIMEOUT)
-            return HumanMessage("too late")
-
-        agent = Agent("", config=_lenient("my_tool"), tools=[my_tool], hitl_hook=hitl_hook)
-
-        with pytest.raises(HumanInputTimeoutError):
-            await agent.ask("Hi!")
-
-        executed.assert_not_called()
-
-    async def test_a_hook_raising_its_own_timeout_is_not_read_as_nobody_answering(self) -> None:
-        """Two different failures that happen to share an exception type.
-
-        A hook whose own call timed out did reach the channel and got an error
-        back; nobody answering is the deadline expiring on this side. Telling
-        them apart by type alone cannot work, so the classification happens
-        where the difference is still visible.
-        """
-
-        async def my_tool(ctx: Context) -> str:
-            return await ctx.input("Say smth", timeout=SLOWER_THAN_TIMEOUT)
-
-        def hitl_hook(event: HumanInputRequest) -> HumanMessage:
-            raise TimeoutError("our own upstream call timed out")
-
-        agent = Agent("", config=_lenient("my_tool"), tools=[my_tool], hitl_hook=hitl_hook)
-
-        with pytest.raises(HumanInputFailedError) as caught:
-            await agent.ask("Hi!")
-
-        assert isinstance(caught.value.cause, TimeoutError)
-
-    async def test_a_late_answer_does_not_release_a_gated_tool(self) -> None:
-        """``approval_required``'s timeout is a control, so it has to bind."""
-        executed = MagicMock()
-
-        async def my_tool() -> str:
-            executed()
-            return ""
-
-        async def hitl_hook(event: HumanInputRequest) -> HumanMessage:
-            await asyncio.sleep(SLOWER_THAN_TIMEOUT)
-            return HumanMessage("y")
-
-        agent = Agent(
-            "",
-            config=_lenient("my_tool"),
-            tools=[tool(my_tool, middleware=[approval_required(timeout=IMPATIENT)])],
-            hitl_hook=hitl_hook,
-        )
-
-        with pytest.raises(HumanInputTimeoutError):
-            await agent.ask("Hi!")
-
-        executed.assert_not_called()
-
-    async def test_the_failure_reaches_a_middleware_asking_on_a_tools_behalf(self) -> None:
-        """``approval_required`` asks from around the tool, not from inside it.
-
-        A different catch site in the executor, and the one that matters most:
-        an approval that could not be requested must not read as the tool
-        failing, or the model is invited to try another way.
-        """
-        executed = MagicMock()
-
-        async def my_tool() -> str:
-            executed()
-            return ""
-
-        agent = Agent(
-            "",
-            config=_lenient("my_tool"),
-            tools=[tool(my_tool, middleware=[approval_required()])],
-        )
-
-        with pytest.raises(HumanInputNotProvidedError):
-            await agent.ask("Hi!")
-
-        executed.assert_not_called()
-
-    async def test_a_tool_reraising_as_its_own_error_still_ends_the_turn(self) -> None:
-        """The signal is a type, so nothing has to remember to preserve a tag.
-
-        A tag hung on whatever the hook threw is gone the moment anything in
-        between wraps it; a subclass of ``HumanInputError`` raised deliberately
-        is a decision, not an accident.
-        """
-
-        async def my_tool(ctx: Context) -> str:
-            try:
-                return await ctx.input("Say smth", timeout=1.0)
-            except HumanInputNotProvidedError as exc:
-                raise HumanInputFailedError(exc) from exc
-
-        agent = Agent("", config=_lenient("my_tool"), tools=[my_tool])
-
-        with pytest.raises(HumanInputFailedError):
-            await agent.ask("Hi!")
-
-    async def test_a_tool_that_handles_missing_input_still_decides_for_itself(self) -> None:
-        """Propagating is the default, not a veto: catching it still works."""
-        handled = MagicMock()
-
-        async def my_tool(ctx: Context) -> str:
-            try:
-                await ctx.input("Say smth", timeout=1.0)
-            except HumanInputNotProvidedError:
-                handled()
-            return "carried on"
-
-        agent = Agent("", config=_lenient("my_tool"), tools=[my_tool])
+@pytest.mark.asyncio
+class TestHumanInput:
+    @pytest.mark.parametrize("hook", [answer, async_answer])
+    async def test_tool_receives_answer_to_its_question(self, hook: HumanHook) -> None:
+        call = ToolCallEvent(name="ask_human")
+        config = TrackingConfig(TestConfig(call, "done"))
+        agent = Agent("test", config=config, tools=[ask_human], hitl_hook=hook)
 
         await agent.ask("Hi!")
 
-        handled.assert_called_once()
+        _, follow_up = config.calls
+        assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, "Answer to Proceed?")])
+
+    async def test_decorator_warns_and_replaces_the_previous_hook(self) -> None:
+        original_call = ToolCallEvent(name="ask_human")
+        replacement_call = ToolCallEvent(name="ask_human")
+        config = TrackingConfig(TestConfig(original_call, "done", replacement_call, "done"))
+        agent = Agent("test", config=config, tools=[ask_human])
+
+        @agent.hitl_hook
+        def original(event: HumanInputRequest) -> HumanMessage:
+            return HumanMessage("first")
+
+        reply = await agent.ask("Hi!")
+        with pytest.warns(RuntimeWarning, match="already set HITL hook"):
+            agent.hitl_hook(answer)
+        await reply.ask("Again")
+
+        _, first, _, second = config.calls
+        assert first.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(original_call, "first")])
+        assert second.messages[-1] == ToolResultsEvent([
+            ToolResultEvent.from_call(replacement_call, "Answer to Proceed?")
+        ])
 
 
-def _asking_tool() -> "tuple[Callable[[Context], Awaitable[str]], MagicMock]":
-    """A tool that asks a human, and a spy on whether it ever got past the asking."""
-    executed = MagicMock()
-
-    async def ask_human(ctx: Context) -> str:
-        answer = await ctx.input("Say smth", timeout=1.0)
-        executed()
-        return answer
-
-    return ask_human, executed
+class ApprovalQueueDownError(RuntimeError):
+    """The application's approval channel failed."""
 
 
-@pytest.mark.asyncio()
-async def test_a_delegated_question_nobody_can_answer_ends_the_parent_turn() -> None:
-    """A sub-agent's unanswerable question is the same failure one level down.
-
-    Delegation turns a child's exception into the delegating tool's output, so
-    without this the parent's model reads "the subtask failed" and is invited to
-    find another way to the same effect.
-    """
-    ask_human, executed = _asking_tool()
-    child = Agent("child", config=_lenient("ask_human"), tools=[ask_human])
-    parent = Agent(
-        "parent",
-        config=_lenient("delegate", '{"objective": "ask the human"}'),
-        tools=[subagent_tool(child, name="delegate", description="delegate to the child")],
-    )
-
-    with pytest.raises(HumanInputNotProvidedError):
-        await parent.ask("Hi!")
-
-    executed.assert_not_called()
+def lenient_config(tool_name: str, arguments: str = "{}") -> TestConfig:
+    # Let the model answer around ordinary tool errors. Otherwise TestConfig itself
+    # re-raises them, masking a failure to abort the turn at the human-input boundary.
+    return TestConfig(ToolCallEvent(name=tool_name, arguments=arguments), "done", raise_tool_errors=False)
 
 
-@pytest.mark.asyncio()
-async def test_the_unanswered_call_is_closed_and_the_next_turn_works() -> None:
-    """Ending the turn must not poison the conversation it ended.
-
-    The failure escapes between a tool call and its result, so history is left
-    holding an assistant tool-call nothing answers — a shape providers reject.
-    Anything that reuses a stream (a ``stream=`` passed twice, an ACP or MCP
-    session) would then fail on its *next* turn for a reason unrelated to the
-    one it was told about.
-    """
-    asked = MagicMock()
-
-    async def ask_human(ctx: Context) -> str:
-        asked()
-        return await ctx.input("Say smth", timeout=1.0)
-
-    agent = Agent("", config=_lenient("ask_human"), tools=[ask_human])
-    stream = MemoryStream()
-
-    with pytest.raises(HumanInputNotProvidedError):
-        await agent.ask("Hi!", stream=stream)
-
-    events = list(await stream.history.get_events())
-    called = {call.id for event in events if isinstance(event, ToolCallsEvent) for call in event.calls}
-    answered = {result.parent_id for event in events if isinstance(event, ToolResultsEvent) for result in event.results}
-    assert called and called == answered
-
-    # The stand-in says what happened rather than pretending the call never
-    # ran — the model reads it on the next turn.
-    stand_in = next(
-        result
-        for event in events
-        if isinstance(event, ToolResultsEvent)
-        for result in event.results
-        if result.parent_id in called
-    )
-    assert stand_in.result.parts[0].content == HUMAN_INPUT_ABANDONED_TOOL_RESULT
-
-    # A second turn on the same history is served an answered transcript, so
-    # it runs to completion instead of dying on the wreckage of the first.
-    agent.config = TestConfig("recovered", raise_tool_errors=False)
-    assert (await agent.ask("Still there?", stream=stream)).body == "recovered"
-    asked.assert_called_once()
-
-
-@pytest.mark.asyncio()
-class TestSiblingToolsStopWithTheTurn:
-    """The other calls in the batch do not outlive the turn they were part of.
-
-    ``asyncio.gather`` propagates the first exception but leaves its siblings
-    running detached. Nothing was watching them any more, so a side effect would
-    land after the caller had already been told the turn failed — and its result
-    would be written into a history that had already been repaired.
-
-    A sync tool runs in a thread and cannot be cancelled, so the guarantee has a
-    seam; the second test says exactly where it is and what survives it.
-    """
-
-    async def test_a_sibling_does_not_run_on_after_the_caller_is_told(self) -> None:
-        side_effects: list[str] = []
-
-        async def ask_human(ctx: Context) -> str:
-            return await ctx.input("Say smth", timeout=1.0)
-
-        async def slow_side_effect() -> str:
-            await asyncio.sleep(0.2)
-            side_effects.append("ran")
-            return "done"
-
-        agent = Agent(
-            "",
-            config=TestConfig(
-                [ToolCallEvent(name="ask_human"), ToolCallEvent(name="slow_side_effect")],
-                "done",
-                raise_tool_errors=False,
-            ),
-            tools=[ask_human, slow_side_effect],
-        )
+@pytest.mark.asyncio
+class TestChannelFailureEndsTheTurn:
+    async def test_missing_hook_prevents_a_second_model_call(self) -> None:
+        config = TrackingConfig(lenient_config("ask_human"))
+        agent = Agent("test", config=config, tools=[ask_human])
 
         with pytest.raises(HumanInputNotProvidedError):
             await agent.ask("Hi!")
 
-        # Long enough that the sibling would have finished had it been left to
-        # run; the assertion is that it was stopped, not that it was slow.
-        await asyncio.sleep(0.3)
-        assert side_effects == []
+        assert len(config.calls) == 1
 
-    async def test_a_sync_sibling_is_still_never_owed_a_result(self) -> None:
-        """The one case the cancellation cannot reach, pinned to what it does promise.
+    @pytest.mark.parametrize("error", [ApprovalQueueDownError("queue unavailable"), TimeoutError("upstream timeout")])
+    async def test_hook_failure_including_its_own_timeout_keeps_the_cause(self, error: Exception) -> None:
+        def fail(event: HumanInputRequest) -> HumanMessage:
+            raise error
 
-        A sync tool runs in a worker thread, and a thread cannot be cancelled:
-        the side effect below lands after the caller has been told. What the turn
-        does guarantee is that nothing the thread produces is ever used — its
-        result reaches neither the stream nor the repaired history, so the model
-        never reads an answer to a turn that had already failed.
-        """
-        finished: list[str] = []
-        started = threading.Event()
-        done = threading.Event()
+        agent = Agent("test", config=lenient_config("ask_human"), tools=[ask_human], hitl_hook=fail)
 
-        async def ask_human(ctx: Context) -> str:
-            # Fail only once the sibling is demonstrably *inside* its thread.
-            # The seam is a thread already running that nothing can stop; a
-            # hand-off cancelled before the worker picked it up is a different
-            # (and happier) outcome, and on a loaded machine that is the one
-            # that happens. Waiting on the real signal pins the seam instead of
-            # racing the OS scheduler for it.
-            await asyncio.to_thread(started.wait, 5)
-            return await ctx.input("Say smth", timeout=1.0)
+        with pytest.raises(HumanInputFailedError) as caught:
+            await agent.ask("Hi!")
 
-        def slow_side_effect() -> str:
-            """A plain sync tool, so it runs off the event loop."""
-            started.set()
-            time.sleep(0.2)
-            finished.append("ran")
-            done.set()
+        assert caught.value.cause is error
+        assert caught.value.__cause__ is error
+
+    @pytest.mark.timeout(5)
+    async def test_question_deadline_cancels_the_waiting_hook(self) -> None:
+        gate = Gate()
+
+        async def ask_quickly(ctx: Context) -> str:
+            return await ctx.input("Proceed?", timeout=0.05)
+
+        async def wait_for_answer(event: HumanInputRequest) -> HumanMessage:
+            await gate.pause()
+            return HumanMessage("too late")
+
+        agent = Agent("test", config=lenient_config("ask_quickly"), tools=[ask_quickly], hitl_hook=wait_for_answer)
+
+        with pytest.raises(HumanInputTimeoutError) as caught:
+            await agent.ask("Hi!")
+
+        assert caught.value.timeout == 0.05
+        assert gate.cancelled
+
+    @pytest.mark.parametrize("late", [False, True], ids=["missing-hook", "late-approval"])
+    async def test_unanswered_approval_never_releases_the_tool(self, late: bool) -> None:
+        executed: list[str] = []
+
+        async def deploy() -> str:
+            executed.append("deployed")
             return "done"
 
+        async def late_approval(event: HumanInputRequest) -> HumanMessage:
+            await asyncio.sleep(1)
+            return HumanMessage("y")
+
         agent = Agent(
-            "",
-            config=TestConfig(
-                [ToolCallEvent(name="ask_human"), ToolCallEvent(name="slow_side_effect")],
-                "done",
-                raise_tool_errors=False,
-            ),
-            tools=[ask_human, slow_side_effect],
+            "test",
+            config=lenient_config("deploy"),
+            tools=[tool(deploy, middleware=[approval_required(timeout=0.05)])],
+            hitl_hook=late_approval if late else None,
         )
+
+        with pytest.raises(HumanInputTimeoutError if late else HumanInputNotProvidedError):
+            await agent.ask("Hi!")
+
+        assert executed == []
+
+    async def test_tool_can_reraise_a_channel_failure(self) -> None:
+        async def require_answer(ctx: Context) -> str:
+            try:
+                return await ask_human(ctx)
+            except HumanInputNotProvidedError as exc:
+                raise HumanInputFailedError(exc) from exc
+
+        agent = Agent("test", config=lenient_config("require_answer"), tools=[require_answer])
+
+        with pytest.raises(HumanInputFailedError) as caught:
+            await agent.ask("Hi!")
+
+        assert isinstance(caught.value.cause, HumanInputNotProvidedError)
+
+    async def test_tool_can_handle_missing_input_and_continue(self) -> None:
+        async def optional_answer(ctx: Context) -> str:
+            try:
+                return await ask_human(ctx)
+            except HumanInputNotProvidedError:
+                return "fallback"
+
+        call = ToolCallEvent(name="optional_answer")
+        config = TrackingConfig(TestConfig(call, "done", raise_tool_errors=False))
+        agent = Agent("test", config=config, tools=[optional_answer])
+
+        await agent.ask("Hi!")
+
+        _, follow_up = config.calls
+        assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, "fallback")])
+
+    async def test_unanswerable_delegated_question_ends_the_parent_turn(self) -> None:
+        child = Agent("child", config=lenient_config("ask_human"), tools=[ask_human])
+        config = TrackingConfig(lenient_config("delegate", '{"objective": "ask the human"}'))
+        parent = Agent(
+            "parent",
+            config=config,
+            tools=[subagent_tool(child, name="delegate", description="delegate to the child")],
+        )
+
+        with pytest.raises(HumanInputNotProvidedError):
+            await parent.ask("Hi!")
+
+        assert len(config.calls) == 1
+
+
+async def assert_repaired_turn(agent: Agent, stream: MemoryStream, calls: list[ToolCallEvent]) -> None:
+    """The next model call must see an answer for every abandoned call, not an orphaned tool request."""
+    config = TrackingConfig(TestConfig("recovered", raise_tool_errors=False))
+    reply = await agent.ask("Still there?", stream=stream, config=config)
+
+    assert reply.body == "recovered"
+    [follow_up] = config.calls
+    assert [event for event in follow_up.messages if isinstance(event, (ToolCallsEvent, ToolResultsEvent))] == [
+        ToolCallsEvent(calls),
+        ToolResultsEvent([ToolResultEvent.from_call(call, HUMAN_INPUT_ABANDONED_TOOL_RESULT) for call in calls]),
+    ]
+
+
+@pytest.mark.asyncio
+class TestAbandonedCalls:
+    async def test_unanswered_call_is_closed_before_the_next_turn(self) -> None:
         stream = MemoryStream()
+        call = ToolCallEvent(name="ask_human")
+        agent = Agent("test", config=TestConfig(call, "done", raise_tool_errors=False), tools=[ask_human])
 
         with pytest.raises(HumanInputNotProvidedError):
             await agent.ask("Hi!", stream=stream)
 
-        assert await asyncio.to_thread(done.wait, 5)
-        assert finished == ["ran"], "a thread cannot be cancelled; this documents that, it does not bless it"
+        await assert_repaired_turn(agent, stream, [call])
 
-        # ... and yet the transcript carries the stand-in, not what the thread
-        # went on to return.
-        events = list(await stream.history.get_events())
-        stand_ins = [
-            result.result.parts[0].content
-            for event in events
-            if isinstance(event, ToolResultsEvent)
-            for result in event.results
-        ]
-        assert stand_ins == [HUMAN_INPUT_ABANDONED_TOOL_RESULT] * 2
-        assert "done" not in stand_ins
+    async def test_async_sibling_is_cancelled_before_the_failure_reaches_the_caller(self) -> None:
+        gate = Gate()
+
+        async def ask_after_start(ctx: Context) -> str:
+            await gate.wait_until_running(timeout=1)
+            return await ask_human(ctx)
+
+        calls = [ToolCallEvent(name="ask_after_start"), ToolCallEvent(name="pause")]
+        agent = Agent(
+            "test", config=TestConfig(calls, "done", raise_tool_errors=False), tools=[ask_after_start, gate.pause]
+        )
+        stream = MemoryStream()
+
+        try:
+            with pytest.raises(HumanInputNotProvidedError):
+                await agent.ask("Hi!", stream=stream)
+            assert gate.cancelled
+        finally:
+            gate.release()
+        await assert_repaired_turn(agent, stream, calls)
+
+    async def test_late_sync_sibling_result_does_not_replace_the_stand_in(self) -> None:
+        # A thread already running cannot be cancelled. Let it return only after ask has failed.
+        started = threading.Event()
+        release = threading.Event()
+        done = threading.Event()
+
+        async def ask_after_start(ctx: Context) -> str:
+            assert await asyncio.to_thread(started.wait, 5)
+            return await ask_human(ctx)
+
+        def slow_side_effect() -> str:
+            started.set()
+            if release.wait(5):
+                done.set()
+            return "late result"
+
+        calls = [ToolCallEvent(name="ask_after_start"), ToolCallEvent(name="slow_side_effect")]
+        agent = Agent(
+            "test", config=TestConfig(calls, "done", raise_tool_errors=False), tools=[ask_after_start, slow_side_effect]
+        )
+        stream = MemoryStream()
+
+        try:
+            with pytest.raises(HumanInputNotProvidedError):
+                await agent.ask("Hi!", stream=stream)
+        finally:
+            release.set()
+
+        assert await asyncio.to_thread(done.wait, 5)
+        await assert_repaired_turn(agent, stream, calls)
 
 
 @pytest.mark.parametrize(
-    ("error", "attribute", "expected"),
-    [
-        (HumanInputFailedError(ApprovalQueueDownError("queue down")), "cause", ApprovalQueueDownError),
-        (HumanInputTimeoutError(1.5), "timeout", 1.5),
-    ],
-    ids=["failed", "timeout"],
+    "error", [HumanInputFailedError(ApprovalQueueDownError("queue down")), HumanInputTimeoutError(1.5)]
 )
 @pytest.mark.parametrize(
     "roundtrip",
@@ -571,20 +281,14 @@ class TestSiblingToolsStopWithTheTurn:
     ids=["copy", "deepcopy", "pickle"],
 )
 def test_a_channel_failure_survives_a_round_trip(
-    error: HumanInputError,
-    attribute: str,
-    expected: object,
-    roundtrip: "Callable[[HumanInputError], HumanInputError]",
+    error: HumanInputError, roundtrip: Callable[[HumanInputError], HumanInputError]
 ) -> None:
-    """These reach a caller on a ``TaskFailed`` event, so they get copied.
-
-    The formatted message is what lands in ``args``, so the default
-    reconstruction feeds it back in where the cause or the deadline goes — the
-    sentence restated around itself, and the attribute that made the wrapper
-    worth having replaced by a string.
-    """
     restored = roundtrip(error)
 
     assert str(restored) == str(error)
-    value = getattr(restored, attribute)
-    assert isinstance(value, expected) if isinstance(expected, type) else value == expected
+    if isinstance(error, HumanInputFailedError):
+        assert isinstance(restored, HumanInputFailedError)
+        assert isinstance(restored.cause, ApprovalQueueDownError)
+    else:
+        assert isinstance(restored, HumanInputTimeoutError)
+        assert restored.timeout == 1.5

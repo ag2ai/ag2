@@ -240,11 +240,15 @@ Available voices: `alloy`, `ash`, `ballad`, `coral`, `echo`, `sage`, `shimmer`, 
 from ag2.live import gemini
 
 config = gemini.RealTimeConfig(
-    "gemini-3.8-live",
+    "gemini-live-1",
     output=gemini.AudioOutput(voice="Puck", language_code="en-US"),
     input=gemini.InputConfig(transcribe=True),
 )
 ```
+
+With `#!python gemini.InputConfig(transcribe=True)`, AG2 emits a `#!python TranscriptionChunkEvent` for each nonempty piece of user speech. On `gemini-live-1`, `gemini-4-live`, and `gemini-3.8-live`, each input transcript is a whole utterance. AG2 emits `#!python TranscriptionCompletedEvent` immediately, without waiting for the model's reply.
+
+Live Translate sends fragments. AG2 joins them and treats the first empty input transcription during a pause as the end of the utterance.
 
 Gemini Live is only available on `v1beta` in the Gemini Developer API. When AG2 creates a Developer API client, it uses `v1beta` for Live sessions unless you set `GOOGLE_GENAI_API_VERSION` or specify `api_version` in `config["http_options"]`. AG2 leaves the default version unchanged for Vertex AI and for clients you pass as `client=`.
 

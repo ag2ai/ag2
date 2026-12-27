@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from dataclasses import dataclass
-from typing import Any
 
 import pytest
 from dirty_equals import IsPartialDict
@@ -11,9 +10,9 @@ from mcp.types import CallToolResult, TextContent
 from pydantic import BaseModel
 
 from ag2.mcp import MCPFunctionTool, MCPServer, Resource, mcp_tool
-from ag2.mcp.testing import connect
+from ag2.mcp.testing import connect, connect_modern
 
-from ._helpers import make_agent, tool_named
+from ._helpers import Connector, make_agent, tool_named
 
 
 class Item(BaseModel):
@@ -42,18 +41,9 @@ async def get_crate() -> Crate:
 
 
 @mcp_tool
-async def get_mapping() -> dict[str, Any]:
+async def get_mapping() -> dict[str, int]:
     """Return a bare mapping."""
     return {"total": 3}
-
-
-@mcp_tool
-async def get_both() -> Item:
-    """State the text and the data separately."""
-    return CallToolResult(
-        content=[TextContent(type="text", text="one item, cheap")],
-        structuredContent={"id": "a", "price": 1.0},
-    )
 
 
 @mcp_tool
@@ -80,19 +70,15 @@ async def get_raw() -> CallToolResult:
 
 @pytest.mark.asyncio
 class TestTypedReturn:
-    async def test_model_annotation_is_advertised_as_output_schema(self) -> None:
+    async def test_model_return_matches_the_advertised_schema_and_its_string_form(self) -> None:
         async with connect(MCPServer(make_agent(), tools=[get_item])) as session:
             tools = await session.list_tools()
+            result = await session.call_tool("get_item", {"item_id": "a"})
 
         assert tool_named(tools, "get_item").output_schema == IsPartialDict({
             "type": "object",
             "required": ["id", "price"],
         })
-
-    async def test_model_return_produces_structured_content_and_its_string_form(self) -> None:
-        async with connect(MCPServer(make_agent(), tools=[get_item])) as session:
-            result = await session.call_tool("get_item", {"item_id": "a"})
-
         assert result.structured_content == {"id": "a", "price": 9.5}
         assert result.content == [TextContent(type="text", text="Item a costs 9.5")]
 
@@ -117,39 +103,49 @@ async def test_a_mapping_is_structured_content_with_no_schema() -> None:
 
 
 @pytest.mark.asyncio
-class TestTextAndDataStatedSeparately:
-    async def test_text_and_data_are_taken_verbatim(self) -> None:
-        async with connect(MCPServer(make_agent(), tools=[get_both])) as session:
-            result = await session.call_tool("get_both", {})
+@pytest.mark.parametrize("connector", [connect, connect_modern], ids=["handshake", "modern"])
+@pytest.mark.parametrize("override", [False, True], ids=["inferred", "explicit"])
+async def test_manual_result_keeps_the_advertised_contract(connector: Connector, override: bool) -> None:
+    declared = {
+        "type": "object",
+        "properties": {"manualId": {"type": "string", "const": "a"}},
+        "required": ["manualId"],
+        "additionalProperties": False,
+    }
+    data = {"manualId": "a"} if override else {"id": "a", "price": 1.0}
+    expected = CallToolResult(
+        content=[TextContent(type="text", text="one item, cheap")],
+        structuredContent=data,
+        _meta={"custom/key": "kept"},
+    )
 
-        assert result.content == [TextContent(type="text", text="one item, cheap")]
-        assert result.structured_content == {"id": "a", "price": 1.0}
+    @mcp_tool(output_schema=declared if override else None)
+    def report() -> Item:
+        # ADR 0021: a handler advertising a model can still supply the entire wire result.
+        return expected  # type: ignore[return-value]
 
-    async def test_schema_still_comes_from_the_annotation(self) -> None:
-        # The schema follows the *annotation*, decided once at decoration time —
-        # so assembling the result by hand does not withdraw the promise the
-        # listing already made. Annotating ``-> CallToolResult`` is what opts out.
-        async with connect(MCPServer(make_agent(), tools=[get_both])) as session:
-            tools = await session.list_tools()
+    async with connector(MCPServer(make_agent(), tools=[report])) as session:
+        listed = tool_named(await session.list_tools(), "report")
+        result = await session.call_tool("report", {})
 
-        assert tool_named(tools, "get_both").output_schema == IsPartialDict({"type": "object"})
+    inferred = IsPartialDict({"type": "object", "required": ["id", "price"]})
+    assert listed.output_schema == (declared if override else inferred)
+    assert result.content == expected.content
+    assert result.structured_content == data
+    assert result.meta == IsPartialDict({"custom/key": "kept"})
+    assert not result.is_error
 
 
 @pytest.mark.asyncio
-class TestCallToolResultReturn:
-    async def test_it_reaches_the_wire_unchanged(self) -> None:
-        async with connect(MCPServer(make_agent(), tools=[get_raw])) as session:
-            result = await session.call_tool("get_raw", {})
+async def test_raw_result_reaches_the_wire_unchanged_without_a_derived_schema() -> None:
+    async with connect(MCPServer(make_agent(), tools=[get_raw])) as session:
+        tools = await session.list_tools()
+        result = await session.call_tool("get_raw", {})
 
-        assert result.content == [TextContent(type="text", text="verbatim")]
-        assert result.structured_content == {"untouched": True}
-        assert result.is_error is True
-
-    async def test_nothing_is_derived_from_the_annotation(self) -> None:
-        async with connect(MCPServer(make_agent(), tools=[get_raw])) as session:
-            tools = await session.list_tools()
-
-        assert tool_named(tools, "get_raw").output_schema is None
+    assert tool_named(tools, "get_raw").output_schema is None
+    assert result.content == [TextContent(type="text", text="verbatim")]
+    assert result.structured_content == {"untouched": True}
+    assert result.is_error is True
 
 
 @pytest.mark.asyncio

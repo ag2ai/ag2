@@ -2,167 +2,109 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from collections.abc import AsyncIterator
 
+import httpx2
 import pytest
-from mistralai.client.types import UNSET
+from dirty_equals import IsPartialDict
 
-from ag2.config.mistral.files import MistralFilesClient
+from ag2.config import MistralConfig
 from ag2.files.types import FileContent, FileProvider, UploadedFile
+from test.config.mistral._helpers import Exchange
 
 
-class _StreamingResponse:
-    """The unconsumed httpx2.Response ``download_async`` returns.
-
-    ``.content`` before ``aread()`` raises, as httpx2 does.
-    """
-
-    def __init__(self, data: bytes) -> None:
-        self._data = data
-        self._read = False
-
-    async def aread(self) -> bytes:
-        self._read = True
-        return self._data
-
-    @property
-    def content(self) -> bytes:
-        if not self._read:
-            raise RuntimeError("Attempted to access streaming response content, without having called `read()`.")
-        return self._data
+def _file(file_id: str = "file_123", purpose: str = "ocr") -> dict[str, str | int]:
+    return {
+        "id": file_id,
+        "object": "file",
+        "filename": "hello.jsonl",
+        "bytes": 5,
+        "created_at": 123,
+        "purpose": purpose,
+        "sample_type": "instruct",
+        "source": "upload",
+    }
 
 
-def _streaming_response(data: bytes) -> _StreamingResponse:
-    return _StreamingResponse(data)
-
-
-def _file(file_id: str = "file_123", filename: str = "hello.jsonl") -> SimpleNamespace:
-    return SimpleNamespace(
-        id=file_id,
-        filename=filename,
-        size_bytes=5,
-        purpose="ocr",
-        created_at=123,
-        mimetype="application/jsonl",
+def _uploaded(file_id: str, purpose: str = "ocr") -> UploadedFile:
+    return UploadedFile(
+        file_id=file_id,
+        filename="hello.jsonl",
+        provider=FileProvider.MISTRAL,
+        bytes_count=5,
+        purpose=purpose,
     )
 
 
-@patch("ag2.config.mistral.files.Mistral")
-def test_construction_omits_unset_options(mock_mistral: MagicMock, mistral_config: MagicMock) -> None:
-    MistralFilesClient(mistral_config)
-
-    mock_mistral.assert_called_once_with(api_key="test-key")
+async def _download() -> AsyncIterator[bytes]:
+    yield b"he"
+    yield b"llo"
 
 
 @pytest.mark.asyncio
 class TestMistralFilesClient:
-    @patch("ag2.config.mistral.files.Mistral")
-    async def test_upload_defaults_to_ocr_purpose(self, mock_mistral: MagicMock, mistral_config: MagicMock) -> None:
-        client = MagicMock()
-        mock_mistral.return_value = client
-        client.files.upload_async = AsyncMock(return_value=_file())
+    @pytest.mark.parametrize(("purpose", "expected"), [(None, "ocr"), ("fine-tune", "fine-tune")])
+    async def test_multipart_upload(
+        self, mistral_config: MistralConfig, exchange: Exchange, purpose: str | None, expected: str
+    ) -> None:
+        exchange.responses.append(httpx2.Response(200, json=_file(purpose=expected)))
+        client = mistral_config.create_files_client()
 
-        result = await MistralFilesClient(mistral_config).upload(b"hello", "hello.jsonl")
+        result = await client.upload(b"hello", "hello.jsonl", purpose=purpose)
 
-        assert result == UploadedFile(
-            file_id="file_123",
-            filename="hello.jsonl",
-            provider=FileProvider.MISTRAL,
-            bytes_count=5,
-            purpose="ocr",
-            created_at=123.0,
-        )
-        kwargs = client.files.upload_async.call_args.kwargs
-        assert kwargs["purpose"] == "ocr"
-        assert (kwargs["file"].file_name, kwargs["file"].content) == ("hello.jsonl", b"hello")
+        assert result == _uploaded("file_123", expected)
+        assert result.created_at == 123.0
+        [request] = exchange.requests
+        assert (request.method, str(request.url)) == ("POST", "https://api.mistral.ai/v1/files")
+        assert request.headers["authorization"] == "Bearer test-key"
+        assert request.headers["content-type"].startswith("multipart/form-data; boundary=")
+        assert f'name="purpose"\r\n\r\n{expected}\r\n'.encode() in request.content
+        assert b'name="file"; filename="hello.jsonl"' in request.content
+        assert b"\r\n\r\nhello\r\n" in request.content
 
-    @patch("ag2.config.mistral.files.Mistral")
-    async def test_upload_honours_explicit_purpose(self, mock_mistral: MagicMock, mistral_config: MagicMock) -> None:
-        client = MagicMock()
-        mock_mistral.return_value = client
-        client.files.upload_async = AsyncMock(return_value=_file())
-
-        await MistralFilesClient(mistral_config).upload(b"x", "train.jsonl", purpose="fine-tune")
-
-        assert client.files.upload_async.call_args.kwargs["purpose"] == "fine-tune"
-
-    @patch("ag2.config.mistral.files.Mistral")
-    async def test_read_combines_metadata_and_content(self, mock_mistral: MagicMock, mistral_config: MagicMock) -> None:
-        client = MagicMock()
-        mock_mistral.return_value = client
-        client.files.retrieve_async = AsyncMock(return_value=_file())
-        client.files.download_async = AsyncMock(return_value=_streaming_response(b"hello"))
-
-        result = await MistralFilesClient(mistral_config).read("file_123")
-
-        assert result == FileContent(name="hello.jsonl", data=b"hello", media_type="application/jsonl")
-
-    @patch("ag2.config.mistral.files.Mistral")
-    async def test_read_normalises_unset_mimetype(self, mock_mistral: MagicMock, mistral_config: MagicMock) -> None:
-        """Omitted SDK fields arrive as the ``Unset()`` sentinel, not ``None``."""
+    @pytest.mark.parametrize("media_type", ["application/jsonl", None])
+    async def test_read_stream_with_optional_mimetype(
+        self, mistral_config: MistralConfig, exchange: Exchange, media_type: str | None
+    ) -> None:
         metadata = _file()
-        metadata.mimetype = UNSET
-        client = MagicMock()
-        mock_mistral.return_value = client
-        client.files.retrieve_async = AsyncMock(return_value=metadata)
-        client.files.download_async = AsyncMock(return_value=_streaming_response(b"hello"))
+        if media_type:
+            metadata["mimetype"] = media_type
+        exchange.responses.extend([
+            httpx2.Response(200, json={**metadata, "deleted": False}),
+            httpx2.Response(200, content=_download(), headers={"content-type": "application/octet-stream"}),
+        ])
 
-        result = await MistralFilesClient(mistral_config).read("file_123")
+        result = await mistral_config.create_files_client().read("file_123")
 
-        assert result.media_type is None
-
-    @patch("ag2.config.mistral.files.Mistral")
-    async def test_list_single_page(self, mock_mistral: MagicMock, mistral_config: MagicMock) -> None:
-        client = MagicMock()
-        mock_mistral.return_value = client
-        client.files.list_async = AsyncMock(return_value=SimpleNamespace(data=[_file()]))
-
-        result = await MistralFilesClient(mistral_config).list()
-
-        assert result == [
-            UploadedFile(
-                file_id="file_123",
-                filename="hello.jsonl",
-                provider=FileProvider.MISTRAL,
-                bytes_count=5,
-                purpose="ocr",
-                created_at=123.0,
-            )
+        assert result == FileContent(name="hello.jsonl", data=b"hello", media_type=media_type)
+        assert [(request.method, request.url.path) for request in exchange.requests] == [
+            ("GET", "/v1/files/file_123"),
+            ("GET", "/v1/files/file_123/content"),
         ]
-        assert client.files.list_async.await_count == 1
 
-    @patch("ag2.config.mistral.files.Mistral")
-    async def test_list_follows_pagination(self, mock_mistral: MagicMock, mistral_config: MagicMock) -> None:
-        client = MagicMock()
-        mock_mistral.return_value = client
-        full_page = [_file(f"file_{i}") for i in range(100)]
-        client.files.list_async = AsyncMock(
-            side_effect=[
-                SimpleNamespace(data=full_page),
-                SimpleNamespace(data=[_file("file_100")]),
-            ]
-        )
+    @pytest.mark.parametrize("count", [0, 1, 100, 101])
+    async def test_list_until_first_short_page(
+        self, mistral_config: MistralConfig, exchange: Exchange, count: int
+    ) -> None:
+        files = [_file(f"file_{i}") for i in range(count)]
+        for start in range(0, count + 1, 100):
+            exchange.responses.append(httpx2.Response(200, json={"object": "list", "data": files[start : start + 100]}))
 
-        result = await MistralFilesClient(mistral_config).list()
+        result = await mistral_config.create_files_client().list()
 
-        assert len(result) == 101
-        assert [c.kwargs["page"] for c in client.files.list_async.call_args_list] == [0, 1]
+        assert result == [_uploaded(f"file_{i}") for i in range(count)]
+        assert [file.created_at for file in result] == [123.0] * count
+        assert len(exchange.requests) == count // 100 + 1
+        for page, request in enumerate(exchange.requests):
+            assert (request.method, request.url.path) == ("GET", "/v1/files")
+            assert dict(request.url.params) == IsPartialDict({"page": str(page), "page_size": "100"})
 
-    @patch("ag2.config.mistral.files.Mistral")
-    async def test_list_handles_empty_response(self, mock_mistral: MagicMock, mistral_config: MagicMock) -> None:
-        client = MagicMock()
-        mock_mistral.return_value = client
-        client.files.list_async = AsyncMock(return_value=SimpleNamespace(data=None))
+    async def test_delete_on_configured_server(self, mistral_config: MistralConfig, exchange: Exchange) -> None:
+        exchange.responses.append(httpx2.Response(200, json={"id": "file_123", "object": "file", "deleted": True}))
+        config = mistral_config.copy(server_url="https://files.test", timeout_ms=3200)
 
-        assert await MistralFilesClient(mistral_config).list() == []
+        await config.create_files_client().delete("file_123")
 
-    @patch("ag2.config.mistral.files.Mistral")
-    async def test_delete(self, mock_mistral: MagicMock, mistral_config: MagicMock) -> None:
-        client = MagicMock()
-        mock_mistral.return_value = client
-        client.files.delete_async = AsyncMock()
-
-        await MistralFilesClient(mistral_config).delete("file_123")
-
-        client.files.delete_async.assert_awaited_once_with(file_id="file_123")
+        [request] = exchange.requests
+        assert (request.method, str(request.url)) == ("DELETE", "https://files.test/v1/files/file_123")
+        assert request.extensions == IsPartialDict({"timeout": IsPartialDict({"read": 3.2})})

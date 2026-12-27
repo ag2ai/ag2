@@ -13,8 +13,9 @@ from ag2.events import BaseEvent
 class SlidingWindowPolicy(AssemblyPolicy):
     """Keep the last N events. Drop older events.
 
-    The window is a target, not a guarantee: events the cut orphaned are dropped
-    from it, and a window that would reduce to nothing widens instead.
+    The window is a target, not a guarantee: it keeps split batches of results
+    together in the active tool round and drops older orphans. A window that
+    would reduce to nothing widens instead.
 
     Optional transparency: injects a note about how many events were omitted.
     """
@@ -34,7 +35,7 @@ class SlidingWindowPolicy(AssemblyPolicy):
         total = len(events)
         if total <= self._max:
             return prompts, events
-        trimmed = replayable_span(events, total - self._max)
+        trimmed = replayable_span(events, total - self._max, keep_split_tool_round=True)
         if self._transparent:
             prompts = prompts + [f"[{self.name}] Showing last {len(trimmed)} of {total} events."]
         return prompts, trimmed

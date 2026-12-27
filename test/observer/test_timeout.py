@@ -11,20 +11,18 @@ import pytest
 from ag2 import Agent, Context, MemoryStream, Plugin, observer
 from ag2.events import BaseEvent, ModelMessage, ObserverAlert, Severity
 from ag2.observers import BaseObserver, LoopDetector, TokenMonitor
-from ag2.testing import TestConfig
+from ag2.testing import Gate, TestConfig
 from ag2.watch import AnyOf, CadenceWatch, DelayWatch, EventWatch, IntervalWatch, Watch
 
 
 class WaitingCallback:
     def __init__(self) -> None:
-        self.started = asyncio.Event()
+        self.gate = Gate()
         self.settled = asyncio.Event()
-        self.release = asyncio.Event()
 
     async def handle(self, event: BaseEvent) -> None:
-        self.started.set()
         try:
-            await self.release.wait()
+            await self.gate.pause()
         finally:
             self.settled.set()
 
@@ -33,16 +31,15 @@ class RecoveringObserver(BaseObserver):
     def __init__(self, watch: Watch, timeout: float | None = 0.02) -> None:
         super().__init__("recovering", watch, timeout=timeout)
         self.calls = 0
-        self.started = asyncio.Event()
+        self.gate = Gate()
         self.settled = asyncio.Event()
         self.recovered = asyncio.Event()
 
     async def process(self, events: list[BaseEvent], ctx: Context) -> ObserverAlert | None:
         self.calls += 1
-        self.started.set()
         if self.calls == 1:
             try:
-                await asyncio.Event().wait()
+                await self.gate.pause()
             finally:
                 self.settled.set()
         self.recovered.set()
@@ -85,7 +82,7 @@ async def test_callback_timeout_through_observer_helpers(registration: str, filt
     with pytest.raises(TimeoutError):
         await agent.ask("trigger")
 
-    assert callback.started.is_set()
+    assert callback.gate.cancelled
     assert callback.settled.is_set()
 
 
@@ -148,7 +145,7 @@ async def test_base_observer_caller_cancellation_is_not_logged(
         obs.register(stack, Context(stream))
         task = asyncio.create_task(Context(stream).send(ModelMessage("blocked")))
         try:
-            await obs.started.wait()
+            await obs.gate.wait_until_running()
         finally:
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -170,11 +167,11 @@ async def test_base_observer_timeout_excludes_returned_alert_delivery(caplog: py
         obs.register(stack, ctx)
         task = asyncio.create_task(ctx.send(ModelMessage("trigger")))
         try:
-            await callback.started.wait()
+            await callback.gate.wait_until_running()
             await asyncio.sleep(0.04)
             assert not task.done()
         finally:
-            callback.release.set()
+            callback.gate.release()
             await task
 
     assert callback.settled.is_set()

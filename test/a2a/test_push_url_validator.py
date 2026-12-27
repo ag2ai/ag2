@@ -5,7 +5,6 @@
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from typing import Any
 
 import pytest
 from a2a.server.context import ServerCallContext
@@ -32,13 +31,11 @@ async def push_server(
         ServerCallContext(),
     )
     agent = Agent("server", config=TestConfig("unused"))
-    options: dict[str, Any] = {"push_url_validator": validator} if validator is not None else {}
-    server = A2AServer(
-        agent,
-        task_store=store,
-        push_config_store=InMemoryPushNotificationConfigStore(),
-        **options,
-    )
+    push_store = InMemoryPushNotificationConfigStore()
+    if validator is None:
+        server = A2AServer(agent, task_store=store, push_config_store=push_store)
+    else:
+        server = A2AServer(agent, task_store=store, push_config_store=push_store, push_url_validator=validator)
     if transport == "grpc":
         url = f"127.0.0.1:{pick_free_port()}"
         card = build_card(agent, url=url, transports=("grpc",), grpc_url=url, push_notifications=True)

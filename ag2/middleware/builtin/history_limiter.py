@@ -30,9 +30,9 @@ class HistoryLimiter(MiddlewareFactory):
 class _HistoryLimiter(BaseMiddleware):
     """Truncate message history to a maximum number of events.
 
-    ``max_events`` is a target, not a guarantee: events the cut orphaned are
-    dropped from the tail, and a tail that would reduce to nothing widens instead
-    (see :mod:`ag2._replay`).
+    ``max_events`` is a target, not a guarantee: split batches of results in
+    the active tool round stay together, orphaned older events are dropped, and
+    a tail that would reduce to nothing can widen instead (see :mod:`ag2._replay`).
     """
 
     def __init__(self, event: "BaseEvent", context: "Context", max_events: int) -> None:
@@ -50,16 +50,18 @@ class _HistoryLimiter(BaseMiddleware):
 
         first = events[0]
         if isinstance(first, ModelRequest):
-            if self._max_events == 1:
-                trimmed: Sequence[BaseEvent] = [first]
-            else:
-                # Reduced over the tail rather than the whole list: `first` is
-                # re-attached below, and a span widened past index 0 of the full
-                # list would duplicate it. Nothing is lost by excluding it — a
-                # ModelRequest answers no call and anchors no builtin one.
-                tail = events[1:]
-                trimmed = [first, *replayable_span(tail, len(tail) - (self._max_events - 1))]
+            # Keep the first request separately so widening the tail cannot duplicate it.
+            tail = events[1:]
+            trimmed: Sequence[BaseEvent] = [
+                first,
+                *replayable_span(
+                    tail,
+                    len(events) - self._max_events,
+                    allow_empty=self._max_events == 1,
+                    keep_split_tool_round=True,
+                ),
+            ]
         else:
-            trimmed = replayable_span(events, len(events) - self._max_events)
+            trimmed = replayable_span(events, len(events) - self._max_events, keep_split_tool_round=True)
 
         return await call_next(trimmed, context)

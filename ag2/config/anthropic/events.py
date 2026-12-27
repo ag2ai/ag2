@@ -203,7 +203,7 @@ class AnthropicModelResponse(ModelResponse):
                 # wire mapper adds them back from the resolved (possibly approved) call.
                 block = block.model_copy(
                     update={
-                        "input": decode_tool_input(call.arguments) or {},
+                        "input": call.replay_arguments_dict(),
                         "name": call.name,
                         "caller": None,
                         "toolset_name": None,

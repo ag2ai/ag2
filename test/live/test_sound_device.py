@@ -80,14 +80,23 @@ class TestPlaybackEvents:
     """The player is the only component that knows when sound is actually in
     the room — a half-duplex session gates its microphone on these."""
 
+    async def test_large_chunk_plays_in_short_blocks_without_losing_samples(self) -> None:
+        output = FakeOutputStream()
+        audio = pcm(0.253, 6000)
+        async with SoundDevicePlayer(output_stream=output) as player:
+            await player.play(audio)
+
+        assert all(len(block) <= SAMPLE_RATE * 20 // 1000 for block in output.writes)
+        assert b"".join(block.tobytes() for block in output.writes) == audio
+
     async def test_reports_the_start_and_end_of_a_reply(self) -> None:
         context = ConversationContext(stream=MemoryStream())
         edges: list[BaseEvent] = []
         context.stream.where(AudioPlaybackStartedEvent | AudioPlaybackCompletedEvent).subscribe(
-            lambda e: edges.append(e),  # type: ignore[arg-type,return-value]
+            lambda e: edges.append(e),
         )
 
-        async with SoundDevicePlayer(context=context, output_stream=FakeOutputStream()):  # type: ignore[arg-type]
+        async with SoundDevicePlayer(context=context, output_stream=FakeOutputStream()):
             await context.send(SynthesizedAudioEvent(pcm(0.05, 6000)))
             await asyncio.sleep(0.5)  # outlasts the settle window
 
@@ -99,10 +108,10 @@ class TestPlaybackEvents:
         context = ConversationContext(stream=MemoryStream())
         edges: list[BaseEvent] = []
         context.stream.where(AudioPlaybackStartedEvent | AudioPlaybackCompletedEvent).subscribe(
-            lambda e: edges.append(e),  # type: ignore[arg-type,return-value]
+            lambda e: edges.append(e),
         )
 
-        async with SoundDevicePlayer(context=context, output_stream=FakeOutputStream()):  # type: ignore[arg-type]
+        async with SoundDevicePlayer(context=context, output_stream=FakeOutputStream()):
             for _ in range(3):
                 await context.send(SynthesizedAudioEvent(pcm(0.05, 6000)))
                 await asyncio.sleep(0.1)  # shorter than the settle window

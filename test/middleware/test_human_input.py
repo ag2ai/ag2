@@ -2,287 +2,104 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from unittest.mock import MagicMock
-
 import pytest
 
 from ag2 import Agent, Context
-from ag2.events import BaseEvent, HumanInputRequest, HumanMessage, ToolCallEvent
-from ag2.middleware import BaseMiddleware, Middleware
-from ag2.middleware.base import HumanInputHook
-from ag2.testing import TestConfig
+from ag2.events import BaseEvent, HumanInputRequest, HumanMessage, ToolCallEvent, ToolResultEvent, ToolResultsEvent
+from ag2.hitl import HumanHook
+from ag2.middleware import BaseMiddleware, HumanInputHook, Middleware
+from ag2.testing import TestConfig, TrackingConfig
+from test._helpers import ScriptedHuman
 
 
-@pytest.fixture()
-def test_config() -> TestConfig:
-    return TestConfig(
-        ToolCallEvent(name="my_tool"),
-        "result",
-    )
+async def ask_user(context: Context) -> str:
+    return await context.input("Question", timeout=1)
 
 
-class MockHumanInputMiddleware(BaseMiddleware):
-    def __init__(
-        self,
-        event: BaseEvent,
-        ctx: Context,
-        mock: MagicMock,
-    ) -> None:
-        super().__init__(event, ctx)
-        self.mock = mock
+class TagInput(BaseMiddleware):
+    def __init__(self, event: BaseEvent, context: Context, tag: str) -> None:
+        super().__init__(event, context)
+        self.tag = tag
 
     async def on_human_input(
-        self,
-        call_next: HumanInputHook,
-        event: HumanInputRequest,
-        ctx: Context,
+        self, call_next: HumanInputHook, event: HumanInputRequest, context: Context
     ) -> HumanMessage:
-        self.mock.enter(event.content)
-        result = await call_next(event, ctx)
-        self.mock.exit(result.content)
-        return result
+        request = HumanInputRequest(event.content + self.tag, id=event.id)
+        reply = await call_next(request, context)
+        return HumanMessage(reply.content + self.tag, parent_id=reply.parent_id)
 
 
-class OrderingHumanInputMiddleware(BaseMiddleware):
-    def __init__(
-        self,
-        event: BaseEvent,
-        ctx: Context,
-        mock: MagicMock,
-        position: int,
-    ) -> None:
-        super().__init__(event, ctx)
-        self.mock = mock
-        self.position = position
-
+class InterceptInput(BaseMiddleware):
     async def on_human_input(
-        self,
-        call_next: HumanInputHook,
-        event: HumanInputRequest,
-        ctx: Context,
+        self, call_next: HumanInputHook, event: HumanInputRequest, context: Context
     ) -> HumanMessage:
-        self.mock.enter(self.position)
-        result = await call_next(event, ctx)
-        self.mock.exit(self.position)
-        return result
+        return HumanMessage(f"Intercepted: {event.content}", parent_id=event.id)
 
 
+async def async_answer(request: HumanInputRequest) -> str:
+    return "async answer"
+
+
+@pytest.fixture
+def call() -> ToolCallEvent:
+    return ToolCallEvent("ask_user")
+
+
+@pytest.fixture
+def config(call: ToolCallEvent) -> TrackingConfig:
+    return TrackingConfig(TestConfig(call, "done"))
+
+
+@pytest.mark.asyncio
 class TestHumanInputMiddleware:
-    @pytest.mark.asyncio()
-    async def test_basic(self, mock: MagicMock, test_config: TestConfig) -> None:
-        async def my_tool(ctx: Context) -> str:
-            await ctx.input("Say smth", timeout=1.0)
-            return ""
+    @pytest.mark.parametrize("tags", ["a", "abc"])
+    async def test_hooks_transform_the_question_then_unwind_around_the_answer(
+        self, call: ToolCallEvent, config: TrackingConfig, tags: str
+    ) -> None:
+        questions: list[str] = []
 
-        def hitl_hook(event: HumanInputRequest) -> HumanMessage:
+        def answer(request: HumanInputRequest) -> HumanMessage:
+            questions.append(request.content)
             return HumanMessage("answer")
 
         agent = Agent(
-            "",
-            config=test_config,
-            tools=[my_tool],
-            hitl_hook=hitl_hook,
-            middleware=[Middleware(MockHumanInputMiddleware, mock=mock)],
+            "test",
+            config=config,
+            tools=[ask_user],
+            hitl_hook=answer,
+            middleware=[Middleware(TagInput, tag=tag) for tag in tags],
         )
+        await agent.ask("Go")
 
-        await agent.ask("Hi!")
+        assert questions == ["Question" + tags]
+        _, follow_up = config.calls
+        assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, "answer" + tags[::-1])])
 
-        mock.enter.assert_called_once_with("Say smth")
-        mock.exit.assert_called_once_with("answer")
+    async def test_short_circuit_skips_human(self, call: ToolCallEvent, config: TrackingConfig) -> None:
+        human = ScriptedHuman("answer")
+        agent = Agent("test", config=config, tools=[ask_user], hitl_hook=human, middleware=[InterceptInput])
+        await agent.ask("Go")
 
-    @pytest.mark.asyncio()
-    async def test_call_sequence(self, mock: MagicMock, test_config: TestConfig) -> None:
-        async def my_tool(ctx: Context) -> str:
-            await ctx.input("Say smth", timeout=1.0)
-            return ""
-
-        def hitl_hook(event: HumanInputRequest) -> HumanMessage:
-            return HumanMessage("answer")
-
-        agent = Agent(
-            "",
-            config=test_config,
-            tools=[my_tool],
-            hitl_hook=hitl_hook,
-            middleware=[Middleware(OrderingHumanInputMiddleware, mock=mock, position=i) for i in range(1, 4)],
-        )
-
-        await agent.ask("Hi!")
-
-        assert [c.args[0] for c in mock.enter.call_args_list] == [1, 2, 3]
-        assert [c.args[0] for c in mock.exit.call_args_list] == [3, 2, 1]
-
-    @pytest.mark.asyncio()
-    async def test_mutates_request(self, mock: MagicMock, test_config: TestConfig) -> None:
-        class MutatingMiddleware(BaseMiddleware):
-            async def on_human_input(
-                self,
-                call_next: HumanInputHook,
-                event: HumanInputRequest,
-                ctx: Context,
-            ) -> HumanMessage:
-                event = HumanInputRequest(id=event.id, content=event.content + "!")
-                return await call_next(event, ctx)
-
-        async def my_tool(ctx: Context) -> str:
-            await ctx.input("Say smth", timeout=1.0)
-            return ""
-
-        def hitl_hook(event: HumanInputRequest) -> HumanMessage:
-            mock.hitl(event.content)
-            return HumanMessage("answer")
-
-        agent = Agent(
-            "",
-            config=test_config,
-            tools=[my_tool],
-            hitl_hook=hitl_hook,
-            middleware=[MutatingMiddleware, MutatingMiddleware, MutatingMiddleware],
-        )
-
-        await agent.ask("Hi!")
-
-        mock.hitl.assert_called_once_with("Say smth!!!")
-
-    @pytest.mark.asyncio()
-    async def test_mutates_response(self, mock: MagicMock, test_config: TestConfig) -> None:
-        class MutatingMiddleware(BaseMiddleware):
-            async def on_human_input(
-                self,
-                call_next: HumanInputHook,
-                event: HumanInputRequest,
-                ctx: Context,
-            ) -> HumanMessage:
-                result = await call_next(event, ctx)
-                return HumanMessage.ensure_message(result.content + "!", parent_id=result.parent_id)
-
-        async def my_tool(ctx: Context) -> str:
-            mock(await ctx.input("Say smth", timeout=1.0))
-            return ""
-
-        def hitl_hook(event: HumanInputRequest) -> HumanMessage:
-            return HumanMessage("answer")
-
-        agent = Agent(
-            "",
-            config=test_config,
-            tools=[my_tool],
-            hitl_hook=hitl_hook,
-            middleware=[MutatingMiddleware, MutatingMiddleware, MutatingMiddleware],
-        )
-
-        await agent.ask("Hi!")
-
-        mock.assert_called_once_with("answer!!!")
-
-    @pytest.mark.asyncio()
-    async def test_short_circuits(self, mock: MagicMock, test_config: TestConfig) -> None:
-        class ShortCircuitMiddleware(BaseMiddleware):
-            async def on_human_input(
-                self,
-                call_next: HumanInputHook,
-                event: HumanInputRequest,
-                ctx: Context,
-            ) -> HumanMessage:
-                mock.intercepted(event.content)
-                return HumanMessage.ensure_message("intercepted", parent_id=event.id)
-
-        async def my_tool(ctx: Context) -> str:
-            mock(await ctx.input("Say smth", timeout=1.0))
-            return ""
-
-        def hitl_hook(event: HumanInputRequest) -> HumanMessage:
-            mock.hitl()
-            return HumanMessage("answer")
-
-        agent = Agent(
-            "",
-            config=test_config,
-            tools=[my_tool],
-            hitl_hook=hitl_hook,
-            middleware=[Middleware(ShortCircuitMiddleware)],
-        )
-
-        await agent.ask("Hi!")
-
-        mock.intercepted.assert_called_once_with("Say smth")
-        mock.hitl.assert_not_called()
-        mock.assert_called_once_with("intercepted")
+        assert human.questions == 0
+        _, follow_up = config.calls
+        assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, "Intercepted: Question")])
 
 
-class TestHumanInputHook:
-    @pytest.mark.asyncio()
-    async def test_returns_raw_string(self, mock: MagicMock, test_config: TestConfig) -> None:
-        async def my_tool(ctx: Context) -> str:
-            mock(await ctx.input("Say smth", timeout=1.0))
-            return ""
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("agent_hook", "ask_hook", "expected"),
+    [
+        (lambda event: "raw answer", None, "raw answer"),
+        (async_answer, None, "async answer"),
+        (None, lambda event: "ask-level", "ask-level"),
+        (lambda event: "agent-level", lambda event: "ask-level", "ask-level"),
+    ],
+)
+async def test_raw_answers_and_per_ask_precedence(
+    call: ToolCallEvent, config: TrackingConfig, agent_hook: HumanHook | None, ask_hook: HumanHook | None, expected: str
+) -> None:
+    agent = Agent("test", config=config, tools=[ask_user], hitl_hook=agent_hook)
+    await agent.ask("Go", hitl_hook=ask_hook)
 
-        def hitl_hook(event: HumanInputRequest) -> str:
-            return "raw answer"
-
-        agent = Agent(
-            "",
-            config=test_config,
-            tools=[my_tool],
-            hitl_hook=hitl_hook,
-        )
-
-        await agent.ask("Hi!")
-
-        mock.assert_called_once_with("raw answer")
-
-    @pytest.mark.asyncio()
-    async def test_returns_raw_string_async(self, mock: MagicMock, test_config: TestConfig) -> None:
-        async def my_tool(ctx: Context) -> str:
-            mock(await ctx.input("Say smth", timeout=1.0))
-            return ""
-
-        async def hitl_hook(event: HumanInputRequest) -> str:
-            return "async raw answer"
-
-        agent = Agent(
-            "",
-            config=test_config,
-            tools=[my_tool],
-            hitl_hook=hitl_hook,
-        )
-
-        await agent.ask("Hi!")
-
-        mock.assert_called_once_with("async raw answer")
-
-    @pytest.mark.asyncio()
-    async def test_passed_at_ask(self, mock: MagicMock, test_config: TestConfig) -> None:
-        async def my_tool(ctx: Context) -> str:
-            mock(await ctx.input("Say smth", timeout=1.0))
-            return ""
-
-        agent = Agent(
-            "",
-            config=test_config,
-            tools=[my_tool],
-        )
-
-        await agent.ask("Hi!", hitl_hook=lambda event: "ask-level answer")
-
-        mock.assert_called_once_with("ask-level answer")
-
-    @pytest.mark.asyncio()
-    async def test_at_ask_overrides_agent(self, mock: MagicMock, test_config: TestConfig) -> None:
-        async def my_tool(ctx: Context) -> str:
-            mock(await ctx.input("Say smth", timeout=1.0))
-            return ""
-
-        def agent_hook(event: HumanInputRequest) -> str:
-            return "agent-level"
-
-        agent = Agent(
-            "",
-            config=test_config,
-            tools=[my_tool],
-            hitl_hook=agent_hook,
-        )
-
-        await agent.ask("Hi!", hitl_hook=lambda event: "ask-level")
-
-        mock.assert_called_once_with("ask-level")
+    _, follow_up = config.calls
+    assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, expected)])

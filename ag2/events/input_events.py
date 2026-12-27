@@ -48,6 +48,22 @@ class ModelRequest(BaseEvent):
     drain is ``user`` when any drained message came from ``AgentRun.enqueue``.
     """
 
+    starts_turn: bool = Field(default=True, compare=False, repr=False)
+    """Whether this request opens a logical agent turn.
+
+    Inbox drains continue the current turn even when their origin is ``user``.
+    This is recorded for history accounting, not used to dispatch model calls.
+    """
+
+    def __setstate__(self, state: dict[str, Any] | tuple[dict[str, Any] | None, dict[str, Any]]) -> None:
+        # Pickle bypasses __init__ and may also carry slot values from a subclass.
+        attributes, slots = state if isinstance(state, tuple) else (state, {})
+        if attributes is not None:
+            self.__dict__.update(attributes)
+        for name, value in slots.items():
+            setattr(self, name, value)
+        self.__dict__.setdefault("starts_turn", not isinstance(self, DrainedModelRequest))
+
     @classmethod
     def ensure_request(cls, msgs: "Iterable[SendableMessage | Input]") -> "ModelRequest":
         return cls([Input.ensure_input(m) for m in msgs])
@@ -82,9 +98,10 @@ class DrainedModelRequest(ModelRequest):
         parts: list[Input],
         *,
         origin: RequestOrigin = "service",
+        starts_turn: bool = False,
         **kwargs: Any,
     ) -> None:
-        super().__init__(parts, origin=origin, **kwargs)
+        super().__init__(parts, origin=origin, starts_turn=starts_turn, **kwargs)
 
 
 class MessageEnqueued(BaseEvent):

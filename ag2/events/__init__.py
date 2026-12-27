@@ -24,6 +24,7 @@ from .input_events import (
     VideoInput,
 )
 from .lifecycle import (
+    AggregationCheckpoint,
     AggregationCompleted,
     AggregationFailed,
     AggregationStarted,
@@ -60,6 +61,7 @@ from .types import (
     ApprovalChoice,
     ApprovalChoiceMessage,
     BinaryResult,
+    ClientToolHandoff,
     HumanInputRequest,
     HumanMessage,
     ModelMessage,
@@ -82,6 +84,7 @@ from .voice import (
 )
 
 __all__ = (
+    "AggregationCheckpoint",
     "AggregationCompleted",
     "AggregationFailed",
     "AggregationStarted",
@@ -99,6 +102,7 @@ __all__ = (
     "BuiltinToolResultEvent",
     "ChildEvent",
     "ClientToolCallEvent",
+    "ClientToolHandoff",
     "CompactionCompleted",
     "CompactionFailed",
     "CompactionStarted",

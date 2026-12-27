@@ -20,7 +20,7 @@ from dirty_equals import IsPartialDict, IsStr
 from ag2 import Agent, Context
 from ag2.ag_ui import AGUIStream
 from ag2.events import HumanInputRequest, HumanMessage, ToolCallEvent
-from ag2.testing import TestConfig
+from ag2.testing import Gate, TestConfig
 from test.ag_ui.harness import dispatch_run, every, only, outcome_of, run_input, sole_interrupt, types_of
 from test.ag_ui.serving import QUESTION, Clock, answer, app_for, ask_once, asking_agent, post_run, run_body
 
@@ -329,7 +329,8 @@ class TestQuestionsAskedAtOnce:
 
 async def test_work_finished_while_the_question_waits_reaches_the_client() -> None:
     """A sibling tool call that ends during the pause has its result sent on resume."""
-    question_out, sibling_done = asyncio.Event(), asyncio.Event()
+    sibling = Gate()
+    sibling_done = asyncio.Event()
     agent = Agent(
         "test_agent",
         config=TestConfig(
@@ -346,14 +347,15 @@ async def test_work_finished_while_the_question_waits_reaches_the_client() -> No
     @agent.tool
     async def look_up() -> str:
         """Finish only once the question is out."""
-        await question_out.wait()
+        await sibling.pause()
         sibling_done.set()
         return "looked up"
 
     app = app_for(AGUIStream(agent))
 
     first_run = await post_run(app, run_body(thread_id="t1", run_id="r1"))
-    question_out.set()
+    await sibling.wait_until_running(timeout=_NEVER)
+    sibling.release()
     await asyncio.wait_for(sibling_done.wait(), timeout=_NEVER)
     # The body has returned; give its result the moment it takes to be published.
     await asyncio.sleep(0.02)

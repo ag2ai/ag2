@@ -2,15 +2,16 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-import base64
+from pathlib import Path
 
 import pytest
-from fast_depends.use import SerializerCls
+from fast_depends.library.serializer import SerializerProto
 from mistralai.client.models import (
     AssistantMessage,
     DocumentURLChunk,
     FileChunk,
     FunctionCall,
+    ImageURL,
     ImageURLChunk,
     SystemMessage,
     TextChunk,
@@ -25,10 +26,13 @@ from ag2.config.mistral.mappers import convert_messages
 from ag2.events import (
     AudioInput,
     BaseEvent,
+    BinaryInput,
+    BinaryType,
     DataInput,
     DocumentInput,
     FileIdInput,
     ImageInput,
+    Input,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -38,167 +42,148 @@ from ag2.events import (
     ToolErrorEvent,
     ToolResultEvent,
     ToolResultsEvent,
+    UrlInput,
 )
 from ag2.exceptions import UnsupportedInputError
 
-PNG = b"\x89PNG\r\n\x1a\n"
+
+@pytest.mark.parametrize(
+    ("prompt", "expected"),
+    [
+        (["You are helpful.", "", "Be brief."], [SystemMessage(content="You are helpful.\nBe brief.")]),
+        (["", ""], []),
+    ],
+)
+def test_only_nonempty_system_prompts_are_joined(
+    serializer: SerializerProto, prompt: list[str], expected: list[SystemMessage]
+) -> None:
+    assert convert_messages(prompt, [], serializer) == expected
 
 
-def test_system_prompt_is_joined() -> None:
-    result = convert_messages(["You are helpful.", "Be brief."], [], SerializerCls)
+@pytest.mark.parametrize(
+    ("part", "expected"),
+    [
+        pytest.param(TextInput("hello"), UserMessage(content="hello"), id="single-text"),
+        pytest.param(
+            ImageInput(url="https://example.com/cat.png"),
+            UserMessage(content=[ImageURLChunk(image_url="https://example.com/cat.png")]),
+            id="image-url",
+        ),
+        pytest.param(
+            UrlInput("https://example.com/cat.png", kind=BinaryType.IMAGE, metadata={"detail": "low"}),
+            UserMessage(content=[ImageURLChunk(image_url=ImageURL(url="https://example.com/cat.png", detail="low"))]),
+            id="image-url-detail",
+        ),
+        pytest.param(
+            ImageInput(data=b"\x89PNG\r\n\x1a\n", media_type="image/png"),
+            UserMessage(content=[ImageURLChunk(image_url="data:image/png;base64,iVBORw0KGgo=")]),
+            id="image-data",
+        ),
+        pytest.param(
+            BinaryInput(b"png", kind=BinaryType.IMAGE, media_type="image/png", vendor_metadata={"detail": "high"}),
+            UserMessage(content=[ImageURLChunk(image_url=ImageURL(url="data:image/png;base64,cG5n", detail="high"))]),
+            id="image-data-detail",
+        ),
+        pytest.param(
+            DocumentInput(url="https://example.com/report.pdf"),
+            UserMessage(content=[DocumentURLChunk(document_url="https://example.com/report.pdf", document_name=None)]),
+            id="document-url",
+        ),
+        pytest.param(
+            DocumentInput(data=b"%PDF-", media_type="application/pdf"),
+            UserMessage(
+                content=[DocumentURLChunk(document_url="data:application/pdf;base64,JVBERi0=", document_name=None)]
+            ),
+            id="document-data",
+        ),
+        pytest.param(
+            FileIdInput(file_id="file_123"), UserMessage(content=[FileChunk(file_id="file_123")]), id="file-id"
+        ),
+    ],
+)
+def test_user_content(serializer: SerializerProto, part: Input, expected: UserMessage) -> None:
+    assert convert_messages([], [ModelRequest([part])], serializer) == [expected]
 
-    assert result == [SystemMessage(content="You are helpful.\nBe brief.")]
+
+def test_data_input_is_serialized_as_text(serializer: SerializerProto) -> None:
+    data = DataInput({"category": "books", "limit": 3})
+
+    result = convert_messages([], [ModelRequest([data])], serializer)
+
+    assert result == [UserMessage(content=serializer.encode(data.data).decode())]
 
 
-def test_empty_system_prompt_is_omitted() -> None:
-    assert convert_messages(["", ""], [], SerializerCls) == []
+def test_multiple_parts_stay_as_chunks(serializer: SerializerProto) -> None:
+    request = ModelRequest([TextInput("look:"), TextInput("here")])
+
+    assert convert_messages([], [request], serializer) == [
+        UserMessage(content=[TextChunk(text="look:"), TextChunk(text="here")])
+    ]
 
 
-def test_user_text_input_collapses_to_string() -> None:
-    result = convert_messages([], [ModelRequest([TextInput("hello")])], SerializerCls)
+def test_document_from_path_carries_filename(serializer: SerializerProto, tmp_path: Path) -> None:
+    pdf = tmp_path / "report.pdf"
+    pdf.write_bytes(b"%PDF-")
+    request = ModelRequest([DocumentInput(path=pdf)])
 
-    assert result == [UserMessage(content="hello")]
-
-
-def test_data_input_is_serialized_as_text() -> None:
-    data = {"category": "books", "limit": 3}
-
-    result = convert_messages([], [ModelRequest([DataInput(data)])], SerializerCls)
-
-    assert result == [UserMessage(content=SerializerCls.encode(data).decode())]
+    assert convert_messages([], [request], serializer) == [
+        UserMessage(
+            content=[DocumentURLChunk(document_url="data:application/pdf;base64,JVBERi0=", document_name="report.pdf")]
+        )
+    ]
 
 
-def test_multiple_parts_stay_as_chunks() -> None:
-    result = convert_messages(
-        [],
-        [ModelRequest([TextInput("look:"), TextInput("here")])],
-        SerializerCls,
-    )
-
-    assert result == [UserMessage(content=[TextChunk(text="look:"), TextChunk(text="here")])]
-
-
-def test_compaction_summary_becomes_user_turn() -> None:
-    result = convert_messages([], [CompactionSummary(summary="we discussed books")], SerializerCls)
-
-    assert result == [UserMessage(content="[Summary of earlier conversation]\nwe discussed books")]
+@pytest.mark.parametrize(
+    "part",
+    [AudioInput(data=b"\x00", media_type="audio/wav"), AudioInput(url="https://example.com/audio.wav"), Input()],
+    ids=["audio-bytes", "audio-url", "unknown-input"],
+)
+def test_unsupported_input(serializer: SerializerProto, part: Input) -> None:
+    with pytest.raises(UnsupportedInputError, match="mistral"):
+        convert_messages([], [ModelRequest([part])], serializer)
 
 
-def test_assistant_text_and_tool_call() -> None:
+def test_compaction_summary_becomes_user_turn(serializer: SerializerProto) -> None:
+    summary = CompactionSummary(summary="we discussed books", event_count=4)
+
+    assert convert_messages([], [summary], serializer) == [
+        UserMessage(content="[Summary of earlier conversation]\nwe discussed books")
+    ]
+
+
+def test_assistant_text_with_and_without_tool_calls(serializer: SerializerProto) -> None:
     response = ModelResponse(
         message=ModelMessage("Let me check."),
         tool_calls=ToolCallsEvent([ToolCallEvent(id="tc_1", name="list_items", arguments='{"category": "books"}')]),
     )
+    done = ModelResponse(message=ModelMessage("done"))
 
-    [message] = convert_messages([], [response], SerializerCls)
-
-    assert isinstance(message, AssistantMessage)
-    assert message.content == "Let me check."
-    assert [(c.id, c.function.name, c.function.arguments) for c in message.tool_calls] == [
-        ("tc_1", "list_items", '{"category": "books"}')
+    assert convert_messages([], [response, done], serializer) == [
+        AssistantMessage(
+            content="Let me check.",
+            tool_calls=[
+                ToolCall(id="tc_1", function=FunctionCall(name="list_items", arguments='{"category": "books"}'))
+            ],
+        ),
+        AssistantMessage(content="done", tool_calls=None),
     ]
 
 
-def test_assistant_without_tool_calls_omits_them() -> None:
-    response = ModelResponse(message=ModelMessage("done"), tool_calls=ToolCallsEvent([]))
+def test_tool_results_and_errors_are_sent_only_once(serializer: SerializerProto) -> None:
+    success = ToolResultEvent(parent_id="tc_1", name="list_items", result=ToolResult("42"))
+    error = ToolErrorEvent(parent_id="tc_2", name="fail", error=ValueError("boom"), result=ToolResult("boom"))
+    history = [ToolResultsEvent([success, error]), success, error]
 
-    [message] = convert_messages([], [response], SerializerCls)
-
-    assert message.content == "done"
-    assert not message.tool_calls
-
-
-def test_tool_results_event() -> None:
-    event = ToolResultsEvent([
-        ToolResultEvent(parent_id="tc_1", name="list_items", result=ToolResult("42")),
-    ])
-
-    result = convert_messages([], [event], SerializerCls)
-
-    assert result == [ToolMessage(content="42", tool_call_id="tc_1")]
+    assert convert_messages([], history, serializer) == [
+        ToolMessage(content="42", tool_call_id="tc_1"),
+        ToolMessage(content="boom", tool_call_id="tc_2"),
+    ]
 
 
-def test_tool_error_is_sent_as_a_tool_message() -> None:
-    event = ToolResultsEvent([
-        ToolErrorEvent(parent_id="tc_2", name="fail", error=ValueError("boom"), result=ToolResult("boom")),
-    ])
-
-    result = convert_messages([], [event], SerializerCls)
-
-    assert result == [ToolMessage(content="boom", tool_call_id="tc_2")]
-
-
-def test_constituent_tool_events_do_not_duplicate_the_batch() -> None:
-    """History holds the batch and its constituents; only the batch is mapped."""
-    inner = ToolResultEvent(parent_id="tc_1", name="list_items", result=ToolResult("42"))
-
-    result = convert_messages([], [ToolResultsEvent([inner]), inner], SerializerCls)
-
-    assert result == [ToolMessage(content="42", tool_call_id="tc_1")]
-
-
-class TestImageInput:
-    def test_url(self) -> None:
-        request = ModelRequest([ImageInput(url="https://example.com/cat.png")])
-
-        [message] = convert_messages([], [request], SerializerCls)
-
-        assert message.content == [ImageURLChunk(image_url="https://example.com/cat.png")]
-
-    def test_binary_becomes_data_url(self) -> None:
-        request = ModelRequest([ImageInput(data=PNG, media_type="image/png")])
-
-        [message] = convert_messages([], [request], SerializerCls)
-
-        expected = f"data:image/png;base64,{base64.b64encode(PNG).decode()}"
-        assert message.content == [ImageURLChunk(image_url=expected)]
-
-
-class TestDocumentInput:
-    def test_url(self) -> None:
-        request = ModelRequest([DocumentInput(url="https://example.com/report.pdf")])
-
-        [message] = convert_messages([], [request], SerializerCls)
-
-        assert message.content == [DocumentURLChunk(document_url="https://example.com/report.pdf", document_name=None)]
-
-    def test_binary_becomes_data_url(self) -> None:
-        request = ModelRequest([DocumentInput(data=b"%PDF-", media_type="application/pdf")])
-
-        [message] = convert_messages([], [request], SerializerCls)
-
-        expected = f"data:application/pdf;base64,{base64.b64encode(b'%PDF-').decode()}"
-        assert message.content == [DocumentURLChunk(document_url=expected, document_name=None)]
-
-    def test_binary_from_path_carries_filename(self, tmp_path) -> None:
-        pdf = tmp_path / "report.pdf"
-        pdf.write_bytes(b"%PDF-")
-        request = ModelRequest([DocumentInput(path=pdf)])
-
-        [message] = convert_messages([], [request], SerializerCls)
-
-        expected = f"data:application/pdf;base64,{base64.b64encode(b'%PDF-').decode()}"
-        assert message.content == [DocumentURLChunk(document_url=expected, document_name="report.pdf")]
-
-
-def test_file_id_input() -> None:
-    request = ModelRequest([FileIdInput(file_id="file_123")])
-
-    [message] = convert_messages([], [request], SerializerCls)
-
-    assert message.content == [FileChunk(file_id="file_123")]
-
-
-def test_audio_input_is_unsupported() -> None:
-    request = ModelRequest([AudioInput(data=b"\x00", media_type="audio/wav")])
-
-    with pytest.raises(UnsupportedInputError, match="mistral"):
-        convert_messages([], [request], SerializerCls)
-
-
-def test_final_tool_history_replays_each_result_once(final_turn_history: list[BaseEvent]) -> None:
-    """A ``final=True`` turn replays both results of its batch exactly once."""
-    assert convert_messages([], final_turn_history, SerializerCls) == [
+def test_final_tool_history_replays_each_result_once(
+    final_turn_history: list[BaseEvent], serializer: SerializerProto
+) -> None:
+    assert convert_messages([], final_turn_history, serializer) == [
         UserMessage(content="first turn"),
         AssistantMessage(
             content=None,

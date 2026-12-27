@@ -82,9 +82,25 @@ class TestTrimming:
         assert "2" in prompts[1] and "5" in prompts[1]
 
 
+class _ResultObservation(ToolResultsEvent):
+    __conversational__ = False
+
+
 @pytest.mark.asyncio
 class TestOrphanedToolResults:
     """After trimming, leading ToolResultsEvents without a matching tool_use should be dropped."""
+
+    async def test_result_observation_does_not_expand_window(self, context: Context) -> None:
+        follow_up = DrainedModelRequest([TextInput("follow-up")])
+        events: list[BaseEvent] = [
+            _tool_response(),
+            _ResultObservation(_tool_results().results),
+            follow_up,
+        ]
+
+        _, result = await SlidingWindowPolicy(max_events=1).apply([], events, context)
+
+        assert result == [follow_up]
 
     async def test_one_event_window_can_leave_only_drained_user_input(self) -> None:
         config = TrackingConfig(TestConfig(ToolCallEvent(name="_queue_user_input", id="tc_1"), "done"))

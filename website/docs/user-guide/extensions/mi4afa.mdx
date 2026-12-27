@@ -7,12 +7,15 @@ The `ag2.extensions.mi4afa` module attributes failed multi-agent runs to their *
 
 It targets the setting of the [Who&When](https://arxiv.org/abs/2505.00212){.external-link target="_blank"} benchmark, where judge models asked to name the failing step usually answer wrongly, yet the correct step is often linearly decodable from a model's activations while it reads the transcript.
 
+!!! warning "Deprecated import path"
+    These examples use `ag2.extensions.mi4afa`, which AG2 1.6.0 will remove. Once [ag2-extensions](https://github.com/ag2ai/ag2-extensions){.external-link target="_blank"} is on PyPI, install `ag2-extensions[mi4afa]` and import from `ag2_extensions.mi4afa` instead.
+
 ## Installation
 
 The extension needs PyTorch, Hugging Face Transformers and safetensors, plus an open-weight chat model (for example `Qwen/Qwen2.5-0.5B-Instruct`). A GPU is recommended for anything beyond small models.
 
 ```bash
-pip install ag2 "torch>=2.5,<3" "transformers>=4.57,<6" "safetensors>=0.4.3,<1"
+pip install "ag2<1.6" "torch>=2.5,<3" "transformers>=4.57,<6" "safetensors>=0.4.3,<1"
 ```
 
 ```python linenums="1"

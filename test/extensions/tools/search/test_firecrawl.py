@@ -613,12 +613,13 @@ class TestClientLifecycle:
         body = SAMPLE_SEARCH_RAW if tool_name == "firecrawl_search" else SAMPLE_SCRAPE_RAW
         if status != 200:
             body = {"success": False, "error": "Insufficient credits"}
-        earlier_clients = {id(o) for o in gc.get_objects() if isinstance(o, AsyncFirecrawlClient)}
+        # Keep earlier clients alive so Python cannot reuse their IDs during the call.
+        earlier_clients = {o for o in gc.get_objects() if isinstance(o, AsyncFirecrawlClient)}
         live_clients: list[AsyncFirecrawlClient] = []
 
         def capture_client(request: httpx.Request) -> httpx.Response:
             live_clients.extend(
-                o for o in gc.get_objects() if isinstance(o, AsyncFirecrawlClient) and id(o) not in earlier_clients
+                o for o in gc.get_objects() if isinstance(o, AsyncFirecrawlClient) and o not in earlier_clients
             )
             return httpx.Response(status, json=body)
 

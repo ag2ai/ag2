@@ -93,6 +93,10 @@ def part_to_input(part: Part) -> Input:
         )
 
     if part.HasField("url"):
+        # UrlInput does not retain the MIME type. Keep audio URLs distinguishable
+        # from generic file URLs even when the audio format is not in ag2.types.
+        if part.media_type.lower().startswith("audio/"):
+            kind = BinaryType.AUDIO
         return UrlInput(part.url, kind=kind)
 
     if part.HasField("data"):

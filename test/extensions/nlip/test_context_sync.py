@@ -24,6 +24,7 @@ from ag2.extensions.nlip.testing import make_test_client_factory
 from ag2.middleware import approval_required
 from ag2.middleware.builtin.tools.approval import BYPASS_KEY
 from ag2.testing import TestConfig, TrackingConfig
+from test._peer_variables import scoped_peer_scenario
 
 SERVER_URL = "http://test"
 PREAPPROVAL: dict[str, Any] = {BYPASS_KEY: {"delete_account": True}}
@@ -134,3 +135,21 @@ class TestDelegatingLeg:
         seen = call.variables
         assert seen["tenant_note"] == "acme"
         assert BYPASS_KEY not in seen
+
+
+@pytest.mark.asyncio
+async def test_two_agents_keep_ownership_of_scoped_variables() -> None:
+    scenario = scoped_peer_scenario()
+    config = TrackingConfig(TestConfig("ok"))
+    server = NlipServer(Agent("server-agent", config=config, variables=scenario.server_defaults))
+    client = Agent(
+        "client-agent",
+        config=NlipConfig(url=SERVER_URL, httpx_client_factory=make_test_client_factory(server, url=SERVER_URL)),
+        variables=scenario.client_defaults,
+    )
+
+    reply = await client.ask("hi", variables=scenario.request_variables)
+
+    [call] = config.calls
+    assert call.variables == scenario.expected_server
+    assert dict(reply.context.variables) == scenario.expected_client

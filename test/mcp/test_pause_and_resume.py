@@ -31,7 +31,6 @@ from ._helpers import (
     declares_elicitation,
     first_text,
     outstanding,
-    settle,
 )
 
 
@@ -50,7 +49,7 @@ class TestModernEraPause:
         assert isinstance(request, ElicitRequest)
         assert request.params.message == "What colour?"
 
-    async def test_an_answered_retry_completes_the_turn(self) -> None:
+    async def test_an_answered_retry_completes_the_turn_without_restarting_it(self) -> None:
         asked = Asked()
         server = MCPServer(asking_agent(asked))
 
@@ -59,23 +58,12 @@ class TestModernEraPause:
             assert isinstance(first, InputRequiredResult)
             final = await answer(session, first, accepting("blue"))
 
+        assert asked.runs == 1
         assert asked.answers == ["blue"]
         assert not isinstance(final, InputRequiredResult)
         assert final.is_error is False
         reply, _trailer = final.content
         assert reply == TextContent(type="text", text="done")
-
-    async def test_the_run_resumed_rather_than_restarted(self) -> None:
-        """The whole point: the work already done — and paid for — is not thrown away."""
-        asked = Asked()
-        server = MCPServer(asking_agent(asked))
-
-        async with connect_modern(server, elicitation_callback=declares_elicitation) as session:
-            first = await ask(session)
-            assert isinstance(first, InputRequiredResult)
-            await answer(session, first, accepting("blue"))
-
-        assert asked.runs == 1, "the tool body ran again, so the run restarted rather than resumed"
 
     async def test_a_second_question_pauses_again(self) -> None:
         asked = Asked()
@@ -87,6 +75,7 @@ class TestModernEraPause:
             second = await answer(session, first, accepting("one"))
             assert isinstance(second, InputRequiredResult)
             _key, request = outstanding(second)
+            assert isinstance(request, ElicitRequest)
             assert request.params.message == "Second?"
             final = await answer(session, second, accepting("two"))
 
@@ -114,6 +103,7 @@ class TestModernEraPause:
 
         assert isinstance(third, InputRequiredResult), "a stale answer completed the round"
         _key, request = outstanding(third)
+        assert isinstance(request, ElicitRequest)
         assert request.params.message == "Second?"
 
     async def test_a_client_that_cannot_answer_is_never_asked(self) -> None:
@@ -137,18 +127,19 @@ class TestTheRunRefusesAStaleAnswer:
     async def test_an_answer_to_an_earlier_question_is_refused(self) -> None:
         turn = SuspendedTurn(conversation=None, stream=MemoryStream(), created=0.0)
         turn.start(asks_twice(turn))
-        await settle()
-        assert turn.outstanding is not None
-        (first_key, _first) = turn.outstanding
+        first = await turn.advance()
+        assert isinstance(first, tuple)
+        first_key, _ = first
+        assert turn.answer(first_key, accepting("one"))
 
-        assert turn.answer(first_key, accepting("one")) is True
-        await settle()
-        assert turn.outstanding is not None and turn.outstanding[0] != first_key, "the run did not move on"
-
-        assert turn.answer(first_key, accepting("one again")) is False, "an answer to the first question was consumed"
-        assert turn.outstanding is not None, "refusing it also cleared the question the run is waiting on"
-
-        turn.reclaim()
+        second = await turn.advance()
+        assert isinstance(second, tuple)
+        second_key, _ = second
+        assert second_key != first_key
+        assert turn.answer(first_key, accepting("one again")) is False
+        assert turn.outstanding == second
+        assert turn.answer(second_key, accepting("two"))
+        await turn.advance()
 
     async def test_an_answer_to_a_run_waiting_on_nothing_is_refused(self) -> None:
         turn = SuspendedTurn(conversation=None, stream=MemoryStream(), created=0.0)

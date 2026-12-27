@@ -56,6 +56,8 @@ LiveVoice = Literal[
     "Zephyr",
 ]
 ModelName = Literal[
+    "gemini-live-1",
+    "gemini-4-live",
     "gemini-3.8-live",
     "gemini-3.8-live-extended-thinking",
 ]
@@ -320,7 +322,7 @@ async def _receive_events(
     # alive across turns. An empty receive() means the connection closed.
     text = ""
     usage = Usage()
-    user_speech = _InputTranscription(joins_fragments=not _sends_final_input_transcription(model))
+    user_speech = _InputTranscription.for_model(model)
     while True:
         had_message = False
         async for message in session.receive():
@@ -410,21 +412,35 @@ async def _handle_server_content(
 class _InputTranscription:
     """The user's speech in the current utterance, sent as chunks and then as one completed transcript.
 
-    Gemini 3.x Live, the live translate model included, sends one final
-    transcription per utterance, so each one is complete as it arrives. Earlier
-    models send fragments, which the Gemini API never marks `finished` (Vertex
-    AI may): they are joined until one is `finished`, or the generation
-    completes, is interrupted, or the turn completes. This is the split Google's
-    ADK makes in `GeminiLlmConnection`, except that ADK joins the translate
-    model's transcriptions, which never reach a generation or turn boundary.
+    The Live API does not guarantee the order of input transcriptions relative
+    to other server messages. A fragment arriving after a turn boundary can
+    therefore join the next utterance.
+    https://ai.google.dev/api/live#BidiGenerateContentServerContent
 
-    The Live API does not order the input transcription against the other
-    server messages, so a fragment that arrives after one of those boundaries
-    completes with the next utterance.
+    Live Translate processes speech continuously without waiting for turns.
+    https://ai.google.dev/gemini-api/docs/live-api/live-translate#live-agent-vs-live-translation
+
+    In live API tests, both 3.5 and 4 Live Translate sent empty input
+    transcriptions during pauses. We use the first one after speech as a
+    heuristic, not a documented end-of-utterance signal.
     """
 
-    joins_fragments: bool
+    mode: Literal["utterance", "fragments", "translate"]
     heard: str = ""
+
+    @classmethod
+    def for_model(cls, model: str) -> "_InputTranscription":
+        # This split is based on live API tests, not a model naming guarantee.
+        # Gemini 2.5 and Live Translate sent fragments. Conversational Gemini 3.x,
+        # Gemini 4 Live and Gemini Live 1 sent whole utterances without `finished`.
+        name = model.rsplit("/", 1)[-1]
+        if not name.startswith("gemini-") or "-live" not in name:
+            return cls("fragments")
+        if "-live-translate" in name:
+            return cls("translate")
+        if name.startswith(("gemini-2.", "gemini-live-2.5-")):
+            return cls("fragments")
+        return cls("utterance")
 
     async def receive(self, content: gtypes.LiveServerContent, context: ConversationContext) -> None:
         transcription = content.input_transcription
@@ -432,8 +448,10 @@ class _InputTranscription:
             await context.send(TranscriptionChunkEvent(transcription.text))
             self.heard += transcription.text
 
-        if not self.joins_fragments or (
-            (transcription is not None and transcription.finished)
+        if (
+            self.mode == "utterance"
+            or (transcription is not None and transcription.finished)
+            or (self.mode == "translate" and transcription is not None and not transcription.text)
             or content.interrupted
             or content.generation_complete
             or content.turn_complete
@@ -444,11 +462,6 @@ class _InputTranscription:
         heard, self.heard = self.heard.strip(), ""
         if heard:
             await context.send(TranscriptionCompletedEvent(heard))
-
-
-def _sends_final_input_transcription(model: str) -> bool:
-    name = model.rsplit("/", 1)[-1]
-    return name.startswith("gemini-3.") and "-live" in name
 
 
 def _encode_args(args: dict[str, Any] | None) -> str:

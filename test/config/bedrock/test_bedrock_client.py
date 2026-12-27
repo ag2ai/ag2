@@ -6,68 +6,90 @@ import pytest
 from botocore.parsers import ResponseParserError
 from dirty_equals import IsPartialDict
 
-from ag2 import Agent, MemoryStream, ToolResult
+from ag2 import Agent, Context, MemoryStream, ToolResult, tool
 from ag2.config.bedrock import BedrockReasoningResponse
 from ag2.events import (
     ModelMessage,
     ModelMessageChunk,
     ModelReasoning,
+    ModelResponse,
     MultipartModelMessage,
     ToolCallEvent,
+    ToolCallsEvent,
     ToolResultEvent,
     Usage,
 )
-from ag2.testing import TestConfig
-from test.config._helpers import make_tool
-from test.config.bedrock._helpers import FakeBedrock, ask, make_converse_response, recording
+from test.config._helpers import recording
+from test.config.bedrock._helpers import FakeBedrock, ask, make_converse_response
 
 
 @pytest.mark.asyncio
-async def test_minimal_request(bedrock: FakeBedrock) -> None:
-    await ask(bedrock.config())
+@pytest.mark.parametrize(("streaming", "operation"), [(False, "converse"), (True, "converse-stream")])
+async def test_minimal_request(bedrock: FakeBedrock, context: Context, streaming: bool, operation: str) -> None:
+    response, events = await ask(bedrock.config(streaming=streaming), context)
 
+    assert response.content == "ok"
+    assert (response.model, response.provider, response.finish_reason) == ("m1", "bedrock", "end_turn")
+    assert events == ([ModelMessageChunk("ok"), ModelMessage("ok")] if streaming else [ModelMessage("ok")])
     [request] = bedrock.requests
-    assert request.path == "/model/m1/converse"
+    assert request.path == f"/model/m1/{operation}"
     assert request.body == {"messages": [{"role": "user", "content": [{"text": "hello"}]}]}
 
 
-@pytest.mark.asyncio
-async def test_tools_serialized_as_tool_spec(bedrock: FakeBedrock) -> None:
-    await ask(bedrock.config(), tools=[make_tool().schema])
+def search_docs(query: str) -> str:
+    """Search documentation by query."""
+    return f"Found {query}"
 
-    assert bedrock.body == IsPartialDict({
-        "toolConfig": {
-            "tools": [
-                {
-                    "toolSpec": {
-                        "name": "search_docs",
-                        "description": "Search documentation by query.",
-                        "inputSchema": {
-                            "json": {
-                                "type": "object",
-                                "properties": {
-                                    "query": {"type": "string"},
-                                    "limit": {"type": "integer", "minimum": 1},
-                                },
-                                "required": ["query"],
-                            },
-                        },
+
+@pytest.mark.asyncio
+async def test_tool_spec_and_result_round_trip(bedrock: FakeBedrock) -> None:
+    call = {"toolUse": {"toolUseId": "tc_1", "name": "search_docs", "input": {"query": "guide"}}}
+    bedrock.response = make_converse_response([call], stop_reason="tool_use")
+    agent = Agent("docs", config=bedrock.config(), tools=[search_docs])
+
+    reply = await agent.ask("Find the guide")
+
+    assert reply.body == "ok"
+    first, follow_up = bedrock.requests
+    tools = {
+        "tools": [
+            {
+                "toolSpec": {
+                    "name": "search_docs",
+                    "description": "Search documentation by query.",
+                    "inputSchema": {
+                        "json": {
+                            "type": "object",
+                            "properties": {"query": {"title": "Query", "type": "string"}},
+                            "required": ["query"],
+                        }
                     },
                 }
-            ],
-        },
-    })
+            }
+        ]
+    }
+    assert first.body == {"messages": [{"role": "user", "content": [{"text": "Find the guide"}]}], "toolConfig": tools}
+    assert follow_up.body == {
+        "messages": [
+            *first.messages,
+            {"role": "assistant", "content": [call]},
+            {"role": "user", "content": [{"toolResult": {"toolUseId": "tc_1", "content": [{"text": "Found guide"}]}}]},
+        ],
+        "toolConfig": tools,
+    }
 
 
 @pytest.mark.asyncio
-async def test_system_prompt_lands_in_system_param(bedrock: FakeBedrock) -> None:
-    await ask(bedrock.config(), prompt=["You are helpful.", "Be brief."])
+async def test_system_prompt_lands_in_system_param(bedrock: FakeBedrock, context: Context) -> None:
+    context.prompt.extend(["You are helpful.", "Be brief."])
+
+    await ask(bedrock.config(), context)
 
     assert bedrock.body == IsPartialDict({"system": [{"text": "You are helpful.\nBe brief."}]})
 
 
 @pytest.mark.asyncio
-async def test_non_streaming_response(bedrock: FakeBedrock) -> None:
+async def test_non_streaming_response(bedrock: FakeBedrock, context: Context) -> None:
     bedrock.response = make_converse_response(
         content=[
             {"text": "The answer is 42."},
@@ -77,17 +99,19 @@ async def test_non_streaming_response(bedrock: FakeBedrock) -> None:
         usage={"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
     )
 
-    result, events = await ask(bedrock.config())
+    result, events = await ask(bedrock.config(), context, tools=await tool(search_docs).schemas(context))
 
-    assert result.content == "The answer is 42."
-    [call] = result.tool_calls.calls
-    assert isinstance(call, ToolCallEvent)
-    assert (call.id, call.name, call.arguments) == ("tc_1", "search_docs", '{"query": "x"}')
-    assert result.usage == Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
-    assert result.model == "m1"
-    assert result.provider == "bedrock"
-    assert result.finish_reason == "tool_use"
+    assert result == ModelResponse(
+        MultipartModelMessage(["The answer is 42."]),
+        tool_calls=ToolCallsEvent([ToolCallEvent(id="tc_1", name="search_docs", arguments='{"query": "x"}')]),
+        usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+    )
+    assert (result.model, result.provider, result.finish_reason) == ("m1", "bedrock", "tool_use")
     assert events == [ModelMessage("The answer is 42.")]
+
+
+def finish() -> str:
+    return "executed"
 
 
 def _finish_without_arguments() -> ToolResult:
@@ -138,17 +162,21 @@ async def test_non_streaming_reply_preserves_text_parts(bedrock: FakeBedrock) ->
     bedrock.response = make_converse_response(
         content=[{"text": "First paragraph."}, {"text": ""}, {"text": "\n\nSecond paragraph."}],
     )
-    response, events = await ask(bedrock.config())
+    stream = MemoryStream()
+    events = recording(stream)
 
-    assert events == [ModelMessage("First paragraph.\n\nSecond paragraph.")]
-    assert response.message == MultipartModelMessage(["First paragraph.", "\n\nSecond paragraph."])
+    reply = await Agent("bedrock", config=bedrock.config()).ask("hello", stream=stream)
 
-    reply = await Agent("bedrock", config=TestConfig(response)).ask("hello")
     assert reply.body == "First paragraph.\n\nSecond paragraph."
+    assert [event for event in events if isinstance(event, ModelMessage)] == [ModelMessage(reply.body)]
+    assert reply.response == ModelResponse(
+        MultipartModelMessage(["First paragraph.", "\n\nSecond paragraph."]),
+        usage=Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+    )
 
 
 @pytest.mark.asyncio
-async def test_non_streaming_reasoning_content(bedrock: FakeBedrock) -> None:
+async def test_non_streaming_reasoning_content(bedrock: FakeBedrock, context: Context) -> None:
     bedrock.response = make_converse_response(
         content=[
             {"reasoningContent": {"reasoningText": {"text": "thinking..."}}},
@@ -156,7 +184,7 @@ async def test_non_streaming_reasoning_content(bedrock: FakeBedrock) -> None:
         ],
     )
 
-    response, events = await ask(bedrock.config())
+    response, events = await ask(bedrock.config(), context)
 
     assert events == [ModelReasoning("thinking..."), ModelMessage("done")]
     assert isinstance(response, BedrockReasoningResponse)
@@ -210,13 +238,7 @@ async def test_invalid_reasoning_tool_round_does_not_publish_final_message(
 
 @pytest.mark.asyncio
 class TestStreaming:
-    async def test_goes_to_converse_stream(self, bedrock: FakeBedrock) -> None:
-        await ask(bedrock.config(streaming=True))
-
-        [request] = bedrock.requests
-        assert request.path == "/model/m1/converse-stream"
-
-    async def test_text_chunks(self, bedrock: FakeBedrock) -> None:
+    async def test_text_chunks(self, bedrock: FakeBedrock, context: Context) -> None:
         bedrock.stream_events = [
             ("messageStart", {"role": "assistant"}),
             ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "Hello "}}),
@@ -226,14 +248,16 @@ class TestStreaming:
             ("metadata", {"usage": {"inputTokens": 4, "outputTokens": 2, "totalTokens": 6}, "metrics": {}}),
         ]
 
-        result, events = await ask(bedrock.config(streaming=True))
+        result, events = await ask(bedrock.config(streaming=True), context)
 
         assert result.content == "Hello world"
         assert result.usage == Usage(prompt_tokens=4, completion_tokens=2, total_tokens=6)
         assert result.finish_reason == "end_turn"
         assert events == [ModelMessageChunk("Hello "), ModelMessageChunk("world"), ModelMessage("Hello world")]
 
-    async def test_interleaved_tool_calls_follow_block_index_order(self, bedrock: FakeBedrock) -> None:
+    async def test_interleaved_tool_calls_follow_block_index_order(
+        self, bedrock: FakeBedrock, context: Context
+    ) -> None:
         bedrock.stream_events = [
             ("messageStart", {"role": "assistant"}),
             (
@@ -252,12 +276,15 @@ class TestStreaming:
             ("messageStop", {"stopReason": "tool_use"}),
         ]
 
-        result, _ = await ask(bedrock.config(streaming=True))
+        result, events = await ask(bedrock.config(streaming=True), context)
 
-        assert [(call.id, call.name, call.arguments) for call in result.tool_calls.calls] == [
-            ("tc_1", "alpha", '{"a" :  1}'),
-            ("tc_2", "beta", '{"b": 2}'),
-        ]
+        assert events == []
+        assert result == ModelResponse(
+            tool_calls=ToolCallsEvent([
+                ToolCallEvent(id="tc_1", name="alpha", arguments='{"a" :  1}'),
+                ToolCallEvent(id="tc_2", name="beta", arguments='{"b": 2}'),
+            ])
+        )
         assert result.finish_reason == "tool_use"
 
     @pytest.mark.parametrize(
@@ -334,7 +361,6 @@ class TestStreaming:
         assert reply.body == "ok"
 
     async def test_tool_follow_up_omits_empty_text_block(self, bedrock: FakeBedrock) -> None:
-        final_events = bedrock.stream_events
         bedrock.stream_events = [
             ("messageStart", {"role": "assistant"}),
             ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": ""}}),
@@ -347,23 +373,19 @@ class TestStreaming:
             ("contentBlockStop", {"contentBlockIndex": 1}),
             ("messageStop", {"stopReason": "tool_use"}),
         ]
-        agent = Agent("bedrock", config=bedrock.config(streaming=True))
-
-        @agent.tool
-        def finish() -> str:
-            bedrock.stream_events = final_events
-            return "executed"
+        agent = Agent("bedrock", config=bedrock.config(streaming=True), tools=[finish])
 
         reply = await agent.ask("Finish.")
 
         assert reply.body == "ok"
         _, follow_up = bedrock.requests
-        assert follow_up.body["messages"][1] == {
-            "role": "assistant",
-            "content": [{"toolUse": {"toolUseId": "tc_1", "name": "finish", "input": {}}}],
-        }
+        assert follow_up.messages == [
+            {"role": "user", "content": [{"text": "Finish."}]},
+            {"role": "assistant", "content": [{"toolUse": {"toolUseId": "tc_1", "name": "finish", "input": {}}}]},
+            {"role": "user", "content": [{"toolResult": {"toolUseId": "tc_1", "content": [{"text": "executed"}]}}]},
+        ]
 
-    async def test_empty_tool_input_falls_back_to_empty_object(self, bedrock: FakeBedrock) -> None:
+    async def test_empty_tool_input_falls_back_to_empty_object(self, bedrock: FakeBedrock, context: Context) -> None:
         bedrock.stream_events = [
             ("messageStart", {"role": "assistant"}),
             (
@@ -374,12 +396,11 @@ class TestStreaming:
             ("messageStop", {"stopReason": "tool_use"}),
         ]
 
-        result, _ = await ask(bedrock.config(streaming=True))
+        result, _ = await ask(bedrock.config(streaming=True), context)
 
-        [call] = result.tool_calls.calls
-        assert (call.id, call.name, call.arguments) == ("tc_1", "noop", "{}")
+        assert result.tool_calls == ToolCallsEvent([ToolCallEvent(id="tc_1", name="noop", arguments="{}")])
 
-    async def test_reasoning_delta(self, bedrock: FakeBedrock) -> None:
+    async def test_reasoning_delta(self, bedrock: FakeBedrock, context: Context) -> None:
         bedrock.stream_events = [
             ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "hmm"}}}),
             ("contentBlockStop", {"contentBlockIndex": 0}),
@@ -388,19 +409,49 @@ class TestStreaming:
             ("messageStop", {"stopReason": "end_turn"}),
         ]
 
-        response, events = await ask(bedrock.config(streaming=True))
+        response, events = await ask(bedrock.config(streaming=True), context)
 
         assert events == [ModelReasoning("hmm"), ModelMessageChunk("answer"), ModelMessage("answer")]
         assert isinstance(response, BedrockReasoningResponse)
         assert response.replay_blocks == [{"reasoningContent": {"reasoningText": {"text": "hmm"}}}, {"text": "answer"}]
 
-    async def test_missing_metadata_yields_empty_usage(self, bedrock: FakeBedrock) -> None:
-        bedrock.stream_events = [
-            ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "hi"}}),
-            ("contentBlockStop", {"contentBlockIndex": 0}),
-            ("messageStop", {"stopReason": "end_turn"}),
+    @pytest.mark.parametrize(
+        ("delta", "error"),
+        [
+            ({"toolUse": {"input": "{}"}}, "missing toolUse start"),
+            ({"reasoningContent": {"futureVariant": "value"}}, "Unsupported Bedrock reasoning delta"),
+        ],
+    )
+    async def test_invalid_first_delta(
+        self, bedrock: FakeBedrock, context: Context, delta: dict[str, object], error: str
+    ) -> None:
+        bedrock.stream_events[1] = ("contentBlockDelta", {"contentBlockIndex": 0, "delta": delta})
+
+        with pytest.raises(ValueError, match=error):
+            await ask(bedrock.config(streaming=True), context)
+
+    async def test_redacted_reasoning_cannot_mix_with_text(self, bedrock: FakeBedrock, context: Context) -> None:
+        bedrock.stream_events[1:2] = [
+            ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "hmm"}}}),
+            ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"reasoningContent": {"redactedContent": "YWJj"}}}),
         ]
 
-        result, _ = await ask(bedrock.config(streaming=True))
+        with pytest.raises(ValueError, match="mixed redacted content and reasoning text"):
+            await ask(bedrock.config(streaming=True), context)
 
-        assert result.usage == Usage()
+    @pytest.mark.parametrize(
+        ("event", "frame", "error"),
+        [
+            ("contentBlockStart", {"contentBlockIndex": 0}, "unexpected contentBlockStart"),
+            ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "late"}}, "unexpected contentBlockDelta"),
+            ("contentBlockStop", {"contentBlockIndex": 0}, "unexpected contentBlockStop"),
+            ("messageStop", {"stopReason": "end_turn"}, "duplicate messageStop"),
+        ],
+    )
+    async def test_content_after_message_stop_is_rejected(
+        self, bedrock: FakeBedrock, context: Context, event: str, frame: dict[str, object], error: str
+    ) -> None:
+        bedrock.stream_events.append((event, frame))
+
+        with pytest.raises(ValueError, match=error):
+            await ask(bedrock.config(streaming=True), context)

@@ -2,58 +2,19 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Sequence
-from typing import Any
-
 import pytest
 
-from ag2 import Agent, Context
+from ag2 import Agent, MemoryStream
 from ag2.a2ui import A2UIMessageEvent, A2UIValidationFailedEvent
-from ag2.a2ui._runtime import _A2UIRuntime
-from ag2.a2ui.middleware import _to_prose_message
-from ag2.config import LLMClient, ModelConfig
-from ag2.events import BaseEvent, ModelMessage, ModelResponse, ToolCallEvent, ToolCallsEvent
-from ag2.stream import MemoryStream
-from ag2.testing import TestConfig
+from ag2.a2ui._types import CreateSurfaceMessage
+from ag2.a2ui.middleware import A2UIExtractionMiddleware, A2UIValidationMiddleware
+from ag2.a2ui.parser import A2UIResponseParser
+from ag2.events import ModelMessage, ModelResponse, ToolCallEvent, ToolCallsEvent
+from ag2.middleware.base import MiddlewareFactory
+from ag2.testing import TestConfig, TrackingConfig
 
+from ._helpers import A2UI_RESPONSE, CATALOG, validating_parser
 
-class _RecordingClient(LLMClient):
-    """Wraps another client, snapshotting the full events list of each call."""
-
-    def __init__(self, inner: LLMClient, calls: list[list[BaseEvent]]) -> None:
-        self._inner = inner
-        self._calls = calls
-
-    async def __call__(self, messages: Sequence[BaseEvent], context: Context, **kwargs: Any) -> ModelResponse:
-        self._calls.append(list(messages))
-        return await self._inner(messages, context=context, **kwargs)
-
-
-class _RecordingConfig(ModelConfig):
-    """A ``ModelConfig`` that records every events list sent to the LLM."""
-
-    def __init__(self, inner: ModelConfig, calls: list[list[BaseEvent]]) -> None:
-        self._inner = inner
-        self._calls = calls
-
-    def copy(self) -> "_RecordingConfig":
-        return self
-
-    def create(self) -> _RecordingClient:
-        return _RecordingClient(self._inner.create(), self._calls)
-
-    def create_files_client(self) -> None:
-        return None
-
-
-VALID_RESPONSE = (
-    "Here is your UI.\n<a2ui-json>\n"
-    '[{"version": "v0.9", "createSurface": {"surfaceId": "s1", '
-    '"catalogId": "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json"}}]\n'
-    "</a2ui-json>"
-)
-
-# Canonical A2UI wire (JSONL) inside the tag — one message per line.
 VALID_RESPONSE_JSONL = (
     "Here is your UI.\n<a2ui-json>\n"
     '{"version": "v0.9", "createSurface": {"surfaceId": "s1", '
@@ -63,356 +24,150 @@ VALID_RESPONSE_JSONL = (
 )
 
 INVALID_RESPONSE_MISSING_CATALOG = (
-    "Here.\n<a2ui-json>\n"
-    '[{"version": "v0.9", "createSurface": {"surfaceId": "s1"}}]\n'  # missing catalogId
-    "</a2ui-json>"
+    'Here.\n<a2ui-json>\n[{"version": "v0.9", "createSurface": {"surfaceId": "s1"}}]\n</a2ui-json>'
 )
-
 INVALID_RESPONSE_BROKEN_JSON = "Text.\n<a2ui-json>\n{not valid json}\n</a2ui-json>"
 
-# The single createSurface message inside VALID_RESPONSE, as it lands on the stream.
-SURFACE_MESSAGE = {
+SURFACE_MESSAGE: CreateSurfaceMessage = {
     "version": "v0.9",
     "createSurface": {
         "surfaceId": "s1",
-        "catalogId": "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json",
+        "catalogId": CATALOG,
     },
 }
 
 
-def _mixed_tool_and_ui_response() -> ModelResponse:
-    """A single response carrying BOTH an <a2ui-json> block and a tool call."""
-    return ModelResponse(
-        message=ModelMessage(VALID_RESPONSE),
-        tool_calls=ToolCallsEvent([ToolCallEvent(name="ping", arguments="{}")]),
-    )
+@pytest.fixture(params=["validation", "extraction"])
+def middleware(request: pytest.FixtureRequest) -> MiddlewareFactory:
+    if request.param == "validation":
+        return A2UIValidationMiddleware(validating_parser("v0.9"), max_retries=2)
+    return A2UIExtractionMiddleware(A2UIResponseParser("v0.9"))
 
 
-def _build(
-    config: Any,
-    *,
-    validate_responses: bool = True,
-    validation_retries: int = 1,
-) -> "tuple[Agent, _A2UIRuntime]":
-    """Build a plain Agent plus its A2UI runtime (the new home of validation)."""
-    agent = Agent(name="test_agent", config=config)
-    rt = _A2UIRuntime(validate_responses=validate_responses, validation_retries=validation_retries)
-    return agent, rt
+@pytest.mark.asyncio
+class TestA2UIPublication:
+    async def test_valid_response_emits_events_and_strips_prose(self, middleware: MiddlewareFactory) -> None:
+        agent = Agent("ui", config=TestConfig(A2UI_RESPONSE), middleware=[middleware])
 
-
-def _make_collecting_stream(events: list[A2UIMessageEvent]) -> MemoryStream:
-    """Build a stream that records every A2UIMessageEvent into ``events``."""
-    stream = MemoryStream()
-
-    @stream.subscribe
-    async def _record(event: BaseEvent) -> None:
-        if isinstance(event, A2UIMessageEvent):
-            events.append(event)
-
-    return stream
-
-
-@pytest.mark.asyncio()
-class TestA2UIValidationMiddleware:
-    async def test_valid_response_emits_events_and_strips_prose(self) -> None:
-        agent, rt = _build(TestConfig(VALID_RESPONSE), validate_responses=True, validation_retries=2)
-        events: list[A2UIMessageEvent] = []
-        stream = _make_collecting_stream(events)
-
-        reply = await agent.ask(
-            "Show UI", stream=stream, middleware=rt.middleware_factories(), prompt=[rt.system_prompt_section]
-        )
-
-        # Durable response keeps only the conversational prose.
-        assert reply.body == "Here is your UI."
-        # The A2UI message is carried out-of-band as a typed event.
-        assert [e.message for e in events] == [
-            {
-                "version": "v0.9",
-                "createSurface": {
-                    "surfaceId": "s1",
-                    "catalogId": "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json",
-                },
-            }
-        ]
-
-    async def test_jsonl_inside_tag_emits_one_event_per_message(self) -> None:
-        agent, rt = _build(TestConfig(VALID_RESPONSE_JSONL), validate_responses=True, validation_retries=2)
-        events: list[A2UIMessageEvent] = []
-        stream = _make_collecting_stream(events)
-
-        reply = await agent.ask(
-            "Show UI", stream=stream, middleware=rt.middleware_factories(), prompt=[rt.system_prompt_section]
-        )
+        # A2UI events are transient, so retain them explicitly for inspection.
+        reply = await agent.ask("Show UI", stream=MemoryStream(persist_all=True))
 
         assert reply.body == "Here is your UI."
-        assert [e.message for e in events] == [
-            {
-                "version": "v0.9",
-                "createSurface": {
-                    "surfaceId": "s1",
-                    "catalogId": "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json",
-                },
-            },
-            {"version": "v0.9", "deleteSurface": {"surfaceId": "s1"}},
-        ]
+        assert await reply.history.where(A2UIMessageEvent).all() == [A2UIMessageEvent(SURFACE_MESSAGE)]
 
-    async def test_plain_text_bypasses_validation(self) -> None:
-        agent, rt = _build(TestConfig("Just plain text."), validate_responses=True, validation_retries=2)
-        events: list[A2UIMessageEvent] = []
-        stream = _make_collecting_stream(events)
-
-        reply = await agent.ask(
-            "Hi", stream=stream, middleware=rt.middleware_factories(), prompt=[rt.system_prompt_section]
+    async def test_tool_call_response_still_emits_a2ui(self, middleware: MiddlewareFactory) -> None:
+        response = ModelResponse(
+            message=ModelMessage(A2UI_RESPONSE),
+            tool_calls=ToolCallsEvent([ToolCallEvent(name="ping", arguments="{}")]),
         )
-
-        assert reply.body == "Just plain text."
-        assert events == []
-
-    async def test_retry_on_invalid_then_success(self) -> None:
-        agent, rt = _build(
-            TestConfig(INVALID_RESPONSE_MISSING_CATALOG, VALID_RESPONSE),
-            validate_responses=True,
-            validation_retries=1,
-        )
-        events: list[A2UIMessageEvent] = []
-        stream = _make_collecting_stream(events)
-
-        reply = await agent.ask(
-            "Show UI", stream=stream, middleware=rt.middleware_factories(), prompt=[rt.system_prompt_section]
-        )
-
-        assert reply.body == "Here is your UI."
-        # Event emitted only on the final successful attempt — never on retries.
-        assert len(events) == 1
-
-    async def test_retry_feeds_bad_assistant_turn_back_to_llm(self) -> None:
-        # Regression: the retry must include the prior (invalid) assistant turn as
-        # a ModelResponse so the LLM can see what to fix. A bare ModelMessage is
-        # silently dropped by provider mappers, defeating the correction.
-        calls: list[list[BaseEvent]] = []
-        agent, rt = _build(
-            _RecordingConfig(TestConfig(INVALID_RESPONSE_MISSING_CATALOG, VALID_RESPONSE), calls),
-            validate_responses=True,
-            validation_retries=1,
-        )
-        events: list[A2UIMessageEvent] = []
-        stream = _make_collecting_stream(events)
-
-        reply = await agent.ask(
-            "Show UI", stream=stream, middleware=rt.middleware_factories(), prompt=[rt.system_prompt_section]
-        )
-
-        assert reply.body == "Here is your UI."
-        assert len(calls) == 2  # the turn was retried
-        retry_events = calls[1]
-        assert any(
-            isinstance(e, ModelResponse) and e.message is not None and "createSurface" in (e.message.content or "")
-            for e in retry_events
-        )
-
-    async def test_retry_exhausted_returns_text_only(self) -> None:
-        agent, rt = _build(
-            TestConfig(
-                INVALID_RESPONSE_MISSING_CATALOG,
-                INVALID_RESPONSE_MISSING_CATALOG,
-                INVALID_RESPONSE_MISSING_CATALOG,
-            ),
-            validate_responses=True,
-            validation_retries=2,
-        )
-        events: list[A2UIMessageEvent] = []
-        stream = _make_collecting_stream(events)
-
-        reply = await agent.ask(
-            "Show UI", stream=stream, middleware=rt.middleware_factories(), prompt=[rt.system_prompt_section]
-        )
-
-        # graceful degradation: prose only, no A2UI tag, no events.
-        assert reply.body == "Here."
-        assert events == []
-
-    async def test_retry_exhausted_emits_validation_failed_event(self) -> None:
-        # The wire degrades to prose, but an internal observability event is
-        # emitted so monitoring can tell a failed UI from an intentional text reply.
-        agent, rt = _build(
-            TestConfig(
-                INVALID_RESPONSE_MISSING_CATALOG,
-                INVALID_RESPONSE_MISSING_CATALOG,
-            ),
-            validate_responses=True,
-            validation_retries=1,
-        )
-        failures: list[A2UIValidationFailedEvent] = []
-        stream = MemoryStream()
-
-        @stream.subscribe
-        async def _record(event: BaseEvent) -> None:
-            if isinstance(event, A2UIValidationFailedEvent):
-                failures.append(event)
-
-        reply = await agent.ask(
-            "Show UI", stream=stream, middleware=rt.middleware_factories(), prompt=[rt.system_prompt_section]
-        )
-
-        assert reply.body == "Here."
-        assert len(failures) == 1
-        # validation_retries=1 → 2 total attempts, and the errors are surfaced.
-        assert failures[0].attempts == 2
-        assert failures[0].errors
-
-    async def test_no_validation_failed_event_on_success(self) -> None:
-        agent, rt = _build(
-            TestConfig(INVALID_RESPONSE_MISSING_CATALOG, VALID_RESPONSE),
-            validate_responses=True,
-            validation_retries=1,
-        )
-        failures: list[A2UIValidationFailedEvent] = []
-        stream = MemoryStream()
-
-        @stream.subscribe
-        async def _record(event: BaseEvent) -> None:
-            if isinstance(event, A2UIValidationFailedEvent):
-                failures.append(event)
-
-        reply = await agent.ask(
-            "Show UI", stream=stream, middleware=rt.middleware_factories(), prompt=[rt.system_prompt_section]
-        )
-
-        assert reply.body == "Here is your UI."
-        assert failures == []
-
-    async def test_json_parse_error_triggers_retry(self) -> None:
-        agent, rt = _build(
-            TestConfig(INVALID_RESPONSE_BROKEN_JSON, VALID_RESPONSE),
-            validate_responses=True,
-            validation_retries=1,
-        )
-        reply = await agent.ask("Show UI", middleware=rt.middleware_factories(), prompt=[rt.system_prompt_section])
-        assert reply.body == "Here is your UI."
-
-    async def test_tool_call_response_still_emits_a2ui(self) -> None:
-        # A response with BOTH a tool call and a UI block publishes the UI and runs
-        # the tool (concern #3).
+        agent = Agent("ui", config=TestConfig(response, "Done."), middleware=[middleware])
         ran: list[str] = []
-        agent, rt = _build(
-            TestConfig(_mixed_tool_and_ui_response(), "Done."),
-            validate_responses=True,
-            validation_retries=2,
-        )
 
         @agent.tool
         def ping() -> str:
             ran.append("ping")
             return "pong"
 
-        events: list[A2UIMessageEvent] = []
-        stream = _make_collecting_stream(events)
-
-        reply = await agent.ask(
-            "Show UI", stream=stream, middleware=rt.middleware_factories(), prompt=[rt.system_prompt_section]
-        )
-
-        assert ran == ["ping"]  # the tool executed
-        assert reply.body == "Done."  # the loop continued past the tool call
-        assert [e.message for e in events] == [SURFACE_MESSAGE]  # the UI from the tool-calling response
-
-
-@pytest.mark.asyncio()
-class TestA2UIExtractionMiddleware:
-    """A2UI with ``validate_responses=False``: extraction still runs (publish +
-    strip), but the model's UI is trusted as-is — no schema check, no retry."""
-
-    async def test_extraction_when_validation_disabled_emits_and_strips(self) -> None:
-        # With validation off, A2UI is still extracted: the block is published
-        # out-of-band and stripped from the durable prose. The spec carries
-        # prose and UI as separate channels, so the block must never leak into
-        # the text regardless of the validation setting.
-        agent, rt = _build(TestConfig(VALID_RESPONSE), validate_responses=False)
-        events: list[A2UIMessageEvent] = []
-        stream = _make_collecting_stream(events)
-
-        reply = await agent.ask(
-            "Show UI", stream=stream, middleware=rt.middleware_factories(), prompt=[rt.system_prompt_section]
-        )
-
-        assert reply.body == "Here is your UI."
-        assert [e.message for e in events] == [
-            {
-                "version": "v0.9",
-                "createSurface": {
-                    "surfaceId": "s1",
-                    "catalogId": "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json",
-                },
-            }
-        ]
-
-    async def test_invalid_response_published_unvalidated_when_disabled(self) -> None:
-        # Validation off: even a schema-invalid block is published as-is and
-        # stripped from prose — no schema check, no retry. The client validates
-        # and degrades gracefully (per the A2UI spec), not the server.
-        calls: list[list[BaseEvent]] = []
-        agent, rt = _build(
-            _RecordingConfig(TestConfig(INVALID_RESPONSE_MISSING_CATALOG), calls),
-            validate_responses=False,
-        )
-        events: list[A2UIMessageEvent] = []
-        stream = _make_collecting_stream(events)
-
-        reply = await agent.ask(
-            "Show UI", stream=stream, middleware=rt.middleware_factories(), prompt=[rt.system_prompt_section]
-        )
-
-        # Block stripped to prose — never leaks raw into the text channel.
-        assert reply.body == "Here."
-        assert len(calls) == 1  # no retry when validation is disabled
-        assert [e.message for e in events] == [{"version": "v0.9", "createSurface": {"surfaceId": "s1"}}]
-
-    async def test_broken_json_when_disabled_degrades_to_prose(self) -> None:
-        # Validation off and the block is unparsable JSON: nothing can be
-        # published, but the block is still stripped so no raw JSON leaks.
-        agent, rt = _build(TestConfig(INVALID_RESPONSE_BROKEN_JSON), validate_responses=False)
-        events: list[A2UIMessageEvent] = []
-        stream = _make_collecting_stream(events)
-
-        reply = await agent.ask(
-            "Show UI", stream=stream, middleware=rt.middleware_factories(), prompt=[rt.system_prompt_section]
-        )
-
-        assert reply.body == "Text."
-        assert events == []
-
-    async def test_tool_call_response_still_extracts_a2ui(self) -> None:
-        # As above with validate_responses=False: extraction runs on a tool-calling
-        # response, and the tool executes.
-        ran: list[str] = []
-        agent, rt = _build(TestConfig(_mixed_tool_and_ui_response(), "Done."), validate_responses=False)
-
-        @agent.tool
-        def ping() -> str:
-            ran.append("ping")
-            return "pong"
-
-        events: list[A2UIMessageEvent] = []
-        stream = _make_collecting_stream(events)
-
-        reply = await agent.ask(
-            "Show UI", stream=stream, middleware=rt.middleware_factories(), prompt=[rt.system_prompt_section]
-        )
+        reply = await agent.ask("Show UI", stream=MemoryStream(persist_all=True))
 
         assert ran == ["ping"]
         assert reply.body == "Done."
-        assert [e.message for e in events] == [SURFACE_MESSAGE]
+        assert await reply.history.where(A2UIMessageEvent).all() == [A2UIMessageEvent(SURFACE_MESSAGE)]
+
+    @pytest.mark.parametrize("metadata", [{}, {"trace_id": "abc", "provider": "x"}])
+    async def test_preserves_original_metadata(self, middleware: MiddlewareFactory, metadata: dict[str, str]) -> None:
+        message = ModelMessage(A2UI_RESPONSE, metadata=metadata.copy())
+        agent = Agent("ui", config=TestConfig(ModelResponse(message)), middleware=[middleware])
+
+        reply = await agent.ask("Show UI")
+
+        assert reply.response.message == ModelMessage("Here is your UI.", metadata=metadata)
+
+    async def test_response_without_a_message_does_not_invent_prose(self, middleware: MiddlewareFactory) -> None:
+        agent = Agent("ui", config=TestConfig(ModelResponse(message=None)), middleware=[middleware])
+
+        reply = await agent.ask("Show UI", stream=MemoryStream(persist_all=True))
+
+        assert reply.response.message is None
+        assert await reply.history.where(A2UIMessageEvent).all() == []
 
 
-class TestToProseMessage:
-    def test_preserves_original_metadata(self) -> None:
-        original = ModelMessage("full text", metadata={"trace_id": "abc", "provider": "x"})
-        prose = _to_prose_message(original, "text only")
-        assert prose.content == "text only"
-        assert prose.metadata == {"trace_id": "abc", "provider": "x"}
+@pytest.mark.asyncio
+class TestA2UIValidationMiddleware:
+    async def test_jsonl_inside_tag_emits_one_event_per_message(self) -> None:
+        middleware = A2UIValidationMiddleware(validating_parser("v0.9"), max_retries=2)
+        agent = Agent("ui", config=TestConfig(VALID_RESPONSE_JSONL), middleware=[middleware])
 
-    def test_handles_none_message(self) -> None:
-        prose = _to_prose_message(None, "text only")
-        assert prose.content == "text only"
-        assert prose.metadata == {}
+        reply = await agent.ask("Show UI", stream=MemoryStream(persist_all=True))
+
+        assert reply.body == "Here is your UI."
+        assert await reply.history.where(A2UIMessageEvent).all() == [
+            A2UIMessageEvent(SURFACE_MESSAGE),
+            A2UIMessageEvent({"version": "v0.9", "deleteSurface": {"surfaceId": "s1"}}),
+        ]
+
+    async def test_plain_text_bypasses_validation(self) -> None:
+        middleware = A2UIValidationMiddleware(validating_parser("v0.9"), max_retries=2)
+        agent = Agent("ui", config=TestConfig("Just plain text."), middleware=[middleware])
+
+        reply = await agent.ask("Hi", stream=MemoryStream(persist_all=True))
+
+        assert reply.body == "Just plain text."
+        assert await reply.history.where(A2UIMessageEvent).all() == []
+
+    @pytest.mark.parametrize("invalid", [INVALID_RESPONSE_MISSING_CATALOG, INVALID_RESPONSE_BROKEN_JSON])
+    async def test_retry_replays_bad_response_and_only_publishes_success(self, invalid: str) -> None:
+        config = TrackingConfig(TestConfig(invalid, A2UI_RESPONSE))
+        middleware = A2UIValidationMiddleware(validating_parser("v0.9"), max_retries=1)
+        agent = Agent("ui", config=config, middleware=[middleware])
+
+        reply = await agent.ask("Show UI", stream=MemoryStream(persist_all=True))
+
+        assert reply.body == "Here is your UI."
+        assert await reply.history.where(A2UIMessageEvent).all() == [A2UIMessageEvent(SURFACE_MESSAGE)]
+        assert await reply.history.where(A2UIValidationFailedEvent).all() == []
+        _, retry = config.calls
+        # Provider mappers would silently drop a bare ModelMessage from the retry.
+        assert ModelResponse(ModelMessage(invalid)) in retry.messages
+
+    @pytest.mark.parametrize("retries", [1, 2])
+    async def test_retry_exhausted_returns_prose_and_reports_failure(self, retries: int) -> None:
+        config = TrackingConfig(TestConfig(*[INVALID_RESPONSE_MISSING_CATALOG] * (retries + 1)))
+        middleware = A2UIValidationMiddleware(validating_parser("v0.9"), max_retries=retries)
+        agent = Agent("ui", config=config, middleware=[middleware])
+
+        reply = await agent.ask("Show UI", stream=MemoryStream(persist_all=True))
+
+        assert reply.body == "Here."
+        assert await reply.history.where(A2UIMessageEvent).all() == []
+        assert len(config.calls) == retries + 1
+        [failure] = await reply.history.where(A2UIValidationFailedEvent).all()
+        assert failure.attempts == retries + 1
+        assert failure.errors
+
+
+@pytest.mark.asyncio
+class TestA2UIExtractionMiddleware:
+    async def test_invalid_response_published_unvalidated_when_disabled(self) -> None:
+        config = TrackingConfig(TestConfig(INVALID_RESPONSE_MISSING_CATALOG))
+        agent = Agent("ui", config=config, middleware=[A2UIExtractionMiddleware(A2UIResponseParser("v0.9"))])
+
+        reply = await agent.ask("Show UI", stream=MemoryStream(persist_all=True))
+
+        assert reply.body == "Here."
+        assert len(config.calls) == 1
+        assert await reply.history.where(A2UIMessageEvent).all() == [
+            A2UIMessageEvent({"version": "v0.9", "createSurface": {"surfaceId": "s1"}}),
+        ]
+
+    async def test_broken_json_when_disabled_degrades_to_prose(self) -> None:
+        agent = Agent(
+            "ui",
+            config=TestConfig(INVALID_RESPONSE_BROKEN_JSON),
+            middleware=[A2UIExtractionMiddleware(A2UIResponseParser("v0.9"))],
+        )
+
+        reply = await agent.ask("Show UI", stream=MemoryStream(persist_all=True))
+
+        assert reply.body == "Text."
+        assert await reply.history.where(A2UIMessageEvent).all() == []

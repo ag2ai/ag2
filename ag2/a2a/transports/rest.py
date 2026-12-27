@@ -4,6 +4,7 @@
 
 from collections.abc import Awaitable, Callable
 
+from a2a.plugins import PluginManager
 from a2a.server.agent_execution import AgentExecutor
 from a2a.server.cluster import TaskEventStream, VersionedTaskStore
 from a2a.server.routes.rest_routes import create_rest_routes
@@ -45,6 +46,7 @@ def build_rest_asgi(
     push_sender: PushNotificationSender | None = None,
     push_url_validator: Callable[[str], Awaitable[bool]] | None = None,
     validate_input_modes: bool = False,
+    plugins: PluginManager | None = None,
     path_prefix: str = "",
     card_url: str = DEFAULT_AGENT_CARD_PATH,
     legacy_card_url: str | None = LEGACY_AGENT_CARD_PATH,
@@ -77,6 +79,7 @@ def build_rest_asgi(
         push_sender=push_sender,
         push_url_validator=push_url_validator,
         validate_input_modes=validate_input_modes,
+        plugins=plugins,
     )
     routes: list[BaseRoute] = build_card_routes_with_legacy(
         agent_card,

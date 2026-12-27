@@ -19,7 +19,7 @@ from ag2 import Agent, Context
 from ag2.ag_ui import NOT_COVERED, PAYLOAD_REFUSED, AGUIStream, Retention
 from ag2.events import ToolCallEvent, ToolResultEvent
 from ag2.observers import observer
-from ag2.testing import TestConfig
+from ag2.testing import Gate, TestConfig
 from test.ag_ui.harness import only, outcome_of, sole_interrupt, types_of
 from test.ag_ui.serving import (
     QUESTION,
@@ -97,7 +97,8 @@ class TestGivingUp:
 
     async def test_work_kept_while_the_question_waited_is_sent_and_closed_first(self) -> None:
         """What the turn did while paused belongs to the cancelled run, and ends before it does."""
-        question_out, sibling_started, sibling_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        sibling = Gate()
+        sibling_done = asyncio.Event()
         agent = Agent(
             "test_agent",
             config=TestConfig(
@@ -110,20 +111,19 @@ class TestGivingUp:
         @agent.tool
         async def ask_human(context: Context) -> str:
             """Ask the human, once the sibling call has been announced."""
-            await sibling_started.wait()
+            await sibling.wait_until_running()
             return await context.input(QUESTION)
 
         @agent.tool
         async def look_up() -> str:
             """Finish only once the question is out."""
-            sibling_started.set()
-            await question_out.wait()
+            await sibling.pause()
             return "looked up"
 
         app = app_for(AGUIStream(agent))
 
         interrupt = await ask_once(app)
-        question_out.set()
+        sibling.release()
         await asyncio.wait_for(sibling_done.wait(), timeout=5.0)
         events = await post_run(app, run_body(thread_id="t1", run_id="r2", text=None, resume=abandon(interrupt)))
 

@@ -8,7 +8,7 @@ import weakref
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Generic
 from urllib.parse import urlparse
 
 from mcp.server.apps import APP_MIME_TYPE
@@ -35,7 +35,7 @@ from starlette.applications import Starlette
 from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.routing import BaseRoute, Route
 
-from ag2.agent import Agent
+from ag2.agent import Agent, TResult
 from ag2.hitl import ElicitationPolicy
 
 from .apps import EXTENSION_ID, UI_META_KEY, MCPApp, binds_ui, client_supports_apps, collect_apps, visible_meta
@@ -129,7 +129,7 @@ class _StreamableEndpoint:
         await self._manager.handle_request(scope, receive, send)
 
 
-class MCPServer:
+class MCPServer(Generic[TResult]):
     """Wrap an AG2 :class:`Agent` as an MCP server.
 
     The agent is exposed as a single conversational tool (``ask`` by default) that
@@ -272,11 +272,10 @@ class MCPServer:
     ``extensions`` advertises SEP-2133 extension support: a mapping of
     reverse-DNS identifier to that extension's settings, written to
     ``ServerCapabilities.extensions``. Identifiers are validated here, so a
-    malformed one fails at construction the way a tool-name conflict does. The
-    two directions of SEP-2133 are **not** symmetric, and this one is the weaker:
-    the field does not exist in the 2025-11-25 wire schema, so a handshake-era
-    client never receives what is advertised here — only a 2026-07-28 client
-    does. Reading what a *client* advertised works in both eras; see
+    malformed one fails at construction the way a tool-name conflict does.
+    Modern clients see the map in ``server/discover``. The Python SDK also
+    includes it in handshake-era ``initialize`` responses starting with 2.4.
+    Reading what a *client* advertised works in both eras; see
     :func:`~ag2.mcp.extensions.client_extension`.
     """
 
@@ -306,7 +305,7 @@ class MCPServer:
 
     def __init__(
         self,
-        agent: Agent,
+        agent: Agent[TResult],
         *,
         name: str | None = None,
         version: str | None = None,
@@ -380,11 +379,7 @@ class MCPServer:
         self._told_withheld: weakref.WeakValueDictionary[int, ClientCapabilities] = weakref.WeakValueDictionary()
         if binds_ui(tools):
             # Read off the tools rather than off ``apps=``, so registering an app's
-            # pieces by hand yields the same server. Deliberate decoration: the
-            # specification defines only the client direction of SEP-2133 and says
-            # nothing about servers advertising at all, and a handshake-era client
-            # never receives it. Visible in discovery, inert otherwise. An explicit
-            # setting wins.
+            # pieces by hand yields the same server. An explicit setting wins.
             self._extensions.setdefault(EXTENSION_ID, {})
         self._executor = AgentExecutor(
             agent,
@@ -417,7 +412,7 @@ class MCPServer:
         self._http: Starlette = Starlette(routes=routes, lifespan=_session_manager_lifespan(manager, self._paused_runs))
 
     @property
-    def agent(self) -> Agent:
+    def agent(self) -> Agent[TResult]:
         """The agent this server serves."""
         return self._agent
 

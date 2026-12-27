@@ -192,6 +192,17 @@ class ModelResponse(ModelEvent):
         return msg
 
 
+class ClientToolHandoff(ModelResponse):
+    """Ends a turn by handing pending tool calls to the application.
+
+    The original model response already records the calls for replay. This
+    event is for dispatch only and is not retained in history by default.
+    """
+
+    __transient__ = True
+    __conversational__ = False
+
+
 class UsageEvent(InertEvent):
     """Token usage for a single unit of work, emitted at the point the tokens
     are spent.

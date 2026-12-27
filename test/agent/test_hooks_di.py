@@ -3,133 +3,66 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from typing import Annotated
-from unittest.mock import MagicMock
 
 import pytest
 
 from ag2 import Agent, Context, Depends, Inject, MemoryStream
-from ag2.events import ModelMessage, ModelResponse
+from ag2.events import ModelResponse
 from ag2.testing import TestConfig
 
 
-@pytest.fixture()
-def test_config() -> TestConfig:
-    return TestConfig(
-        ModelResponse(
-            message=ModelMessage("result"),
-        ),
-    )
+def greeting(name: Annotated[str, Inject()]) -> str:
+    return f"Hello {name}"
 
 
-@pytest.mark.asyncio()
-async def test_sync_hook_subscriber(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    def result_sub(
-        event: ModelResponse,
-        c: Context,
-        dep: Annotated[str, Inject()],
-    ) -> None:
-        mock(c.dependencies["dep"] == dep == "1")
-        mock.response(event.content)
-
-    agent = Agent("", config=test_config)
-
-    stream = MemoryStream()
-    stream.where(ModelResponse).subscribe(result_sub)
-
-    await agent.ask("Hi!", dependencies={"dep": "1"}, stream=stream)
-
-    mock.assert_called_once_with(True)
-    mock.response.assert_called_once_with("result")
+def override_greeting() -> str:
+    return "Overridden"
 
 
-@pytest.mark.asyncio()
-async def test_async_hook_subscriber(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    async def result_sub(
-        c: Context,
-        dep: Annotated[str, Inject()],
-    ) -> None:
-        mock(c.dependencies["dep"] == dep == "1")
+@pytest.mark.asyncio
+class TestSubscriberInjection:
+    @pytest.mark.parametrize("per_call", [False, True])
+    async def test_sync_subscriber_receives_event_context_and_dependency(self, per_call: bool) -> None:
+        seen: list[tuple[ModelResponse, Context, str]] = []
 
-    agent = Agent("", config=test_config)
+        def record(event: ModelResponse, ctx: Context, name: Annotated[str, Inject()]) -> None:
+            seen.append((event, ctx, name))
 
-    stream = MemoryStream()
-    stream.where(ModelResponse).subscribe(result_sub)
+        agent = Agent("test", config=TestConfig("result"), dependencies={"name": "agent"})
+        stream = MemoryStream()
+        stream.where(ModelResponse).subscribe(record)
 
-    await agent.ask("Hi!", dependencies={"dep": "1"}, stream=stream)
+        reply = await agent.ask("Hi!", stream=stream, dependencies={"name": "caller"} if per_call else None)
 
-    mock.assert_called_once_with(True)
+        assert seen == [(reply.response, reply.context, "caller" if per_call else "agent")]
 
+    async def test_async_subscriber_does_not_need_an_event_parameter(self) -> None:
+        seen: list[tuple[Context, str]] = []
 
-@pytest.mark.asyncio()
-async def test_hook_with_depends(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    def d(dep: Annotated[str, Inject()]) -> str:
-        return dep
+        async def record(ctx: Context, name: Annotated[str, Inject()]) -> None:
+            seen.append((ctx, name))
 
-    def result_sub(
-        c: Context,
-        dep: Annotated[str, Depends(d)],
-    ) -> None:
-        mock(c.dependencies["dep"] == dep == "1")
+        agent = Agent("test", config=TestConfig("result"))
+        stream = MemoryStream()
+        stream.where(ModelResponse).subscribe(record)
 
-    agent = Agent("", config=test_config)
+        reply = await agent.ask("Hi!", stream=stream, dependencies={"name": "Alice"})
 
-    stream = MemoryStream()
-    stream.where(ModelResponse).subscribe(result_sub, sync_to_thread=False)
+        assert seen == [(reply.context, "Alice")]
 
-    await agent.ask("Hi!", dependencies={"dep": "1"}, stream=stream)
+    @pytest.mark.parametrize("override", [False, True])
+    async def test_subscriber_resolves_depends_with_agent_provider(self, override: bool) -> None:
+        seen: list[str] = []
 
-    mock.assert_called_once_with(True)
+        def record(message: Annotated[str, Depends(greeting)]) -> None:
+            seen.append(message)
 
+        agent = Agent("test", config=TestConfig("result"))
+        if override:
+            agent.dependency_provider.override(greeting, override_greeting)
+        stream = MemoryStream()
+        stream.where(ModelResponse).subscribe(record, sync_to_thread=False)
 
-@pytest.mark.asyncio()
-async def test_hook_with_agent_dependency(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    def result_sub(
-        c: Context,
-        dep: Annotated[str, Inject()],
-    ) -> None:
-        mock(c.dependencies["dep"] == dep == "1")
+        await agent.ask("Hi!", stream=stream, dependencies={"name": "Alice"})
 
-    agent = Agent("", config=test_config, dependencies={"dep": "1"})
-
-    stream = MemoryStream()
-    stream.where(ModelResponse).subscribe(result_sub)
-
-    await agent.ask("Hi!", stream=stream)
-
-    mock.assert_called_once_with(True)
-
-
-@pytest.mark.asyncio()
-async def test_hook_depends_override(mock: MagicMock, test_config: TestConfig) -> None:
-    def dep1():
-        raise ValueError
-
-    def dep2():
-        return "1"
-
-    def result_sub(
-        dep: Annotated[str, Depends(dep1)],
-    ) -> None:
-        mock(dep)
-
-    agent = Agent("", config=test_config)
-    agent.dependency_provider.override(dep1, dep2)
-
-    stream = MemoryStream()
-    stream.where(ModelResponse).subscribe(result_sub, sync_to_thread=False)
-
-    await agent.ask("Hi!", stream=stream)
-
-    mock.assert_called_once_with("1")
+        assert seen == ["Overridden" if override else "Hello Alice"]

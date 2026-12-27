@@ -2,46 +2,46 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
+
+from ag2 import Context, tool
 from ag2.config.openai.mappers import tool_to_api, tool_to_responses_api
-from test.config._helpers import make_parameterless_tool, make_tool
+from test.config._helpers import search_docs
 
 
-def test_tool_to_api() -> None:
-    api_tool = tool_to_api(make_tool().schema)
+@tool
+def ask_human() -> str:
+    """Ask the human for input."""
+    return "yes"
 
-    assert api_tool == {
-        "type": "function",
-        "function": {
-            "name": "search_docs",
-            "description": "Search documentation by query.",
-            "parameters": {
-                "additionalProperties": False,
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string"},
-                    "limit": {"type": "integer", "minimum": 1},
-                },
-                "required": ["query"],
+
+@pytest.mark.asyncio
+async def test_function_parameters(context: Context) -> None:
+    [schema] = await tool(search_docs).schemas(context)
+    function = {
+        "name": "search_docs",
+        "description": "Search documentation by query.",
+        "parameters": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "query": {"title": "Query", "type": "string"},
+                "limit": {"title": "Limit", "type": "integer", "minimum": 1, "default": 5},
             },
+            "required": ["query"],
         },
     }
+    assert tool_to_api(schema) == {"type": "function", "function": function}
+    assert tool_to_responses_api(schema) == {"type": "function", **function}
 
 
-def test_tool_to_api_parameterless() -> None:
-    api_tool = tool_to_api(make_parameterless_tool().schema)
-
-    assert api_tool["function"]["parameters"] == {
-        "type": "object",
-        "properties": {},
-        "additionalProperties": False,
+@pytest.mark.asyncio
+async def test_parameterless_function_has_an_empty_object_schema(context: Context) -> None:
+    [schema] = await ask_human.schemas(context)
+    function = {
+        "name": "ask_human",
+        "description": "Ask the human for input.",
+        "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
     }
-
-
-def test_tool_to_responses_api_parameterless() -> None:
-    api_tool = tool_to_responses_api(make_parameterless_tool().schema)
-
-    assert api_tool["parameters"] == {
-        "type": "object",
-        "properties": {},
-        "additionalProperties": False,
-    }
+    assert tool_to_api(schema) == {"type": "function", "function": function}
+    assert tool_to_responses_api(schema) == {"type": "function", **function}
