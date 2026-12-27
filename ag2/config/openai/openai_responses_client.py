@@ -269,12 +269,14 @@ class OpenAIResponsesClient(LLMClient):
 
             elif isinstance(item, ResponseOutputMessage):
                 for part in item.content:
-                    if isinstance(part, ResponseOutputText) and part.text:
-                        model_msg = ModelMessage(part.text)
-                        await context.send(model_msg)
-                    # A Structured Outputs refusal carries no output_text; it is the reply.
-                    elif isinstance(part, ResponseOutputRefusal) and part.refusal:
-                        model_msg = ModelMessage(part.refusal)
+                    if isinstance(part, ResponseOutputText):
+                        text = part.text
+                    elif isinstance(part, ResponseOutputRefusal):
+                        text = part.refusal
+                    else:
+                        continue
+                    if text:
+                        model_msg = ModelMessage(text)
                         await context.send(model_msg)
 
             elif isinstance(item, ResponseFunctionToolCall):

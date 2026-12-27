@@ -2,20 +2,15 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""A Structured Outputs refusal is the model's reply.
-
-OpenAI answers a refused request with refusal text instead of output text: a `refusal`
-content part (`response.refusal.delta` when streaming) in the Responses API, and
-`message.refusal` with `content: null` (`delta.refusal`) in Chat Completions. Dropping
-it leaves a reply with no body, which a response schema reads as no answer at all.
-"""
-
-from collections.abc import Mapping
+"""OpenAI sends a refusal instead of output text, not an empty reply."""
 
 import httpx2
 import pytest
+from dirty_equals import IsPartialDict
+from pydantic import BaseModel, ValidationError
 
-from ag2 import Context
+from ag2 import Agent, Context
+from ag2.config import ModelConfig
 
 from ._helpers import (
     MockAPI,
@@ -29,54 +24,66 @@ from ._helpers import (
     streaming_config,
 )
 
-REFUSAL = "I'm sorry, I can't help with that."
 
-REFUSAL_MESSAGE = {
-    "id": "msg_1",
-    "type": "message",
-    "role": "assistant",
-    "status": "completed",
-    "content": [{"type": "refusal", "refusal": REFUSAL}],
-}
+class Weather(BaseModel):
+    temperature: float
 
 
-def refusal_events() -> list[Mapping[str, object]]:
-    ids = {"item_id": "msg_1", "output_index": 0, "content_index": 0}
-    return [
-        {"type": "response.refusal.delta", "sequence_number": 1, **ids, "delta": REFUSAL[:8]},
-        {"type": "response.refusal.delta", "sequence_number": 2, **ids, "delta": REFUSAL[8:]},
-        {"type": "response.refusal.done", "sequence_number": 3, **ids, "refusal": REFUSAL},
-        {"type": "response.completed", "sequence_number": 4, "response": response(REFUSAL_MESSAGE)},
-    ]
+@pytest.fixture
+def refusal() -> str:
+    return "I'm sorry, I can't help with that."
 
 
-def completions_reply(streaming: bool) -> httpx2.Response:
+@pytest.fixture
+def refusal_config(api: str, streaming: bool, refusal: str) -> ModelConfig:
+    first, second = refusal[:8], refusal[8:]
+    if api == "responses":
+        payload = response({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "refusal", "refusal": refusal}],
+        })
+        if not streaming:
+            return config(payload)
+
+        ids = {"item_id": "msg_1", "output_index": 0, "content_index": 0}
+        return streaming_config([
+            {"type": "response.refusal.delta", "sequence_number": 1, **ids, "delta": first},
+            {"type": "response.refusal.delta", "sequence_number": 2, **ids, "delta": second},
+            {"type": "response.refusal.done", "sequence_number": 3, **ids, "refusal": refusal},
+            {"type": "response.completed", "sequence_number": 4, "response": payload},
+        ])
+
     if streaming:
-        return completion_sse([
+        reply = completion_sse([
             completion_chunk({"role": "assistant", "refusal": ""}),
-            completion_chunk({"refusal": REFUSAL[:8]}),
-            completion_chunk({"refusal": REFUSAL[8:]}),
+            completion_chunk({"refusal": first}),
+            completion_chunk({"refusal": second}),
             completion_chunk({}, "stop"),
         ])
-    message = {"role": "assistant", "content": None, "refusal": REFUSAL}
-    return httpx2.Response(200, json=completion(choices=[{"index": 0, "finish_reason": "stop", "message": message}]))
+    else:
+        message = {"role": "assistant", "content": None, "refusal": refusal}
+        choice = {"index": 0, "finish_reason": "stop", "message": message}
+        reply = httpx2.Response(200, json=completion(choices=[choice]))
+    return chat_config(MockAPI(reply), streaming=streaming)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["responses", "completions"])
 @pytest.mark.parametrize("streaming", [False, True])
-async def test_responses_refusal_is_the_reply(context: Context, streaming: bool) -> None:
-    model_config = streaming_config(refusal_events()) if streaming else config(response(REFUSAL_MESSAGE))
+class TestRefusal:
+    async def test_refusal_is_the_reply(self, context: Context, refusal_config: ModelConfig, refusal: str) -> None:
+        result = await ask_client(refusal_config.create(), context)
 
-    result = await ask_client(model_config.create(), context)
+        assert result.content == refusal
 
-    assert result.content == REFUSAL
+    async def test_schema_validation_reports_refusal(self, refusal_config: ModelConfig, refusal: str) -> None:
+        agent = Agent("weather", config=refusal_config)
+        reply = await agent.ask("What's the weather?", response_schema=Weather)
 
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("streaming", [False, True])
-async def test_completions_refusal_is_the_reply(context: Context, streaming: bool) -> None:
-    model_config = chat_config(MockAPI(completions_reply(streaming)), streaming=streaming)
-
-    result = await ask_client(model_config.create(), context)
-
-    assert result.content == REFUSAL
+        assert reply.body == refusal
+        with pytest.raises(ValidationError) as exc:
+            await reply.content()
+        assert exc.value.errors() == [IsPartialDict({"input": refusal})]
