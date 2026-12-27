@@ -19,8 +19,11 @@ from ag2._telemetry_consts import (
     ATTR_RESPONSE_TEXT,
     ATTR_SPAN_TYPE,
     ATTR_TOOL_RESULT_TRUNCATED,
+    ATTR_USAGE_EVENT_ID,
+    ATTR_USAGE_INPUT,
     ATTR_USAGE_KIND,
     ATTR_USAGE_LABEL,
+    ATTR_USAGE_OUTPUT,
     ATTR_USAGE_TOTAL,
     OTEL_INSTRUMENTING_MODULE,
     OTEL_SCHEMA_URL,
@@ -30,6 +33,10 @@ from ag2._telemetry_consts import (
     SPAN_TYPE_TOOL,
     SPAN_TYPE_USAGE,
     TRACEPARENT_DEP_KEY,
+    USAGE_CACHE_READ_KEYS,
+    USAGE_CACHE_WRITE_KEYS,
+    USAGE_EXTENDED_CACHE_WRITE_KEYS,
+    USAGE_REASONING_KEYS,
 )
 from ag2.annotations import Context
 from ag2.events import (
@@ -50,6 +57,7 @@ from ag2.events import (
     ToolResultEvent,
     ToolResultsEvent,
     UrlInput,
+    Usage,
     UsageEvent,
 )
 from ag2.events.delegation import _DelegationOutcome
@@ -79,6 +87,28 @@ except ImportError as _err:
 def _get_tracer(tracer_provider: TracerProvider | None = None) -> trace.Tracer:
     provider = tracer_provider or trace.get_tracer_provider()
     return provider.get_tracer(OTEL_INSTRUMENTING_MODULE, schema_url=OTEL_SCHEMA_URL)
+
+
+def _set_token_count(span: trace.Span, keys: tuple[str, ...], count: float) -> None:
+    tokens = int(count)
+    for key in keys:
+        span.set_attribute(key, tokens)
+
+
+def _set_usage_attributes(span: trace.Span, usage: Usage) -> None:
+    if usage.prompt_tokens:
+        span.set_attribute(ATTR_USAGE_INPUT, int(usage.prompt_tokens))
+    if usage.completion_tokens:
+        span.set_attribute(ATTR_USAGE_OUTPUT, int(usage.completion_tokens))
+    if usage.cache_creation_input_tokens:
+        _set_token_count(span, USAGE_CACHE_WRITE_KEYS, usage.cache_creation_input_tokens)
+    # Zero means the provider reported the retention breakdown, unlike None.
+    if usage.cache_creation_extended_input_tokens is not None:
+        _set_token_count(span, USAGE_EXTENDED_CACHE_WRITE_KEYS, usage.cache_creation_extended_input_tokens)
+    if usage.cache_read_input_tokens:
+        _set_token_count(span, USAGE_CACHE_READ_KEYS, usage.cache_read_input_tokens)
+    if usage.thinking_tokens:
+        _set_token_count(span, USAGE_REASONING_KEYS, usage.thinking_tokens)
 
 
 # Default cap on the serialized tool result recorded on a tool span.
@@ -489,7 +519,7 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
             for k, v in self._span_attributes.items():
                 span.set_attribute(k, v)
             span.set_attribute(ATTR_SPAN_TYPE, SPAN_TYPE_USAGE)
-            span.set_attribute("ag2.usage.event_id", event.event_id)
+            span.set_attribute(ATTR_USAGE_EVENT_ID, event.event_id)
             span.set_attribute(ATTR_USAGE_KIND, event.kind)
             if event.label:
                 span.set_attribute(ATTR_USAGE_LABEL, event.label)
@@ -498,23 +528,9 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
             if event.provider:
                 span.set_attribute("gen_ai.provider.name", event.provider)
 
-            usage = event.usage
-            if usage.prompt_tokens:
-                span.set_attribute("gen_ai.usage.input_tokens", int(usage.prompt_tokens))
-            if usage.completion_tokens:
-                span.set_attribute("gen_ai.usage.output_tokens", int(usage.completion_tokens))
-            if usage.cache_creation_input_tokens:
-                span.set_attribute("gen_ai.usage.cache_creation_input_tokens", int(usage.cache_creation_input_tokens))
-            if usage.cache_creation_extended_input_tokens is not None:
-                span.set_attribute(
-                    "gen_ai.usage.cache_creation_extended_input_tokens", int(usage.cache_creation_extended_input_tokens)
-                )
-            if usage.cache_read_input_tokens:
-                span.set_attribute("gen_ai.usage.cache_read_input_tokens", int(usage.cache_read_input_tokens))
-            if usage.thinking_tokens:
-                span.set_attribute("gen_ai.usage.thinking_tokens", int(usage.thinking_tokens))
-            if usage.total_tokens:
-                span.set_attribute(ATTR_USAGE_TOTAL, int(usage.total_tokens))
+            _set_usage_attributes(span, event.usage)
+            if event.usage.total_tokens:
+                span.set_attribute(ATTR_USAGE_TOTAL, int(event.usage.total_tokens))
         finally:
             span.end()
 
@@ -572,21 +588,7 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
             if response.finish_reason:
                 span.set_attribute("gen_ai.response.finish_reasons", [response.finish_reason])
 
-            usage = response.usage
-            if usage.prompt_tokens:
-                span.set_attribute("gen_ai.usage.input_tokens", int(usage.prompt_tokens))
-            if usage.completion_tokens:
-                span.set_attribute("gen_ai.usage.output_tokens", int(usage.completion_tokens))
-            if usage.cache_creation_input_tokens:
-                span.set_attribute("gen_ai.usage.cache_creation_input_tokens", int(usage.cache_creation_input_tokens))
-            if usage.cache_creation_extended_input_tokens is not None:
-                span.set_attribute(
-                    "gen_ai.usage.cache_creation_extended_input_tokens", int(usage.cache_creation_extended_input_tokens)
-                )
-            if usage.cache_read_input_tokens:
-                span.set_attribute("gen_ai.usage.cache_read_input_tokens", int(usage.cache_read_input_tokens))
-            if usage.thinking_tokens:
-                span.set_attribute("gen_ai.usage.thinking_tokens", int(usage.thinking_tokens))
+            _set_usage_attributes(span, response.usage)
 
             # ``message`` is None on a tool-call-only reply, which still has the calls.
             if self._capture_content and (response.message or response.tool_calls):

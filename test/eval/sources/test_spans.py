@@ -268,6 +268,74 @@ class TestAG2GenAIConvention:
             cache_creation_extended_input_tokens=300,
         )
 
+    @pytest.mark.parametrize(
+        ("counts", "expected"),
+        [
+            pytest.param(
+                {
+                    "gen_ai.usage.cache_write.input_tokens": 7,
+                    "ag2.usage.cache_creation_extended_input_tokens": 0,
+                    "gen_ai.usage.cache_read.input_tokens": 3,
+                    "gen_ai.usage.reasoning.output_tokens": 2,
+                },
+                Usage(
+                    10,
+                    5,
+                    cache_creation_input_tokens=7,
+                    cache_creation_extended_input_tokens=0,
+                    cache_read_input_tokens=3,
+                    thinking_tokens=2,
+                ),
+                id="current-keys-only",
+            ),
+            pytest.param(
+                {
+                    "gen_ai.usage.cache_write.input_tokens": 0,
+                    "gen_ai.usage.cache_creation.input_tokens": 4,
+                    "gen_ai.usage.cache_creation_input_tokens": 3,
+                    "ag2.usage.cache_creation_extended_input_tokens": 0,
+                    "gen_ai.usage.cache_creation_extended_input_tokens": 1,
+                    "gen_ai.usage.cache_read.input_tokens": 0,
+                    "gen_ai.usage.cache_read_input_tokens": 2,
+                    "gen_ai.usage.reasoning.output_tokens": 0,
+                    "gen_ai.usage.thinking_tokens": 1,
+                },
+                Usage(
+                    10,
+                    5,
+                    cache_creation_input_tokens=0,
+                    cache_creation_extended_input_tokens=0,
+                    cache_read_input_tokens=0,
+                    thinking_tokens=0,
+                ),
+                id="current-zero-overrides-aliases",
+            ),
+            pytest.param(
+                {"gen_ai.usage.cache_creation.input_tokens": 7},
+                Usage(10, 5, cache_creation_input_tokens=7),
+                id="earlier-otel-cache-key",
+            ),
+            pytest.param(
+                {"gen_ai.usage.thinking_tokens": 2},
+                Usage(10, 5, thinking_tokens=2),
+                id="legacy-thinking-key",
+            ),
+        ],
+    )
+    def test_token_attributes_on_llm_and_usage_spans(self, counts: dict[str, int], expected: Usage) -> None:
+        llm = _llm_span(0)
+        usage = _usage_span(1, kind="model_call", in_tok=10, out_tok=5, total=15, cache_create=0, cache_read=0)
+        trace = spans_to_trace([
+            _agent_span(),
+            replace(llm, attributes={**llm.attributes, **counts}),
+            replace(usage, attributes={**usage.attributes, **counts}),
+        ])
+
+        [response] = trace.events_of(ModelResponse)
+        [event] = trace.events_of(UsageEvent)
+        assert response.usage == expected
+        assert event.usage == replace(expected, total_tokens=15)
+
     def test_usage_span_and_the_llm_span_it_accompanies_count_once(self) -> None:
         """A main-loop call produces both spans — exactly one accounting event."""
         trace = spans_to_trace([
