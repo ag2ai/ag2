@@ -181,7 +181,7 @@ async def _retry_call(
 class _MCPProxyTool(Tool):
     """A function-tool-shaped proxy that forwards calls to a remote MCP server."""
 
-    __slots__ = ("name", "schema", "_config", "_middleware", "_answering", "_remote_name", "_source")
+    __slots__ = ("name", "schema", "_config", "_middleware", "_answering", "_remote_name", "_source", "_server")
 
     declared_in_code = False
 
@@ -202,6 +202,10 @@ class _MCPProxyTool(Tool):
         # (possibly prefixed) local one the agent and the LLM see.
         self._remote_name = raw_tool.name
         self._source = f"mcp:{endpoint}:{raw_tool.name}"
+        # Show the sanitized URL without its approval fingerprint. For stdio the
+        # fingerprint distinguishes servers launched by the same executable.
+        display = endpoint.rsplit("#", 1)[0] if isinstance(config, MCPServerConfig) else endpoint
+        self._server = str(config.server_label or display)
         self.name = f"{tool_name_prefix}{raw_tool.name}"
         self.schema = FunctionToolSchema(
             function=FunctionDefinition(
@@ -234,7 +238,7 @@ class _MCPProxyTool(Tool):
 
     async def __call__(self, event: "ToolCallEvent", context: "Context") -> "ToolResultEvent | ToolErrorEvent":
         try:
-            answerer = InputRequestAnswerer(self._answering, context)
+            answerer = InputRequestAnswerer(self._answering, context, server=self._server)
             async with _mcp_session(self._config, **answerer.session_kwargs()) as session:
                 result = await self._call(session, event, answerer)
 

@@ -32,12 +32,12 @@ import pytest
 
 pytest.importorskip("mcp")
 
+from mcp.types import ElicitResult
 from starlette.datastructures import Headers
 
 from ag2 import Agent, Context, ToolResult, Variable, tool
 from ag2.events import (
     HumanInputRequest,
-    HumanMessage,
     TextInput,
     ToolCallEvent,
     ToolErrorEvent,
@@ -49,8 +49,9 @@ from ag2.mcp import MCPServer, mcp_tool
 from ag2.middleware import ToolExecution, ToolResultType
 from ag2.stream import MemoryStream
 from ag2.testing import TestConfig, TrackingConfig
-from ag2.tools import MCPAnswerPolicy, MCPServerConfig, MCPToolkit
+from ag2.tools import MCPAnswerPolicy, MCPElicitationRequest, MCPServerConfig, MCPToolkit
 from ag2.tools.executor import nested_dispatch
+from ag2.tools.toolkits.mcp_server.types import ProtocolMode
 from test._serving import serving
 
 
@@ -312,23 +313,18 @@ def _asking_agent(runs: list[str], answers: list[str] | None = None) -> Agent:
 
 
 class _Human:
-    """The calling agent's own human-input channel, answering with a fixed reply.
-
-    Registered as a stream interrupter, which is where an agent's human lives:
-    the toolkit's answerer reaches it through ``context.input()`` without
-    knowing anything about MCP.
-    """
+    """A text-only human input channel or a handler for a structured form."""
 
     __slots__ = ("_answer", "asked")
 
-    def __init__(self, answer: str) -> None:
+    def __init__(self, answer: str | ElicitResult) -> None:
         self._answer = answer
-        self.asked: list[str] = []
+        self.asked: list[MCPElicitationRequest] = []
 
     async def __call__(self, event: HumanInputRequest, context: Context) -> None:
-        self.asked.append(event.content)
-        await context.send(HumanMessage.ensure_message(self._answer, parent_id=event.id))
-        return None
+        assert isinstance(event, MCPElicitationRequest)
+        self.asked.append(event)
+        await context.send(event.reply(self._answer))
 
 
 def _tool_calls(methods: list[str]) -> int:
@@ -342,11 +338,13 @@ def _tool_calls(methods: list[str]) -> int:
     return methods.count("tools/call")
 
 
-async def _ask_through_toolkit(url: str, human: "_Human | None", answering: MCPAnswerPolicy) -> Any:
+async def _ask_through_toolkit(
+    url: str, human: _Human | None, answering: MCPAnswerPolicy, *, mode: ProtocolMode = "auto"
+) -> Any:
     """Call the served agent's conversational tool through the toolkit, as an agent would."""
     calling = Context(stream=MemoryStream())
     toolkit = MCPToolkit(
-        MCPServerConfig(server_url=url, protocol_mode="auto"),
+        MCPServerConfig(server_url=url, protocol_mode=mode),
         answering=answering,
     )
     await toolkit.schemas(calling)
@@ -393,69 +391,48 @@ async def test_nested_mcp_elicitation_without_a_channel_ends_the_turn(
 
 
 @pytest.mark.asyncio
-async def test_a_served_question_is_answered_by_the_calling_agents_human() -> None:
-    """The whole feature, end to end, over a real socket and a real handshake."""
-    runs: list[str] = []
-    answers: list[str] = []
-    methods: list[str] = []
-    human = _Human("blue")
+class TestServedElicitation:
+    @pytest.mark.parametrize("mode", ["legacy", "auto"])
+    @pytest.mark.parametrize("text", ["no", "cancel", "!decline", "!cancel", "", " blue "])
+    async def test_answers_reach_the_served_tool_verbatim(self, mode: ProtocolMode, text: str) -> None:
+        runs: list[str] = []
+        answers: list[str] = []
+        methods: list[str] = []
+        human = _Human(text)
 
-    served = _recording_methods(MCPServer(_asking_agent(runs, answers), path="/mcp"), methods)
-    async with _serving_mcp(served) as url:
-        result = await _ask_through_toolkit(url, human, MCPAnswerPolicy(elicitation="ask"))
+        served = _recording_methods(MCPServer(_asking_agent(runs, answers), path="/mcp"), methods)
+        async with _serving_mcp(served) as url:
+            result = await _ask_through_toolkit(url, human, MCPAnswerPolicy(elicitation="ask"), mode=mode)
 
-    assert human.asked == ["What colour?"], "the served agent's question never reached the calling human"
-    assert answers == ["blue"], "the human's answer never reached the served tool"
-    assert isinstance(result, ToolResultEvent), f"the call did not complete: {result}"
-    assert "done" in _text(result)
-    assert _tool_calls(methods) == 2, "the modern era must answer by retrying the call"
-    assert runs == ["ran"], "the served run restarted rather than resumed"
+        [asked] = human.asked
+        assert asked.content == "What colour?"
+        assert asked.server == url
+        assert asked.params.requested_schema["required"] == ["answer"]
+        assert answers == [text]
+        assert isinstance(result, ToolResultEvent), f"the call did not complete: {result}"
+        assert "done" in _text(result)
+        assert _tool_calls(methods) == (1 if mode == "legacy" else 2)
+        assert runs == ["ran"], "the served run restarted rather than resumed"
 
+    @pytest.mark.parametrize("mode", ["legacy", "auto"])
+    @pytest.mark.parametrize("action", ["decline", "cancel"])
+    async def test_decline_and_cancel_end_the_turn_without_an_answer(self, mode: ProtocolMode, action: str) -> None:
+        answers: list[str] = []
+        human = _Human(ElicitResult(action=action))
+        async with _serving_mcp(MCPServer(_asking_agent([], answers), path="/mcp")) as url:
+            result = await _ask_through_toolkit(url, human, MCPAnswerPolicy(elicitation="ask"), mode=mode)
 
-@pytest.mark.asyncio
-async def test_the_handshake_era_answers_inline_with_no_retry() -> None:
-    """The same scenario one revision back: a standalone request, nothing paused."""
-    runs: list[str] = []
-    answers: list[str] = []
-    methods: list[str] = []
-    human = _Human("green")
+        assert answers == []
+        assert isinstance(result, ToolErrorEvent), f"expected a deliberate failure, got {result}"
+        assert repr(action) in str(result.error)
 
-    served = _recording_methods(MCPServer(_asking_agent(runs, answers), path="/mcp"), methods)
-    async with _serving_mcp(served) as url:
-        calling = Context(stream=MemoryStream())
-        # ``legacy`` is the default; named here because it is the subject.
-        toolkit = MCPToolkit(
-            MCPServerConfig(server_url=url, protocol_mode="legacy"),
-            answering=MCPAnswerPolicy(elicitation="ask"),
-        )
-        await toolkit.schemas(calling)
-        proxy = next(t for t in toolkit.tools if t.name == "ask")
-        with calling.stream.where(HumanInputRequest).sub_scope(human, interrupt=True):
-            result = await proxy(ToolCallEvent(name="ask", arguments='{"message": "pick one"}'), calling)
+    async def test_default_policy_does_not_advertise_elicitation(self) -> None:
+        """Without a willing client, the server falls back to its own missing human-input hook."""
+        runs: list[str] = []
 
-    assert human.asked == ["What colour?"]
-    assert answers == ["green"], "the human's answer never reached the served tool"
-    assert isinstance(result, ToolResultEvent), f"the call did not complete: {result}"
-    assert "done" in _text(result)
-    assert _tool_calls(methods) == 1, "the handshake era has a back-channel and must not pause"
-    assert runs == ["ran"]
+        async with _serving_mcp(MCPServer(_asking_agent(runs), path="/mcp")) as url:
+            result = await _ask_through_toolkit(url, None, MCPAnswerPolicy())
 
-
-@pytest.mark.asyncio
-async def test_a_calling_agent_that_will_not_answer_ends_the_served_turn_deliberately() -> None:
-    """A refusal is a refusal, not a hang and not a broken connection.
-
-    The calling operator enabled nothing, so the toolkit advertises no ability
-    to answer and this server — which asks only clients that said they could —
-    never puts the question. The served turn then ends through the fallback
-    chain's last link, and the calling agent gets that failure as its tool
-    result, with the connection intact.
-    """
-    runs: list[str] = []
-
-    async with _serving_mcp(MCPServer(_asking_agent(runs), path="/mcp")) as url:
-        result = await _ask_through_toolkit(url, None, MCPAnswerPolicy())
-
-    assert isinstance(result, ToolErrorEvent), f"expected a deliberate failure, got {result}"
-    assert "Human input was requested but not provided" in str(result.error)
-    assert runs == ["ran"], "the served tool never ran, so the turn failed before the question"
+        assert isinstance(result, ToolErrorEvent), f"expected a deliberate failure, got {result}"
+        assert "Human input was requested but not provided" in str(result.error)
+        assert runs == ["ran"], "the served tool never ran, so the turn failed before the question"

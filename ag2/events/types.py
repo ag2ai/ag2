@@ -296,6 +296,15 @@ class HumanInputRequest(_ToolScopedEvent):
     so a transport can say which delegation is asking.
     """
 
+    def reply(self, answer: object) -> "HumanMessage":
+        """Turn a hook's answer into a message correlated with this request.
+
+        Protocol-specific requests can also accept their SDK's native result.
+        """
+        if not isinstance(answer, (str, HumanMessage)):
+            raise TypeError(f"{type(self).__name__} expected a string or HumanMessage, got {type(answer).__name__}")
+        return HumanMessage.ensure_message(answer, parent_id=self.id)
+
     def _nested(self, outer_call_id: str) -> Self:
         # A late reply may carry only this ID. Mark it without exposing any
         # provider or application identifier to the transport.
