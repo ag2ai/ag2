@@ -12,15 +12,16 @@ this transport reaches it.
 import asyncio
 
 import pytest
+from dirty_equals import IsPartialDict
 
 pytest.importorskip("ag_ui")
 pytest.importorskip("starlette")
 
-from ag2.a2ui import A2UIServer  # noqa: E402
-from ag2.a2ui.transports import AgUiTransport  # noqa: E402
-from ag2.testing import Gate  # noqa: E402
-from test.ag_ui.harness import every, exploding_agent, gated_delegation, outcome_of, types_of  # noqa: E402
-from test.ag_ui.serving import post_run, run_body, shut_down  # noqa: E402
+from ag2.a2ui import A2UIServer
+from ag2.a2ui.transports import AgUiTransport
+from ag2.testing import Gate
+from test.ag_ui.harness import exploding_agent, gated_delegation, only, outcome_of, types_of
+from test.ag_ui.serving import post_run, run_body, shut_down
 
 pytestmark = pytest.mark.asyncio
 
@@ -37,12 +38,11 @@ async def test_shutting_down_during_a_live_run_ends_it_as_cancelled() -> None:
     gate = Gate()
     server = A2UIServer(gated_delegation(gate), transport=AgUiTransport(), validate_responses=False)
 
-    run = asyncio.ensure_future(post_run(server, run_body(thread_id="t1", run_id="r1")))
+    run = asyncio.create_task(post_run(server, run_body(thread_id="t1", run_id="r1")))
     await gate.wait_until_running()
     await shut_down(server)
     frames = await run
 
     assert outcome_of(frames) == {"type": "cancelled"}
-    [invocation] = every(frames, "SUBAGENT_STARTED")
-    [closed] = every(frames, "SUBAGENT_ERROR")
-    assert closed["subagentRunId"] == invocation["subagentRunId"]
+    invocation = only(frames, "SUBAGENT_STARTED")
+    assert only(frames, "SUBAGENT_ERROR") == IsPartialDict({"subagentRunId": invocation["subagentRunId"]})

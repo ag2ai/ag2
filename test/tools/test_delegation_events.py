@@ -4,7 +4,6 @@
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any
 
 import pytest
 from dirty_equals import IsPartialDict
@@ -23,14 +22,16 @@ from ag2.events import (
     ModelMessageChunk,
     ModelResponse,
     TaskCancelled,
+    TaskCompleted,
     TaskStarted,
     ToolCallEvent,
+    ToolResultEvent,
     Usage,
     UsageEvent,
 )
 from ag2.knowledge import KnowledgePlugin, MemoryKnowledgeStore
-from ag2.testing import Gate, TestConfig
-from ag2.tools.subagents import DeliveryError, background_agent_tool
+from ag2.testing import Gate, TestConfig, TrackingConfig
+from ag2.tools.subagents import DeliveryError, StreamHandle, background_agent_tool
 from ag2.tools.subagents.run_task import run_task
 from ag2.usage import UsageReport
 
@@ -72,10 +73,11 @@ async def test_root_observes_original_leaf_and_counts_each_call_once() -> None:
     reply = await root.ask("start", stream=MemoryStream(), observers=[observer(callback=journal.record)])
 
     chunks = [e for e in journal.events if isinstance(e, ChildEvent) and isinstance(e.inner, ModelMessageChunk)]
-    assert len(chunks) == 1
-    assert chunks[0].agent_name == "leaf"
-    assert len(chunks[0].path) == 2
-    assert chunks[0].origin.agent_name == "leaf"
+    [chunk] = chunks
+    assert chunk.inner == ModelMessageChunk("working")
+    assert chunk.agent_name == chunk.origin.agent_name == "leaf"
+    assert len(chunk.path) == 2
+    assert chunk.path == chunk.origin.path
     history = list(await reply.history.get_events())
     assert not any(isinstance(e, ChildEvent) and isinstance(e.inner, ModelMessageChunk) for e in history)
     assert not any(isinstance(e, UsageEvent) and e.kind == "subtask" for e in history)
@@ -99,7 +101,7 @@ class Directive(BaseEvent):
 
 @dataclass
 class Guidance:
-    origins: list[Any] = field(default_factory=list)
+    origins: list[StreamHandle] = field(default_factory=list)
 
     async def monitor(self, event: BaseEvent) -> None:
         if isinstance(event, ChildEvent) and isinstance(event.inner, WorkSignal):
@@ -114,15 +116,19 @@ class Guidance:
 async def seek_guidance(ctx: Context) -> str:
     """Receive guidance during this tool's execution."""
     await ctx.send(WorkSignal())
-    return ctx.variables["guidance"]
+    guidance = ctx.variables["guidance"]
+    assert isinstance(guidance, str)
+    return guidance
 
 
 @pytest.mark.asyncio
 async def test_origin_addresses_the_leaf_without_echo_and_expires_after_completion() -> None:
     guidance, journal = Guidance(), Journal()
+    request = ToolCallEvent("seek_guidance")
+    config = TrackingConfig(TestConfig(request, "done"))
     leaf = Agent(
         "leaf",
-        config=TestConfig(ToolCallEvent(name="seek_guidance", arguments="{}"), "done"),
+        config=config,
         tools=[seek_guidance],
         observers=[observer(callback=guidance.receive)],
     )
@@ -139,14 +145,14 @@ async def test_origin_addresses_the_leaf_without_echo_and_expires_after_completi
     stream = MemoryStream()
     stream.subscribe(journal.record)
     await root.ask("start", stream=stream, observers=[observer(callback=guidance.monitor)])
-    assert [origin.agent_name for origin in guidance.origins] == ["leaf"]
+    [origin] = guidance.origins
+    assert origin.agent_name == "leaf"
+    assert ToolResultEvent.from_call(request, "keep digging") in config.calls[-1].messages
     assert not any(isinstance(e, ChildEvent) and isinstance(e.inner, Directive) for e in journal.events)
     with pytest.raises(DeliveryError):
-        await guidance.origins[0].send(Directive(text="too late"))
-    assert any(
-        isinstance(e, ChildEvent) and isinstance(e.inner, DeliveryFailed) or isinstance(e, DeliveryFailed)
-        for e in journal.events
-    )
+        await origin.send(Directive(text="too late"))
+    [failure] = [e for e in journal.events if isinstance(e, DeliveryFailed)]
+    assert failure.task_id == origin.task_id
 
 
 async def long_work(ctx: Context) -> str:
@@ -206,8 +212,11 @@ async def test_targeted_halt_cancels_running_tool_without_aborting_parent_or_sib
     assert reply.body == "root survived"
     assert probe.received == [False]
     assert reply.context.variables["cleanup"] == ["cleaned"]
-    cancelled = [e.inner if isinstance(e, ChildEvent) else e for e in journal.events]
-    assert [e.agent_name for e in cancelled if isinstance(e, TaskCancelled)] == [child.name]
+    [cancelled] = [e for e in journal.events if isinstance(e, TaskCancelled)]
+    [completed] = [e for e in journal.events if isinstance(e, TaskCompleted)]
+    assert (cancelled.agent_name, cancelled.reason) == (child.name, "budget")
+    assert completed.result == "sibling done"
+    assert completed.task_id != cancelled.task_id
 
 
 async def ask_human(ctx: Context) -> str:
@@ -241,11 +250,18 @@ async def test_root_audits_one_question_and_answer_from_leaf_with_either_hook_ow
     )
     journal = Journal()
     await root.ask("start", observers=[observer(callback=journal.record)])
-    requests = [e.inner for e in journal.events if isinstance(e, ChildEvent) and isinstance(e.inner, HumanInputRequest)]
-    answers = [e.inner for e in journal.events if isinstance(e, ChildEvent) and isinstance(e.inner, HumanMessage)]
-    assert len(requests) == len(answers) == 1
-    assert answers[0].parent_id == requests[0].id
-    assert any(isinstance(e, TaskStarted) and e.agent_name == "leaf" for e in journal.events)
+    [(request_task, question)] = [
+        (e.task_id, e.inner)
+        for e in journal.events
+        if isinstance(e, ChildEvent) and isinstance(e.inner, HumanInputRequest)
+    ]
+    [(answer_task, answer)] = [
+        (e.task_id, e.inner) for e in journal.events if isinstance(e, ChildEvent) and isinstance(e.inner, HumanMessage)
+    ]
+    [leaf_task] = [e for e in journal.events if isinstance(e, TaskStarted) and e.agent_name == "leaf"]
+    assert question.content == "May I continue?"
+    assert (answer.parent_id, answer.content) == (question.id, "yes")
+    assert request_task == answer_task == leaf_task.task_id
 
 
 @dataclass
@@ -453,7 +469,7 @@ async def test_downlink_revalidates_its_recipient_after_an_awaiting_audit(stage:
     handle = next(
         event.origin for event in journal.events if isinstance(event, TaskStarted) and event.task_id == "first"
     )
-    assert handle is not None
+    assert handle.task_id == "first"
     ctx.variables["number"] = 2
     second = asyncio.create_task(run_task(worker, "second", parent_context=ctx, stream=stream, task_id="second"))
     try:
@@ -486,36 +502,30 @@ async def test_usage_retained_at_source_when_upward_delivery_cancels_it(emit_eve
     assert UsageReport.from_events(await ctx.stream.history.get_events()).total == Usage(total_tokens=30)
 
 
-@dataclass
-class UsagePause:
-    gate: Gate = field(default_factory=Gate)
+@pytest.mark.asyncio
+async def test_parent_cancellation_retains_usage_while_its_interrupter_is_awaiting(context: Context) -> None:
+    gate = Gate()
 
-    async def pause(self, event: UsageEvent) -> UsageEvent:
-        await self.gate.pause()
+    async def pause(event: UsageEvent) -> UsageEvent:
+        await gate.pause()
         return event
 
-
-@pytest.mark.asyncio
-async def test_parent_cancellation_retains_usage_while_its_interrupter_is_awaiting() -> None:
-    pause = UsagePause()
-    ctx = Context(MemoryStream())
-    ctx.stream.where(UsageEvent).subscribe(pause.pause, interrupt=True)
-    stream = MemoryStream(storage=ctx.stream.history.storage)
+    context.stream.where(UsageEvent).subscribe(pause, interrupt=True)
+    stream = MemoryStream(history_source=context.stream.history)
     child = Agent("child", config=TestConfig(UsageEvent(Usage(total_tokens=30)), "done"))
-    task = asyncio.create_task(run_task(child, "work", parent_context=ctx, stream=stream))
-    await pause.gate.wait_until_running()
+    task = asyncio.create_task(run_task(child, "work", parent_context=context, stream=stream))
+    await gate.wait_until_running()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert pause.gate.cancelled
+    assert gate.cancelled
     assert UsageReport.from_events(await stream.history.get_events()).total == Usage(total_tokens=30)
-    assert UsageReport.from_events(await ctx.stream.history.get_events()).total == Usage(total_tokens=30)
+    assert UsageReport.from_events(await context.stream.history.get_events()).total == Usage(total_tokens=30)
 
 
-class MiddleSender:
-    async def guide(self, event: BaseEvent) -> None:
-        if isinstance(event, ChildEvent) and isinstance(event.inner, WorkSignal):
-            await event.origin.send(Directive(text="from middle"))
+async def guide(event: ChildEvent) -> None:
+    if isinstance(event.inner, WorkSignal):
+        await event.origin.send(Directive(text="from middle"))
 
 
 @pytest.mark.asyncio
@@ -527,12 +537,11 @@ async def test_nested_delivery_records_the_calling_ancestor_as_author() -> None:
         tools=[seek_guidance],
         observers=[observer(callback=guidance.receive)],
     )
-    sender = MiddleSender()
     middle = Agent(
         "middle",
         config=TestConfig(ToolCallEvent(name="task_leaf", arguments='{"objective":"work"}'), "done"),
         tools=[leaf.as_tool(description="Work")],
-        observers=[observer(callback=sender.guide)],
+        observers=[observer(ChildEvent, callback=guide)],
     )
     ctx = Context(MemoryStream())
     result = await run_task(middle, "organize", parent_context=ctx, task_id="middle")

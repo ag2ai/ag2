@@ -5,12 +5,11 @@
 """Exercise the OpenAI SDK's request serializer through its HTTP transport."""
 
 import json
-from functools import partial
 from pathlib import Path
-from typing import Any
 
 import httpx2
 import pytest
+from dirty_equals import IsPartialDict
 
 from ag2 import Agent, AudioInput
 from ag2.config import OpenAIConfig
@@ -18,39 +17,14 @@ from ag2.events import BinaryInput, UrlInput
 from ag2.exceptions import UnsupportedInputError
 from ag2.tools import ToolResult, tool
 
-from ._helpers import message, response, sse
+from ._helpers import MockAPI, message, response, sse, text_delta
 
 
-def _respond(
-    request: httpx2.Request,
-    *,
-    bodies: list[dict[str, Any]],
-    turns: list[dict[str, Any]],
-) -> httpx2.Response:
-    assert (request.method, request.url.path) == ("POST", "/v1/responses")
-    body = json.loads(request.content)
-    payload = turns[len(bodies)]
-    bodies.append(body)
-    if body.get("stream"):
-        item = payload["output"][0]
-        events = [
-            {
-                "type": "response.output_text.delta",
-                "sequence_number": 0,
-                "item_id": item["id"],
-                "output_index": 0,
-                "content_index": 0,
-                "delta": item["content"][0]["text"],
-                "logprobs": [],
-            },
-            {"type": "response.completed", "sequence_number": 1, "response": payload},
-        ]
-        return httpx2.Response(200, content=sse(events), headers={"content-type": "text/event-stream"})
+def _reply(text: str, streaming: bool) -> httpx2.Response:
+    payload = response(message(text))
+    if streaming:
+        return sse([text_delta(text), {"type": "response.completed", "sequence_number": 2, "response": payload}])
     return httpx2.Response(200, json=payload)
-
-
-def _client(bodies: list[dict[str, Any]], *turns: dict[str, Any]) -> httpx2.AsyncClient:
-    return httpx2.AsyncClient(transport=httpx2.MockTransport(partial(_respond, bodies=bodies, turns=list(turns))))
 
 
 @tool(description="Return the recorded meeting.")
@@ -66,8 +40,8 @@ class TestResponsesAudioInput:
     async def test_preserves_order_and_replays_on_follow_up(self, tmp_path: Path, streaming: bool) -> None:
         recording = tmp_path / "meeting.mp3"
         recording.write_bytes(b"ID3")
-        bodies: list[dict[str, Any]] = []
-        async with _client(bodies, response(message("summary")), response(message("action items"))) as http:
+        api = MockAPI(_reply("summary", streaming), _reply("action items", streaming))
+        async with api.client() as http:
             agent = Agent(
                 "notes", config=OpenAIConfig(model="audio-model", api_key="test", streaming=streaming, http_client=http)
             )
@@ -78,7 +52,10 @@ class TestResponsesAudioInput:
                 AudioInput(path=recording),
             )
             recording.unlink()
-            await reply.ask("What are the action items?")
+            follow_up = await reply.ask("What are the action items?")
+
+        assert (reply.body, follow_up.body) == ("summary", "action items")
+        assert [(r.method, r.url.path) for r in api.requests] == [("POST", "/v1/responses")] * 2
 
         user_input = [
             {"role": "user", "content": [{"type": "input_text", "text": "Summarize"}]},
@@ -94,14 +71,16 @@ class TestResponsesAudioInput:
                 "content": [{"type": "input_audio", "audio_url": "data:audio/mpeg;base64,SUQz"}],
             },
         ]
-        first, follow_up = bodies
-        assert first["stream"] is streaming
-        assert follow_up["stream"] is streaming
-        assert first["input"] == user_input
-        assert follow_up["input"] == [
-            *user_input,
-            {"role": "assistant", "content": "summary"},
-            {"role": "user", "content": [{"type": "input_text", "text": "What are the action items?"}]},
+        assert api.bodies == [
+            IsPartialDict({"stream": streaming, "input": user_input}),
+            IsPartialDict({
+                "stream": streaming,
+                "input": [
+                    *user_input,
+                    {"role": "assistant", "content": "summary"},
+                    {"role": "user", "content": [{"type": "input_text", "text": "What are the action items?"}]},
+                ],
+            }),
         ]
 
     @pytest.mark.parametrize(
@@ -113,14 +92,14 @@ class TestResponsesAudioInput:
         ],
     )
     async def test_unsupported_user_audio_does_not_reach_responses(self, audio: BinaryInput | UrlInput) -> None:
-        bodies: list[dict[str, Any]] = []
-        async with _client(bodies, response(message("unexpected"))) as http:
+        api = MockAPI()
+        async with api.client() as http:
             agent = Agent("notes", config=OpenAIConfig(model="audio-model", api_key="test", http_client=http))
 
             with pytest.raises(UnsupportedInputError, match="openai-responses"):
                 await agent.ask("Summarize", audio)
 
-        assert bodies == []
+        assert api.requests == []
 
     @pytest.mark.parametrize("as_binary", [False, True])
     async def test_tool_result_audio_does_not_reach_responses(self, as_binary: bool) -> None:
@@ -131,8 +110,8 @@ class TestResponsesAudioInput:
             "name": "load_recording",
             "arguments": json.dumps({"as_binary": as_binary}),
         }
-        bodies: list[dict[str, Any]] = []
-        async with _client(bodies, response(call), response(message("unexpected"))) as http:
+        api = MockAPI(httpx2.Response(200, json=response(call)))
+        async with api.client() as http:
             agent = Agent(
                 "notes",
                 config=OpenAIConfig(model="audio-model", api_key="test", http_client=http),
@@ -142,4 +121,6 @@ class TestResponsesAudioInput:
             with pytest.raises(UnsupportedInputError, match="BinaryInput.*openai-responses"):
                 await agent.ask("Summarize the recording")
 
-        assert len(bodies) == 1
+        assert api.body == IsPartialDict({
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "Summarize the recording"}]}]
+        })

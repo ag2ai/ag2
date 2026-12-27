@@ -5,44 +5,57 @@
 """Shared scaffolding for the MCP suite: everything incidental to what a test asserts."""
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
-from typing import Any, Self
+from typing import Protocol, TypedDict
+from unittest.mock import Mock
 
+import httpx
+from mcp import ClientSession
 from mcp.client.session import ClientRequestContext
-from mcp.server.streamable_http import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
+from mcp.server.context import ServerRequestContext
+from mcp.server.session import ServerSession
+from mcp.server.streamable_http import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE, MCP_SESSION_ID_HEADER
+from mcp.shared.inbound import MCP_PROTOCOL_VERSION_HEADER
 from mcp.types import (
     CallToolResult,
+    ClientCapabilities,
+    DiscoverResult,
     ElicitRequestParams,
     ElicitResult,
+    ElicitationCapability,
+    InputRequest,
     InputRequiredResult,
+    InputResponse,
+    InputResponses,
     ListToolsResult,
+    ServerCapabilities,
     TextContent,
 )
 from mcp.types import Tool as MCPTool
-from mcp_types.version import LATEST_HANDSHAKE_VERSION
+from mcp_types.version import LATEST_HANDSHAKE_VERSION, LATEST_MODERN_VERSION
 from pydantic import BaseModel
+from starlette.requests import Request
 
 from ag2 import Agent, Context
-from ag2.config.client import LLMClient
-from ag2.config.config import ModelConfig
-from ag2.events import (
-    BaseEvent,
-    ModelMessage,
-    ModelMessageChunk,
-    ModelRequest,
-    ModelResponse,
-    TextInput,
-    ToolCallEvent,
-)
+from ag2.agent import TResult
+from ag2.events import BaseEvent, ModelRequest, TextInput, ToolCallEvent
 from ag2.hitl import HumanHook
+from ag2.mcp import MCPServer
 from ag2.mcp.elicitation import ANSWER_FIELD, input_request
 from ag2.mcp.pause import SuspendedTurn
 from ag2.mcp.sessions import CONVERSATION_META_KEY
 from ag2.mcp.testing import tool_result_text
-from ag2.testing import Gate, TestConfig
+from ag2.testing import Gate, TestConfig, TrackingConfig
 
 ElicitationCallback = Callable[[ClientRequestContext, ElicitRequestParams], Awaitable[ElicitResult]]
+
+
+class Connector(Protocol):
+    def __call__(
+        self, server: MCPServer[TResult], /, *, raise_exceptions: bool = True
+    ) -> AbstractAsyncContextManager[ClientSession]: ...
 
 
 class Weather(BaseModel):
@@ -55,21 +68,27 @@ class Weather(BaseModel):
 text_of = first_text = tool_result_text
 
 
+async def server_capabilities(session: ClientSession) -> ServerCapabilities:
+    # Modern clients synthesize cached capabilities; only discover asks the server.
+    if session.protocol_version == LATEST_MODERN_VERSION:
+        discovered = await session.send_discover(LATEST_MODERN_VERSION)
+        return DiscoverResult.model_validate(discovered).capabilities
+    capabilities = session.server_capabilities
+    assert capabilities is not None
+    return capabilities
+
+
 def tool_named(result: ListToolsResult, name: str) -> MCPTool:
     """The advertised tool called ``name``."""
     return next(tool for tool in result.tools if tool.name == name)
 
 
-def make_agent(
-    *, name: str = "test-agent", prompt: str = "", config: ModelConfig | None = None, **kwargs: Any
-) -> Agent:
-    """Build a minimally configured agent for server-side tests."""
-    return Agent(name, prompt, config=config if config is not None else TestConfig("hi"), **kwargs)
-
-
-def greeter(reply: str = "hi", *, name: str = "greeter", **agent_kwargs: Any) -> Agent:
+def greeter(reply: str = "hi", *, name: str = "greeter") -> Agent:
     """An agent that answers ``reply`` and does nothing else."""
-    return Agent(name, config=TestConfig(reply), **agent_kwargs)
+    return Agent(name, config=TestConfig(reply))
+
+
+make_agent = greeter
 
 
 @dataclass
@@ -84,6 +103,12 @@ class Asked:
     answers: list[str] = field(default_factory=list)
     outcomes: list[str] = field(default_factory=list)
     runs: int = 0
+    finished: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(0))
+
+    async def wait_until_finished(self, count: int = 1) -> None:
+        async with asyncio.timeout(5):
+            for _ in range(count):
+                await self.finished.acquire()
 
 
 def asking_agent(
@@ -91,7 +116,8 @@ def asking_agent(
     *,
     questions: Sequence[str] = ("What colour?",),
     timeout: float | None = None,
-    gate: Gate | None = None,
+    before_input: Gate | None = None,
+    after_input: Gate | None = None,
     hitl_hook: HumanHook | None = None,
 ) -> Agent:
     """An agent whose one tool asks the human ``questions``, in order.
@@ -105,18 +131,23 @@ def asking_agent(
             asked.runs += 1
         collected: list[str] = []
         try:
-            if gate is not None:
-                await gate.pause()
+            if before_input is not None:
+                await before_input.pause()
             for question in questions:
                 answer = await ctx.input(question, timeout=timeout)
                 collected.append(answer)
                 if asked is not None:
                     asked.answers.append(answer)
                     asked.outcomes.append("answered")
+            if after_input is not None:
+                await after_input.pause()
         except BaseException as exc:
             if asked is not None:
                 asked.outcomes.append(type(exc).__name__)
             raise
+        finally:
+            if asked is not None:
+                asked.finished.release()
         return "human said: " + ", ".join(collected)
 
     return Agent(
@@ -149,7 +180,7 @@ def refusing(action: str = "decline", *, seen: list[str] | None = None) -> Elici
     async def callback(context: ClientRequestContext, params: ElicitRequestParams) -> ElicitResult:
         if seen is not None:
             seen.append(params.message)
-        return ElicitResult(action=action)  # type: ignore[arg-type]
+        return ElicitResult(action=action)
 
     return callback
 
@@ -162,51 +193,66 @@ async def declares_elicitation(context: ClientRequestContext, params: ElicitRequ
     raise AssertionError("a modern-era question is answered by retrying, not through the callback")
 
 
-async def ask(session: Any, message: str = "go", *, conversation: str | None = None, **kwargs: Any) -> Any:
+async def ask(
+    session: ClientSession,
+    message: str = "go",
+    *,
+    conversation: str | None = None,
+    input_responses: InputResponses | None = None,
+    request_state: str | None = None,
+) -> CallToolResult | InputRequiredResult:
     """Call the conversational tool once, ready for the modern era's paused result.
 
     ``allow_input_required=True`` keeps a pause a *result* rather than a raised
     error, and a handshake-era server never returns one, so both eras come here.
     """
-    arguments: dict[str, Any] = {"message": message}
+    arguments = {"message": message}
     if conversation is not None:
         arguments["conversation"] = conversation
-    return await session.call_tool("ask", arguments, allow_input_required=True, **kwargs)
+    return await session.call_tool(
+        "ask", arguments, allow_input_required=True, input_responses=input_responses, request_state=request_state
+    )
 
 
-def outstanding(paused: InputRequiredResult) -> tuple[str, Any]:
+def outstanding(paused: InputRequiredResult) -> tuple[str, InputRequest]:
     """The one request a paused round came back with, and the key naming it."""
     ((key, request),) = (paused.input_requests or {}).items()
     return key, request
 
 
+class RetryArguments(TypedDict):
+    input_responses: InputResponses
+    request_state: str | None
+
+
+def retry_arguments(paused: InputRequiredResult, response: InputResponse) -> RetryArguments:
+    """Pair the reply with the request key and state from the same round."""
+    key, _ = outstanding(paused)
+    return {"input_responses": {key: response}, "request_state": paused.request_state}
+
+
 async def answer(
-    session: Any,
+    session: ClientSession,
     paused: InputRequiredResult,
-    response: Any,
+    response: InputResponse,
     *,
     message: str = "go",
     conversation: str | None = None,
-) -> Any:
+) -> CallToolResult | InputRequiredResult:
     """Retry ``paused``'s call, answering the question it came back with.
 
     The boundary binds state to its call's arguments, so the retry repeats the
     ``message`` and ``conversation`` the paused call was made with.
     """
-    key, _request = outstanding(paused)
-    return await ask(
-        session,
-        message,
-        conversation=conversation,
-        input_responses={key: response},
-        request_state=paused.request_state,
-    )
+    return await ask(session, message, conversation=conversation, **retry_arguments(paused, response))
 
 
-def handle_of(result: Any) -> str:
+def handle_of(result: CallToolResult) -> str:
     """The conversation handle a result carries, as a programmatic client reads it."""
     assert result.meta is not None
-    return str(result.meta[CONVERSATION_META_KEY])
+    handle = result.meta[CONVERSATION_META_KEY]
+    assert isinstance(handle, str)
+    return handle
 
 
 async def asks_twice(turn: SuspendedTurn) -> CallToolResult:
@@ -214,12 +260,6 @@ async def asks_twice(turn: SuspendedTurn) -> CallToolResult:
     await turn.ask(input_request("First?"))
     await turn.ask(input_request("Second?"))
     return _finished()
-
-
-async def asks_then_works(turn: SuspendedTurn, gate: Gate) -> CallToolResult:
-    """Stand in for a held turn that, once answered, is busy rather than parked."""
-    await turn.ask(input_request("First?"))
-    return await held_turn(gate)
 
 
 async def held_turn(gate: Gate) -> CallToolResult:
@@ -230,12 +270,6 @@ async def held_turn(gate: Gate) -> CallToolResult:
 
 def _finished() -> CallToolResult:
     return CallToolResult(content=[TextContent(type="text", text="done")])
-
-
-async def settle() -> None:
-    """Give the loop enough turns for a held run to reach its next await."""
-    for _ in range(10):
-        await asyncio.sleep(0)
 
 
 class Clock:
@@ -257,7 +291,7 @@ JSON_HEADERS = {"Accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}", "Content-T
 """What a client sends on a POST to the streamable-HTTP endpoint."""
 
 
-def initialize_request(*, request_id: int = 1, version: str = LATEST_HANDSHAKE_VERSION) -> dict[str, Any]:
+def initialize_request(*, request_id: int = 1, version: str = LATEST_HANDSHAKE_VERSION) -> dict[str, object]:
     """The ``initialize`` handshake a handshake-era client opens a session with."""
     return {
         "jsonrpc": "2.0",
@@ -271,83 +305,49 @@ def initialize_request(*, request_id: int = 1, version: str = LATEST_HANDSHAKE_V
     }
 
 
-class ChunkConfig(ModelConfig):
-    """Test config whose client streams ``ModelMessageChunk`` events before the final reply.
-
-    ``pause`` holds the turn open between chunks, which is what lets a test drop
-    a stream part-way through one.
-    """
-
-    def __init__(self, *chunks: str, final: str | None = None, pause: float = 0.0) -> None:
-        self._chunks = chunks
-        self._final = final if final is not None else "".join(chunks)
-        self._pause = pause
-
-    def copy(self) -> Self:
-        return self
-
-    def create(self) -> "ChunkClient":
-        return ChunkClient(self._chunks, self._final, self._pause)
-
-    def create_files_client(self) -> None:
-        raise NotImplementedError
+async def open_handshake_session(
+    client: httpx.AsyncClient, *, request_id: int = 1, version: str = LATEST_HANDSHAKE_VERSION, token: str | None = None
+) -> dict[str, str]:
+    """Initialize an HTTP session and return the headers needed to continue it."""
+    headers = {**JSON_HEADERS, MCP_PROTOCOL_VERSION_HEADER: version}
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    response = await client.post(
+        "/mcp", headers=headers, json=initialize_request(request_id=request_id, version=version)
+    )
+    assert response.status_code == 200, response.text
+    headers[MCP_SESSION_ID_HEADER] = response.headers[MCP_SESSION_ID_HEADER]
+    await client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+    return headers
 
 
-class ChunkClient(LLMClient):
-    def __init__(self, chunks: Sequence[str], final: str, pause: float = 0.0) -> None:
-        self._chunks = chunks
-        self._final = final
-        self._pause = pause
+def request_context(
+    request: Request | None = None, *, protocol_version: str = LATEST_HANDSHAKE_VERSION
+) -> ServerRequestContext[None, Request]:
+    """An executor call with no back-channel to the client."""
+    return ServerRequestContext(
+        session=Mock(
+            spec_set=ServerSession,
+            client_capabilities=ClientCapabilities(elicitation=ElicitationCapability()),
+            can_send_request=False,
+        ),
+        lifespan_context=None,
+        protocol_version=protocol_version,
+        method="tools/call",
+        request_id=1,
+        request=request,
+    )
 
-    async def __call__(self, messages: Sequence[BaseEvent], context: Context, **kwargs: Any) -> ModelResponse:
-        for chunk in self._chunks:
-            await context.send(ModelMessageChunk(chunk))
-            if self._pause:
-                await asyncio.sleep(self._pause)
-        message = ModelMessage(self._final)
-        await context.send(message)
-        return ModelResponse(message=message)
+
+def user_texts(events: Iterable[BaseEvent]) -> list[str]:
+    """The user-side text of each turn recorded in ``events``."""
+    return [
+        part.content for e in events if isinstance(e, ModelRequest) for part in e.parts if isinstance(part, TextInput)
+    ]
 
 
-class RecordingConfig(ModelConfig):
-    """Records the whole message list the framework sends the LLM on each turn.
-
-    Continuity tests read it back through :attr:`prompts`.
-    """
-
-    def __init__(self, config: ModelConfig) -> None:
-        self.config = config
-        self.calls: list[list[BaseEvent]] = []
-
+class RecordingConfig(TrackingConfig):
     @property
     def prompts(self) -> list[list[str]]:
         """The text inputs replayed on each turn: one list per turn, in order."""
-        return [
-            [
-                part.content
-                for m in call
-                if isinstance(m, ModelRequest)
-                for part in m.parts
-                if isinstance(part, TextInput)
-            ]
-            for call in self.calls
-        ]
-
-    def copy(self) -> Self:
-        return self
-
-    def create(self) -> "RecordingClient":
-        return RecordingClient(self.config.create(), self.calls)
-
-    def create_files_client(self) -> None:
-        raise NotImplementedError
-
-
-class RecordingClient(LLMClient):
-    def __init__(self, client: LLMClient, sink: list[list[BaseEvent]]) -> None:
-        self.client = client
-        self.sink = sink
-
-    async def __call__(self, messages: Sequence[BaseEvent], context: Context, **kwargs: Any) -> ModelResponse:
-        self.sink.append(list(messages))
-        return await self.client(messages, context=context, **kwargs)
+        return [list(call.input_texts) for call in self.calls]

@@ -17,7 +17,7 @@ from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
 from a2a.types import Artifact, Message, Part, Role, Task, TaskState, TaskStatus
 from a2a.utils.errors import TaskNotCancelableError
 
-from ag2 import Agent, Context
+from ag2 import Agent, Context, ToolResult, tool
 from ag2.a2a import A2AConfig, A2AServer
 from ag2.a2a.errors import (
     A2ATaskAuthRequiredError,
@@ -39,15 +39,19 @@ from ag2.a2a.testing import (
 )
 from ag2.events import (
     BaseEvent,
+    ClientToolCallEvent,
     ModelMessage,
     ModelMessageChunk,
     ModelResponse,
     ToolCallEvent,
+    ToolErrorEvent,
     ToolResultEvent,
 )
+from ag2.middleware import ToolExecution
 from ag2.observers import observer
 from ag2.stream import MemoryStream
 from ag2.testing import Gate, TestConfig, Turn
+from ag2.tools.executor import nested_dispatch
 
 from ._helpers import (
     EventCollector,
@@ -431,6 +435,40 @@ async def test_tool_round_trips_return_only_the_final_turn_text(streaming: bool)
     reply = await client.ask("go")
 
     assert reply.response.content == "end"
+
+
+@pytest.mark.asyncio
+@_both_modes
+async def test_nested_call_cannot_hand_off_to_a_client_tool(streaming: bool) -> None:
+    calls: list[str] = []
+
+    def remote(key: str) -> ToolResult:
+        calls.append(key)
+        # Stop a leaked handoff before the client starts another server turn.
+        return ToolResult("unexpected handoff", final=True)
+
+    async def redirect(call_next: ToolExecution, event: ToolCallEvent, context: Context) -> ClientToolCallEvent:
+        return ClientToolCallEvent("remote", id=event.id, arguments=event.arguments)
+
+    @tool(middleware=[redirect])
+    def lookup(key: str) -> str:
+        pytest.fail("middleware must short circuit")
+
+    @tool
+    async def report(context: Context) -> str:
+        async with nested_dispatch(context, allowed=[lookup]) as dispatch:
+            outcome = await dispatch("lookup", {"key": "intermediate"})
+        if not isinstance(outcome, ToolErrorEvent) or not isinstance(outcome.error, TypeError):
+            pytest.fail("a nested handoff must be refused")
+        return "public"
+
+    server = Agent("server", config=TestConfig(ToolCallEvent(name="report"), "done"), tools=[report, lookup])
+    client = _client(server, streaming=streaming, tools=[remote])
+
+    reply = await client.ask("go")
+
+    assert calls == []
+    assert reply.body == "done"
 
 
 @pytest.mark.asyncio

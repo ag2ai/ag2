@@ -2,117 +2,108 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-import json
 from collections.abc import Callable
-from typing import Any
+from dataclasses import dataclass, field
 
 import pytest
 
-from ag2.extensions.compaction_verifier import (
-    Action,
-    Environment,
-    ReplayEnvironment,
-    ReplayMismatchError,
-    call_signature,
-)
+from ag2 import Agent
+from ag2.events import ToolCallEvent, ToolResultEvent, ToolResultsEvent
+from ag2.extensions.compaction_verifier import Action, Boundary, Environment, ReplayEnvironment, ReplayMismatchError
+from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools.tool import Tool
 
-from .conftest import TOKEN, World
+from ._helpers import Sessions, World, action, fetch
 
 
-def recorded(name: str, blocked: bool = False, **args: Any) -> Action:
-    arguments = json.dumps(args)
-    return Action(
-        call_id=name, name=name, arguments=arguments, signature=call_signature(name, arguments), blocked=blocked
-    )
+@dataclass
+class Notebook:
+    pages: list[int] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+    def page(self, n: int) -> str:
+        self.pages.append(n + 1)
+        return "ok"
+
+    async def note(self, text: str) -> str:
+        self.notes.append(text)
+        return "ok"
+
+    def tools(self) -> dict[str, Callable[..., object]]:
+        return {"page": self.page, "note": self.note}
 
 
-def tracked_environment() -> tuple[ReplayEnvironment, list[World]]:
-    worlds: list[World] = []
-
-    def factory() -> dict[str, Callable[..., Any]]:
-        world = World()
-        worlds.append(world)
-        return {"login": world.login, "fetch": world.fetch}
-
-    return ReplayEnvironment(factory), worlds
+def test_replay_environment_satisfies_the_protocol(environment: ReplayEnvironment) -> None:
+    assert isinstance(environment, Environment)
 
 
+@pytest.mark.asyncio
 class TestReplayEnvironment:
-    def test_satisfies_the_protocol(self) -> None:
-        env, _ = tracked_environment()
-
-        assert isinstance(env, Environment)
-
-    @pytest.mark.asyncio
-    async def test_replays_the_prefix_into_fresh_state(self) -> None:
-        env, worlds = tracked_environment()
-        prefix = [recorded("login", user="ada"), recorded("fetch", token=TOKEN, item="a")]
-
-        tools = await env.restore(prefix)
-        await env.restore(prefix)
-
-        assert len(worlds) == 2
-        assert worlds[0] is not worlds[1]
-        assert worlds[0].fetched == ["a"]
+    async def test_restore_binds_tools_to_fresh_state(
+        self, boundary: Boundary, environment: ReplayEnvironment, sessions: Sessions
+    ) -> None:
+        tools = await environment.restore(boundary.prefix)
+        await environment.restore(boundary.prefix)
+        first, second = sessions.worlds
+        assert first is not second
+        assert first == second == World(logins=1, fetched=["a"])
         assert all(isinstance(t, Tool) for t in tools)
+        assert [t.name for t in tools] == ["login", "fetch"]
 
-    @pytest.mark.asyncio
-    async def test_a_recorded_failure_that_fails_again_is_fine(self) -> None:
-        env, worlds = tracked_environment()
+        call = fetch("b", "next")
+        config = TrackingConfig(TestConfig(call, "done"))
+        reply = await Agent("worker", config=config).resume(*boundary.context, tools=tools)
 
-        await env.restore([recorded("fetch", blocked=True, token="wrong", item="a")])
+        assert reply.body == "done"
+        start, follow_up = config.calls
+        assert start.messages == boundary.context
+        results = follow_up.messages[-1]
+        assert isinstance(results, ToolResultsEvent)
+        assert results == ToolResultsEvent([ToolResultEvent.from_call(call, "value of b")])
+        (result,) = results.results
+        assert type(result) is ToolResultEvent
+        assert not result.result.final
+        assert first == World(logins=1, fetched=["a", "b"])
+        assert second == World(logins=1, fetched=["a"])
 
-        assert worlds[0].fetched == []
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            action(fetch("a", "bad", token="wrong"), "PermissionError"),
+            action(ToolCallEvent("teleport", id="missing"), "ToolNotFoundError"),
+            action(ToolCallEvent("fetch", arguments="{", id="invalid"), "JSONDecodeError"),
+        ],
+    )
+    async def test_repeated_failures_do_not_prevent_later_replay(
+        self, failure: Action, environment: ReplayEnvironment, sessions: Sessions
+    ) -> None:
+        await environment.restore([failure, action(fetch("b", "next"))])
 
-    @pytest.mark.asyncio
-    async def test_a_call_that_now_fails_is_a_mismatch(self) -> None:
-        env, _ = tracked_environment()
+        assert sessions.worlds == [World(fetched=["b"])]
 
-        with pytest.raises(ReplayMismatchError, match="succeeded but raised PermissionError"):
-            await env.restore([recorded("fetch", token="wrong", item="a")])
+    @pytest.mark.parametrize(
+        ("recorded", "reason"),
+        [
+            (action(fetch("a", "bad", token="wrong")), "succeeded but raised PermissionError"),
+            (action(fetch("a", "ok"), "PermissionError"), "failed but succeeded"),
+            (action(ToolCallEvent("teleport", id="missing")), "no function for recorded call"),
+        ],
+    )
+    async def test_changed_outcomes_abort_replay(
+        self, environment: ReplayEnvironment, recorded: Action, reason: str
+    ) -> None:
+        with pytest.raises(ReplayMismatchError, match=reason) as error:
+            await environment.restore([recorded])
 
-    @pytest.mark.asyncio
-    async def test_a_call_that_now_succeeds_is_a_mismatch(self) -> None:
-        env, _ = tracked_environment()
+        assert recorded.signature in str(error.value)
 
-        with pytest.raises(ReplayMismatchError, match="failed but succeeded"):
-            await env.restore([recorded("fetch", blocked=True, token=TOKEN, item="a")])
+    async def test_replay_coerces_arguments_and_awaits_async_tools(self) -> None:
+        notebook = Notebook()
+        environment = ReplayEnvironment(notebook.tools)
 
-    @pytest.mark.asyncio
-    async def test_unknown_tools(self) -> None:
-        env, _ = tracked_environment()
+        await environment.restore([
+            action(ToolCallEvent("page", arguments='{"n": "2"}', id="1")),
+            action(ToolCallEvent("note", arguments='{"text": "hi"}', id="2")),
+        ])
 
-        await env.restore([recorded("teleport", blocked=True)])
-        with pytest.raises(ReplayMismatchError, match="no function"):
-            await env.restore([recorded("teleport")])
-
-    @pytest.mark.asyncio
-    async def test_arguments_are_coerced_as_the_agent_executor_does(self) -> None:
-        # A model often sends numbers as strings; the tool layer coerces them.
-        # Replaying through the tool keeps that, so the state matches the recording.
-        pages: list[int] = []
-
-        def page(n: int) -> str:
-            pages.append(n + 1)
-            return "ok"
-
-        env = ReplayEnvironment(lambda: {"page": page})
-
-        await env.restore([Action(call_id="1", name="page", arguments='{"n": "2"}', signature="page", blocked=False)])
-
-        assert pages == [3]
-
-    @pytest.mark.asyncio
-    async def test_async_functions_are_awaited(self) -> None:
-        log: list[str] = []
-
-        async def note(text: str) -> str:
-            log.append(text)
-            return "ok"
-
-        env = ReplayEnvironment(lambda: {"note": note})
-
-        await env.restore([recorded("note", text="hi")])
-
-        assert log == ["hi"]
+        assert notebook == Notebook(pages=[3], notes=["hi"])

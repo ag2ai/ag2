@@ -17,18 +17,25 @@ import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated
 
 import pytest
 from dirty_equals import IsPartialDict
 from mcp.client.extension import advertise
 from mcp.server.apps import APP_MIME_TYPE, EXTENSION_ID, ResourceCsp, ResourcePermissions
 from mcp.shared.exceptions import MCPError
-from mcp.types import INTERNAL_ERROR, CallToolResult, DiscoverResult, ErrorData, TextContent, TextResourceContents
-from mcp_types.version import LATEST_MODERN_VERSION
+from mcp.types import (
+    INTERNAL_ERROR,
+    BlobResourceContents,
+    CallToolResult,
+    ErrorData,
+    TextContent,
+    TextResourceContents,
+)
 
 from ag2 import Agent, Inject, Variable
 from ag2.mcp import (
+    AppContent,
     AppSandbox,
     MCPApp,
     MCPFunctionTool,
@@ -48,7 +55,7 @@ from ag2.mcp.errors import (
 from ag2.mcp.executor import AskContext
 from ag2.mcp.testing import connect, connect_modern
 
-from ._helpers import make_agent, text_of, tool_named
+from ._helpers import make_agent, server_capabilities, text_of, tool_named
 
 CARD = "<html><head><title>Card</title></head><body><div id='card'></div></body></html>"
 
@@ -80,9 +87,9 @@ class Item:
         return f"{self.name} costs {self.price}."
 
 
-def _card_app(content: Any = CARD, **kwargs: Any) -> MCPApp:
+def _card_app(content: AppContent = CARD, *, inject_runtime: bool = True, listed: bool = False) -> MCPApp:
     """An app with one tool, built fresh so each test owns its own tool list."""
-    app = MCPApp("ui://shop/card", content, **kwargs)
+    app = MCPApp("ui://shop/card", content, inject_runtime=inject_runtime, listed=listed)
 
     @app.tool
     async def show_item(item_id: str) -> Item:
@@ -107,7 +114,7 @@ async def _served_card(server: MCPServer) -> str:
     return _body(read.contents[0])
 
 
-def _body(contents: Any) -> str:
+def _body(contents: TextResourceContents | BlobResourceContents) -> str:
     assert isinstance(contents, TextResourceContents)
     return contents.text
 
@@ -170,7 +177,7 @@ class TestTheBinding:
 
 @pytest.mark.asyncio
 class TestTheDocument:
-    async def test_it_is_read_with_the_required_mime_type(self) -> None:
+    async def test_without_runtime_injection_it_is_served_unchanged_with_the_required_mime_type(self) -> None:
         server = MCPServer(make_agent(), apps=[_card_app(inject_runtime=False)])
 
         async with connect(server) as session:
@@ -307,20 +314,16 @@ class TestTheDocument:
         assert _body(first.contents[0]) == "<p>north</p>"
         assert _body(second.contents[0]) == "<p>south</p>"
 
-    async def test_a_content_provider_returning_a_non_string_fails_on_read(self) -> None:
-        server = MCPServer(make_agent(), apps=[_card_app(lambda: 42)])
-
-        async with connect(server, raise_exceptions=False) as session:
-            with pytest.raises(MCPError) as caught:
-                await session.read_resource("ui://shop/card")
-
-        assert caught.value.error == ErrorData(
-            code=INTERNAL_ERROR, message="MCP app content provider returned int; expected str."
-        )
-
-    async def test_a_variable_body_resolving_to_an_unsupported_type_fails_on_read(self) -> None:
+    @pytest.mark.parametrize(
+        ("content", "message"),
+        [
+            pytest.param(lambda: 42, "MCP app content provider returned int; expected str.", id="provider"),
+            pytest.param(42, "MCP app content resolved to int; expected str, path-like, or callable.", id="value"),
+        ],
+    )
+    async def test_invalid_document_content_fails_on_read(self, content: object, message: str) -> None:
         async def provider(access: object) -> AskContext:
-            return AskContext(variables={"card": 42})
+            return AskContext(variables={"card": content})
 
         server = MCPServer(make_agent(), apps=[_card_app(Variable("card"))], context_provider=provider)
 
@@ -328,9 +331,7 @@ class TestTheDocument:
             with pytest.raises(MCPError) as caught:
                 await session.read_resource("ui://shop/card")
 
-        assert caught.value.error == ErrorData(
-            code=INTERNAL_ERROR, message="MCP app content resolved to int; expected str, path-like, or callable."
-        )
+        assert caught.value.error == ErrorData(code=INTERNAL_ERROR, message=message)
 
     async def test_a_content_provider_that_raises_does_not_expose_internal_details(self) -> None:
         def unavailable() -> str:
@@ -367,7 +368,9 @@ class TestTheDocument:
         assert caught.value.error == ErrorData(code=INTERNAL_ERROR, message="Internal server error")
 
     async def test_sandbox_policy_reaches_the_documents_meta(self) -> None:
-        app = _card_app(
+        app = MCPApp(
+            "ui://shop/card",
+            CARD,
             csp=ResourceCsp(connect_domains=["https://api.example.com"]),
             permissions=ResourcePermissions(camera={}),
             domain="https://shop.example.com",
@@ -387,18 +390,22 @@ class TestTheDocument:
         }
 
     async def test_document_options_resolve_request_scoped_variables(self) -> None:
+        tenant = "north"
+
         async def provider(access: object) -> AskContext:
             return AskContext(
                 variables={
-                    "domain": "https://tenant.example.com",
-                    "border": True,
-                    "inject": False,
-                    "title": "Tenant card",
-                    "rev": 7,
+                    "domain": f"https://{tenant}.example.com",
+                    "border": tenant == "north",
+                    "inject": tenant == "south",
+                    "title": f"{tenant} card",
+                    "rev": 7 if tenant == "north" else 8,
                 }
             )
 
-        app = _card_app(
+        app = MCPApp(
+            "ui://shop/card",
+            CARD,
             inject_runtime=Variable("inject"),
             title=Variable("title"),
             sandbox=AppSandbox(domain=Variable("domain")),
@@ -408,18 +415,27 @@ class TestTheDocument:
         )
 
         async with connect(MCPServer(make_agent(), apps=[app], context_provider=provider)) as session:
-            listed = await session.list_resources()
-            read = await session.read_resource("ui://shop/card")
+            north_listing = await session.list_resources()
+            [north] = (await session.read_resource(app.uri)).contents
+            tenant = "south"
+            south_listing = await session.list_resources()
+            [south] = (await session.read_resource(app.uri)).contents
 
-        assert [r.model_dump() for r in listed.resources] == [IsPartialDict({"title": "Tenant card"})]
-        assert _body(read.contents[0]) == CARD
-        assert read.contents[0].meta == {
+        assert [r.title for r in north_listing.resources] == ["north card"]
+        assert _body(north) == CARD
+        assert north.meta == {
             "com.example/rev": 7,
-            "ui": {"domain": "https://tenant.example.com", "prefersBorder": True},
+            "ui": {"domain": "https://north.example.com", "prefersBorder": True},
+        }
+        assert [r.title for r in south_listing.resources] == ["south card"]
+        assert _app_info_in(_body(south)) == {"name": "shop/card", "version": "1", "title": "south card"}
+        assert south.meta == {
+            "com.example/rev": 8,
+            "ui": {"domain": "https://south.example.com", "prefersBorder": False},
         }
 
     async def test_raw_meta_passes_through_alongside_the_policy(self) -> None:
-        app = _card_app(prefers_border=False, meta={"com.example/rev": 3})
+        app = MCPApp("ui://shop/card", CARD, prefers_border=False, meta={"com.example/rev": 3})
 
         async with connect(MCPServer(make_agent(), apps=[app])) as session:
             read = await session.read_resource("ui://shop/card")
@@ -427,7 +443,7 @@ class TestTheDocument:
         assert read.contents[0].meta == {"com.example/rev": 3, "ui": {"prefersBorder": False}}
 
     async def test_title_and_description_reach_the_listing(self) -> None:
-        app = _card_app(listed=True, title="Product card", description="A product card.")
+        app = MCPApp("ui://shop/card", CARD, listed=True, title="Product card", description="A product card.")
 
         async with connect(MCPServer(make_agent(), apps=[app])) as session:
             listed = await session.list_resources()
@@ -466,72 +482,25 @@ class TestTheDocument:
 
 @pytest.mark.asyncio
 class TestTheRuntime:
-    async def test_a_served_document_carries_it_by_default(self) -> None:
-        server = MCPServer(make_agent(), apps=[_card_app()])
+    @pytest.mark.parametrize(
+        ("before", "after"),
+        [
+            pytest.param("<html><head>", "<script>ag2ui.ready</script></head><body></body></html>", id="head"),
+            pytest.param(
+                '<html><head\n  lang="en">', "<title>Card</title></head><body></body></html>", id="attributes"
+            ),
+            pytest.param("<html>", "<body><div id='card'></div></body></html>", id="no-head"),
+            pytest.param("", "<div id='card'></div>", id="fragment"),
+        ],
+    )
+    async def test_the_runtime_is_injected_exactly_once_by_default(self, before: str, after: str) -> None:
+        app = MCPApp("ui://shop/card", before + after)
 
-        async with connect(server) as session:
-            read = await session.read_resource("ui://shop/card")
+        served = await _served_card(MCPServer(make_agent(), apps=[app]))
 
-        assert "window.ag2ui" in _body(read.contents[0])
-
-    async def test_the_text_exposed_is_the_text_injected(self) -> None:
-        app = _card_app()
-        server = MCPServer(make_agent(), apps=[app])
-
-        async with connect(server) as session:
-            read = await session.read_resource("ui://shop/card")
-
-        assert app.runtime_script() in _body(read.contents[0])
-
-    async def test_it_runs_before_the_authors_own_script(self) -> None:
-        app = _card_app()
-        server = MCPServer(make_agent(), apps=[app])
-
-        async with connect(server) as session:
-            served = _body((await session.read_resource("ui://shop/card")).contents[0])
-
-        # Injected inside <head>, so a script later in the document may call it.
-        assert served.index("window.ag2ui") < served.index("<body>")
-
-    async def test_it_lands_inside_a_head_tag_carrying_attributes(self) -> None:
-        app = MCPApp(
-            "ui://shop/card",
-            '<html><head\n  lang="en"><title>Card</title></head><body></body></html>',
-        )
-        server = MCPServer(make_agent(), apps=[app])
-
-        async with connect(server) as session:
-            served = _body((await session.read_resource("ui://shop/card")).contents[0])
-
-        # Inside <head>, not wedged between <html> and it.
-        assert served.index("window.ag2ui") > served.index('lang="en"')
-        assert served.index("window.ag2ui") < served.index("<title>")
-
-    async def test_it_lands_after_the_html_tag_when_there_is_no_head(self) -> None:
-        app = MCPApp("ui://shop/card", "<html><body><div id='card'></div></body></html>")
-        server = MCPServer(make_agent(), apps=[app])
-
-        async with connect(server) as session:
-            served = _body((await session.read_resource("ui://shop/card")).contents[0])
-
-        assert served == "<html>" + app.runtime_script() + "<body><div id='card'></div></body></html>"
-
-    async def test_a_fragment_gets_it_at_the_front(self) -> None:
-        app = MCPApp("ui://shop/card", "<div id='card'></div>")
-        server = MCPServer(make_agent(), apps=[app])
-
-        async with connect(server) as session:
-            served = _body((await session.read_resource("ui://shop/card")).contents[0])
-
-        assert served == app.runtime_script() + "<div id='card'></div>"
-
-    async def test_inject_runtime_off_leaves_the_document_byte_for_byte(self) -> None:
-        server = MCPServer(make_agent(), apps=[_card_app(inject_runtime=False)])
-
-        async with connect(server) as session:
-            read = await session.read_resource("ui://shop/card")
-
-        assert _body(read.contents[0]) == CARD
+        script = app.runtime_script()
+        assert "window.ag2ui" in script
+        assert served == before + script + after
 
     async def test_it_makes_no_network_call_and_constructs_no_function(self) -> None:
         # The specification's CSP gives a document no network access unless the app
@@ -579,15 +548,20 @@ class TestTheNameItIntroducesItselfBy:
         assert _app_info_in(served) == {"name": "shop/card", "version": "1", "title": "Product card"}
 
     async def test_it_is_a_request_scoped_title_resolved_per_read(self) -> None:
-        async def provider(access: object) -> AskContext:
-            return AskContext(variables={"tenant": "North shop"})
+        tenants = iter(["North shop", "South shop"])
 
-        app = MCPApp("ui://shop/card", "<div id='card'></div>", title=Variable("tenant"))
+        async def provider(access: object) -> AskContext:
+            return AskContext(variables={"tenant": next(tenants)})
+
+        app = MCPApp("ui://shop/card", CARD, title=Variable("tenant"))
         server = MCPServer(make_agent(), apps=[app], context_provider=provider)
 
-        served = await _served_card(server)
+        async with connect(server) as session:
+            first = await session.read_resource(app.uri)
+            second = await session.read_resource(app.uri)
 
-        assert _app_info_in(served) == {"name": "shop/card", "version": "1", "title": "North shop"}
+        assert _app_info_in(_body(first.contents[0])) == {"name": "shop/card", "version": "1", "title": "North shop"}
+        assert _app_info_in(_body(second.contents[0])) == {"name": "shop/card", "version": "1", "title": "South shop"}
 
     async def test_an_explicit_name_is_kept_even_when_it_is_the_uri(self) -> None:
         app = MCPApp("ui://shop/card", CARD, name="ui://shop/card")
@@ -897,8 +871,11 @@ class TestDegradation:
         assert text_of(without_ui) == "Espresso cup, $12, in stock."
 
     async def test_document_provider_receives_request_scoped_dependencies(self) -> None:
+        tenants = iter([("north", "mug"), ("south", "bowl")])
+
         async def provider(access: object) -> AskContext:
-            return AskContext(variables={"tenant": "north"}, dependencies={"catalog": {"sku": "mug"}})
+            tenant, sku = next(tenants)
+            return AskContext(variables={"tenant": tenant}, dependencies={"catalog": {"sku": sku}})
 
         async def body(
             tenant: Annotated[str, Variable("tenant")],
@@ -910,9 +887,11 @@ class TestDegradation:
         app = MCPApp("ui://shop/card", body, inject_runtime=False)
 
         async with connect(MCPServer(make_agent(), apps=[app], context_provider=provider)) as session:
-            read = await session.read_resource("ui://shop/card")
+            first = await session.read_resource(app.uri)
+            second = await session.read_resource(app.uri)
 
-        assert _body(read.contents[0]) == "<p>north:mug:True</p>"
+        assert _body(first.contents[0]) == "<p>north:mug:True</p>"
+        assert _body(second.contents[0]) == "<p>south:bowl:True</p>"
 
     async def test_document_provider_keeps_a_defaulted_parameter(self) -> None:
         async def body(limit: int = 5) -> str:
@@ -947,17 +926,17 @@ class TestDegradation:
         server = MCPServer(make_agent(), apps=[_card_app()])
 
         async with connect_modern(server) as session:
-            discovered = DiscoverResult.model_validate(await session.send_discover(LATEST_MODERN_VERSION))
+            capabilities = await server_capabilities(session)
 
-        assert discovered.capabilities.extensions == {EXTENSION_ID: {}}
+        assert capabilities.extensions == {EXTENSION_ID: {}}
 
     async def test_an_explicit_setting_wins_over_the_automatic_one(self) -> None:
         server = MCPServer(make_agent(), apps=[_card_app()], extensions={EXTENSION_ID: {"mimeTypes": ["x"]}})
 
         async with connect_modern(server) as session:
-            discovered = DiscoverResult.model_validate(await session.send_discover(LATEST_MODERN_VERSION))
+            capabilities = await server_capabilities(session)
 
-        assert discovered.capabilities.extensions == {EXTENSION_ID: {"mimeTypes": ["x"]}}
+        assert capabilities.extensions == {EXTENSION_ID: {"mimeTypes": ["x"]}}
 
     async def test_a_server_without_apps_advertises_nothing(self) -> None:
         @mcp_tool
@@ -966,9 +945,9 @@ class TestDegradation:
             return "ok"
 
         async with connect_modern(MCPServer(make_agent(), tools=[plain])) as session:
-            discovered = DiscoverResult.model_validate(await session.send_discover(LATEST_MODERN_VERSION))
+            capabilities = await server_capabilities(session)
 
-        assert discovered.capabilities.extensions is None
+        assert capabilities.extensions is None
 
     async def test_withholding_the_binding_is_logged_once_per_connection(
         self, caplog: pytest.LogCaptureFixture
@@ -1172,9 +1151,9 @@ class TestDecomposition:
         by_hand = MCPServer(make_agent(), tools=app.tools, resources=[app.resource])
 
         async with connect_modern(by_hand) as session:
-            discovered = DiscoverResult.model_validate(await session.send_discover(LATEST_MODERN_VERSION))
+            capabilities = await server_capabilities(session)
 
-        assert discovered.capabilities.extensions == {EXTENSION_ID: {}}
+        assert capabilities.extensions == {EXTENSION_ID: {}}
 
     async def test_an_apps_tool_names_still_conflict_with_the_agents(self) -> None:
         app = MCPApp("ui://shop/card", CARD)
@@ -1266,7 +1245,7 @@ class TestAnAppToolOutsideTheServer:
         assert double(4) == 8
 
     async def test_a_tool_built_from_a_handler_explains_how_to_call_it(self) -> None:
-        async def echo(arguments: dict[str, Any], ctx: Any) -> str:
+        async def echo(arguments: dict[str, object], ctx: object) -> str:
             return str(arguments)
 
         built = MCPFunctionTool("echo", "Echo.", echo)

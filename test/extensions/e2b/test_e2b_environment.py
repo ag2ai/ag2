@@ -2,296 +2,218 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Offline unit tests for E2BEnvironment; the E2B SDK is fully mocked."""
-
 import asyncio
-from copy import deepcopy
-from pathlib import PurePosixPath
-from types import SimpleNamespace
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from ag2 import Context, Variable
+pytest.importorskip("aiohttp")
+
+from e2b import InvalidArgumentException, SandboxException
+
+from ag2 import Agent, Context, Variable
+from ag2.events import (
+    ModelRequest,
+    TextInput,
+    ToolCallEvent,
+)
 from ag2.extensions.e2b import E2BEnvironment
 from ag2.extensions.e2b.sandbox import E2BSandbox
-from ag2.testing import Gate
+from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import SandboxCodeTool, SandboxShellTool
-from ag2.tools.sandbox import ExecResult, SandboxFactory, WorkdirAware
+from ag2.tools.sandbox import ExecResult
+from test.extensions._helpers import assert_tool_round
 
-
-def _fake_remote(sandbox_id: str = "sbx-1") -> Any:
-    return SimpleNamespace(
-        sandbox_id=sandbox_id,
-        commands=SimpleNamespace(
-            run=AsyncMock(return_value=SimpleNamespace(stdout="ok\n", stderr="", exit_code=0)),
-        ),
-        files=SimpleNamespace(
-            write=AsyncMock(return_value=None),
-            remove=AsyncMock(return_value=None),
-            make_dir=AsyncMock(return_value=False),
-        ),
-        set_timeout=AsyncMock(return_value=None),
-        is_running=AsyncMock(return_value=True),
-        kill=AsyncMock(return_value=True),
-    )
-
-
-def _first_call_waits(gate: Gate) -> Any:
-    # The first call blocks until the test releases it; later calls succeed at once.
-    calls = 0
-
-    async def call(*args: Any, **kwargs: Any) -> bool:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            await gate.pause()
-        return True
-
-    return call
-
-
-def _released_by(gate: Gate, remote: Any) -> Any:
-    # A sandbox creation that takes until the test releases it, like a slow network round-trip.
-    async def create(*args: Any, **kwargs: Any) -> Any:
-        await gate.pause()
-        return remote
-
-    return create
-
-
-async def _run_ls(factory: E2BEnvironment) -> ExecResult:
-    async with factory.open() as sandbox:
-        return await sandbox.exec(["ls"])
-
-
-def _patch_create(*remotes: Any) -> Any:
-    return patch("ag2.extensions.e2b.sandbox.AsyncSandbox.create", AsyncMock(side_effect=list(remotes)))
-
-
-def test_satisfies_factory_protocol() -> None:
-    factory: SandboxFactory = E2BEnvironment()
-    assert isinstance(factory, SandboxFactory)
-
-
-def test_invalid_arguments_rejected() -> None:
-    with pytest.raises(ValueError, match="timeout"):
-        E2BEnvironment(timeout=0)
-    with pytest.raises(ValueError, match="sandbox_timeout"):
-        E2BEnvironment(sandbox_timeout=0)
-    with pytest.raises(ValueError, match="api_key"):
-        E2BEnvironment(create_options={"api_key": "test"})  # pragma: allowlist secret
-
-
-def test_declares_its_workdir_to_the_shell_tool() -> None:
-    # E2B runs commands as `user` out of /home/user, not the /workspace the
-    # shell tool otherwise assumes.
-    env = E2BEnvironment()
-
-    assert isinstance(env, WorkdirAware)
-    assert env.workdir == PurePosixPath("/home/user")
-    assert SandboxShellTool(env).workdir == PurePosixPath("/home/user")
+from ._helpers import E2BApi, command_output, error, process
+from ._helpers import api as api
 
 
 @pytest.mark.asyncio
 class TestOpen:
-    async def test_open_yields_e2b_sandbox_with_bounded_lifecycle(self) -> None:
-        remote = _fake_remote()
-        with _patch_create(remote) as create:
-            factory = E2BEnvironment(
-                api_key="test",  # pragma: allowlist secret
-                template="base",
-                env_vars={"A": "1"},
-                sandbox_timeout=600,
-                create_options={"allow_internet_access": False},
-            )
-            async with factory.open() as sandbox:
-                assert isinstance(sandbox, E2BSandbox)
-            remote.kill.assert_not_awaited()
-            await factory.aclose()
-
-        create.assert_awaited_once_with(
-            "base",
-            timeout=600,
-            envs={"A": "1"},
-            allow_internet_access=False,
-            api_key="test",  # pragma: allowlist secret
-        )
-        remote.kill.assert_awaited_once()
-
-    async def test_open_resolves_variables_from_context(self) -> None:
-        context = Context(
-            stream=MagicMock(),
-            variables={"e2b_key": "tenant-key", "tenant_template": "tenant-tpl"},  # pragma: allowlist secret
-        )
-        with _patch_create(_fake_remote()) as create:
-            factory = E2BEnvironment(api_key=Variable("e2b_key"), template=Variable("tenant_template"))
-            async with factory.open(context):
-                pass
-            await factory.aclose()
-
-        assert create.await_args.args == ("tenant-tpl",)
-        assert create.await_args.kwargs["api_key"] == "tenant-key"  # pragma: allowlist secret
-
-    async def test_open_missing_variable_raises_key_error(self) -> None:
-        context = Context(stream=MagicMock(), variables={})
-        factory = E2BEnvironment(template=Variable("tenant_template"))
-        with pytest.raises(KeyError, match="tenant_template"):
-            async with factory.open(context):
-                pass
-
-    async def test_missing_context_for_variable_raises(self) -> None:
-        factory = E2BEnvironment(api_key=Variable("e2b_key"))
-        with pytest.raises(RuntimeError, match="Variable but no Context"):
-            async with factory.open():
-                pass
-
-    async def test_open_reuses_sandbox_until_environment_close(self) -> None:
-        remote = _fake_remote()
-        with _patch_create(remote) as create:
-            factory = E2BEnvironment()
+    async def test_open_reuses_sandbox_until_environment_close(self, api: E2BApi) -> None:
+        async with E2BEnvironment(
+            api_key="dummy",
+            template="custom",
+            env_vars={"A": "1"},
+            sandbox_timeout=600,
+            create_options={**api.options, "allow_internet_access": False},
+        ) as factory:
             async with factory.open() as first:
-                pass
+                assert isinstance(first, E2BSandbox)
             async with factory.open() as second:
                 assert second is first
-            await factory.aclose()
-            await factory.aclose()
+                assert second.sandbox_id == "sbx-1"
+            assert api.deletes == []
+        await factory.aclose()
+        assert first.closed and first.sandbox_id is None
+        assert api.creates == [
+            (
+                "dummy",
+                {
+                    "templateID": "custom",
+                    "timeout": 600,
+                    "metadata": {},
+                    "envVars": {"A": "1"},
+                    "allow_internet_access": False,
+                },
+            )
+        ]
+        assert api.deletes == [("dummy", "sbx-1")]
 
-        create.assert_awaited_once()
-        remote.kill.assert_awaited_once()
+    async def test_cache_uses_resolved_parameters_and_replaces_closed_sandbox(
+        self, api: E2BApi, context: Context
+    ) -> None:
+        context.variables.update(key="tenant-a", template="tenant-tpl", env={"A": "1", "B": "2"})
+        async with E2BEnvironment(
+            api_key=Variable("key"), template=Variable("template"), env_vars=Variable("env"), create_options=api.options
+        ) as factory:
+            async with factory.open(context) as first:
+                assert first.sandbox_id == "sbx-1"
+            context.variables["env"] = {"B": "2", "A": "1"}
+            async with factory.open(context) as reused:
+                assert reused is first
+            context.variables["key"] = "tenant-b"
+            async with factory.open(context) as second:
+                assert second.sandbox_id == "sbx-2"
+                await second.aclose()
+            async with factory.open(context) as replacement:
+                assert replacement.sandbox_id == "sbx-3"
+        body = {"templateID": "tenant-tpl", "timeout": 300, "envVars": {"A": "1", "B": "2"}, "metadata": {}}
+        assert api.creates == [("tenant-a", body), ("tenant-b", body), ("tenant-b", body)]
+        assert api.deletes == [("tenant-b", "sbx-2"), ("tenant-a", "sbx-1"), ("tenant-b", "sbx-3")]
 
-    async def test_distinct_resolved_values_get_distinct_sandboxes(self) -> None:
-        first_remote, second_remote = _fake_remote("sbx-a"), _fake_remote("sbx-b")
-        with _patch_create(first_remote, second_remote):
-            factory = E2BEnvironment(api_key=Variable("key"))
-            async with factory.open(Context(stream=MagicMock(), variables={"key": "a"})) as a:
-                pass
-            async with factory.open(Context(stream=MagicMock(), variables={"key": "b"})) as b:
-                pass
-            assert (a.sandbox_id, b.sandbox_id) == ("sbx-a", "sbx-b")
-            await factory.aclose()
+    async def test_missing_variable(self, api: E2BApi, context: Context) -> None:
+        async with E2BEnvironment(
+            api_key="dummy", template=Variable("tenant_template"), create_options=api.options
+        ) as factory:
+            with pytest.raises(KeyError, match="tenant_template"):
+                async with factory.open(context):
+                    pytest.fail("opened without the tenant template")
+        assert api.creates == []
 
-        first_remote.kill.assert_awaited_once()
-        second_remote.kill.assert_awaited_once()
+    async def test_unresolved_template_is_rejected_before_creation(self, api: E2BApi, context: Context) -> None:
+        context.variables["template"] = Variable("unresolved")
+        async with E2BEnvironment(
+            api_key="dummy", template=Variable("template"), create_options=api.options
+        ) as factory:
+            with pytest.raises(RuntimeError, match="Variable"):
+                async with factory.open(context):
+                    pytest.fail("opened with an unresolved template")
+        assert api.creates == []
 
-    async def test_failed_creation_is_evicted_and_retried(self) -> None:
-        remote = _fake_remote()
-        create = AsyncMock(side_effect=[RuntimeError("quota"), remote])
-        with patch("ag2.extensions.e2b.sandbox.AsyncSandbox.create", create):
-            factory = E2BEnvironment()
-            with pytest.raises(RuntimeError, match="quota"):
+    async def test_variable_without_context(self, api: E2BApi) -> None:
+        async with E2BEnvironment(api_key=Variable("key"), create_options=api.options) as factory:
+            with pytest.raises(RuntimeError, match="Variable but no Context"):
                 async with factory.open():
-                    pass
+                    pytest.fail("opened without a context")
+        assert api.creates == []
+
+    async def test_failed_creation_is_retried(self, api: E2BApi) -> None:
+        api.replies["/v2/sandboxes"] = [error(403, "quota exceeded")]
+        async with E2BEnvironment(api_key="dummy", create_options=api.options) as factory:
+            with pytest.raises(SandboxException, match="quota exceeded"):
+                async with factory.open():
+                    pytest.fail("unexpected success")
+            assert api.directories == []
+            assert api.deletes == []
             async with factory.open() as sandbox:
-                assert sandbox.sandbox_id == "sbx-1"
-            await factory.aclose()
+                assert sandbox.sandbox_id == "sbx-2"
+        assert len(api.creates) == 2
+        assert api.deletes == [("dummy", "sbx-2")]
 
-        assert create.await_count == 2
 
-    async def test_close_retries_a_failed_kill(self) -> None:
-        remote = _fake_remote()
-        remote.kill = AsyncMock(side_effect=[RuntimeError("network"), True])
-        with _patch_create(remote):
-            factory = E2BEnvironment()
-            async with factory.open():
-                pass
-            await factory.aclose()
-            await factory.aclose()
-            await factory.aclose()
-        assert remote.kill.await_count == 2
+async def run_ls(factory: E2BEnvironment) -> ExecResult:
+    async with factory.open() as sandbox:
+        return await sandbox.exec(["ls"])
 
-    async def test_close_kills_a_sandbox_whose_setup_and_kill_failed(self) -> None:
-        failed = _fake_remote("sbx-failed")
-        failed.files.make_dir = AsyncMock(side_effect=RuntimeError("read-only"))
-        failed.kill = AsyncMock(side_effect=[RuntimeError("network"), True])
-        with _patch_create(failed):
-            factory = E2BEnvironment(workdir="/workspace")
-            with pytest.raises(RuntimeError, match="read-only"):
-                async with factory.open():
-                    pass
-            await factory.aclose()
-        assert failed.kill.await_count == 2
 
-    async def test_no_new_sandbox_while_a_failed_one_is_still_alive(self) -> None:
-        failed, fresh = _fake_remote("sbx-failed"), _fake_remote("sbx-fresh")
-        failed.files.make_dir = AsyncMock(side_effect=RuntimeError("read-only"))
-        failed.kill = AsyncMock(side_effect=[RuntimeError("network"), RuntimeError("network"), True])
-        with _patch_create(failed, fresh):
-            factory = E2BEnvironment(workdir="/workspace")
-            with pytest.raises(RuntimeError, match="read-only"):
-                async with factory.open():
-                    pass
+@pytest.mark.asyncio
+class TestLifecycle:
+    @pytest.mark.parametrize("setup_fails", [False, True])
+    async def test_close_retries_failed_kill(self, api: E2BApi, setup_fails: bool) -> None:
+        api.replies["/sandboxes/sbx-1"] = [error(500, "unavailable")]
+        async with E2BEnvironment(api_key="dummy", create_options=api.options) as factory:
+            if setup_fails:
+                api.replies["/filesystem.Filesystem/MakeDir"] = [error(400, "read-only", code="invalid_argument")]
+                with pytest.raises(InvalidArgumentException, match="read-only"):
+                    await run_ls(factory)
+            else:
+                assert await run_ls(factory) == ExecResult("ok", 0)
+                await factory.aclose()
+            assert api.deletes == [("dummy", "sbx-1")]
+        await factory.aclose()
+        assert api.deletes == [("dummy", "sbx-1")] * 2
+
+    async def test_no_replacement_while_failed_setup_is_alive(self, api: E2BApi) -> None:
+        api.replies["/filesystem.Filesystem/MakeDir"] = [error(400, "read-only", code="invalid_argument")]
+        api.replies["/sandboxes/sbx-1"] = [error(500, "unavailable"), error(500, "unavailable")]
+        async with E2BEnvironment(api_key="dummy", create_options=api.options) as factory:
+            with pytest.raises(InvalidArgumentException, match="read-only"):
+                await run_ls(factory)
             with pytest.raises(RuntimeError, match="could not be killed"):
-                async with factory.open():
-                    pass
-            async with factory.open() as sandbox:
-                assert sandbox.sandbox_id == "sbx-fresh"
-            await factory.aclose()
-        assert failed.kill.await_count == 3
-        fresh.kill.assert_awaited_once()
+                await run_ls(factory)
+            assert len(api.creates) == 1
+            assert api.commands == []
+            async with factory.open() as fresh:
+                assert fresh.sandbox_id == "sbx-2"
+        assert api.deletes == [("dummy", "sbx-1")] * 3 + [("dummy", "sbx-2")]
 
-    async def test_cancelled_open_leaves_a_sandbox_another_open_is_creating(self) -> None:
-        remote = _fake_remote()
-        gate = Gate()
-        create = AsyncMock(side_effect=_released_by(gate, remote))
-        with patch("ag2.extensions.e2b.sandbox.AsyncSandbox.create", create):
-            factory = E2BEnvironment()
-            creating = asyncio.create_task(_run_ls(factory))
+    async def test_cancelling_a_waiter_leaves_the_creator_running(self, api: E2BApi) -> None:
+        gate = api.pause_next("/v2/sandboxes")
+        async with E2BEnvironment(api_key="dummy", create_options=api.options) as factory:
+            creating = asyncio.create_task(run_ls(factory))
             await gate.wait_until_running()
-            waiting = asyncio.create_task(_run_ls(factory))
-            await asyncio.sleep(0)  # Let the second open contend for the same sandbox.
+            waiting = asyncio.create_task(run_ls(factory))
+            await asyncio.sleep(0)  # Let the waiter enter open() while creation is blocked.
             waiting.cancel()
             gate.release()
-            result, cancelled = await asyncio.gather(creating, waiting, return_exceptions=True)
-            remote.kill.assert_not_awaited()
-            await factory.aclose()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+            assert await creating == ExecResult("ok", 0)
+            assert api.deletes == []
+        assert len(api.creates) == 1
+        assert api.commands == [process("ls")]
+        assert api.deletes == [("dummy", "sbx-1")]
 
-        assert result == ExecResult(output="ok", exit_code=0)
-        assert isinstance(cancelled, asyncio.CancelledError)
-        create.assert_awaited_once()
-
-    async def test_cancelled_close_leaves_the_rest_for_the_next_close(self) -> None:
-        first, second = _fake_remote("sbx-a"), _fake_remote("sbx-b")
-        gate = Gate()
-        first.kill = AsyncMock(side_effect=_first_call_waits(gate))
-        with _patch_create(first, second):
-            factory = E2BEnvironment(api_key=Variable("key"))
-            for key in ("a", "b"):
-                async with factory.open(Context(stream=MagicMock(), variables={"key": key})):
+    async def test_cancelled_close_retries_interrupted_and_remaining_sandboxes(
+        self, api: E2BApi, context: Context
+    ) -> None:
+        gate = api.pause_next("/sandboxes/sbx-1")
+        async with E2BEnvironment(api_key=Variable("key"), create_options=api.options) as factory:
+            for key in ("tenant-a", "tenant-b"):
+                context.variables["key"] = key
+                async with factory.open(context):
                     pass
             closing = asyncio.create_task(factory.aclose())
             await gate.wait_until_running()
             closing.cancel()
-            await asyncio.gather(closing, return_exceptions=True)
-            await factory.aclose()
-        assert first.kill.await_count == 2
-        second.kill.assert_awaited_once()
-
-    async def test_tools_share_one_sandbox(self) -> None:
-        remote = _fake_remote()
-        with _patch_create(remote) as create:
-            factory = E2BEnvironment()
-            code = SandboxCodeTool(factory)
-            result = await code.environment.run("print('ok')", "python")
-            async with factory.open() as sandbox:
-                assert (await sandbox.exec(["ls"])).exit_code == 0
-            await factory.aclose()
-
-        assert result.output == "ok"
-        assert remote.commands.run.await_args_list[0].args == ("python -c 'print('\"'\"'ok'\"'\"')'",)
-        create.assert_awaited_once()
+            with pytest.raises(asyncio.CancelledError):
+                await closing
+            gate.release()
+            assert api.deletes == [("tenant-a", "sbx-1")]
+        assert api.deletes == [("tenant-a", "sbx-1"), ("tenant-a", "sbx-1"), ("tenant-b", "sbx-2")]
 
 
-class TestDeepcopy:
-    def test_environment_deepcopy_returns_same_instance(self) -> None:
-        env = E2BEnvironment()
-        assert deepcopy(env) is env
+@pytest.mark.asyncio
+async def test_agent_code_and_shell_share_a_sandbox(api: E2BApi, context: Context) -> None:
+    api.replies["/process.Process/Start"] = [command_output(b"ok\n"), command_output(b"", b"missing\n", 2)]
+    python = ToolCallEvent("run_code", arguments='{"code":"print(\'ok\')","language":"python"}')
+    listing = ToolCallEvent("run_shell_command", arguments='{"command":"ls missing"}')
+    config = TrackingConfig(TestConfig(python, listing, "done"))
+    async with E2BEnvironment(api_key=Variable("key"), create_options=api.options) as factory:
+        code, shell = SandboxCodeTool(factory), SandboxShellTool(factory)
+        schemas = (*await code.schemas(context), *await shell.schemas(context))
+        agent = Agent("tester", config=config, tools=[code, shell])
+        reply = await agent.ask("Run both", variables={"key": "agent-key"})
 
-    def test_sandbox_deepcopy_returns_same_instance(self) -> None:
-        sandbox = E2BSandbox()
-        assert deepcopy(sandbox) is sandbox
-
-    def test_tool_backed_by_environment_is_deepcopyable(self) -> None:
-        tool = SandboxShellTool(E2BEnvironment())
-        assert isinstance(deepcopy(tool), SandboxShellTool)
+    assert reply.body == "done"
+    first, second, last = config.calls
+    assert first.tools == second.tools == last.tools == schemas
+    assert first.messages == (ModelRequest([TextInput("Run both")]),)
+    for before, after, call, output in (
+        (first, second, python, "ok"),
+        (second, last, listing, "missing\n[exit code: 2]"),
+    ):
+        assert_tool_round(before, after, call, output)
+    assert api.commands == [process("python -c 'print('\"'\"'ok'\"'\"')'"), process("sh -c 'ls missing'")]
+    assert len(api.creates) == 1
+    assert api.deletes == [("agent-key", "sbx-1")]

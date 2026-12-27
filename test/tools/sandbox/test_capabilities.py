@@ -2,19 +2,20 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import sys
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from inspect import isabstract
 from pathlib import Path, PurePosixPath
-from typing import Any, Self, assert_type, cast
+from typing import Protocol, Self, assert_type
 
 import pytest
 from pydantic import JsonValue
 
-from ag2 import Agent, MemoryStream
+from ag2 import Agent
 from ag2.context import ConversationContext
-from ag2.events import ModelResponse, ToolCallEvent, ToolCallsEvent, ToolResultEvent
-from ag2.testing import TestConfig
+from ag2.events import ToolCallEvent, ToolResultEvent, ToolResultsEvent
+from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import SandboxCodeTool
 from ag2.tools.code import CodeLanguage, CodeRunResult
 from ag2.tools.sandbox import (
@@ -22,6 +23,7 @@ from ag2.tools.sandbox import (
     CodeAdapter,
     CodeSandbox,
     CommandSandbox,
+    ExecResult,
     FileSandbox,
     HostCallback,
     InterpreterAdapter,
@@ -86,16 +88,15 @@ class TestInterpreterAdapter:
         else:
             tool = SandboxCodeTool(InterpreterAdapter(factory, timeout=timeout))
         call = ToolCallEvent(name="run_code", arguments='{"code":"print(42)","language":"python"}')
-        config = TestConfig(ModelResponse(tool_calls=ToolCallsEvent([call])), "done")
+        config = TrackingConfig(TestConfig(call, "done"))
         agent = Agent("a", config=config, tools=[tool])
-        results: list[ToolResultEvent] = []
-        stream = MemoryStream()
-        stream.where(ToolResultEvent).subscribe(lambda event: results.append(event))
         assert not factory.opened
 
-        await agent.ask("compute", stream=stream, variables={"tenant": "alpha"})
+        await agent.ask("compute", variables={"tenant": "alpha"})
 
-        assert results == [ToolResultEvent.from_call(call, f"alpha: python: print(42) (timeout={timeout})")]
+        _, follow_up = config.calls
+        expected = f"alpha: python: print(42) (timeout={timeout})"
+        assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, expected)])
         assert factory.opened == factory.closed == ["alpha"]
 
     async def test_disabled_language_does_not_open_a_session(self) -> None:
@@ -103,7 +104,7 @@ class TestInterpreterAdapter:
         tool = SandboxCodeTool(factory)
         assert tool.environment.supported_languages == ("python",)
         result = await tool.environment.run("echo hello", "bash")
-        assert result.exit_code == 2
+        assert result == CodeRunResult("Language 'bash' is not enabled. Available: ['python']", 2)
         assert not factory.opened
 
     async def test_enabled_language_does_not_need_a_file_runner(self) -> None:
@@ -146,9 +147,20 @@ class JobRunner(RecordingSandbox):
         pytest.fail("Job submission is not direct code execution")
 
 
+class Execute(Protocol):
+    async def __call__(
+        self, argv: list[str], *, env: dict[str, str] | None = None, timeout: float | None = None
+    ) -> ExecResult: ...
+
+
 class CommandProxy:
     def __init__(self) -> None:
         self.backend = RecordingSandbox()
+        self.workdir = self.backend.workdir
+        self.host_workdir = self.backend.host_workdir
+        self.aclose = self.backend.aclose
+        self.put_file = self.backend.put_file
+        self.remove_file = self.backend.remove_file
 
     async def __aenter__(self) -> Self:
         return self
@@ -156,8 +168,10 @@ class CommandProxy:
     async def __aexit__(self, *exc: object) -> None:
         await self.backend.aclose()
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.backend, name)
+    def __getattr__(self, name: str) -> Execute:
+        if name == "exec":
+            return self.backend.exec
+        raise AttributeError(name)
 
 
 @pytest.mark.asyncio
@@ -188,8 +202,8 @@ class TestExplicitExecutionPath:
 
     async def test_both_command_adapters_support_delegated_exec(self) -> None:
         proxy = CommandProxy()
-        # The proxy deliberately delegates Sandbox members via __getattr__.
-        factory = RecordingFactory(cast(Sandbox, proxy))
+        # The proxy deliberately delegates exec via __getattr__.
+        factory = RecordingFactory(proxy)
         assert await CodeAdapter(factory).run("42", "python") == CodeRunResult("ok", 0)
         assert await ShellAdapter(factory, allowed=["echo"]).run("echo hello") == "ok"
         assert proxy.backend.execs == [["python", "-c", "42"], ["echo", "hello"]]
@@ -266,7 +280,7 @@ class TestFileRunners:
         assert not sandbox.execs
 
     async def test_legacy_backend_shares_files_between_code_and_shell(self, tmp_path: Path) -> None:
-        environment: SandboxFactory = LocalEnvironment(tmp_path)
+        environment: SandboxFactory = LocalEnvironment(tmp_path, env_vars={"PATH": str(Path(sys.executable).parent)})
         async with environment.open() as sandbox:
             assert_type(sandbox, Sandbox)
             path = PurePosixPath("message.txt")

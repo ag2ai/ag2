@@ -2,936 +2,675 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-import gc
+import asyncio
 import json
-from typing import Any
+import os
+from collections.abc import AsyncIterator, Generator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 
 import httpx
 import pytest
-import respx
 from dirty_equals import IsPartialDict
 
 pytest.importorskip("firecrawl")
+pytest.importorskip("respx")
 
-from firecrawl.v2.client_async import AsyncFirecrawlClient
-from firecrawl.v2.utils.error_handler import FirecrawlError, PaymentRequiredError
+import respx
+from firecrawl.v2.utils.error_handler import FirecrawlError, PaymentRequiredError, UnauthorizedError
+from respx import MockRouter
 
-from ag2 import Agent, Context, DataInput, Variable
-from ag2.events import ModelResponse, ToolCallEvent, ToolCallsEvent, ToolResultsEvent
+from ag2 import Context, MemoryStream, Variable
+from ag2.extensions.tools.search import FirecrawlToolkit
 from ag2.extensions.tools.search.firecrawl import (
     FirecrawlNewsResult,
     FirecrawlScrapeResult,
     FirecrawlSearchResponse,
     FirecrawlSearchResult,
-    FirecrawlToolkit,
 )
-from ag2.testing import TestConfig, TrackingConfig
+from ag2.testing import Gate
+from ag2.tools import ToolResult
+from test.extensions._helpers import run_module
 
-FIRECRAWL_SEARCH_URL = "https://api.firecrawl.dev/v2/search"
-FIRECRAWL_SCRAPE_URL = "https://api.firecrawl.dev/v2/scrape"
-
-SAMPLE_SEARCH_RAW: dict[str, Any] = {
-    "success": True,
-    "data": {
-        "web": [
-            {
-                "url": "https://ag2.ai",
-                "title": "AG2 Framework",
-                "description": "AG2 is an agent framework.",
-                "position": 1,
-            },
-            {
-                "url": "https://github.com/ag2ai/ag2",
-                "title": "GitHub - AG2",
-                "description": "Open source repo.",
-                "position": 2,
-            },
-        ]
-    },
-}
-
-SAMPLE_SEARCH_SCRAPED_RAW: dict[str, Any] = {
-    "success": True,
-    "data": {
-        "web": [
-            {
-                "url": "https://ag2.ai",
-                "title": "AG2 Framework",
-                "description": "AG2 is an agent framework.",
-                "position": 1,
-                "markdown": "# AG2\nFull page",
-                "metadata": {
-                    "title": "AG2 Framework",
-                    "description": "AG2 is an agent framework.",
-                    "sourceURL": "https://ag2.ai",
-                    "url": "https://ag2.ai/",
-                    "statusCode": 200,
-                },
-            }
-        ]
-    },
-}
-
-SAMPLE_SEARCH_NEWS_RAW: dict[str, Any] = {
-    "success": True,
-    "data": {
-        "news": [
-            {
-                "title": "AG2 1.1 released",
-                "url": "https://news.example/ag2",
-                "snippet": "A new AG2 release.",
-                "date": "2 days ago",
-                "position": 1,
-            }
-        ]
-    },
-}
-
-SAMPLE_SEARCH_NEWS_SCRAPED_RAW: dict[str, Any] = {
-    "success": True,
-    "data": {
-        "news": [
-            {
-                "title": "AG2 1.1 released",
-                "url": "https://news.example/ag2",
-                "snippet": "A new AG2 release.",
-                "date": "2 days ago",
-                "position": 1,
-                "markdown": "# AG2 1.1",
-                "metadata": {
-                    "title": "AG2 1.1 released",
-                    "description": "Release notes.",
-                    "sourceURL": "https://news.example/ag2",
-                },
-            }
-        ]
-    },
-}
-
-SAMPLE_SCRAPE_RAW: dict[str, Any] = {
-    "success": True,
-    "data": {
-        "markdown": "# AG2\nFull text",
-        "html": "<h1>AG2</h1>",
-        "links": ["https://github.com/ag2ai/ag2"],
-        "metadata": {
-            "title": "AG2",
-            "description": "Agent framework",
-            "language": "en",
-            "sourceURL": "https://ag2.ai",
-            "url": "https://ag2.ai/",
-            "statusCode": 200,
-        },
-    },
-}
+from ._helpers import functions, invoke
 
 
-def _tool_call_config(
-    arguments: dict[str, Any],
+@pytest.fixture
+def toolkit() -> FirecrawlToolkit:
+    return FirecrawlToolkit(api_key="fc-test")
+
+
+def _scrape_options(**overrides: object) -> IsPartialDict:
+    # SDK-only fields (e.g. skipTlsVerification) vary between Firecrawl 4.x releases.
+    return IsPartialDict({
+        "formats": ["markdown"],
+        "onlyMainContent": True,
+        "blockAds": True,
+        "storeInCache": True,
+        "maxAge": 14_400_000,
+        "mobile": False,
+        **overrides,
+    })
+
+
+def _assert_post(
+    router: MockRouter,
+    endpoint: str,
+    body: Mapping[str, object],
     *,
-    tool_name: str,
-    final_reply: str = "done",
-) -> TestConfig:
-    return TestConfig(
-        ModelResponse(tool_calls=ToolCallsEvent([ToolCallEvent(arguments=json.dumps(arguments), name=tool_name)])),
-        final_reply,
-    )
-
-
-def _request_body(route: respx.Route) -> dict[str, Any]:
-    body: dict[str, Any] = json.loads(route.calls.last.request.content)
-    return body
+    api_url: str = "https://api.firecrawl.dev",
+    key: str = "fc-test",
+) -> None:
+    assert router.calls.call_count == 1
+    request = router.calls.last.request
+    assert request.method == "POST"
+    assert request.url == httpx.URL(f"{api_url}/v2/{endpoint}")
+    assert dict(request.headers) == IsPartialDict({
+        "authorization": f"Bearer {key}",
+        "content-type": "application/json",
+    })
+    if endpoint == "search":
+        assert json.loads(request.content) == {"origin": "ag2", "limit": 5, "timeout": 300_000, **body}
+    else:
+        assert json.loads(request.content) == _scrape_options(origin="ag2", **body)
 
 
 @pytest.mark.asyncio
 class TestSchema:
-    async def test_default_schemas(self, context: Context) -> None:
-        toolkit = FirecrawlToolkit(api_key="test")
+    async def test_default_tools(self, toolkit: FirecrawlToolkit, context: Context) -> None:
+        search, scrape = await functions(toolkit, context)
 
-        schemas = list(await toolkit.schemas(context))
-
-        names = [s.function.name for s in schemas]
-        assert names == ["firecrawl_search", "firecrawl_scrape"]
-
-    async def test_search_schema_has_query_param(self, context: Context) -> None:
-        toolkit = FirecrawlToolkit(api_key="test")
-
-        schemas = list(await toolkit.schemas(context))
-        search_schema = next(s for s in schemas if s.function.name == "firecrawl_search")
-
-        assert search_schema.function.parameters == IsPartialDict({
+        assert (search.name, scrape.name) == ("firecrawl_search", "firecrawl_scrape")
+        assert search.parameters == {
+            "type": "object",
             "required": ["query"],
-            "properties": IsPartialDict({"query": IsPartialDict({"type": "string"})}),
-        })
-
-    async def test_scrape_schema_has_url_param(self, context: Context) -> None:
-        toolkit = FirecrawlToolkit(api_key="test")
-
-        schemas = list(await toolkit.schemas(context))
-        scrape_schema = next(s for s in schemas if s.function.name == "firecrawl_scrape")
-
-        assert scrape_schema.function.parameters == IsPartialDict({
+            "properties": {"query": IsPartialDict({"type": "string", "description": "The search query string."})},
+        }
+        assert scrape.parameters == {
+            "type": "object",
             "required": ["url"],
-            "properties": IsPartialDict({"url": IsPartialDict({"type": "string"})}),
-        })
+            "properties": {
+                "url": IsPartialDict({"type": "string", "description": "The http or https URL of the page to read."})
+            },
+        }
 
-    async def test_custom_tool_name_and_description(self, context: Context) -> None:
-        toolkit = FirecrawlToolkit(api_key="test")
-        custom = toolkit.search(name="web_search", description="Custom Firecrawl search.")
+    async def test_custom_search(self, toolkit: FirecrawlToolkit, context: Context, respx_mock: MockRouter) -> None:
+        search = toolkit.search(name="web_search", description="Custom Firecrawl search.")
+        [definition] = await functions(search, context)
+        assert (definition.name, definition.description) == ("web_search", "Custom Firecrawl search.")
+        respx_mock.post().respond(json={"success": True, "data": {}})
 
-        [schema] = list(await custom.schemas(context))
+        result = await invoke(search, "web_search", {"query": "nothing"})
 
-        assert schema.function.name == "web_search"
-        assert schema.function.description == "Custom Firecrawl search."
+        _assert_post(respx_mock, "search", {"query": "nothing"})
+        assert result == ToolResult(FirecrawlSearchResponse(query="nothing"))
 
-    async def test_toolkit_builds_without_api_key(self, monkeypatch: pytest.MonkeyPatch, context: Context) -> None:
-        monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
 
+@pytest.mark.parametrize("key", [None, "fc-from-env"])
+def test_optional_api_key(key: str | None) -> None:
+    run_module(__name__, env={"FIRECRAWL_API_KEY": key} if key else None)
+
+
+async def _check_optional_api_key() -> None:
+    # Run in a fresh interpreter, without reading or changing the parent's credentials.
+    with respx.mock() as router:
         toolkit = FirecrawlToolkit()
-
-        assert len(list(await toolkit.schemas(context))) == 2
+        definitions = await functions(toolkit, Context(stream=MemoryStream()))
+        assert [definition.name for definition in definitions] == ["firecrawl_search", "firecrawl_scrape"]
+        assert not router.calls
+        if "FIRECRAWL_API_KEY" in os.environ:
+            assert os.environ["FIRECRAWL_API_KEY"] == "fc-from-env"
+            router.post().respond(json={"success": True, "data": {"web": []}})
+            result = await invoke(toolkit, "firecrawl_search", {"query": "AG2"})
+            _assert_post(router, "search", {"query": "AG2"}, key="fc-from-env")
+            assert result == ToolResult(FirecrawlSearchResponse(query="AG2"))
 
 
 @pytest.mark.asyncio
-class TestSearchExecution:
-    @respx.mock
-    async def test_returns_structured_results(self) -> None:
-        respx.post(FIRECRAWL_SEARCH_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SEARCH_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
+class TestSearch:
+    async def test_ranked_web_results(self, toolkit: FirecrawlToolkit, respx_mock: MockRouter) -> None:
+        respx_mock.post().respond(
+            json={
+                "success": True,
+                "data": {
+                    "web": [
+                        {"url": "https://ag2.ai", "title": "AG2", "description": "Agent framework", "position": 1},
+                        {
+                            "url": "https://github.com/ag2ai/ag2",
+                            "title": "Source",
+                            "description": "Repo",
+                            "position": 4,
+                        },
+                    ]
+                },
+            }
+        )
 
-        config = TrackingConfig(_tool_call_config({"query": "AG2 framework"}, tool_name="firecrawl_search"))
-        agent = Agent("a", config=config, tools=[toolkit])
+        result = await invoke(toolkit, "firecrawl_search", {"query": "AG2 framework"})
 
-        await agent.ask("search")
-
-        tool_results_event: ToolResultsEvent = config.mock.call_args_list[1].args[0]
-        assert tool_results_event.results[0].result.parts[0] == DataInput(
+        _assert_post(respx_mock, "search", {"query": "AG2 framework"})
+        assert result == ToolResult(
             FirecrawlSearchResponse(
                 query="AG2 framework",
                 web=[
+                    FirecrawlSearchResult("https://ag2.ai", title="AG2", description="Agent framework", position=1),
                     FirecrawlSearchResult(
-                        url="https://ag2.ai",
-                        title="AG2 Framework",
-                        description="AG2 is an agent framework.",
-                        position=1,
-                    ),
-                    FirecrawlSearchResult(
-                        url="https://github.com/ag2ai/ag2",
-                        title="GitHub - AG2",
-                        description="Open source repo.",
-                        position=2,
+                        "https://github.com/ag2ai/ag2", title="Source", description="Repo", position=4
                     ),
                 ],
             )
         )
 
-    @respx.mock
-    async def test_sends_ag2_origin(self) -> None:
-        route = respx.post(FIRECRAWL_SEARCH_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SEARCH_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
+    async def test_search_filters(self, toolkit: FirecrawlToolkit, respx_mock: MockRouter) -> None:
+        search = toolkit.search(
+            limit=3,
+            sources=["web", "news"],
+            categories=["pdf"],
+            include_domains=["ag2.ai"],
+            tbs="qdr:w",
+            location="Germany",
+            country="DE",
+            ignore_invalid_urls=True,
+            timeout=30_000,
+        )
+        respx_mock.post().respond(json={"success": True, "data": {"web": [], "news": []}})
 
-        agent = Agent("a", config=_tool_call_config({"query": "q"}, tool_name="firecrawl_search"), tools=[toolkit])
-        await agent.ask("search")
+        result = await invoke(search, "firecrawl_search", {"query": "AG2"})
 
-        assert _request_body(route)["origin"] == "ag2"
-        assert route.calls.last.request.headers["authorization"] == "Bearer test"
+        _assert_post(
+            respx_mock,
+            "search",
+            {
+                "query": "AG2",
+                "limit": 3,
+                "sources": [{"type": "web"}, {"type": "news"}],
+                "categories": [{"type": "pdf"}],
+                "includeDomains": ["ag2.ai"],
+                "tbs": "qdr:w",
+                "location": "Germany",
+                "country": "DE",
+                "ignoreInvalidURLs": True,
+                "timeout": 30_000,
+            },
+        )
+        assert result == ToolResult(FirecrawlSearchResponse(query="AG2"))
 
-    @respx.mock
-    async def test_default_request_has_no_scrape_options(self) -> None:
-        route = respx.post(FIRECRAWL_SEARCH_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SEARCH_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
-
-        agent = Agent("a", config=_tool_call_config({"query": "q"}, tool_name="firecrawl_search"), tools=[toolkit])
-        await agent.ask("search")
-
-        body = _request_body(route)
-        assert body["query"] == "q"
-        assert "scrapeOptions" not in body
-        assert (
-            not {
-                "sources",
-                "categories",
-                "includeDomains",
-                "excludeDomains",
-                "tbs",
-                "location",
-                "country",
-                "ignoreInvalidURLs",
+    async def test_news_without_scraping(self, toolkit: FirecrawlToolkit, respx_mock: MockRouter) -> None:
+        search = toolkit.search(
+            sources=Variable(), exclude_domains=["example.com"], scrape_results=False, scrape_max_age=0
+        )
+        respx_mock.post().respond(
+            json={
+                "success": True,
+                "data": {
+                    "news": [
+                        {
+                            "title": "AG2 released",
+                            "url": "https://news.example/ag2",
+                            "snippet": "A new release.",
+                            "date": "2 days ago",
+                            "position": 3,
+                        },
+                        {"title": "No URL"},
+                    ]
+                },
             }
-            & body.keys()
         )
 
-    @respx.mock
-    async def test_search_params_forwarded(self) -> None:
-        route = respx.post(FIRECRAWL_SEARCH_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SEARCH_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
+        result = await invoke(search, "firecrawl_search", {"query": "AG2"}, variables={"sources": "news"})
 
-        agent = Agent(
-            "a",
-            config=_tool_call_config({"query": "q"}, tool_name="firecrawl_search"),
-            tools=[
-                toolkit.search(
-                    limit=3,
-                    sources=["web", "news"],
-                    categories=["pdf"],
-                    include_domains=["ag2.ai"],
-                    tbs="qdr:w",
-                    location="Germany",
-                    country="DE",
-                    ignore_invalid_urls=True,
-                    timeout=30000,
-                )
-            ],
+        _assert_post(
+            respx_mock, "search", {"query": "AG2", "sources": [{"type": "news"}], "excludeDomains": ["example.com"]}
         )
-        await agent.ask("search")
-
-        assert _request_body(route) == IsPartialDict({
-            "query": "q",
-            "limit": 3,
-            "sources": [{"type": "web"}, {"type": "news"}],
-            "categories": [{"type": "pdf"}],
-            "includeDomains": ["ag2.ai"],
-            "tbs": "qdr:w",
-            "location": "Germany",
-            "country": "DE",
-            "ignoreInvalidURLs": True,
-            "timeout": 30000,
-        })
-
-    @respx.mock
-    async def test_exclude_domains_forwarded(self) -> None:
-        route = respx.post(FIRECRAWL_SEARCH_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SEARCH_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
-
-        agent = Agent(
-            "a",
-            config=_tool_call_config({"query": "q"}, tool_name="firecrawl_search"),
-            tools=[toolkit.search(exclude_domains=["example.com"])],
-        )
-        await agent.ask("search")
-
-        assert _request_body(route)["excludeDomains"] == ["example.com"]
-
-    @respx.mock
-    async def test_scrape_results_returns_page_markdown(self) -> None:
-        route = respx.post(FIRECRAWL_SEARCH_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SEARCH_SCRAPED_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
-
-        config = TrackingConfig(_tool_call_config({"query": "AG2"}, tool_name="firecrawl_search"))
-        agent = Agent("a", config=config, tools=[toolkit.search(scrape_results=True)])
-        await agent.ask("search")
-
-        assert _request_body(route)["scrapeOptions"] == IsPartialDict({
-            "formats": ["markdown"],
-            "onlyMainContent": True,
-        })
-
-        tool_results_event: ToolResultsEvent = config.mock.call_args_list[1].args[0]
-        assert tool_results_event.results[0].result.parts[0] == DataInput(
-            FirecrawlSearchResponse(
-                query="AG2",
-                web=[
-                    FirecrawlSearchResult(
-                        url="https://ag2.ai/",
-                        title="AG2 Framework",
-                        description="AG2 is an agent framework.",
-                        position=1,
-                        markdown="# AG2\nFull page",
-                    )
-                ],
-            )
-        )
-
-    @respx.mock
-    async def test_scrape_results_options_forwarded(self) -> None:
-        route = respx.post(FIRECRAWL_SEARCH_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SEARCH_SCRAPED_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
-
-        agent = Agent(
-            "a",
-            config=_tool_call_config({"query": "q"}, tool_name="firecrawl_search"),
-            tools=[toolkit.search(scrape_results=True, scrape_only_main_content=False, scrape_max_age=0)],
-        )
-        await agent.ask("search")
-
-        assert _request_body(route)["scrapeOptions"] == IsPartialDict({
-            "formats": ["markdown"],
-            "onlyMainContent": False,
-            "maxAge": 0,
-        })
-
-    @respx.mock
-    async def test_scrape_results_false_sends_no_scrape_options(self) -> None:
-        route = respx.post(FIRECRAWL_SEARCH_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SEARCH_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
-
-        agent = Agent(
-            "a",
-            config=_tool_call_config({"query": "q"}, tool_name="firecrawl_search"),
-            tools=[toolkit.search(scrape_results=False, scrape_max_age=0)],
-        )
-        await agent.ask("search")
-
-        assert "scrapeOptions" not in _request_body(route)
-
-    @respx.mock
-    async def test_toolkit_level_scrape_results_applied_to_default_search(self) -> None:
-        route = respx.post(FIRECRAWL_SEARCH_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SEARCH_SCRAPED_RAW))
-        toolkit = FirecrawlToolkit(api_key="test", limit=2, scrape_results=True)
-
-        agent = Agent("a", config=_tool_call_config({"query": "q"}, tool_name="firecrawl_search"), tools=[toolkit])
-        await agent.ask("search")
-
-        body = _request_body(route)
-        assert body["limit"] == 2
-        assert "scrapeOptions" in body
-
-    @respx.mock
-    async def test_news_results(self) -> None:
-        respx.post(FIRECRAWL_SEARCH_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SEARCH_NEWS_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
-
-        config = TrackingConfig(_tool_call_config({"query": "AG2"}, tool_name="firecrawl_search"))
-        agent = Agent("a", config=config, tools=[toolkit.search(sources=["news"])])
-        await agent.ask("search")
-
-        tool_results_event: ToolResultsEvent = config.mock.call_args_list[1].args[0]
-        assert tool_results_event.results[0].result.parts[0] == DataInput(
+        assert result == ToolResult(
             FirecrawlSearchResponse(
                 query="AG2",
                 news=[
                     FirecrawlNewsResult(
-                        url="https://news.example/ag2",
-                        title="AG2 1.1 released",
-                        snippet="A new AG2 release.",
+                        "https://news.example/ag2",
+                        title="AG2 released",
+                        snippet="A new release.",
                         date="2 days ago",
-                        position=1,
-                    )
+                        position=3,
+                    ),
+                    FirecrawlNewsResult("", title="No URL"),
                 ],
             )
         )
 
-    @respx.mock
-    async def test_scraped_news_results(self) -> None:
-        respx.post(FIRECRAWL_SEARCH_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SEARCH_NEWS_SCRAPED_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
+    async def test_toolkit_defaults_and_custom_api_url(self, respx_mock: MockRouter) -> None:
+        toolkit = FirecrawlToolkit(api_key="fc-test", api_url="https://example.test", limit=2, scrape_results=True)
+        respx_mock.post().respond(json={"success": True, "data": {"web": [{"markdown": "# Intro"}]}})
 
-        config = TrackingConfig(_tool_call_config({"query": "AG2"}, tool_name="firecrawl_search"))
-        agent = Agent("a", config=config, tools=[toolkit.search(sources=["news"], scrape_results=True)])
-        await agent.ask("search")
+        result = await invoke(toolkit, "firecrawl_search", {"query": "AG2"})
 
-        tool_results_event: ToolResultsEvent = config.mock.call_args_list[1].args[0]
-        assert tool_results_event.results[0].result.parts[0] == DataInput(
-            FirecrawlSearchResponse(
-                query="AG2",
-                news=[
-                    FirecrawlNewsResult(
-                        url="https://news.example/ag2",
-                        title="AG2 1.1 released",
-                        snippet="Release notes.",
-                        position=1,
-                        markdown="# AG2 1.1",
-                    )
-                ],
-            )
+        _assert_post(
+            respx_mock,
+            "search",
+            {"query": "AG2", "limit": 2, "scrapeOptions": _scrape_options()},
+            api_url="https://example.test",
+        )
+        assert result == ToolResult(
+            FirecrawlSearchResponse(query="AG2", web=[FirecrawlSearchResult("", position=1, markdown="# Intro")])
         )
 
-    @respx.mock
-    async def test_explicit_api_url(self) -> None:
-        route = respx.post("https://example.test/v2/search").mock(
-            return_value=httpx.Response(200, json=SAMPLE_SEARCH_RAW)
-        )
-        toolkit = FirecrawlToolkit(api_key="test", api_url="https://example.test")
-
-        agent = Agent("a", config=_tool_call_config({"query": "q"}, tool_name="firecrawl_search"), tools=[toolkit])
-        await agent.ask("search")
-
-        assert route.called
-
-    @respx.mock
-    async def test_http_timeout_and_max_retries_forwarded(self) -> None:
-        route = respx.post(FIRECRAWL_SEARCH_URL).mock(return_value=httpx.Response(502))
-        toolkit = FirecrawlToolkit(api_key="test", http_timeout=7.5, max_retries=1)
-
-        agent = Agent("a", config=_tool_call_config({"query": "q"}, tool_name="firecrawl_search"), tools=[toolkit])
-        with pytest.raises(FirecrawlError):
-            await agent.ask("search")
-
-        assert route.call_count == 1
-        assert route.calls.last.request.extensions["timeout"]["read"] == 7.5
-
-    @respx.mock
-    async def test_api_error_surfaces(self) -> None:
-        respx.post(FIRECRAWL_SEARCH_URL).mock(
-            return_value=httpx.Response(402, json={"success": False, "error": "Insufficient credits"})
-        )
-        toolkit = FirecrawlToolkit(api_key="test")
-
-        agent = Agent("a", config=_tool_call_config({"query": "q"}, tool_name="firecrawl_search"), tools=[toolkit])
-
-        with pytest.raises(PaymentRequiredError):
-            await agent.ask("search")
-
-    @respx.mock
-    async def test_invalid_api_key_is_raised(self) -> None:
-        respx.post(FIRECRAWL_SEARCH_URL).mock(
-            return_value=httpx.Response(401, json={"success": False, "error": "Invalid API key"})
-        )
-        toolkit = FirecrawlToolkit(api_key="bad")
-
-        agent = Agent("a", config=_tool_call_config({"query": "q"}, tool_name="firecrawl_search"), tools=[toolkit])
-        with pytest.raises(FirecrawlError):
-            await agent.ask("search")
-
-    @respx.mock
-    async def test_api_key_read_from_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("FIRECRAWL_API_KEY", "env-key")
-        route = respx.post(FIRECRAWL_SEARCH_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SEARCH_RAW))
-        toolkit = FirecrawlToolkit()
-
-        agent = Agent("a", config=_tool_call_config({"query": "q"}, tool_name="firecrawl_search"), tools=[toolkit])
-        await agent.ask("search")
-
-        assert route.calls.last.request.headers["authorization"] == "Bearer env-key"
-
-
-@pytest.mark.asyncio
-class TestScrapeExecution:
-    @respx.mock
-    async def test_returns_markdown(self) -> None:
-        route = respx.post(FIRECRAWL_SCRAPE_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SCRAPE_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
-
-        config = TrackingConfig(_tool_call_config({"url": "https://ag2.ai"}, tool_name="firecrawl_scrape"))
-        agent = Agent("a", config=config, tools=[toolkit])
-        await agent.ask("scrape")
-
-        body = _request_body(route)
-        assert body == IsPartialDict({"url": "https://ag2.ai", "formats": ["markdown"], "origin": "ag2"})
-
-        tool_results_event: ToolResultsEvent = config.mock.call_args_list[1].args[0]
-        assert tool_results_event.results[0].result.parts[0] == DataInput(
-            FirecrawlScrapeResult(
-                url="https://ag2.ai/",
-                title="AG2",
-                description="Agent framework",
-                language="en",
-                status_code=200,
-                markdown="# AG2\nFull text",
-                html="<h1>AG2</h1>",
-                links=["https://github.com/ag2ai/ag2"],
-            )
-        )
-
-    @respx.mock
-    @pytest.mark.parametrize("url", ["file:///etc/passwd", "javascript:alert(1)", "data:text/plain,hello"])
-    async def test_scrape_rejects_unsafe_url_scheme_before_client_call(self, url: str) -> None:
-        route = respx.post(FIRECRAWL_SCRAPE_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SCRAPE_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
-
-        config = TrackingConfig(_tool_call_config({"url": url}, tool_name="firecrawl_scrape"))
-        agent = Agent("a", config=config, tools=[toolkit])
-        await agent.ask("scrape")
-
-        tool_results_event: ToolResultsEvent = config.mock.call_args_list[1].args[0]
-        result = tool_results_event.results[0].result.parts[0].data
-
-        assert result == {"error": f"Only http/https URLs are supported; rejected: {url!r}"}
-        assert not route.called
-
-    @respx.mock
-    async def test_scrape_params_forwarded(self) -> None:
-        route = respx.post(FIRECRAWL_SCRAPE_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SCRAPE_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
-
-        agent = Agent(
-            "a",
-            config=_tool_call_config({"url": "https://ag2.ai"}, tool_name="firecrawl_scrape"),
-            tools=[
-                toolkit.scrape(
-                    formats=["markdown", "links"],
-                    only_main_content=False,
-                    include_tags=["article"],
-                    exclude_tags=["nav"],
-                    headers={"Accept-Language": "en"},
-                    wait_for=1000,
-                    mobile=True,
-                    proxy="auto",
-                    block_ads=False,
-                    max_age=0,
-                    store_in_cache=False,
-                    timeout=20000,
-                )
-            ],
-        )
-        await agent.ask("scrape")
-
-        assert _request_body(route) == IsPartialDict({
-            "url": "https://ag2.ai",
-            "formats": ["markdown", "links"],
-            "onlyMainContent": False,
-            "includeTags": ["article"],
-            "excludeTags": ["nav"],
-            "headers": {"Accept-Language": "en"},
-            "waitFor": 1000,
-            "mobile": True,
-            "proxy": "auto",
-            "blockAds": False,
-            "maxAge": 0,
-            "storeInCache": False,
-            "timeout": 20000,
-        })
-
-    @respx.mock
-    async def test_toolkit_level_scrape_params_applied_to_default_scrape(self) -> None:
-        route = respx.post(FIRECRAWL_SCRAPE_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SCRAPE_RAW))
-        toolkit = FirecrawlToolkit(api_key="test", formats=["html"], only_main_content=False)
-
-        agent = Agent(
-            "a", config=_tool_call_config({"url": "https://ag2.ai"}, tool_name="firecrawl_scrape"), tools=[toolkit]
-        )
-        await agent.ask("scrape")
-
-        assert _request_body(route) == IsPartialDict({"formats": ["html"], "onlyMainContent": False})
-
-
-@pytest.mark.asyncio
-class TestClientLifecycle:
-    @respx.mock
     @pytest.mark.parametrize(
-        ("tool_name", "arguments", "url", "status"),
+        ("limit", "web_text", "news_text", "cut"),
         [
-            ("firecrawl_search", {"query": "q"}, FIRECRAWL_SEARCH_URL, 200),
-            ("firecrawl_search", {"query": "q"}, FIRECRAWL_SEARCH_URL, 402),
-            ("firecrawl_scrape", {"url": "https://ag2.ai"}, FIRECRAWL_SCRAPE_URL, 200),
-            ("firecrawl_scrape", {"url": "https://ag2.ai"}, FIRECRAWL_SCRAPE_URL, 402),
+            (None, "# AG2\nFull page", "# AG2 1.1", False),
+            (10_000, "# AG2\nFull page", "# AG2 1.1", False),
+            (5, "# AG2", "# AG2", True),
         ],
     )
-    async def test_client_closed_after_call(
-        self, tool_name: str, arguments: dict[str, Any], url: str, status: int
+    async def test_scraped_pages_ranked_per_source(
+        self,
+        toolkit: FirecrawlToolkit,
+        respx_mock: MockRouter,
+        limit: int | None,
+        web_text: str,
+        news_text: str,
+        cut: bool,
     ) -> None:
-        body = SAMPLE_SEARCH_RAW if tool_name == "firecrawl_search" else SAMPLE_SCRAPE_RAW
-        if status != 200:
-            body = {"success": False, "error": "Insufficient credits"}
-        earlier_clients = {id(o) for o in gc.get_objects() if isinstance(o, AsyncFirecrawlClient)}
-        live_clients: list[AsyncFirecrawlClient] = []
+        search = toolkit.search(sources=["web", "news"], scrape_results=True, max_characters=limit)
+        respx_mock.post().respond(
+            json={
+                "success": True,
+                "data": {
+                    "web": [
+                        {
+                            "position": 4,
+                            "markdown": "# AG2\nFull page",
+                            "metadata": {
+                                "title": "AG2",
+                                "description": "Agent framework",
+                                "sourceURL": "https://ag2.ai",
+                                "url": "https://ag2.ai/",
+                            },
+                        },
+                        {"markdown": "Short", "metadata": {"sourceURL": "https://ag2.ai/docs"}},
+                    ],
+                    "news": [
+                        {
+                            "position": 9,
+                            "snippet": "Search snippet",
+                            "date": "yesterday",
+                            "markdown": "# AG2 1.1",
+                            "metadata": {
+                                "title": "AG2 1.1 released",
+                                "description": "Release notes.",
+                                "sourceURL": "https://news.example/ag2",
+                            },
+                        }
+                    ],
+                },
+            }
+        )
 
-        def capture_client(request: httpx.Request) -> httpx.Response:
-            live_clients.extend(
-                o for o in gc.get_objects() if isinstance(o, AsyncFirecrawlClient) and id(o) not in earlier_clients
-            )
-            return httpx.Response(status, json=body)
+        result = await invoke(search, "firecrawl_search", {"query": "AG2"})
 
-        respx.post(url).mock(side_effect=capture_client)
-        toolkit = FirecrawlToolkit(api_key="test")
-
-        agent = Agent("a", config=_tool_call_config(arguments, tool_name=tool_name), tools=[toolkit])
-        if status == 200:
-            await agent.ask("go")
-        else:
-            with pytest.raises(PaymentRequiredError):
-                await agent.ask("go")
-
-        [client] = live_clients
-        with pytest.raises(RuntimeError, match="client has been closed"):
-            await client.async_http_client.get("/v2/team/credit-usage")
-
-
-@pytest.mark.asyncio
-class TestMaxCharacters:
-    @respx.mock
-    async def test_search_markdown_truncated(self) -> None:
-        respx.post(FIRECRAWL_SEARCH_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SEARCH_SCRAPED_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
-
-        config = TrackingConfig(_tool_call_config({"query": "AG2"}, tool_name="firecrawl_search"))
-        agent = Agent("a", config=config, tools=[toolkit.search(scrape_results=True, max_characters=5)])
-        await agent.ask("search")
-
-        tool_results_event: ToolResultsEvent = config.mock.call_args_list[1].args[0]
-        assert tool_results_event.results[0].result.parts[0] == DataInput(
+        _assert_post(
+            respx_mock,
+            "search",
+            {"query": "AG2", "sources": [{"type": "web"}, {"type": "news"}], "scrapeOptions": _scrape_options()},
+        )
+        assert result == ToolResult(
             FirecrawlSearchResponse(
                 query="AG2",
                 web=[
                     FirecrawlSearchResult(
-                        url="https://ag2.ai/",
-                        title="AG2 Framework",
-                        description="AG2 is an agent framework.",
+                        "https://ag2.ai/",
+                        title="AG2",
+                        description="Agent framework",
                         position=1,
-                        markdown="# AG2",
-                        truncated=True,
-                    )
+                        markdown=web_text,
+                        truncated=cut,
+                    ),
+                    FirecrawlSearchResult("https://ag2.ai/docs", position=2, markdown="Short"),
                 ],
-            )
-        )
-
-    @respx.mock
-    async def test_scraped_news_markdown_truncated(self) -> None:
-        respx.post(FIRECRAWL_SEARCH_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SEARCH_NEWS_SCRAPED_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
-
-        config = TrackingConfig(_tool_call_config({"query": "AG2"}, tool_name="firecrawl_search"))
-        agent = Agent(
-            "a",
-            config=config,
-            tools=[toolkit.search(sources=["news"], scrape_results=True, max_characters=3)],
-        )
-        await agent.ask("search")
-
-        tool_results_event: ToolResultsEvent = config.mock.call_args_list[1].args[0]
-        assert tool_results_event.results[0].result.parts[0] == DataInput(
-            FirecrawlSearchResponse(
-                query="AG2",
                 news=[
                     FirecrawlNewsResult(
-                        url="https://news.example/ag2",
+                        "https://news.example/ag2",
                         title="AG2 1.1 released",
                         snippet="Release notes.",
                         position=1,
-                        markdown="# A",
-                        truncated=True,
+                        markdown=news_text,
+                        truncated=cut,
                     )
                 ],
             )
         )
 
-    @respx.mock
-    async def test_short_content_not_marked_truncated(self) -> None:
-        respx.post(FIRECRAWL_SEARCH_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SEARCH_SCRAPED_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
-
-        config = TrackingConfig(_tool_call_config({"query": "AG2"}, tool_name="firecrawl_search"))
-        agent = Agent("a", config=config, tools=[toolkit.search(scrape_results=True, max_characters=10_000)])
-        await agent.ask("search")
-
-        tool_results_event: ToolResultsEvent = config.mock.call_args_list[1].args[0]
-        assert tool_results_event.results[0].result.parts[0] == DataInput(
-            FirecrawlSearchResponse(
-                query="AG2",
-                web=[
-                    FirecrawlSearchResult(
-                        url="https://ag2.ai/",
-                        title="AG2 Framework",
-                        description="AG2 is an agent framework.",
-                        position=1,
-                        markdown="# AG2\nFull page",
-                        truncated=False,
-                    )
-                ],
-            )
-        )
-
-    @respx.mock
-    async def test_scrape_markdown_and_html_truncated(self) -> None:
-        respx.post(FIRECRAWL_SCRAPE_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SCRAPE_RAW))
-        toolkit = FirecrawlToolkit(api_key="test", formats=["markdown", "html"], max_characters=4)
-
-        config = TrackingConfig(_tool_call_config({"url": "https://ag2.ai"}, tool_name="firecrawl_scrape"))
-        agent = Agent("a", config=config, tools=[toolkit])
-        await agent.ask("scrape")
-
-        tool_results_event: ToolResultsEvent = config.mock.call_args_list[1].args[0]
-        assert tool_results_event.results[0].result.parts[0] == DataInput(
-            FirecrawlScrapeResult(
-                url="https://ag2.ai/",
-                title="AG2",
-                description="Agent framework",
-                language="en",
-                status_code=200,
-                markdown="# AG",
-                html="<h1>",
-                links=[],
-                truncated=True,
-            )
-        )
-
-    @respx.mock
-    async def test_max_characters_resolved_from_variable(self) -> None:
-        respx.post(FIRECRAWL_SCRAPE_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SCRAPE_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
-
-        config = TrackingConfig(_tool_call_config({"url": "https://ag2.ai"}, tool_name="firecrawl_scrape"))
-        agent = Agent(
-            "a",
-            config=config,
-            tools=[toolkit.scrape(max_characters=Variable())],
-            variables={"max_characters": 3},
-        )
-        await agent.ask("scrape")
-
-        tool_results_event: ToolResultsEvent = config.mock.call_args_list[1].args[0]
-        assert tool_results_event.results[0].result.parts[0] == DataInput(
-            FirecrawlScrapeResult(
-                url="https://ag2.ai/",
-                title="AG2",
-                description="Agent framework",
-                language="en",
-                status_code=200,
-                markdown="# A",
-                html="<h1",
-                links=[],
-                truncated=True,
-            )
-        )
-
-    @respx.mock
-    @pytest.mark.parametrize(
-        ("max_characters", "expected_links", "truncated"),
-        [
-            (20, ["https://a.io"], True),
-            (24, ["https://a.io", "https://b.io"], False),
-        ],
-    )
-    async def test_scrape_links_truncated(
-        self, max_characters: int, expected_links: list[str], truncated: bool
-    ) -> None:
-        raw = {"success": True, "data": {**SAMPLE_SCRAPE_RAW["data"], "links": ["https://a.io", "https://b.io"]}}
-        respx.post(FIRECRAWL_SCRAPE_URL).mock(return_value=httpx.Response(200, json=raw))
-        toolkit = FirecrawlToolkit(api_key="test", formats=["links"], max_characters=max_characters)
-
-        config = TrackingConfig(_tool_call_config({"url": "https://ag2.ai"}, tool_name="firecrawl_scrape"))
-        agent = Agent("a", config=config, tools=[toolkit])
-        await agent.ask("scrape")
-
-        tool_results_event: ToolResultsEvent = config.mock.call_args_list[1].args[0]
-        assert tool_results_event.results[0].result.parts[0] == DataInput(
-            FirecrawlScrapeResult(
-                url="https://ag2.ai/",
-                title="AG2",
-                description="Agent framework",
-                language="en",
-                status_code=200,
-                markdown="# AG2\nFull text",
-                html="<h1>AG2</h1>",
-                links=expected_links,
-                truncated=truncated,
-            )
-        )
-
-
-@pytest.mark.asyncio
-class TestDomainFilters:
-    async def test_both_domain_filters_rejected_when_building_the_tool(self) -> None:
-        toolkit = FirecrawlToolkit(api_key="test")
-
-        with pytest.raises(ValueError, match="cannot both be set"):
-            toolkit.search(include_domains=["ag2.ai"], exclude_domains=["example.com"])
-
-    @respx.mock
-    async def test_both_domain_filters_from_variables_rejected_before_request(self) -> None:
-        route = respx.post(FIRECRAWL_SEARCH_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SEARCH_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
-
-        agent = Agent(
-            "a",
-            config=_tool_call_config({"query": "q"}, tool_name="firecrawl_search"),
-            tools=[toolkit.search(include_domains=Variable(), exclude_domains=Variable())],
-            variables={"include_domains": ["ag2.ai"], "exclude_domains": ["example.com"]},
-        )
-
-        with pytest.raises(ValueError, match="cannot both be set"):
-            await agent.ask("search")
-        assert not route.called
-
-
-@pytest.mark.asyncio
-class TestFirecrawlToolkitVariable:
-    @respx.mock
-    async def test_search_resolved(self) -> None:
-        route = respx.post(FIRECRAWL_SEARCH_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SEARCH_SCRAPED_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
-        search_tool = toolkit.search(
+    async def test_variable_search_and_scrape_options(self, toolkit: FirecrawlToolkit, respx_mock: MockRouter) -> None:
+        search = toolkit.search(
             limit=Variable("max_results"),
             country=Variable(),
             scrape_results=Variable("read_pages"),
+            scrape_only_main_content=False,
+            scrape_max_age=0,
         )
+        respx_mock.post().respond(json={"success": True, "data": {"web": []}})
 
-        agent = Agent(
-            "a",
-            config=_tool_call_config({"query": "q"}, tool_name="firecrawl_search"),
-            tools=[search_tool],
+        result = await invoke(
+            search,
+            "firecrawl_search",
+            {"query": "AG2"},
             variables={"max_results": 4, "country": "US", "read_pages": True},
         )
-        await agent.ask("search")
 
-        body = _request_body(route)
-        assert body["limit"] == 4
-        assert body["country"] == "US"
-        assert "scrapeOptions" in body
-
-    @respx.mock
-    async def test_scrape_resolved(self) -> None:
-        route = respx.post(FIRECRAWL_SCRAPE_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SCRAPE_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
-        scrape_tool = toolkit.scrape(formats=Variable("scrape_formats"), max_age=Variable())
-
-        agent = Agent(
-            "a",
-            config=_tool_call_config({"url": "https://ag2.ai"}, tool_name="firecrawl_scrape"),
-            tools=[scrape_tool],
-            variables={"scrape_formats": ["markdown", "html"], "max_age": 0},
+        _assert_post(
+            respx_mock,
+            "search",
+            {
+                "query": "AG2",
+                "limit": 4,
+                "country": "US",
+                "scrapeOptions": _scrape_options(onlyMainContent=False, maxAge=0),
+            },
         )
-        await agent.ask("scrape")
+        assert result == ToolResult(FirecrawlSearchResponse(query="AG2"))
 
-        assert _request_body(route) == IsPartialDict({"formats": ["markdown", "html"], "maxAge": 0})
+    @pytest.mark.parametrize("query", ["", "   "])
+    async def test_empty_query(self, toolkit: FirecrawlToolkit, respx_mock: MockRouter, query: str) -> None:
+        with pytest.raises(ValueError, match="Query cannot be empty"):
+            await invoke(toolkit.search(), "firecrawl_search", {"query": query})
+        assert not respx_mock.calls
 
-    @respx.mock
-    async def test_single_string_variable_wrapped_in_list(self) -> None:
-        route = respx.post(FIRECRAWL_SEARCH_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SEARCH_NEWS_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
-
-        agent = Agent(
-            "a",
-            config=_tool_call_config({"query": "q"}, tool_name="firecrawl_search"),
-            tools=[toolkit.search(sources=Variable())],
-            variables={"sources": "news"},
-        )
-        await agent.ask("search")
-
-        assert _request_body(route)["sources"] == [{"type": "news"}]
-
-    @respx.mock
-    async def test_missing_raises(self) -> None:
-        respx.post(FIRECRAWL_SEARCH_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SEARCH_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
-        search_tool = toolkit.search(limit=Variable())
-
-        agent = Agent(
-            "a",
-            config=_tool_call_config({"query": "q"}, tool_name="firecrawl_search"),
-            tools=[search_tool],
-        )
-
+    async def test_missing_variable(self, toolkit: FirecrawlToolkit, respx_mock: MockRouter) -> None:
         with pytest.raises(KeyError, match="limit"):
-            await agent.ask("search")
+            await invoke(toolkit.search(limit=Variable()), "firecrawl_search", {"query": "AG2"})
+        assert not respx_mock.calls
+
+
+class TestDomainFilters:
+    def test_conflict_at_construction(self, toolkit: FirecrawlToolkit) -> None:
+        with pytest.raises(ValueError, match="include_domains and exclude_domains cannot both be set"):
+            toolkit.search(include_domains=["ag2.ai"], exclude_domains=["example.com"])
+
+    @pytest.mark.asyncio
+    async def test_conflict_at_execution(self, toolkit: FirecrawlToolkit, respx_mock: MockRouter) -> None:
+        search = toolkit.search(include_domains=Variable(), exclude_domains=Variable())
+
+        with pytest.raises(ValueError, match="include_domains and exclude_domains cannot both be set"):
+            await invoke(
+                search,
+                "firecrawl_search",
+                {"query": "AG2"},
+                variables={"include_domains": ["ag2.ai"], "exclude_domains": ["example.com"]},
+            )
+        assert not respx_mock.calls
 
 
 @pytest.mark.asyncio
-class TestIndividualTools:
-    @respx.mock
-    async def test_search_tool_passed_alone(self) -> None:
-        route = respx.post(FIRECRAWL_SEARCH_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SEARCH_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
-
-        agent = Agent(
-            "a",
-            config=_tool_call_config({"query": "q"}, tool_name="firecrawl_search"),
-            tools=[toolkit.search()],
+class TestScrape:
+    @pytest.mark.parametrize(
+        ("limit", "markdown", "html", "links", "cut"),
+        [
+            (None, "# AG2\nFull text", "<h1>AG2</h1>", ["https://a.io", "https://b.io"], False),
+            (4, "# AG", "<h1>", [], True),
+            (20, "# AG2\nFull text", "<h1>AG2</h1>", ["https://a.io"], True),
+            (24, "# AG2\nFull text", "<h1>AG2</h1>", ["https://a.io", "https://b.io"], False),
+        ],
+    )
+    async def test_metadata_and_per_format_limits(
+        self, respx_mock: MockRouter, limit: int | None, markdown: str, html: str, links: list[str], cut: bool
+    ) -> None:
+        toolkit = FirecrawlToolkit(api_key="fc-test", formats=["markdown", "html", "links"], max_characters=limit)
+        respx_mock.post().respond(
+            json={
+                "success": True,
+                "data": {
+                    "markdown": "# AG2\nFull text",
+                    "html": "<h1>AG2</h1>",
+                    "links": ["https://a.io", "https://b.io"],
+                    "metadata": {
+                        "title": "AG2",
+                        "description": "Agent framework",
+                        "language": "en",
+                        "sourceURL": "https://ag2.ai",
+                        "url": "https://ag2.ai/",
+                        "statusCode": 200,
+                    },
+                },
+            }
         )
-        await agent.ask("search")
 
-        assert route.called
+        result = await invoke(toolkit, "firecrawl_scrape", {"url": "https://ag2.ai"})
 
-    @respx.mock
-    async def test_scrape_tool_passed_alone(self) -> None:
-        route = respx.post(FIRECRAWL_SCRAPE_URL).mock(return_value=httpx.Response(200, json=SAMPLE_SCRAPE_RAW))
-        toolkit = FirecrawlToolkit(api_key="test")
-
-        agent = Agent(
-            "a",
-            config=_tool_call_config({"url": "https://ag2.ai"}, tool_name="firecrawl_scrape"),
-            tools=[toolkit.scrape()],
+        _assert_post(respx_mock, "scrape", {"url": "https://ag2.ai", "formats": ["markdown", "html", "links"]})
+        assert result == ToolResult(
+            FirecrawlScrapeResult(
+                "https://ag2.ai/",
+                title="AG2",
+                description="Agent framework",
+                language="en",
+                status_code=200,
+                markdown=markdown,
+                html=html,
+                links=links,
+                truncated=cut,
+            )
         )
-        await agent.ask("scrape")
 
-        assert route.called
+    async def test_toolkit_scrape_options(self, respx_mock: MockRouter) -> None:
+        toolkit = FirecrawlToolkit(api_key="fc-test", formats=["html"], only_main_content=False)
+        respx_mock.post().respond(
+            json={"success": True, "data": {"html": "<p>Text</p>", "metadata": {"sourceURL": "https://ag2.ai"}}}
+        )
+
+        result = await invoke(toolkit, "firecrawl_scrape", {"url": "http://ag2.ai"})
+
+        _assert_post(respx_mock, "scrape", {"url": "http://ag2.ai", "formats": ["html"], "onlyMainContent": False})
+        assert result == ToolResult(FirecrawlScrapeResult("https://ag2.ai", html="<p>Text</p>"))
+
+    async def test_page_request_options(self, toolkit: FirecrawlToolkit, respx_mock: MockRouter) -> None:
+        scrape = toolkit.scrape(
+            formats=["markdown", "links"],
+            only_main_content=False,
+            include_tags=["article"],
+            exclude_tags=["nav"],
+            headers={"Accept-Language": "en"},
+            wait_for=1000,
+            mobile=True,
+            proxy="auto",
+            block_ads=False,
+            max_age=0,
+            store_in_cache=False,
+            timeout=20_000,
+        )
+        respx_mock.post().respond(json={"success": True, "data": {"markdown": "Hello"}})
+
+        result = await invoke(scrape, "firecrawl_scrape", {"url": "https://ag2.ai"})
+
+        _assert_post(
+            respx_mock,
+            "scrape",
+            {
+                "url": "https://ag2.ai",
+                "formats": ["markdown", "links"],
+                "onlyMainContent": False,
+                "includeTags": ["article"],
+                "excludeTags": ["nav"],
+                "headers": {"Accept-Language": "en"},
+                "waitFor": 1000,
+                "mobile": True,
+                "proxy": "auto",
+                "blockAds": False,
+                "maxAge": 0,
+                "storeInCache": False,
+                "timeout": 20_000,
+            },
+        )
+        assert result == ToolResult(FirecrawlScrapeResult("https://ag2.ai", markdown="Hello"))
+
+    async def test_variable_options_and_limits(self, toolkit: FirecrawlToolkit, respx_mock: MockRouter) -> None:
+        scrape = toolkit.scrape(formats=Variable("scrape_formats"), max_age=Variable(), max_characters=Variable())
+        respx_mock.post().respond(json={"success": True, "data": {"markdown": "# AG2", "html": "<h1>AG2</h1>"}})
+
+        result = await invoke(
+            scrape,
+            "firecrawl_scrape",
+            {"url": "https://ag2.ai"},
+            variables={"scrape_formats": ["markdown", "html"], "max_age": 0, "max_characters": 3},
+        )
+
+        _assert_post(respx_mock, "scrape", {"url": "https://ag2.ai", "formats": ["markdown", "html"], "maxAge": 0})
+        assert result == ToolResult(FirecrawlScrapeResult("https://ag2.ai", markdown="# A", html="<h1", truncated=True))
+
+    async def test_missing_variable(self, toolkit: FirecrawlToolkit, respx_mock: MockRouter) -> None:
+        with pytest.raises(KeyError, match="formats"):
+            await invoke(toolkit.scrape(formats=Variable()), "firecrawl_scrape", {"url": "https://ag2.ai"})
+        assert not respx_mock.calls
+
+    @pytest.mark.parametrize(
+        "url", ["file:///etc/passwd", "javascript:alert(1)", "data:text/plain,hello", "", "ag2.ai"]
+    )
+    async def test_unsafe_scheme_returns_error(
+        self, toolkit: FirecrawlToolkit, respx_mock: MockRouter, url: str
+    ) -> None:
+        result = await invoke(toolkit, "firecrawl_scrape", {"url": url})
+
+        assert result == ToolResult({"error": f"Only http/https URLs are supported; rejected: {url!r}"})
+        assert not respx_mock.calls
+
+
+@dataclass
+class ResponseBody(httpx.AsyncByteStream):
+    outcome: bytes | httpx.ReadTimeout | Gate
+    closed: bool = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        if isinstance(self.outcome, Gate):
+            await self.outcome.pause()
+            pytest.fail("Expected the in-flight read to be cancelled")
+        if isinstance(self.outcome, httpx.ReadTimeout):
+            raise self.outcome
+        yield self.outcome
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@contextmanager
+def _expect_stream_close(
+    router: MockRouter, endpoint: str, outcome: httpx.Response | httpx.ReadTimeout | Gate
+) -> Generator[None]:
+    # The SDK doesn't expose its client. Observe release of the actual response body at the HTTP boundary.
+    if isinstance(outcome, httpx.Response):
+        stream = ResponseBody(outcome.content)
+        status = outcome.status_code
+    else:
+        stream = ResponseBody(outcome)
+        status = 200
+    router.post(f"https://api.firecrawl.dev/v2/{endpoint}").mock(return_value=httpx.Response(status, stream=stream))
+    yield
+    assert stream.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("endpoint", "arguments"), [("search", {"query": "AG2"}), ("scrape", {"url": "https://ag2.ai"})]
+)
+class TestResponseLifecycle:
+    @pytest.mark.parametrize("standalone", [False, True])
+    async def test_success(
+        self,
+        toolkit: FirecrawlToolkit,
+        respx_mock: MockRouter,
+        endpoint: str,
+        arguments: dict[str, str],
+        standalone: bool,
+    ) -> None:
+        tool = toolkit.search() if endpoint == "search" else toolkit.scrape()
+        response = httpx.Response(200, json={"success": True, "data": {}})
+
+        with _expect_stream_close(respx_mock, endpoint, response):
+            result = await invoke(tool if standalone else toolkit, f"firecrawl_{endpoint}", arguments)
+
+        _assert_post(respx_mock, endpoint, arguments)
+        expected = (
+            FirecrawlSearchResponse(query="AG2") if endpoint == "search" else FirecrawlScrapeResult("https://ag2.ai")
+        )
+        assert result == ToolResult(expected)
+
+    @pytest.mark.parametrize(
+        ("status", "message", "error"),
+        [
+            (401, "Invalid API key", UnauthorizedError),
+            (402, "Insufficient credits", PaymentRequiredError),
+            (502, "Bad gateway", FirecrawlError),
+        ],
+    )
+    async def test_api_error(
+        self,
+        respx_mock: MockRouter,
+        endpoint: str,
+        arguments: dict[str, str],
+        status: int,
+        message: str,
+        error: type[Exception],
+    ) -> None:
+        toolkit = FirecrawlToolkit(api_key="fc-test", http_timeout=7.5, max_retries=1)
+        response = httpx.Response(status, json={"success": False, "error": message})
+
+        with _expect_stream_close(respx_mock, endpoint, response), pytest.raises(error, match=message):
+            await invoke(toolkit, f"firecrawl_{endpoint}", arguments)
+
+        _assert_post(respx_mock, endpoint, arguments)
+        request = respx_mock.calls.last.request
+        assert request.extensions["timeout"] == httpx.Timeout(7.5).as_dict()
+
+    async def test_invalid_timeout_before_request(
+        self, toolkit: FirecrawlToolkit, respx_mock: MockRouter, endpoint: str, arguments: dict[str, str]
+    ) -> None:
+        tool = toolkit.search(timeout=0) if endpoint == "search" else toolkit.scrape(timeout=0)
+
+        with pytest.raises(ValueError, match="Timeout must be positive"):
+            await invoke(tool, f"firecrawl_{endpoint}", arguments)
+
+        assert not respx_mock.calls
+
+    async def test_invalid_json(
+        self, toolkit: FirecrawlToolkit, respx_mock: MockRouter, endpoint: str, arguments: dict[str, str]
+    ) -> None:
+        with (
+            _expect_stream_close(respx_mock, endpoint, httpx.Response(200, text="not JSON")),
+            pytest.raises(json.JSONDecodeError),
+        ):
+            await invoke(toolkit, f"firecrawl_{endpoint}", arguments)
+
+        _assert_post(respx_mock, endpoint, arguments)
+
+    async def test_timeout(self, respx_mock: MockRouter, endpoint: str, arguments: dict[str, str]) -> None:
+        toolkit = FirecrawlToolkit(api_key="fc-test", max_retries=1)
+        with (
+            _expect_stream_close(respx_mock, endpoint, httpx.ReadTimeout("Firecrawl timed out")),
+            pytest.raises(httpx.ReadTimeout, match="Firecrawl timed out"),
+        ):
+            await invoke(toolkit, f"firecrawl_{endpoint}", arguments)
+
+        _assert_post(respx_mock, endpoint, arguments)
+
+    async def test_cancellation(
+        self, toolkit: FirecrawlToolkit, respx_mock: MockRouter, endpoint: str, arguments: dict[str, str]
+    ) -> None:
+        gate = Gate()
+
+        with _expect_stream_close(respx_mock, endpoint, gate):
+            task = asyncio.create_task(invoke(toolkit, f"firecrawl_{endpoint}", arguments))
+            try:
+                await gate.wait_until_running()
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+        assert gate.cancelled
+
+
+def test_sdk_releases_connections() -> None:
+    # Keep proxy settings and credentials out of the loopback transport test.
+    run_module("test.extensions.tools.search._firecrawl_cleanup")
+
+
+if __name__ == "__main__":
+    asyncio.run(_check_optional_api_key())

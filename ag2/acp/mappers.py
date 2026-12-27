@@ -42,6 +42,7 @@ from ag2.events import (
     ToolErrorEvent,
     ToolResultEvent,
     ToolResultsEvent,
+    is_nested_tool_event,
 )
 from ag2.events.input_events import BinaryInput, BinaryType, FileIdInput, UrlInput
 from ag2.events.tool_events import BuiltinToolCallEvent, BuiltinToolResultEvent, ToolResult
@@ -331,6 +332,10 @@ def event_to_session_update(event: BaseEvent, *, stream_thoughts: bool = False) 
     its text was already delivered chunk by chunk, and re-sending it would show
     the reply twice.
     """
+    # ACP has no parent provenance: a client would replay a host observation
+    # as a new conversational builtin call or result.
+    if is_nested_tool_event(event):
+        return None
     if isinstance(event, ModelMessageChunk):
         return schema.AgentMessageChunk(content=text_block(event.content))
 
@@ -454,6 +459,8 @@ def history_to_session_updates(events: "Sequence[BaseEvent]", *, session_id: str
             updates.append(_tool_result_update(result))
 
     for event in events:
+        if is_nested_tool_event(event):
+            continue
         if isinstance(event, ModelRequest):
             user_turns += 1
             message_id = f"{session_id}:u{user_turns}"

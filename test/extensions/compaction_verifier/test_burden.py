@@ -2,10 +2,16 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from fractions import Fraction
+
 import pytest
 
 from ag2.extensions.compaction_verifier import (
     Action,
+    ArmBurden,
+    BoundaryDelta,
+    Burden,
+    SignatureKey,
     arm_burden,
     burden,
     call_signature,
@@ -14,58 +20,44 @@ from ag2.extensions.compaction_verifier import (
 )
 
 
-def act(name: str, args: str = "{}", *, blocked: bool = False, call_id: str = "") -> Action:
-    return Action(
-        call_id=call_id or f"{name}{args}",
-        name=name,
-        arguments=args,
-        signature=call_signature(name, args),
-        blocked=blocked,
-    )
+def act(name: str, args: str = "{}", *, blocked: bool = False) -> Action:
+    return Action(f"{name}{args}", name, args, call_signature(name, args), blocked)
 
 
 class TestBurden:
-    def test_refetch_of_a_call_executed_before_the_boundary(self) -> None:
-        history = history_signatures([act("login", '{"u": "a"}')])
+    @pytest.mark.parametrize(
+        ("history", "rollout", "expected"),
+        [
+            pytest.param(
+                [act("login", '{"u": "a"}')],
+                [act("login", '{"u":"a"}'), act("fetch", '{"i": 1}')],
+                Burden(0, 1, 1, 2, True),
+                id="refetch-from-history",
+            ),
+            pytest.param([], [act("f", '{"i": 1}')] * 3, Burden(0, 2, 2, 3, True), id="loop"),
+            pytest.param([act("f")], [act("f", blocked=True)], Burden(1, 1, 1, 1, True), id="wasted-once"),
+            pytest.param([], [act("f", blocked=True), act("f")], Burden(1, 1, 2, 2, True), id="blocked-in-rollout"),
+            pytest.param([act("f", blocked=True)], [act("f")], Burden(0, 1, 1, 1, True), id="blocked-in-history"),
+            pytest.param([], [], Burden(0, 0, 0, 0, True), id="immediate-stop"),
+        ],
+    )
+    def test_wasted_actions(self, history: list[Action], rollout: list[Action], expected: Burden) -> None:
+        assert burden(rollout, history_signatures(history), 5) == expected
 
-        b = burden([act("login", '{"u": "a"}'), act("fetch", '{"i": 1}')], history, 5)
-
-        assert (b.blocked, b.refetch, b.wasted, b.actions) == (0, 1, 1, 2)
-
-    def test_a_loop_inside_the_rollout_is_a_refetch(self) -> None:
-        b = burden([act("f", '{"i": 1}'), act("f", '{"i": 1}'), act("f", '{"i": 1}')], frozenset(), 5)
-
-        assert b.refetch == 2
-
-    def test_a_step_that_is_blocked_and_a_refetch_is_wasted_once(self) -> None:
-        history = history_signatures([act("f")])
-
-        b = burden([act("f", blocked=True)], history, 5)
-
-        assert (b.blocked, b.refetch, b.wasted) == (1, 1, 1)
-
-    def test_blocked_calls_enter_the_seen_set(self) -> None:
-        b = burden([act("f", blocked=True), act("f")], frozenset(), 5)
-
-        assert (b.blocked, b.refetch, b.wasted) == (1, 1, 2)
-
-    def test_only_the_first_horizon_actions_count(self) -> None:
+    @pytest.mark.parametrize(
+        ("horizon", "expected"),
+        [(1, Burden(0, 0, 0, 1, False)), (2, Burden(1, 0, 1, 2, False)), (5, Burden(2, 1, 2, 3, True))],
+    )
+    def test_only_the_first_horizon_actions_count(self, horizon: int, expected: Burden) -> None:
         rollout = [act("f", '{"i": 1}'), act("g", blocked=True), act("g", blocked=True)]
 
-        assert burden(rollout, frozenset(), 1).wasted == 0
-        assert burden(rollout, frozenset(), 2).wasted == 1
-        assert burden(rollout, frozenset(), 5).actions == 3
+        assert burden(rollout, frozenset(), horizon) == expected
 
-    def test_a_rollout_shorter_than_the_horizon_stopped(self) -> None:
-        assert burden([act("f")], frozenset(), 3).stopped
-        assert not burden([act("f")], frozenset(), 1).stopped
-        assert burden([], frozenset(), 1).stopped
+    @pytest.mark.parametrize(("key", "refetch"), [("tool", 1), ("call", 0)])
+    def test_only_the_tool_key_ignores_arguments(self, key: SignatureKey, refetch: int) -> None:
+        history = history_signatures([act("page", '{"n": 1}')], key)
 
-    def test_tool_key_ignores_arguments(self) -> None:
-        history = history_signatures([act("page", '{"n": 1}')], "tool")
-
-        assert burden([act("page", '{"n": 2}')], history, 5, key="tool").refetch == 1
-        assert burden([act("page", '{"n": 2}')], history_signatures([act("page", '{"n": 1}')]), 5).refetch == 0
+        assert burden([act("page", '{"n": 2}')], history, 5, key=key) == Burden(0, refetch, refetch, 1, True)
 
 
 class TestScoreBoundary:
@@ -76,10 +68,8 @@ class TestScoreBoundary:
 
         (d,) = score_boundary(pre, post, history, [1])
 
-        assert d.pre.wasted == 0.0
-        assert d.post.wasted == 1.0
-        assert (d.blocked, d.refetch, d.wasted) == (0.5, 0.5, 1.0)
-        assert d.harm == 1.0
+        assert d == BoundaryDelta(1, ArmBurden(0, 0, 0, 1, 0, 2), ArmBurden(0.5, 0.5, 1, 1, 0, 2))
+        assert (d.blocked, d.refetch, d.wasted, d.stopped, d.harm) == (0.5, 0.5, 1, 0, 1)
 
     def test_harm_clips_each_channel_so_one_cannot_cancel_the_other(self) -> None:
         history = history_signatures([act("login")])
@@ -88,24 +78,34 @@ class TestScoreBoundary:
 
         (d,) = score_boundary(pre, post, history, [1])
 
-        assert (d.blocked, d.refetch, d.wasted) == (-1.0, 1.0, 0.0)
-        assert d.harm == 1.0
+        assert (d.blocked, d.refetch, d.wasted, d.harm) == (-1, 1, 0, 1)
 
     def test_stopping_early_is_its_own_channel(self) -> None:
-        # the POST agent quits: it wastes nothing, and that is what stopped reports
         pre = [[act("f", '{"i": 1}'), act("f", '{"i": 2}')]] * 2
         post = [[act("f", '{"i": 1}')], []]
 
         (d,) = score_boundary(pre, post, frozenset(), [2])
 
-        assert d.wasted == 0.0
-        assert d.stopped == 1.0
-        assert d.post.actions == 0.5
+        assert d == BoundaryDelta(2, ArmBurden(0, 0, 0, 2, 0, 2), ArmBurden(0, 0, 0, 0.5, 1, 2))
+        assert (d.wasted, d.stopped) == (0, 1)
+
+    def test_exact_wasted_uses_each_arms_own_sample_size(self) -> None:
+        blocked = [act("f", blocked=True)]
+
+        (d,) = score_boundary([blocked, []], [blocked, [], []], frozenset(), [1])
+
+        assert d.exact_wasted == Fraction(-1, 6)
 
     def test_one_delta_per_horizon(self) -> None:
         deltas = score_boundary([[act("a")]], [[act("a")]], frozenset(), range(1, 4))
+        ran = ArmBurden(0, 0, 0, 1, 0, 1)
+        stopped = ArmBurden(0, 0, 0, 1, 1, 1)
 
-        assert [d.horizon for d in deltas] == [1, 2, 3]
+        assert deltas == (
+            BoundaryDelta(1, ran, ran),
+            BoundaryDelta(2, stopped, stopped),
+            BoundaryDelta(3, stopped, stopped),
+        )
 
     def test_an_empty_arm_cannot_be_scored(self) -> None:
         with pytest.raises(ValueError, match="at least one rollout"):

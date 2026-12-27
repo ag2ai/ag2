@@ -7,18 +7,17 @@ from contextlib import AsyncExitStack
 from functools import partial
 from typing import Any, Literal, TypeAlias
 
+from pydantic import BaseModel
+
 from .annotations import Context
 from .events import HumanInputRequest, HumanMessage
 from .exceptions import HumanInputNotProvidedError
 from .middleware.base import BaseMiddleware, HumanInputHook
 from .utils import CONTEXT_OPTION_NAME, build_model
 
-HumanHook: TypeAlias = (
-    Callable[..., HumanMessage]
-    | Callable[..., Awaitable[HumanMessage]]
-    | Callable[..., str]
-    | Callable[..., Awaitable[str]]
-)
+# Each request's reply() decides which structured answers it accepts.
+_HookAnswer: TypeAlias = str | HumanMessage | BaseModel
+HumanHook: TypeAlias = Callable[..., _HookAnswer | Awaitable[_HookAnswer]]
 
 HitlExecution: TypeAlias = Callable[[HumanInputRequest, Context], Awaitable[None]]
 HitlFactory: TypeAlias = Callable[[Iterable["BaseMiddleware"]], HitlExecution]
@@ -58,7 +57,7 @@ def wrap_hitl(
                 **options,
             )
 
-        return HumanMessage.ensure_message(result, parent_id=event.id)
+        return event.reply(result)
 
     def make_hook(middlewares: Iterable["BaseMiddleware"]) -> HitlExecution:
         ask_user: HumanInputHook = _call_model

@@ -196,6 +196,10 @@ class Forwarder:
         stack.callback(self.origin.close)
         stack.callback(self._release_context, context)
         context.dependencies[Forwarder] = self
+        # Bind before the worker starts waiting, whether its own hook or the
+        # parent's bridge answers. The bridge must not change the question ID.
+        stack.callback(setattr, context, "_nested_hitl", context._nested_hitl)
+        context._nested_hitl = self.parent._nested_hitl
         stack.enter_context(context.stream.sub_scope(self.forward, interrupt=True, sync_to_thread=False))
         stack.enter_context(context.stream.where(HaltEvent).sub_scope(self.origin.halt, sync_to_thread=False))
 
@@ -214,7 +218,17 @@ class Forwarder:
         forwarded.task_id = self.task_id
         # Dispatch deliberately under the requester's context: the parent's hook
         # must reply on the child's stream (ADR 0004).
-        await self.parent.stream.send(forwarded, ctx)
+        scope = self.parent._tool_scope
+        if scope is None or forwarded.outer_call_id is None:
+            await self.parent.stream.send(forwarded, ctx)
+            return
+        # A directly delegated worker can itself make a nested call. Route its
+        # approval to the owning session without changing the reply stream.
+        token = scope.current_input.set(forwarded.outer_call_id)
+        try:
+            await self.parent.stream.send(forwarded, ctx)
+        finally:
+            scope.current_input.reset(token)
 
     @asynccontextmanager
     async def execution(self, context: Context) -> AsyncGenerator[None]:

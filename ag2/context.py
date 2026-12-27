@@ -4,8 +4,10 @@
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, MutableMapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, MutableMapping
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, suppress
+from contextvars import ContextVar
+from copy import copy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, TypeVar, cast, overload, runtime_checkable
 from uuid import UUID
@@ -15,7 +17,16 @@ from fast_depends import Provider
 
 from ag2.types import ClassInfo, RequestOrigin, SendableMessage
 
-from .events import BaseEvent, HumanInputRequest, HumanMessage, InertEvent, Input, MessageEnqueued, ModelRequest
+from .events import (
+    BaseEvent,
+    HumanInputRequest,
+    HumanMessage,
+    InertEvent,
+    Input,
+    MessageEnqueued,
+    ModelRequest,
+    ToolCallEvent,
+)
 from .events.conditions import Condition
 from .exceptions import HumanInputError, HumanInputFailedError, HumanInputTimeoutError
 
@@ -138,6 +149,43 @@ class Stream(Protocol):
 
 
 @dataclass(slots=True)
+class _ToolScope:
+    """One revocable binding shared by all copies of an invocation context."""
+
+    targets: Mapping[str, tuple[object, ...]]
+    # Middleware can ask through its shared turn context. Only the current
+    # task's nested call should affect those questions, not a parallel tool.
+    current_input: ContextVar[str]
+    hosts: dict[str, Callable[[ToolCallEvent, "ConversationContext"], Awaitable[None]]] = field(default_factory=dict)
+    owner: asyncio.Task[Any] | None = None
+    parent: "_ToolScope | None" = None
+
+    def invocation(self) -> "_ToolScope":
+        return _ToolScope(
+            self.targets,
+            self.current_input,
+            self.hosts,
+            asyncio.current_task(),
+            self if self.owner else None,
+        )
+
+    @property
+    def active(self) -> bool:
+        return (
+            self.owner is not None
+            and not self.owner.done()
+            and not self.owner.cancelling()
+            and (self.parent is None or self.parent.active)
+        )
+
+    def close(self) -> None:
+        if self.owner is None:  # The turn owns the registered subscribers.
+            self.hosts.clear()
+        self.owner = self.parent = None
+        self.targets = {}
+
+
+@dataclass(slots=True)
 class _TurnState:
     # All tool contexts share the holder, including copies retained past exit.
     resources: dict[object, Any] | None = field(default_factory=dict, repr=False)
@@ -166,6 +214,16 @@ class ConversationContext:
     # Tool contexts made with dataclasses.replace share this turn's ephemeral
     # resources. Unlike dependencies, these must not propagate to subagents.
     _turn_state: _TurnState | None = field(default=None, kw_only=True, repr=False, compare=False)
+
+    _tool_scope: _ToolScope | None = field(default=None, kw_only=True, repr=False, compare=False)
+    # A delegation inherits HITL provenance, never the dispatch grant.
+    _nested_hitl: str | None = field(default=None, kw_only=True, repr=False, compare=False)
+
+    @property
+    def _input_origin(self) -> str | None:
+        if self._tool_scope is not None:
+            return self._tool_scope.current_input.get(self._nested_hitl)
+        return self._nested_hitl
 
     @property
     def pending_messages(self) -> list[ModelRequest]:
@@ -255,6 +313,9 @@ class ConversationContext:
         Raises:
             HumanInputError: every way this fails to produce an answer.
         """
+        # Bind the published ID before subscribing, not after an inline hook can reply.
+        if (origin := self._input_origin) is not None:
+            request = request._nested(origin)
         async with self.stream.get(HumanMessage.parent_id == request.id) as response:
             try:
                 # The hook runs inline inside ``send``, so the timeout has to
@@ -262,7 +323,12 @@ class ConversationContext:
                 # ``response`` starts the clock after the hook has already
                 # returned, which makes the timeout unreachable and leaves a
                 # hook that hangs hanging the turn forever.
-                result = await asyncio.wait_for(_ask_human(self, request, response), request.timeout)
+                waiting = self.stream.history._pending_questions
+                waiting[request.id] = request.outer_call_id
+                try:
+                    result = await asyncio.wait_for(_ask_human(self, request, response), request.timeout)
+                finally:
+                    waiting.pop(request.id, None)
 
             except HumanInputError:
                 raise  # classified already, by _ask_human or by the hook itself
@@ -277,6 +343,15 @@ class ConversationContext:
     async def send(self, event: BaseEvent) -> None:
         if isinstance(event, InertEvent):
             event = event.as_local()
+        elif isinstance(event, HumanInputRequest) and event.outer_call_id is None:
+            if (origin := self._input_origin) is not None:
+                event = event._nested(origin)
+        elif isinstance(event, HumanMessage):
+            # A responder may have its own context on the asking stream.
+            outer = self.stream.history._pending_questions.get(event.parent_id, event.outer_call_id)
+            if outer != event.outer_call_id:
+                event = copy(event)
+                event.outer_call_id = outer
         await self.stream.send(event, self)
 
 

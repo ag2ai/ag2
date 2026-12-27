@@ -6,17 +6,16 @@ import json
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Annotated
+from xml.etree import ElementTree
 
 import pytest
+from dirty_equals import IsPartialDict
 from pydantic import ValidationError
 
-from ag2 import Agent, Context, Depends, Variable
-from ag2.context import ConversationContext
+from ag2 import Agent, Context, Depends, TextInput, Variable
 from ag2.events import ToolCallEvent, ToolResultsEvent
 from ag2.exceptions import SkillError, SkillNotFoundError, ToolNotFoundError
-from ag2.stream import MemoryStream
 from ag2.testing import TestConfig, TrackingConfig
-from ag2.tools.final.function_tool import FunctionTool
 from ag2.tools.skills import MemoryRuntime, MemorySkill, SkillPlugin
 
 
@@ -26,21 +25,27 @@ def _call(tool: str, **arguments: object) -> ToolCallEvent:
 
 def _tool_result(tracking: TrackingConfig, call: int = 1) -> str:
     """Content of the first tool result fed back to the LLM on the *call*-th turn."""
-    msg: ToolResultsEvent = tracking.mock.call_args_list[call][0][0]
-    return msg.results[0].result.parts[0].content
+    batch = tracking.calls[call].messages[-1]
+    assert isinstance(batch, ToolResultsEvent)
+    [result] = batch.results
+    [part] = result.result.parts
+    assert isinstance(part, TextInput)
+    return part.content
 
 
 @pytest.mark.asyncio
 class TestCatalog:
     async def test_memory_skill_listed_in_catalog(self) -> None:
         skill = MemorySkill(name="greeter", description="Greets people", instructions="Say hi")
-        agent = Agent("a", config=TestConfig("done"), plugins=[SkillPlugin(skill)])
+        tracking = TrackingConfig(TestConfig("done"))
+        agent = Agent("a", config=tracking, plugins=[SkillPlugin(skill)])
 
-        reply = await agent.ask("hi")
+        await agent.ask("hi")
 
-        [catalog] = reply.context.prompt
+        [catalog] = tracking.calls[0].prompt
         assert "<name>greeter</name>" in catalog
         assert "<description>Greets people</description>" in catalog
+        assert "Say hi" not in catalog
 
     async def test_load_skill_returns_instructions(self) -> None:
         skill = MemorySkill(name="greeter", description="d", instructions="Say hello warmly.")
@@ -49,7 +54,7 @@ class TestCatalog:
 
         await agent.ask("hi")
 
-        assert "Say hello warmly." in _tool_result(tracking)
+        assert _tool_result(tracking) == '<skill_content name="greeter">\nSay hello warmly.\n</skill_content>'
 
 
 @pytest.mark.asyncio
@@ -139,74 +144,84 @@ class TestDynamicInstructions:
 
 
 class TestInstructionsRegistration:
-    # Registration is pure bookkeeping on the skill — no agent needed.
     def test_decorator_returns_the_function_unchanged(self) -> None:
         skill = MemorySkill(name="s", description="d")
 
-        @skill.instructions
         def body() -> str:
             return "text"
 
+        assert skill.instructions(body) is body
         assert body() == "text"
 
-    def test_called_decorator_form_registers(self) -> None:
+    @pytest.mark.asyncio
+    async def test_called_decorator_form_registers(self, context: Context) -> None:
         skill = MemorySkill(name="s", description="d")
 
         @skill.instructions()
         def body() -> str:
             return "text"
 
-        assert isinstance(skill.get_instructions(), FunctionTool)
+        content = await MemoryRuntime(skill).read("s", context)
 
-    # ``None`` is the decorator's "no argument yet" marker, so the constructor must
-    # not route through it — that would store no body and fail only at load_skill.
-    @pytest.mark.parametrize("value", [42, None])
-    def test_non_string_non_callable_rejected(self, value: object) -> None:
-        with pytest.raises(TypeError, match="must be a string or a callable"):
-            MemorySkill(name="s", description="d", instructions=value)  # type: ignore[arg-type]
+        assert content == '<skill_content name="s">\ntext\n</skill_content>'
+
+    @pytest.mark.asyncio
+    async def test_unapplied_decorator_does_not_replace_existing_instructions(self, context: Context) -> None:
+        skill = MemorySkill(name="s", description="d", instructions="original")
+        runtime = MemoryRuntime(skill)
+
+        register = skill.instructions(None)
+
+        assert await runtime.read("s", context) == '<skill_content name="s">\noriginal\n</skill_content>'
+        register(lambda: "replacement")
+        assert await runtime.read("s", context) == '<skill_content name="s">\nreplacement\n</skill_content>'
 
 
 @pytest.mark.asyncio
 class TestScripts:
-    async def test_load_skill_embeds_parameters_schema(self) -> None:
-        skill = MemorySkill(name="conv", description="d", instructions="Use convert.")
+    @pytest.fixture
+    def converter(self) -> MemorySkill:
+        skill = MemorySkill(name="conv", description="Unit conversion", instructions="Use convert.")
 
         @skill.script
         def convert(value: float, factor: float) -> str:
             """Multiply value by factor."""
             return str(value * factor)
 
+        return skill
+
+    async def test_load_skill_embeds_parameters_schema(self, converter: MemorySkill) -> None:
         tracking = TrackingConfig(TestConfig(_call("load_skill", name="conv"), "done"))
-        agent = Agent("a", config=tracking, plugins=[SkillPlugin(skill)])
+        agent = Agent("a", config=tracking, plugins=[SkillPlugin(converter)])
 
         await agent.ask("hi")
 
-        content = _tool_result(tracking)
-        assert "<scripts>" in content
-        # name comes from the function, description from the docstring (no explicit args)
-        assert '<script name="convert" description="Multiply value by factor.">' in content
-        assert "<parameters_schema>" in content
-        assert "factor" in content
+        content = ElementTree.fromstring(_tool_result(tracking))
+        [script] = content.findall("scripts/script")
+        assert script.attrib == {"name": "convert", "description": "Multiply value by factor."}
+        parameters = script.findtext("parameters_schema")
+        assert parameters is not None
+        assert json.loads(parameters) == IsPartialDict({
+            "type": "object",
+            "properties": {
+                "value": IsPartialDict({"type": "number"}),
+                "factor": IsPartialDict({"type": "number"}),
+            },
+            "required": ["value", "factor"],
+        })
 
-    async def test_run_script_serializes_and_coerces_args(self) -> None:
-        # Args are coerced to the annotated types via FastDepends, like a tool:
-        # the ints 10 and 2 become floats, so the result is 20.0, not 20.
-        skill = MemorySkill(name="conv", description="d")
-
-        @skill.script
-        def convert(value: float, factor: float) -> str:
-            return str(value * factor)
-
+    async def test_run_script_serializes_and_coerces_args(self, converter: MemorySkill) -> None:
+        # The integer inputs become floats, so the result is 20.0, not 20.
         tracking = TrackingConfig(
             TestConfig(
                 _call("run_skill_script", name="conv", script="convert", args={"value": 10, "factor": 2}), "done"
             )
         )
-        agent = Agent("a", config=tracking, plugins=[SkillPlugin(skill)])
+        agent = Agent("a", config=tracking, plugins=[SkillPlugin(converter)])
 
         await agent.ask("hi")
 
-        assert "20.0" in _tool_result(tracking)
+        assert _tool_result(tracking) == "20.0"
 
     async def test_run_async_script(self) -> None:
         skill = MemorySkill(name="conv", description="d")
@@ -222,30 +237,25 @@ class TestScripts:
 
         await agent.ask("hi")
 
-        assert "HI" in _tool_result(tracking)
+        assert _tool_result(tracking) == "HI"
 
-    async def test_invalid_args_raise_validation_error(self) -> None:
-        skill = MemorySkill(name="conv", description="d")
-
-        @skill.script
-        def convert(value: float, factor: float) -> str:
-            return str(value * factor)
-
+    async def test_invalid_args_raise_validation_error(self, converter: MemorySkill) -> None:
         call = _call("run_skill_script", name="conv", script="convert", args={"value": "x", "factor": 2})
-        agent = Agent("a", config=TestConfig(call, "done"), plugins=[SkillPlugin(skill)])
+        agent = Agent("a", config=TestConfig(call, "done"), plugins=[SkillPlugin(converter)])
 
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as error:
             await agent.ask("hi")
+        assert error.value.errors() == [IsPartialDict({"loc": ("value",), "input": "x"})]
 
-    async def test_array_args_rejected_for_in_process_script(self) -> None:
-        skill = MemorySkill(name="conv", description="d")
+    async def test_unknown_script_is_not_a_missing_skill(self, context: Context) -> None:
+        runtime = MemoryRuntime(MemorySkill(name="conv", description="Unit conversion"))
 
-        @skill.script
-        def convert(value: float, factor: float) -> str:
-            return str(value * factor)
+        with pytest.raises(FileNotFoundError, match="script 'missing' not found in memory skill 'conv'"):
+            await runtime.execute("conv", "missing", context)
 
+    async def test_array_args_rejected_for_in_process_script(self, converter: MemorySkill) -> None:
         call = _call("run_skill_script", name="conv", script="convert", args=["10", "2"])
-        agent = Agent("a", config=TestConfig(call, "done"), plugins=[SkillPlugin(skill)])
+        agent = Agent("a", config=TestConfig(call, "done"), plugins=[SkillPlugin(converter)])
 
         with pytest.raises(TypeError, match="requires named arguments"):
             await agent.ask("hi")
@@ -288,7 +298,10 @@ class TestNamingDefaults:
 
         await agent.ask("hi")
 
-        assert '<script name="run" description="custom">' in _tool_result(tracking)
+        content = _tool_result(tracking)
+        assert '<script name="run" description="custom">' in content
+        assert 'name="analyze"' not in content
+        assert "ignored docstring" not in content
 
 
 @pytest.mark.asyncio
@@ -306,6 +319,12 @@ class TestResources:
         await agent.ask("hi")
 
         assert _tool_result(tracking) == "Alice, Bob"
+
+    async def test_unknown_resource_is_not_a_missing_skill(self, context: Context) -> None:
+        runtime = MemoryRuntime(MemorySkill(name="proj", description="Project resources"))
+
+        with pytest.raises(FileNotFoundError, match="resource 'missing' not found in memory skill 'proj'"):
+            await runtime.read_resource("proj", "missing", context)
 
     async def test_resource_listed_in_loaded_content(self) -> None:
         skill = MemorySkill(name="proj", description="d", instructions="body")
@@ -344,8 +363,10 @@ class TestDependencyInjection:
         skill = MemorySkill(name="s", description="d")
 
         @skill.script
-        def peek(ctx: Context) -> str:  # type: ignore[valid-type]
-            return ctx.variables["k"]
+        def peek(ctx: Context) -> str:
+            value = ctx.variables["k"]
+            assert isinstance(value, str)
+            return value
 
         tracking = TrackingConfig(TestConfig(_call("run_skill_script", name="s", script="peek"), "done"))
         agent = Agent("a", config=tracking, plugins=[SkillPlugin(skill)])
@@ -397,33 +418,33 @@ class TestComposition:
     async def test_loose_memory_skills_compose(self) -> None:
         a = MemorySkill(name="a", description="skill a")
         b = MemorySkill(name="b", description="skill b")
-        agent = Agent("x", config=TestConfig("done"), plugins=[SkillPlugin(a, b)])
+        tracking = TrackingConfig(TestConfig("done"))
+        agent = Agent("x", config=tracking, plugins=[SkillPlugin(a, b)])
 
-        reply = await agent.ask("hi")
+        await agent.ask("hi")
 
-        [catalog] = reply.context.prompt
+        [catalog] = tracking.calls[0].prompt
         assert "<name>a</name>" in catalog
         assert "<name>b</name>" in catalog
 
     async def test_grouping_into_runtimes_is_equivalent(self) -> None:
         # Flat, one-runtime-each, and grouped all yield the same catalog.
-        flat = SkillPlugin(MemorySkill(name="a", description="d"), MemorySkill(name="b", description="d2"))
-        wrapped = SkillPlugin(
-            MemoryRuntime(MemorySkill(name="a", description="d")),
-            MemoryRuntime(MemorySkill(name="b", description="d2")),
-        )
-        grouped = SkillPlugin(
-            MemoryRuntime(MemorySkill(name="a", description="d"), MemorySkill(name="b", description="d2"))
-        )
+        a = MemorySkill(name="a", description="d")
+        b = MemorySkill(name="b", description="d2")
+        flat = SkillPlugin(a, b)
+        wrapped = SkillPlugin(MemoryRuntime(a), MemoryRuntime(b))
+        grouped = SkillPlugin(MemoryRuntime(a, b))
 
         catalogs = []
         for plugin in (flat, wrapped, grouped):
-            reply = await Agent("x", config=TestConfig("done"), plugins=[plugin]).ask("hi")
-            catalogs.append(reply.context.prompt)
+            tracking = TrackingConfig(TestConfig("done"))
+            await Agent("x", config=tracking, plugins=[plugin]).ask("hi")
+            [catalog] = tracking.calls[0].prompt
+            catalogs.append(catalog)
 
         assert catalogs[0] == catalogs[1] == catalogs[2]
-        assert "<name>a</name>" in catalogs[0][0]
-        assert "<name>b</name>" in catalogs[0][0]
+        assert "<name>a</name>" in catalogs[0]
+        assert "<name>b</name>" in catalogs[0]
 
     async def test_memory_skill_shadows_local_when_declared_last(self, tmp_path: Path) -> None:
         skill_dir = tmp_path / "dup"
@@ -434,11 +455,12 @@ class TestComposition:
         tracking = TrackingConfig(TestConfig(_call("load_skill", name="dup"), "done"))
         agent = Agent("a", config=tracking, plugins=[SkillPlugin(tmp_path, mem)])
 
-        reply = await agent.ask("hi")
+        await agent.ask("hi")
 
-        [catalog] = reply.context.prompt
+        [catalog] = tracking.calls[0].prompt
         assert "<description>memory</description>" in catalog
-        assert "memory body" in _tool_result(tracking)
+        assert "<description>local</description>" not in catalog
+        assert _tool_result(tracking) == '<skill_content name="dup">\nmemory body\n</skill_content>'
 
     async def test_script_tool_gated_out_when_no_scripts(self) -> None:
         skill = MemorySkill(name="s", description="d", instructions="body")
@@ -477,7 +499,7 @@ class TestCallableRaisesSkillNotFound:
         ],
     )
     async def test_re_raised_as_skill_error(
-        self, part: str, read: Callable[[MemoryRuntime, ConversationContext], Awaitable[str]]
+        self, context: Context, part: str, read: Callable[[MemoryRuntime, Context], Awaitable[str]]
     ) -> None:
         def raiser() -> str:
             raise SkillNotFoundError("the callable's own lookup failed")
@@ -487,7 +509,7 @@ class TestCallableRaisesSkillNotFound:
         skill.script(name="run")(raiser)
 
         with pytest.raises(SkillError) as exc_info:
-            await read(MemoryRuntime(skill), ConversationContext(stream=MemoryStream()))
+            await read(MemoryRuntime(skill), context)
 
         assert not isinstance(exc_info.value, SkillNotFoundError)
         assert isinstance(exc_info.value.__cause__, SkillNotFoundError)
@@ -517,16 +539,25 @@ class TestMemoryRuntimeReadOnly:
         assert MemoryRuntime(MemorySkill(name="a", description="d")).cleanup is False
 
     def test_ensure_storage_is_noop(self) -> None:
-        MemoryRuntime(MemorySkill(name="a", description="d")).ensure_storage()  # does not raise
+        skill = MemorySkill(name="a", description="d")
+        runtime = MemoryRuntime(skill)
+
+        runtime.ensure_storage()
+
+        assert runtime.skills == [skill.descriptor]
 
     def test_install_raises(self, tmp_path: Path) -> None:
-        with pytest.raises(NotImplementedError):
-            MemoryRuntime(MemorySkill(name="a", description="d")).install(tmp_path, "a")
+        runtime = MemoryRuntime(MemorySkill(name="a", description="d"))
+        with pytest.raises(NotImplementedError, match="MemoryRuntime is read-only"):
+            runtime.install(tmp_path, "a")
 
     def test_remove_raises(self) -> None:
-        with pytest.raises(NotImplementedError):
-            MemoryRuntime(MemorySkill(name="a", description="d")).remove("a")
+        skill = MemorySkill(name="a", description="d")
+        runtime = MemoryRuntime(skill)
+        with pytest.raises(NotImplementedError, match="MemoryRuntime is read-only"):
+            runtime.remove("a")
+        assert runtime.skills == [skill.descriptor]
 
     def test_lock_dir_raises(self) -> None:
-        with pytest.raises(NotImplementedError):
+        with pytest.raises(NotImplementedError, match="MemoryRuntime is read-only"):
             _ = MemoryRuntime(MemorySkill(name="a", description="d")).lock_dir

@@ -6,22 +6,25 @@
 
 Drives a ``TestConfig``-mocked agent through one or more tasks and
 asserts that events are captured, scorers run, exceptions are surfaced
-on the Trace (never raised out of ``run_agent``), observers / middleware the
-user passes through the factory still work, and the run is persisted
-to ``store_dir`` automatically.
+on the Trace, user-supplied observers still work, and the run is persisted
+to ``store_dir`` when requested.
 """
 
 import asyncio
 import json
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 import pytest
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from dirty_equals import IsPartialDict
 
 pytest.importorskip("opentelemetry.sdk")
 
-from ag2 import Agent, tool
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+from ag2 import Agent, AgentReply, tool
 from ag2.eval import (
     BudgetThresholds,
     Feedback,
@@ -34,8 +37,11 @@ from ag2.eval import (
     run_agent,
     scorer,
 )
-from ag2.events import ModelResponse, ToolCallEvent
+from ag2.events import BaseEvent, Input, ModelResponse, ToolCallEvent
+from ag2.middleware.base import MiddlewareFactory
+from ag2.observers import observer
 from ag2.testing import TestConfig
+from ag2.types import SendableMessage
 
 
 @tool
@@ -310,21 +316,18 @@ async def test_budget_violation_recorded_not_aborted(tmp_path: Path) -> None:
     # which is not strictly > 0 — budget_violation should be False.
     assert task_result.budget_violation is False
     # The scorer should still have run.
-    assert task_result.feedback[0] == Feedback(key="called_get_weather", score=True)
+    assert task_result.feedback == (Feedback(key="called_get_weather", score=True),)
 
 
 @pytest.mark.asyncio
 async def test_user_middleware_and_observers_still_fire(tmp_path: Path) -> None:
-    """The runner's capture observer composes with user-supplied observers."""
-    from ag2.events import BaseEvent
-    from ag2.observers import observer as observer_factory
-
+    """The runner captures a trace without replacing user-supplied observers."""
     user_events: list[BaseEvent] = []
 
     async def record(event: BaseEvent) -> None:
         user_events.append(event)
 
-    user_observer = observer_factory(callback=record, sync_to_thread=False)
+    user_observer = observer(callback=record, sync_to_thread=False)
 
     agent = Agent(
         "weather",
@@ -346,7 +349,7 @@ async def test_user_middleware_and_observers_still_fire(tmp_path: Path) -> None:
         concurrency=1,
     )
 
-    # Runner's EventCapture saw events.
+    # The runner captured events alongside the user observer.
     [task_result] = result.tasks
     assert len(task_result.trace.events) > 0
     # User observer also saw events (proves we compose, not replace).
@@ -373,12 +376,7 @@ async def test_run_duration_is_recorded(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_reply_ask_continuations_are_captured(tmp_path: Path) -> None:
-    """An agent that drives ``reply.ask`` internally still has all events captured.
-
-    EventCapture subscribes directly to the stream (not via ``sub_scope``),
-    so its subscription survives the ``agent.ask`` → ``reply.ask`` transition
-    and a scorer can grade against the *full* multi-turn trace.
-    """
+    """Forward the runner's per-turn middleware so the scorer sees both answers."""
 
     cassette = TestConfig(
         # turn 1 — model picks the tool
@@ -389,36 +387,34 @@ async def test_reply_ask_continuations_are_captured(tmp_path: Path) -> None:
         "It is also warm.",
     )
 
-    class TwoTurnWeather:
-        """Wrapper agent that drives one follow-up turn via reply.ask."""
-
-        def __init__(self, agent: Agent) -> None:
-            self._agent = agent
-            self.name = agent.name
-
-        async def ask(self, prompt: str, **kwargs: object) -> object:
-            reply = await self._agent.ask(prompt, **kwargs)
-            return await reply.ask("And how warm is it?")
-
-    agent = TwoTurnWeather(Agent("weather", tools=[get_weather]))
+    class TwoTurnWeather(Agent):
+        async def ask(
+            self,
+            *msg: SendableMessage | Input,
+            middleware: Iterable[MiddlewareFactory] = (),
+            **kwargs: Any,
+        ) -> AgentReply[Any, str]:
+            middleware = tuple(middleware)
+            reply: AgentReply[Any, str] = await super().ask(*msg, middleware=middleware, **kwargs)
+            return await reply.ask("And how warm is it?", middleware=middleware)
 
     @scorer
-    def saw_at_least_two_model_responses(trace: Trace) -> bool:
-        return len(trace.events_of(ModelResponse)) >= 2
+    def saw_both_answers(trace: Trace) -> bool:
+        answers = [response.content for response in trace.events_of(ModelResponse) if response.content]
+        return answers == ["Tokyo is sunny.", "It is also warm."]
 
     result = await run_agent(
         Suite.from_list([{"task_id": "t1", "inputs": {"input": "Tokyo weather?"}}]),
-        agent=agent,  # type: ignore[arg-type]
-        scorers=[saw_at_least_two_model_responses],
+        agent=TwoTurnWeather("weather", tools=[get_weather]),
+        scorers=[saw_both_answers],
         model_config={"t1": cassette},
         store_dir=tmp_path,
         concurrency=1,
     )
 
     [task_result] = result.tasks
-    assert task_result.feedback == (Feedback(key="saw_at_least_two_model_responses", score=True),)
-    # And the trace itself carries both turns' events.
-    assert len(task_result.trace.events_of(ModelResponse)) >= 2
+    assert task_result.trace.exception is None
+    assert task_result.feedback == (Feedback(key="saw_both_answers", score=True),)
 
 
 @pytest.mark.asyncio
@@ -522,12 +518,13 @@ async def test_run_and_evaluate_of_its_trace_agree(tmp_path: Path) -> None:
 
     run_result = await run_agent(suite, agent=agent, scorers=scorers, store_dir=tmp_path)
 
-    produced = run_result.tasks[0].trace
-    source = InMemoryTraceSource([(TraceRef(trace_id="trace-1", task_id="t1"), produced)])
+    [original] = run_result.tasks
+    source = InMemoryTraceSource([(TraceRef(trace_id="trace-1", task_id="t1"), original.trace)])
     eval_result = await evaluate_traces(source, scorers=scorers, store_dir=tmp_path, suite=suite)
 
-    assert eval_result.tasks[0].feedback == run_result.tasks[0].feedback
-    assert eval_result.tasks[0].budget_violation == run_result.tasks[0].budget_violation
+    [evaluated] = eval_result.tasks
+    assert evaluated.feedback == original.feedback
+    assert evaluated.budget_violation == original.budget_violation
     assert eval_result.pass_rate("called_get_weather") == run_result.pass_rate("called_get_weather")
 
 
@@ -555,12 +552,13 @@ class TestTelemetryInjection:
         spans = captured.get_finished_spans()
         assert spans
         for span in spans:
-            attrs = dict(span.attributes or {})
-            assert attrs["ag2.eval.run_id"] == "run-123"
-            assert attrs["ag2.eval.task_id"] == "t-tokyo"
-            assert attrs["ag2.eval.variant"] == "v3"
-            assert attrs["ag2.eval.label"] == "checkout-suite"
-            assert attrs["ag2.org.id"] == "org-9"
+            assert dict(span.attributes or {}) == IsPartialDict({
+                "ag2.eval.run_id": "run-123",
+                "ag2.eval.task_id": "t-tokyo",
+                "ag2.eval.variant": "v3",
+                "ag2.eval.label": "checkout-suite",
+                "ag2.org.id": "org-9",
+            })
 
     async def test_caller_attributes_win_on_conflict(self, tmp_path: Path) -> None:
         """A caller-supplied ag2.eval.run_id overrides the auto-seeded one."""
@@ -576,7 +574,10 @@ class TestTelemetryInjection:
             span_attributes={"ag2.eval.run_id": "override"},
             span_processors=[SimpleSpanProcessor(captured)],
         )
-        assert all(dict(s.attributes or {})["ag2.eval.run_id"] == "override" for s in captured.get_finished_spans())
+        spans = captured.get_finished_spans()
+        assert spans
+        for span in spans:
+            assert dict(span.attributes or {}) == IsPartialDict({"ag2.eval.run_id": "override"})
 
     async def test_injected_processor_is_additive_grading_unchanged(self, tmp_path: Path) -> None:
         """the capturing processor sees the spans, and grading is identical with/without it."""
@@ -607,7 +608,9 @@ class TestTelemetryInjection:
         )
 
         assert captured.get_finished_spans()  # the external processor received spans
-        assert injected.tasks[0].feedback == baseline.tasks[0].feedback
+        [original] = baseline.tasks
+        [instrumented] = injected.tasks
+        assert instrumented.feedback == original.feedback
 
     async def test_trace_ref_holds_real_otel_trace_id(self, tmp_path: Path) -> None:
         """TaskResult.trace_ref.trace_id equals the real OTEL trace id of the emitted spans."""
@@ -626,7 +629,8 @@ class TestTelemetryInjection:
         assert spans
         otel_ids = {format(s.context.trace_id, "032x") for s in spans}
         assert len(otel_ids) == 1  # one trace for this single-agent task
-        trace_ref = result.tasks[0].trace_ref
+        [task] = result.tasks
+        trace_ref = task.trace_ref
         assert trace_ref is not None
         assert trace_ref.trace_id == otel_ids.pop()
 
@@ -634,12 +638,14 @@ class TestTelemetryInjection:
         """evaluate_traces carries the source's TraceRef onto each TaskResult."""
         suite = Suite.from_list([{"task_id": "t1", "inputs": {"input": "Tokyo?"}}])
         agent = Agent("weather", config=_cassette("Tokyo"), tools=[get_weather])
-        produced = (await run_agent(suite, agent=agent, scorers=[], store_dir=tmp_path)).tasks[0].trace
-        source = InMemoryTraceSource([(TraceRef(trace_id="trace-abc", task_id="t1"), produced)])
+        [original] = (await run_agent(suite, agent=agent, scorers=[], store_dir=tmp_path)).tasks
+        ref = TraceRef(trace_id="trace-abc", task_id="t1")
+        source = InMemoryTraceSource([(ref, original.trace)])
 
         result = await evaluate_traces(source, scorers=[called_get_weather], store_dir=tmp_path, suite=suite)
 
-        assert result.tasks[0].trace_ref == TraceRef(trace_id="trace-abc", task_id="t1")
+        [task] = result.tasks
+        assert task.trace_ref == ref
 
     async def test_no_extra_args_is_unchanged(self, tmp_path: Path) -> None:
         """a no-arg run still grades identically (trace_ref present, eval ids self-seeded)."""
@@ -651,11 +657,12 @@ class TestTelemetryInjection:
             model_config={"t1": _cassette("Tokyo")},
             concurrency=1,
         )
-        assert result.tasks[0].feedback == (
+        [task] = result.tasks
+        assert task.feedback == (
             Feedback(key="called_get_weather", score=True),
             Feedback(key="city_argument_correct", score=True),
         )
-        assert result.tasks[0].trace_ref is not None
+        assert task.trace_ref is not None
 
 
 @pytest.mark.asyncio

@@ -17,6 +17,8 @@ from mcp.types import CallToolResult, TextContent
 from mcp_types.version import LATEST_MODERN_VERSION
 from starlette.types import ASGIApp, Message
 
+from ag2.agent import TResult
+
 from .server import MCPServer
 
 __all__ = ("connect", "connect_modern", "serve", "tool_result_text")
@@ -31,7 +33,7 @@ def tool_result_text(result: CallToolResult) -> str:
 
 @asynccontextmanager
 async def connect(
-    mcp_server: MCPServer,
+    mcp_server: MCPServer[TResult],
     *,
     raise_exceptions: bool = True,
     **session_kwargs: object,
@@ -53,7 +55,7 @@ async def connect(
 
 @asynccontextmanager
 async def connect_modern(
-    mcp_server: MCPServer,
+    mcp_server: MCPServer[TResult],
     *,
     raise_exceptions: bool = True,
     **client_kwargs: object,
@@ -119,7 +121,9 @@ async def _run_server(server: Server, streams: MessageStream, raise_exceptions: 
 
 
 @asynccontextmanager
-async def serve(server: "MCPServer | ASGIApp", *, base_url: str = "http://test") -> AsyncGenerator[httpx.AsyncClient]:
+async def serve(
+    server: "MCPServer[TResult] | ASGIApp", *, base_url: str = "http://test"
+) -> AsyncGenerator[httpx.AsyncClient]:
     """Yield an ``httpx.AsyncClient`` bound to ``server`` over the in-memory ASGI transport.
 
     Drives the ASGI ``lifespan`` protocol so the streamable-HTTP session manager

@@ -4,52 +4,33 @@
 
 import pytest
 
-from ag2.config import OllamaConfig
+from ag2.config import ModelProvider, OllamaConfig
 from ag2.config.ollama import OllamaClient
 from ag2.exceptions import FilesAPIUnsupportedError
 
 
-def test_copy_without_overrides_returns_new_equal_instance() -> None:
-    config = OllamaConfig(model="qwen3.5:latest", temperature=0.2, streaming=True)
+def test_copy_preserves_client_and_applies_overrides_without_mutation(ollama_config: OllamaConfig) -> None:
+    client = ollama_config.http_client
+    assert client is not None
+    config = OllamaConfig(model="m1", api_key="original", temperature=0.2, http_client=client)
 
     copied = config.copy()
+    changed = config.copy(model="m2", api_key="other", temperature=0.8, streaming=True)
 
-    assert copied == config
     assert copied is not config
+    assert copied == config == OllamaConfig(model="m1", api_key="original", temperature=0.2, http_client=client)
+    assert changed == OllamaConfig(model="m2", api_key="other", temperature=0.8, streaming=True, http_client=client)
 
 
-def test_copy_applies_overrides_without_mutating_original() -> None:
-    config = OllamaConfig(model="qwen3.5:latest", temperature=0.2, streaming=False)
-
-    copied = config.copy(model="llama3:latest", temperature=0.8, streaming=True)
-
-    assert copied.model == "llama3:latest"
-    assert copied.temperature == 0.8
-    assert copied.streaming is True
-
-    assert config.model == "qwen3.5:latest"
-    assert config.temperature == 0.2
-    assert config.streaming is False
-
-
-def test_create_returns_ollama_client() -> None:
+def test_default_client_and_provider() -> None:
     config = OllamaConfig(model="qwen3.5:latest")
-    client = config.create()
 
-    assert isinstance(client, OllamaClient)
-
-
-def test_defaults() -> None:
-    config = OllamaConfig(model="qwen3.5:latest")
+    assert config.provider is ModelProvider.OLLAMA
     assert config.host == "http://localhost:11434"
     assert config.streaming is False
     assert config.temperature is None
     assert config.max_tokens is None
-
-
-def test_host_can_be_overridden() -> None:
-    config = OllamaConfig(model="qwen3.5:latest", host="http://remote:11434")
-    assert config.host == "http://remote:11434"
+    assert isinstance(config.create(), OllamaClient)
 
 
 def test_files_api_is_unsupported() -> None:

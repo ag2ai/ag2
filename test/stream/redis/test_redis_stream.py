@@ -19,6 +19,8 @@ from ag2.events import (
     BinaryInput,
     DataInput,
     DrainedModelRequest,
+    HumanInputRequest,
+    HumanMessage,
     ImageInput,
     MessageEnqueued,
     ModelMessage,
@@ -35,6 +37,7 @@ from ag2.knowledge import EventLogWriter, KnowledgePlugin, KnowledgeStore, Memor
 from ag2.stream import MemoryStream
 from ag2.streams.redis import RedisStorage, RedisStream, Serializer
 from ag2.testing import TestConfig, TrackingConfig
+from ag2.tools.executor import nested_dispatch
 from ag2.tools.subagents import background_agent_tool, persistent_stream
 
 from ._decoders import decode_text_turn as _decode_text_turn
@@ -185,6 +188,51 @@ async def test_delegated_agent_inherits_json_history_decoder(
     assert first_call.messages == (first_question,)
     assert second_call.messages == ((first_question, first_answer, follow_up) if persistent else (follow_up,))
     assert [results.get_nowait().result.parts for _ in range(2)] == [[TextInput("worker finished")]] * 2
+
+
+def _decode_hitl(record: UnknownEvent) -> BaseEvent | None:
+    for cls in (HumanInputRequest, HumanMessage, ToolCallEvent):
+        if record.type_name == f"{cls.__module__}.{cls.__qualname__}":
+            return cls.from_dict(record.data)
+    return _decode_profile_turn(record)
+
+
+async def test_nested_reply_after_reopening_redis_stream(redis_stream: Callable[..., RedisStream]) -> None:
+    @tool
+    async def lookup(context: Context) -> None:
+        await context.input("private question")
+
+    @tool
+    async def report(context: Context) -> str:
+        async with nested_dispatch(context, allowed=[lookup]) as dispatch:
+            await dispatch("lookup", {})
+        return "public result"
+
+    def answer(request: HumanInputRequest) -> str:
+        return "initial answer"
+
+    prefix = f"ag2:test:{uuid4()}"
+    first = redis_stream(prefix=prefix, decode_history=_decode_hitl)
+    outer = ToolCallEvent("report")
+    agent = Agent("test", config=TestConfig(outer, "done"), tools=[report, lookup])
+    await agent.ask("run report", stream=first, hitl_hook=answer)
+    await first.close()
+
+    restored = redis_stream(prefix=prefix, id=first.id, decode_history=_decode_hitl)
+    (question,) = await restored.history.where(HumanInputRequest).all()
+    await Context(stream=restored).send(HumanMessage("late answer", parent_id=question.id))
+    await Context(stream=restored).send(HumanMessage("public answer", parent_id="direct"))
+    config = TrackingConfig(TestConfig("done"))
+    await agent.ask("continue", stream=restored, config=config)
+    (continued,) = config.calls
+    assert [e.content for e in continued.messages if isinstance(e, HumanMessage)] == ["public answer"]
+    assert [e for e in continued.messages if isinstance(e, ToolResultsEvent)] == [
+        ToolResultsEvent([ToolResultEvent.from_call(outer, "public result")])
+    ]
+    initial, late, public = await restored.history.where(HumanMessage).all()
+    assert initial.outer_call_id == outer.id
+    assert late.parent_id == question.id
+    assert public.outer_call_id is None
 
 
 class _RetainLast:

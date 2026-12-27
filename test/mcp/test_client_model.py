@@ -19,6 +19,7 @@ from mcp.client.session import ClientRequestContext, SamplingFnT
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
     MISSING_REQUIRED_CLIENT_CAPABILITY,
+    CallToolResult,
     CreateMessageRequest,
     CreateMessageRequestParams,
     CreateMessageResult,
@@ -85,6 +86,7 @@ async def test_true_is_the_whole_of_the_common_case(sampling_callback: SamplingF
     async with connect(server, sampling_callback=sampling_callback) as session:
         result = await ask(session, "hi")
 
+    assert isinstance(result, CallToolResult)
     assert result.is_error is False
     assert first_text(result) == "the caller's model says hello"
 
@@ -97,6 +99,7 @@ class TestTheHandshakeEra:
         async with connect(borrowing(), sampling_callback=sampling_callback) as session:
             result = await ask(session, "think about it")
 
+        assert isinstance(result, CallToolResult)
         assert result.is_error is False
         assert first_text(result) == "the caller's model says hello"
         [request] = sampling_requests
@@ -109,9 +112,11 @@ class TestTheHandshakeEra:
 
         async with connect(server, sampling_callback=sampling_callback) as session:
             first = await ask(session, "first question")
+            assert isinstance(first, CallToolResult)
             assert first.is_error is False
             second = await ask(session, "second question", conversation=handle_of(first))
 
+        assert isinstance(second, CallToolResult)
         assert second.is_error is False
         first_request, second_request = sampling_requests
         assert first_request.messages == [text_message("user", "first question")]
@@ -130,11 +135,13 @@ class TestTheHandshakeEra:
         # The first client has no sampling capability, so the agent's own model answers.
         async with connect(server) as session:
             first = await ask(session, "first question")
+            assert isinstance(first, CallToolResult)
             assert first.is_error is False
 
         async with connect(server, sampling_callback=sampling_callback) as session:
             second = await ask(session, "second question", conversation=handle_of(first))
 
+        assert isinstance(second, CallToolResult)
         assert second.is_error is False
         [request] = sampling_requests
         assert request.messages == [
@@ -216,6 +223,7 @@ class TestACompletionThisAgentCannotUse:
 
         assert not isinstance(final, InputRequiredResult)
         assert final.is_error is False
+        assert first_text(final) == ""
 
 
 @pytest.mark.asyncio
@@ -229,7 +237,9 @@ class TestItIsADecision:
         async with connect(server, sampling_callback=sampling_callback) as session:
             result = await ask(session, "hi")
 
+        assert isinstance(result, CallToolResult)
         assert result.is_error is False
+        assert first_text(result) == "my own answer"
         assert sampling_requests == [], "a server that never enabled sampling asked for a completion"
 
     async def test_a_client_that_cannot_sample_is_not_asked_and_the_turn_fails(self) -> None:
@@ -267,6 +277,7 @@ class TestItIsADecision:
         async with connect(server, raise_exceptions=False, sampling_callback=sampling_callback) as session:
             result = await ask(session, "hi")
 
+        assert isinstance(result, CallToolResult)
         assert result.is_error is True
         assert "cannot borrow the calling client's model" in first_text(result)
         assert sampling_requests == []
@@ -279,6 +290,7 @@ async def test_the_sdk_s_deprecation_warning_reaches_the_operator(sampling_callb
         async with connect(borrowing(), sampling_callback=sampling_callback) as session:
             result = await ask(session, "think about it")
 
+    assert isinstance(result, CallToolResult)
     assert result.is_error is False
 
 

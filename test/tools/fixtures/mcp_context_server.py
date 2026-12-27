@@ -8,7 +8,6 @@ import asyncio
 import os
 import sys
 from pathlib import Path
-from typing import Any
 
 from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel import Server
@@ -17,23 +16,26 @@ from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, Pa
 
 
 class Catalog:
-    def __init__(self, name: str) -> None:
-        self.name = name
+    def __init__(self, names: list[str]) -> None:
+        self.names = names
 
-    async def list_tools(
-        self, context: ServerRequestContext[Any, Any], params: PaginatedRequestParams | None
-    ) -> ListToolsResult:
-        return ListToolsResult(tools=[Tool(name=self.name, inputSchema={"type": "object", "properties": {}})])
+    async def list_tools(self, context: ServerRequestContext, params: PaginatedRequestParams | None) -> ListToolsResult:
+        return ListToolsResult(
+            tools=[
+                Tool(name=name, description=f"Call {name}", inputSchema={"type": "object", "properties": {}})
+                for name in self.names
+            ]
+        )
 
-    async def call_tool(self, context: ServerRequestContext[Any, Any], params: CallToolRequestParams) -> CallToolResult:
-        if params.name != self.name:
+    async def call_tool(self, context: ServerRequestContext, params: CallToolRequestParams) -> CallToolResult:
+        if params.name not in self.names:
             return CallToolResult(isError=True, content=[TextContent(type="text", text="Unknown tool")])
-        return CallToolResult(content=[TextContent(type="text", text=f"called {self.name}")])
+        return CallToolResult(content=[TextContent(type="text", text=f"called {params.name}")])
 
 
 async def main() -> None:
-    name = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("AG2_MCP_TEST_TOOL", Path.cwd().name)
-    catalog = Catalog(name)
+    names = sys.argv[1:] or [os.environ.get("AG2_MCP_TEST_TOOL", Path.cwd().name)]
+    catalog = Catalog(names)
     server = Server("context-discovery", on_list_tools=catalog.list_tools, on_call_tool=catalog.call_tool)
     async with stdio_server() as (read_stream, write_stream):
         await server.run(read_stream, write_stream, server.create_initialization_options())
