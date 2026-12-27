@@ -327,7 +327,7 @@ requires-dist = [
     { name = "a2a-sdk", marker = "extra == 'a2a'", specifier = ">=1.4.1,<2" },
     { name = "ag-ui-protocol", marker = "extra == 'ag-ui'", specifier = ">=1.0,<2" },
     { name = "ag2", extras = ["mcp"], marker = "extra == 'acp'" },
-    { name = "agent-client-protocol", marker = "extra == 'acp'", specifier = ">=1.1.0,<2" },
+    { name = "agent-client-protocol", marker = "extra == 'acp'", specifier = ">=1.2.0,<2" },
     { name = "aiobotocore", marker = "extra == 'bedrock'", specifier = ">=3.9.1,<4" },
     { name = "anthropic", marker = "extra == 'anthropic'", specifier = ">=2.17.0,<3" },
     { name = "anyio", specifier = ">=4.0.0,<5.0.0" },
@@ -586,7 +586,7 @@ types = [
 
 [[package]]
 name = "agent-client-protocol"
-version = "1.1.0"
+version = "1.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic", version = "2.13.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.15'" },
@@ -594,9 +594,9 @@ dependencies = [
     { name = "pydantic-core", version = "2.46.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.15'" },
     { name = "pydantic-core", version = "2.50.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.15'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1b/36/d3b373c96fbfe5dd76ad70b25826b2017cf5ffe61df2a19d85e5947c0d0c/agent_client_protocol-1.1.0.tar.gz", hash = "sha256:1ef6932a0d95aed6bed4fc9680ce78f3d552780b7fe4704722a177a1ea445040", size = 204148, upload-time = "2026-11-26T00:49:55.969Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/62/9d/f0747406b27b426c84a914f70e2561d9782feaf7c53981ce9ece07853e68/agent_client_protocol-1.2.0.tar.gz", hash = "sha256:bfb75257554e411e2a47ca9bbc093d4414b7b39ad00e4ab5d7631eeb945abc25", size = 253154, upload-time = "2026-12-27T19:38:53.63Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a9/d1/2566083a7bd351a19a68c767974167271c4cdb754443c3137fe14653deb2/agent_client_protocol-1.1.0-py3-none-any.whl", hash = "sha256:41c0860f28eee5dcc32c1e22d451008eb8280872dad5f938360a252021e52fd1", size = 134977, upload-time = "2026-11-26T00:49:54.504Z" },
+    { url = "https://files.pythonhosted.org/packages/8c/06/265d440b39de29cd92c43b5ffc1956a30e292ce1ca5ad239778033e3e7bc/agent_client_protocol-1.2.0-py3-none-any.whl", hash = "sha256:75dd74c64218eae11574c459299807b231a48d39efca4fbf4539bfaad1d82b82", size = 158060, upload-time = "2026-12-27T19:38:52.661Z" },
 ]
 
 [package.optional-dependencies]

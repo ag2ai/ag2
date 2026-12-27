@@ -18,12 +18,12 @@ import acp
 from acp import schema
 from acp.meta import CLIENT_METHODS
 
-from ag2.events.types import BinaryResult, ModelMessage
+from ag2.events.types import BinaryResult, ModelMessage, Usage
 from ag2.exceptions import HumanInputError
 
 from .dispatch import InOrderUpdates
 from .elicitation import resolve_elicitation_response
-from .mappers import block_text, block_to_files, map_session_update
+from .mappers import block_text, block_to_files, map_session_update, map_usage
 from .permissions import resolve_permission_option_id
 from .types import SessionUpdate
 
@@ -159,6 +159,7 @@ class BridgeState:
         self._turn_messages: list[str] = []
         self._current_message_id: str | None = None
         self._turn_files: list[BinaryResult] = []
+        self.turn_usage = Usage()
         self._turn_worked = False
         # Set when a tool served over the gateway asked a human and could not
         # reach one. The gateway runs each ``tools/call`` on the HTTP server's
@@ -175,6 +176,7 @@ class BridgeState:
         self._turn_messages = []
         self._current_message_id = None
         self._turn_files = []
+        self.turn_usage = Usage()
         self._turn_worked = False
         self.channel_failure = None
         self.channel_failed.clear()
@@ -213,6 +215,10 @@ class BridgeState:
 
     async def handle_update(self, update: SessionUpdate) -> None:
         """Route one ``session/update`` to the stream + accumulate agent output."""
+        if isinstance(update, schema.SessionUpdateTokenUsage):
+            # Only token_usage reports new usage. usage_update is a session snapshot.
+            self.turn_usage += map_usage(update.usage)
+            return
         if isinstance(update, schema.AgentMessageChunk):
             closed = self._add_message_text(block_text(update.content), update.message_id)
             if closed is not None and self.context is not None:
@@ -410,6 +416,9 @@ class ACPBridge(acp.Client):
         **kwargs: Any,
     ) -> schema.MessageMcpResponse:
         raise acp.RequestError.method_not_found(CLIENT_METHODS["mcp_message"])
+
+    async def quota_status_update(self, pools: list[schema.QuotaPool], **kwargs: Any) -> None:
+        """Quota snapshots are not token usage for this turn."""
 
     async def auth_status_update(
         self, state: str, accounts: list[schema.AuthAccount] | None = None, **kwargs: Any

@@ -39,7 +39,7 @@ from ag2.tools.schemas import ToolSchema
 from ag2.utils import CONFIGURED_PROMPT_CONTEXT_KEY
 
 from .bridge import make_bridge
-from .mappers import map_usage, text_block
+from .mappers import text_block
 from .session import ACPSession, new_prompt_blocks
 from .tool_gateway import GATEWAY_SERVER_NAME, ToolGateway, partition_tools
 from .transport import ACPTransportError
@@ -112,6 +112,7 @@ class ACPClient:
         return schema.ClientCapabilities(
             fs=schema.FileSystemCapabilities(read_text_file=True, write_text_file=True),
             terminal=bool(self.config.allow_terminal),
+            session=schema.ClientSessionCapabilities(token_usage=schema.TokenUsageCapabilities()),
             elicitation=_elicitation_capabilities(self.config.elicitation_policy),
         )
 
@@ -283,7 +284,7 @@ class ACPClient:
 
         return ModelResponse(
             message=reply,
-            usage=map_usage(response.usage if response is not None else None),
+            usage=state.turn_usage,
             files=state.turn_files,
             finish_reason=finish_reason,
             provider="acp",

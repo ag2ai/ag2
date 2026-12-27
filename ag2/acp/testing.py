@@ -235,7 +235,11 @@ class FakeACPConnection:
             return schema.PromptResponse(stop_reason="cancelled")
         for update in turn.updates:
             await self._client.session_update(session_id=session_id, update=update)
-        return schema.PromptResponse(stop_reason=turn.stop_reason, usage=turn.usage)
+        if turn.usage is not None:
+            await self._client.session_update(
+                session_id=session_id, update=schema.SessionUpdateTokenUsage(usage=turn.usage)
+            )
+        return schema.PromptResponse(stop_reason=turn.stop_reason)
 
 
 class _FakeConfigViews:
@@ -560,6 +564,7 @@ class _RecordingClientAdapter:
     create_elicitation: Callable[..., Coroutine[Any, Any, schema.CreateElicitationResponse]]
     complete_elicitation: Callable[..., Coroutine[Any, Any, None]]
     auth_status_update: Callable[..., Coroutine[Any, Any, None]]
+    quota_status_update: Callable[..., Coroutine[Any, Any, None]]
 
     def __init__(self, recorder: RecordingClient) -> None:
         self.recorder = recorder

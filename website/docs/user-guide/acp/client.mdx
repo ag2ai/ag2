@@ -283,6 +283,11 @@ async with agent.run("Add a healthcheck endpoint") as run:
 | available commands | `ACPAvailableCommands` |
 | question for the user | `ACPElicitation` (see [Questions the agent asks you](#questions-the-agent-asks-you-elicitation)) |
 
+With `agent-client-protocol` 1.2 or newer, AG2 asks the agent for `token_usage`
+updates and sums them for each turn in `#!python reply.response.usage`. Cached
+input is already part of the prompt count. Agents can report only a total or
+omit usage entirely. AG2 does not charge the session's cumulative usage to each turn.
+
 ## Your tools inside the CLI agent
 
 If the AG2 agent has tools, they are automatically served to the CLI agent

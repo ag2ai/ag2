@@ -60,7 +60,7 @@ class _EchoAgent:
     async def _unsupported(self, *args: object, **kwargs: object) -> Never:
         raise AssertionError("Unexpected request outside the single echo turn")
 
-    authenticate = auth_status = logout = _unsupported
+    authenticate = auth_status = quota_status = logout = _unsupported
     list_providers = set_provider = disable_provider = _unsupported
     list_sessions = load_session = resume_session = fork_session = _unsupported
     delete_session = archive_session = unarchive_session = close_session = _unsupported

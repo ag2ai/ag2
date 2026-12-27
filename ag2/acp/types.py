@@ -27,6 +27,7 @@ SessionUpdate: TypeAlias = (
     | schema.ConfigOptionUpdate
     | schema.SessionInfoUpdate
     | schema.UsageUpdate
+    | schema.SessionUpdateTokenUsage
     | schema.SessionUpdateNotice
     | schema.SessionUpdateCompactionUpdate
     | schema.SessionUpdateCompactionSummaryChunk

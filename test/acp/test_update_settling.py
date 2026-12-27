@@ -23,7 +23,7 @@ from acp import schema
 
 from ag2 import Agent
 from ag2.acp.testing import duplex_acp_config
-from ag2.events import ModelMessageChunk
+from ag2.events import ModelMessageChunk, Usage
 
 # Enough that unserialized handlers cannot plausibly stay in order by luck, and
 # small enough to stay fast.
@@ -44,8 +44,11 @@ class ChunkingAgent:
 
     def __init__(self, conn: acp.Client) -> None:
         self.conn = conn
+        self.report_usage = False
 
     async def initialize(self, **kwargs: Any) -> schema.InitializeResponse:
+        caps = kwargs.get("client_capabilities")
+        self.report_usage = caps is not None and caps.session is not None and caps.session.token_usage is not None
         return schema.InitializeResponse(
             protocol_version=acp.PROTOCOL_VERSION,
             agent_info=schema.Implementation(name="chunker", version="test"),
@@ -59,6 +62,10 @@ class ChunkingAgent:
             await self.conn.session_update(
                 session_id=session_id,
                 update=schema.AgentMessageChunk(content=schema.TextContentBlock(type="text", text=str(i % 10))),
+            )
+        if self.report_usage:
+            await self.conn.session_update(
+                session_id=session_id, update=schema.SessionUpdateTokenUsage(usage=schema.Usage(total_tokens=42))
             )
         return schema.PromptResponse(stop_reason="end_turn")
 
@@ -76,6 +83,7 @@ async def test_every_streamed_chunk_reaches_the_reply_in_order() -> None:
     # Compared whole rather than by length: a truncated tail and a reordered
     # middle both fail, and the digits say which one happened.
     assert reply.body == EXPECTED
+    assert reply.response.usage == Usage(total_tokens=42)
 
 
 @pytest.mark.asyncio

@@ -156,18 +156,15 @@ def _tool_call_result(content: list[ToolCallContent] | None, status: "schema.Too
 def map_usage(usage: schema.Usage | None) -> Usage:
     """Map an ACP ``Usage`` onto AG2's :class:`Usage` (absent -> empty).
 
-    ACP's ``inputTokens`` leaves out the cache: its ``totalTokens`` sums input,
-    output and both cache counts. ``Usage`` counts the whole input in
-    ``prompt_tokens`` (ADR 0036), so both cache counts are added to it here. A
-    reported total below the whole input plus output is not believed.
+    Since SDK 1.2, ``inputTokens`` includes the cache and ``outputTokens``
+    includes reasoning, as in ADR 0036. Only ``totalTokens`` is required.
     """
     if usage is None:
         return Usage()
-    prompt = usage.input_tokens + (usage.cached_read_tokens or 0) + (usage.cached_write_tokens or 0)
     return Usage(
-        prompt_tokens=prompt,
+        prompt_tokens=usage.input_tokens,
         completion_tokens=usage.output_tokens,
-        total_tokens=max(usage.total_tokens, prompt + usage.output_tokens),
+        total_tokens=max(usage.total_tokens, (usage.input_tokens or 0) + (usage.output_tokens or 0)),
         cache_read_input_tokens=usage.cached_read_tokens,
         cache_creation_input_tokens=usage.cached_write_tokens,
         thinking_tokens=usage.thought_tokens,
@@ -179,8 +176,8 @@ def map_session_update(update: SessionUpdate) -> BaseEvent | None:
 
     Returns ``None`` for variants with no meaningful AG2 representation
     (``user_message_chunk``, ``usage_update``, ``session_info_update``,
-    ``config_option_update``, a ``markdown`` plan update). ``usage_update`` is
-    handled out-of-band by the client via :func:`map_usage`.
+    ``config_option_update``, a ``markdown`` plan update). The client collects
+    ``token_usage`` separately for the turn's model response.
 
     ``prompt_suggestions_update``, ``cursor_update``, ``subagent_update``,
     ``session_message`` and ``session_message_chunk`` also return ``None``. An
@@ -222,10 +219,8 @@ def map_session_update(update: SessionUpdate) -> BaseEvent | None:
     if isinstance(update, schema.AvailableCommandsUpdate):
         return ACPAvailableCommands(commands=[c.name for c in update.available_commands])
 
-    # ``usage_update`` is consumed out-of-band by map_usage; anything else reaching
-    # here is a session update this version has no event for — say so rather than
-    # dropping it silently, so a protocol addition is visible in a debug log.
-    if not isinstance(update, schema.UsageUpdate):
+    # Neither a session snapshot nor a turn's token counts are standalone events.
+    if not isinstance(update, schema.UsageUpdate | schema.SessionUpdateTokenUsage):
         logger.debug("no AG2 event for ACP session update %r; ignored", getattr(update, "session_update", update))
     return None
 

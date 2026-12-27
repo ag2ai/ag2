@@ -23,6 +23,7 @@ from ag2.events import (
     ModelResponse,
     ToolCallEvent,
     ToolResultEvent,
+    Usage,
 )
 from ag2.events.tool_events import BuiltinToolCallEvent, BuiltinToolResultEvent, ToolResult
 from ag2.exceptions import HumanInputNotProvidedError, UnsupportedToolError
@@ -121,9 +122,38 @@ async def test_ask_streams_thoughts_tools_and_returns_text() -> None:
         await cfg.aclose()
 
     assert result.body == "done"
+    assert result.response.usage == Usage(prompt_tokens=3, completion_tokens=1, total_tokens=4)
     assert any(isinstance(e, ModelReasoning) and e.content == "planning" for e in seen)
     assert any(isinstance(e, BuiltinToolCallEvent) and e.name == "Echo" for e in seen)
     assert any(isinstance(e, BuiltinToolResultEvent) for e in seen)
+
+
+@pytest.mark.asyncio
+async def test_usage_sums_only_token_updates_for_the_current_turn() -> None:
+    snapshot = schema.UsageUpdate(used=10, size=100, cumulative_usage=schema.CumulativeUsage(total_tokens=90))
+    cfg = fake_acp_config(
+        ACPTurn(
+            updates=[
+                schema.SessionUpdateTokenUsage(
+                    model="a", usage=schema.Usage(input_tokens=6, output_tokens=2, total_tokens=8, cached_read_tokens=4)
+                ),
+                snapshot,
+                _text_update("first"),
+                schema.SessionUpdateTokenUsage(model="b", usage=schema.Usage(total_tokens=3)),
+            ]
+        ),
+        ACPTurn(updates=[_text_update("second"), snapshot]),
+    )
+    try:
+        first = await Agent("acp", config=cfg).ask("one")
+        second = await first.ask("two")
+    finally:
+        await cfg.aclose()
+
+    expected = Usage(prompt_tokens=6, completion_tokens=2, total_tokens=11, cache_read_input_tokens=4)
+    assert first.response.usage == expected
+    assert second.response.usage == Usage()
+    assert (await second.usage()).total == expected
 
 
 @pytest.mark.asyncio
