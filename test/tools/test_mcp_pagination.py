@@ -19,6 +19,7 @@ from ag2.events import ToolCallEvent, ToolResultEvent, ToolResultsEvent
 from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import MCPServerConfig, MCPToolkit
 from ag2.tools.toolkits.mcp_server.types import ProtocolMode
+from ag2.tools.types import FunctionToolSchema
 from test.tools.fixtures.mcp_http import Catalog, function_names, page, serve_mcp
 
 
@@ -49,6 +50,46 @@ async def test_discovers_all_pages_and_caches_the_complete_catalog(
 
     assert [function_names(schemas) for schemas in (first, concurrent, cached)] == [names + ["last"]] * 3
     assert catalog.cursors == [None, "opaque:/page+two=", ""]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "search_schema"), [("legacy", {"type": "object"}), ("auto", {})])
+async def test_discovery_preserves_output_schemas_without_calling_tools(
+    context: Context, mode: ProtocolMode, search_schema: dict[str, str]
+) -> None:
+    first = page("lookup", "hidden", next_cursor="next")
+    first.tools[0].output_schema = {"title": "Record", "type": "object"}
+    second = page("blocked", "search")
+    # Only the modern protocol accepts an empty output schema.
+    second.tools[1].output_schema = search_schema
+    catalog = Catalog({None: first, "next": second})
+    allowed = ["lookup", "search", "blocked"]
+    async with serve_mcp(catalog.server) as url:
+        toolkit = MCPToolkit(
+            MCPServerConfig(
+                server_url=url,
+                protocol_mode=mode,
+                allowed_tools=allowed,
+                blocked_tools=["blocked"],
+                tool_name_prefix="remote_",
+            )
+        )
+        lookup, search = await toolkit.schemas(context)
+
+        catalog.pages = {None: page("lookup", "search")}
+        allowed.remove("search")
+        [refreshed] = await toolkit.schemas(context)
+
+    assert catalog.calls == []
+    assert catalog.cursors == [None, "next", None]
+    assert isinstance(lookup, FunctionToolSchema)
+    assert isinstance(search, FunctionToolSchema)
+    assert isinstance(refreshed, FunctionToolSchema)
+    assert lookup.function.name == refreshed.function.name == "remote_lookup"
+    assert lookup.function.output_schema == {"title": "Record", "type": "object"}
+    assert search.function.name == "remote_search"
+    assert search.function.output_schema == search_schema
+    assert refreshed.function.output_schema is None
 
 
 @pytest.mark.asyncio

@@ -63,8 +63,14 @@ async def test_tool_registered_from_http_mcp_server(context: Context) -> None:
 
 
 @pytest.mark.asyncio
-async def test_mcp_tool_result_is_returned_to_agent() -> None:
-    catalog = Catalog({None: page("echo")}, CallToolResult(content=[TextContent(type="text", text="hello world")]))
+@pytest.mark.parametrize("declared", [False, True])
+async def test_mcp_tool_result_is_returned_to_agent(declared: bool) -> None:
+    listing = page("echo")
+    response = CallToolResult(content=[TextContent(type="text", text="hello world")])
+    if declared:
+        listing.tools[0].output_schema = {"type": "object", "properties": {"count": {"type": "integer"}}}
+        response.structured_content = {"count": 2}
+    catalog = Catalog({None: listing}, response)
     call = ToolCallEvent(name="echo")
     tracking = TrackingConfig(TestConfig(call, "done"))
     async with serve_mcp(catalog.server) as url:
@@ -73,7 +79,10 @@ async def test_mcp_tool_result_is_returned_to_agent() -> None:
 
     assert result.body == "done"
     assert catalog.calls == [("echo", {})]
-    _, follow_up = tracking.calls
+    initial, follow_up = tracking.calls
+    [schema] = initial.tools
+    assert isinstance(schema, FunctionToolSchema)
+    assert schema.function.output_schema == listing.tools[0].output_schema
     assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, "hello world")])
 
 
@@ -116,9 +125,12 @@ async def test_prefixes_keep_two_servers_exposing_the_same_tool_name_apart() -> 
 
 
 @pytest.mark.asyncio
-async def test_an_mcp_error_result_is_not_reported_as_success() -> None:
+@pytest.mark.parametrize("output_schema", [None, {"type": "object"}])
+async def test_an_mcp_error_result_is_not_reported_as_success(output_schema: dict[str, str] | None) -> None:
     failure = CallToolResult(isError=True, content=[TextContent(type="text", text="lookup failed")])
-    catalog = Catalog({None: page("search")}, failure)
+    listing = page("search")
+    listing.tools[0].output_schema = output_schema
+    catalog = Catalog({None: listing}, failure)
     async with serve_mcp(catalog.server) as url:
         result = await run_tool(MCPToolkit(url), ToolCallEvent(name="search"))
 
