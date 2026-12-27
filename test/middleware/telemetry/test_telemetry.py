@@ -445,6 +445,13 @@ def test_describe_reports_tool_result_cap() -> None:
 
 @pytest.mark.asyncio
 class TestToolSpans:
+    async def test_only_delegation_fields_are_exported_from_result_metadata(self, trace: _Trace) -> None:
+        outcome = {"ag2.subagent.name": "worker", "ag2.subagent.status": "completed"}
+        attrs = await _record_result(trace, ToolResult("ok", metadata={**outcome, "private": "do-not-export"}))
+
+        assert attrs == IsPartialDict(outcome)
+        assert all("do-not-export" not in span.to_json() for span in trace.exporter.get_finished_spans())
+
     @pytest.mark.parametrize("explicit_capture", [True, False], ids=["explicit", "default"])
     async def test_function_call_metadata_and_content(self, trace: _Trace, explicit_capture: bool) -> None:
         def greet(name: str) -> str:

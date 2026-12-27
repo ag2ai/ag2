@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from fast_depends.use import SerializerCls
+from fast_depends.library.serializer import SerializerProto
 
 from ag2 import TextInput
 from ag2.config.ollama.mappers import convert_messages
@@ -12,11 +12,11 @@ from test.config._helpers import status_model_inputs
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("persist", [False, True])
-async def test_status_follows_the_tool_result_in_ollama(persist: bool) -> None:
+async def test_status_follows_the_tool_result_in_ollama(persist: bool, serializer: SerializerProto) -> None:
     messages = await status_model_inputs(TextInput("saved"), persist=persist)
 
     status = {"role": "user", "content": "saved"}
-    assert convert_messages([], list(messages), SerializerCls) == [
+    assert convert_messages([], messages, serializer) == [
         {"role": "user", "content": "start"},
         *([status] if persist else []),
         {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "echo", "arguments": {}}}]},

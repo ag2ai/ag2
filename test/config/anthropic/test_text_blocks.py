@@ -34,8 +34,4 @@ async def test_no_text_the_provider_sent_is_lost(context: Context, streaming: bo
     response = await call_with_mocked_response(reply, context, streaming=streaming)
 
     assert response.content == "".join(parts)
-    if len(parts) == 1:
-        assert isinstance(response.message, ModelMessage)
-    else:
-        assert isinstance(response.message, MultipartModelMessage)
-        assert response.message.parts == parts
+    assert response.message == (ModelMessage(parts[0]) if len(parts) == 1 else MultipartModelMessage(parts))

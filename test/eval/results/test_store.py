@@ -14,6 +14,8 @@ import json
 from collections.abc import Sequence
 from pathlib import Path
 
+from dirty_equals import IsPartialDict
+
 from ag2.eval import (
     Feedback,
     RunResult,
@@ -108,10 +110,12 @@ class TestTaskSerialization:
     def test_inputs_and_reference_outputs_passthrough(self) -> None:
         data = to_dict(_make_result())
         [task] = data["tasks"]
-        assert task["inputs"] == {"input": "Tokyo?"}
-        assert task["reference_outputs"] == {"city": "Tokyo"}
-        assert task["tags"] == ["happy-path"]
-        assert task["metadata"] == {"difficulty": "easy"}
+        assert task == IsPartialDict({
+            "inputs": {"input": "Tokyo?"},
+            "reference_outputs": {"city": "Tokyo"},
+            "tags": ["happy-path"],
+            "metadata": {"difficulty": "easy"},
+        })
 
     def test_exception_serialized_with_type_and_message(self) -> None:
         data = to_dict(_make_result(exception=ValueError("kaboom")))
@@ -180,21 +184,21 @@ class TestAggregates:
     def test_pass_rate_reflects_boolean_feedback(self) -> None:
         result = _make_result(feedback=(Feedback(key="ok", score=True),))
         data = to_dict(result)
-        assert data["aggregates"]["pass_rate"] == {"ok": 1.0}
+        assert data["aggregates"] == IsPartialDict({"pass_rate": {"ok": 1.0}})
 
     def test_value_counts_reflects_categorical_feedback(self) -> None:
         result = _make_result(feedback=(Feedback(key="end", value="completed"),))
         data = to_dict(result)
-        assert data["aggregates"]["value_counts"] == {"end": {"completed": 1}}
+        assert data["aggregates"] == IsPartialDict({"value_counts": {"end": {"completed": 1}}})
 
     def test_budget_violations_counted(self) -> None:
         result = _make_result(budget_violation=True)
         data = to_dict(result)
-        assert data["aggregates"]["budget_violations"] == 1
+        assert data["aggregates"] == IsPartialDict({"budget_violations": 1})
 
     def test_aggregate_tokens_shape(self) -> None:
         data = to_dict(_make_result())
-        assert set(data["aggregates"]["tokens"].keys()) == {"input", "output", "total"}
+        assert data["aggregates"] == IsPartialDict({"tokens": {"input": 0, "output": 0, "total": 0}})
 
 
 class TestRoundTrip:
@@ -223,8 +227,7 @@ class TestRoundTrip:
 
         assert written == target
         data = json.loads(target.read_text(encoding="utf-8"))
-        assert data["run_id"] == "test-run"
-        assert data["schema_version"] == "0.2"
+        assert data == IsPartialDict({"run_id": "test-run", "schema_version": "0.2"})
 
     def test_a_loaded_run_keeps_the_version_it_was_written_with(self, tmp_path: Path) -> None:
         """Token counts under 0.1 predate accounting reading ``UsageEvent``.
@@ -281,4 +284,5 @@ class TestTraceRefSerialization:
 
         loaded = load_run(target)
 
-        assert loaded.tasks[0].trace_ref == ref
+        [task] = loaded.tasks
+        assert task.trace_ref == ref

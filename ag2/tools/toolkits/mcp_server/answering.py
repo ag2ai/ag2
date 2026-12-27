@@ -62,6 +62,7 @@ from ag2.events import (
     ModelRequest,
     TextInput,
 )
+from ag2.exceptions import HumanInputError
 from ag2.hitl import ElicitationPolicy
 from ag2.stream import MemoryStream
 from ag2.utils import MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY
@@ -146,12 +147,13 @@ class InputRequestAnswerer:
     agent's human and the agent's model both are.
     """
 
-    __slots__ = ("_policy", "_context", "_server")
+    __slots__ = ("_policy", "_context", "_server", "human_error")
 
     def __init__(self, policy: MCPAnswerPolicy, context: Context, *, server: str) -> None:
         self._policy = policy
         self._context = context
         self._server = server
+        self.human_error: HumanInputError | None = None
 
     def session_kwargs(self) -> dict[str, Any]:
         """The ``ClientSession`` callbacks for the enabled request types, and only those.
@@ -174,9 +176,9 @@ class InputRequestAnswerer:
     ) -> ElicitResult | ErrorData:
         """Put a server's question to the agent's own human.
 
-        A ``HumanInputError`` is deliberately **not** caught: an absent channel is
-        not a refusal, and reporting it as one would hand the server a decline
-        the operator never made.
+        A ``HumanInputError`` is not a refusal. Retain the local failure for
+        the duration of this call: the legacy back-channel converts callback
+        exceptions to protocol errors, which the peer can return as tool data.
         """
         if self._policy.elicitation != "ask":
             return _declined()
@@ -188,7 +190,12 @@ class InputRequestAnswerer:
         if not isinstance(properties, dict):
             return _declined()
         request = MCPElicitationRequest(params.message, server=self._server, params=params)
-        reply = await self._context.ask_message(request)
+        try:
+            reply = await self._context.ask_message(request)
+        except HumanInputError as exc:
+            self.human_error = exc
+            raise
+
         if isinstance(reply, _MCPFormMessage):
             result = reply.result
             if result.action != "accept":

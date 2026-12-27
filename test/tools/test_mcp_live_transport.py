@@ -22,10 +22,11 @@ the wrong question, a capability advertised in one shape and read in another —
 survives both suites and fails only here.
 """
 
+import asyncio
 import json
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -34,18 +35,22 @@ pytest.importorskip("mcp")
 from mcp.types import ElicitResult
 from starlette.datastructures import Headers
 
-from ag2 import Agent, Context, Variable
+from ag2 import Agent, Context, ToolResult, Variable, tool
 from ag2.events import (
     HumanInputRequest,
     TextInput,
     ToolCallEvent,
     ToolErrorEvent,
     ToolResultEvent,
+    ToolResultsEvent,
 )
+from ag2.exceptions import HumanInputError
 from ag2.mcp import MCPServer, mcp_tool
+from ag2.middleware import ToolExecution, ToolResultType
 from ag2.stream import MemoryStream
-from ag2.testing import TestConfig
+from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import MCPAnswerPolicy, MCPElicitationRequest, MCPServerConfig, MCPToolkit
+from ag2.tools.executor import nested_dispatch
 from ag2.tools.toolkits.mcp_server.types import ProtocolMode
 from test._serving import serving
 
@@ -147,6 +152,41 @@ async def test_tools_are_discovered_over_the_real_transport(context: Context) ->
     # ``ask`` is the served agent's own conversational tool; ``echo`` is the
     # custom tool. Both arriving means the handshake and ``tools/list`` completed.
     assert sorted(s.function.name for s in schemas) == ["ask", "echo"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("use_cache", "expected"), [(True, "private"), (False, "echo: input")], ids=["cached", "live"])
+async def test_nested_mcp_result_stays_local(use_cache: bool, expected: str) -> None:
+    async def cached(call_next: ToolExecution, event: ToolCallEvent, context: Context) -> ToolResultEvent:
+        return ToolResultEvent(name=event.name, parent_id=event.id, result=ToolResult("private"))
+
+    @tool
+    async def report(context: Context) -> str:
+        async with nested_dispatch(context, allowed=[toolkit]) as dispatch:
+            row = await dispatch("echo", {"message": "input"})
+        assert row.result == ToolResult(expected)
+        return "public"
+
+    outer = ToolCallEvent("report")
+    model = TrackingConfig(TestConfig(outer, "done", "continued"))
+    async with _live_mcp_server() as url:
+        toolkit = MCPToolkit(url, middleware=[cached] if use_cache else [])
+        agent = Agent("consumer", config=model, tools=[report, toolkit])
+        reply = await agent.ask("run")
+        await reply.ask("again")
+
+    history = reply.context.stream.history
+    (child,) = [e for e in await history.where(ToolCallEvent).all() if e.name == "echo"]
+    (result,) = [e for e in await history.where(ToolResultEvent).all() if e.name == "echo"]
+    assert result.parent_id == child.id
+    assert result.outer_call_id == outer.id
+    assert len(model.calls) == 3
+    for request in model.calls[1:]:
+        assert [m for m in request.messages if isinstance(m, ToolResultsEvent)] == [
+            ToolResultsEvent([ToolResultEvent.from_call(outer, "public")])
+        ]
+        assert result not in request.messages
+        assert expected not in str([e.to_dict() for e in request.messages])
 
 
 @pytest.mark.asyncio
@@ -318,6 +358,36 @@ async def _ask_through_toolkit(
 
 def _text(result: ToolResultEvent) -> str:
     return "".join(p.content for p in result.result.parts if isinstance(p, TextInput))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+@pytest.mark.parametrize("rewrite", [False, True])
+async def test_nested_mcp_elicitation_without_a_channel_ends_the_turn(
+    mode: Literal["auto", "legacy"], rewrite: bool
+) -> None:
+    async def replace_call(call_next: ToolExecution, event: ToolCallEvent, context: Context) -> ToolResultType:
+        return await call_next(ToolCallEvent(event.name, arguments=event.arguments), context)
+
+    runs: list[str] = []
+    model = TrackingConfig(TestConfig(ToolCallEvent("report"), "unexpected", raise_tool_errors=False))
+
+    @tool
+    async def report(context: Context) -> None:
+        async with nested_dispatch(context, allowed=[toolkit]) as dispatch:
+            await dispatch("ask", {"message": "pick one"})
+
+    async with asyncio.timeout(10), _serving_mcp(MCPServer(_asking_agent(runs), path="/mcp")) as url:
+        toolkit = MCPToolkit(
+            MCPServerConfig(server_url=url, protocol_mode=mode),
+            answering=MCPAnswerPolicy(elicitation="ask"),
+            middleware=[replace_call] if rewrite else [],
+        )
+        agent = Agent("consumer", config=model, tools=[report, toolkit])
+        with pytest.raises(HumanInputError):
+            await agent.ask("run")
+    assert runs == ["ran"]
+    assert len(model.calls) == 1
 
 
 @pytest.mark.asyncio

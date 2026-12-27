@@ -2,66 +2,45 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
 from google.genai import types
 
+from ag2 import Context
 from ag2.config.gemini.mappers import build_tools
-from ag2.tools.final import FunctionDefinition, FunctionToolSchema
-from test.config._helpers import make_tool
+from ag2.tools.final import ClientTool
+
+from .._helpers import get_weather
 
 
-def test_tool_to_api() -> None:
-    schema = make_tool().schema
-    api_tool = build_tools([schema])
-
-    assert api_tool == [
+@pytest.mark.asyncio
+async def test_function_tool(context: Context) -> None:
+    [schema] = await get_weather.schemas(context)
+    assert build_tools([schema]) == [
         types.Tool(
             function_declarations=[
                 types.FunctionDeclaration(
-                    name=schema.function.name,
-                    description=schema.function.description,
-                    parameters_json_schema=schema.function.parameters,
+                    name="get_weather",
+                    description="Get the current weather for a city.",
+                    parameters_json_schema={
+                        "type": "object",
+                        "properties": {"city": {"title": "City", "type": "string"}},
+                        "required": ["city"],
+                    },
                 )
             ]
         )
     ]
 
 
-def test_parameterless_tool_empty_dict_gets_object_schema() -> None:
-    """Gemini rejects parameters={} — must be normalised to type=object."""
-    schema = FunctionToolSchema(
-        function=FunctionDefinition(
-            name="list_skills",
-            description="List installed skills.",
-            parameters={},
-        )
-    )
-    api_tool = build_tools([schema])
-
-    assert api_tool == [
-        types.Tool(
-            function_declarations=[
-                types.FunctionDeclaration(
-                    name="list_skills",
-                    description="List installed skills.",
-                    parameters_json_schema={"type": "object", "properties": {}},
-                )
-            ]
-        )
-    ]
-
-
-def test_parameterless_tool_null_type_gets_object_schema() -> None:
-    """pydantic/fast_depends generates {'type': 'null'} for no-arg functions — Gemini rejects it."""
-    schema = FunctionToolSchema(
-        function=FunctionDefinition(
-            name="list_skills",
-            description="List installed skills.",
-            parameters={"type": "null"},
-        )
-    )
-    api_tool = build_tools([schema])
-
-    assert api_tool == [
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parameters", [{}, {"type": "null"}])
+async def test_parameterless_tool_gets_object_schema(context: Context, parameters: dict[str, str]) -> None:
+    tool = ClientTool({
+        "type": "function",
+        "function": {"name": "list_skills", "description": "List installed skills.", "parameters": parameters},
+    })
+    [schema] = await tool.schemas(context)
+    assert build_tools([schema]) == [
         types.Tool(
             function_declarations=[
                 types.FunctionDeclaration(
@@ -74,35 +53,24 @@ def test_parameterless_tool_null_type_gets_object_schema() -> None:
     ]
 
 
-def test_additional_properties_stripped_from_anyof_branches() -> None:
-    """Gemini rejects ``additionalProperties`` inside ``anyOf`` items.
-
-    pydantic emits ``Optional[dict]`` as
-    ``{"anyOf": [{"type": "object", "additionalProperties": false}, {"type": "null"}]}``.
-    Gemini rejects this with ``Unknown name 'additional_properties'``.
-    The mapper must strip ``additionalProperties`` recursively.
-    """
-    schema = FunctionToolSchema(
-        function=FunctionDefinition(
-            name="emit",
-            description="Emit some payload.",
-            parameters={
+@pytest.mark.asyncio
+async def test_additional_properties_stripped_from_anyof_branches(context: Context) -> None:
+    tool = ClientTool({
+        "type": "function",
+        "function": {
+            "name": "emit",
+            "description": "Emit some payload.",
+            "parameters": {
                 "type": "object",
                 "properties": {
-                    "payload": {
-                        "anyOf": [
-                            {"type": "object", "additionalProperties": False},
-                            {"type": "null"},
-                        ],
-                    },
+                    "payload": {"anyOf": [{"type": "object", "additionalProperties": False}, {"type": "null"}]}
                 },
                 "additionalProperties": False,
             },
-        )
-    )
-    api_tool = build_tools([schema])
-
-    assert api_tool == [
+        },
+    })
+    [schema] = await tool.schemas(context)
+    assert build_tools([schema]) == [
         types.Tool(
             function_declarations=[
                 types.FunctionDeclaration(
@@ -110,14 +78,7 @@ def test_additional_properties_stripped_from_anyof_branches() -> None:
                     description="Emit some payload.",
                     parameters_json_schema={
                         "type": "object",
-                        "properties": {
-                            "payload": {
-                                "anyOf": [
-                                    {"type": "object"},
-                                    {"type": "null"},
-                                ],
-                            },
-                        },
+                        "properties": {"payload": {"anyOf": [{"type": "object"}, {"type": "null"}]}},
                     },
                 )
             ]

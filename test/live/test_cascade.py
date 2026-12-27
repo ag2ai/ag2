@@ -10,6 +10,7 @@ from typing import Any, Self
 
 import pytest
 
+from ag2 import Agent
 from ag2.annotations import Context
 from ag2.config import LLMClient, ModelConfig, ModelProvider
 from ag2.context import ConversationContext
@@ -39,6 +40,7 @@ from ag2.live.stt import STTConfig, VoiceInput
 from ag2.stream import MemoryStream
 from ag2.testing import Gate, TestConfig, TrackingConfig
 from ag2.tools import tool
+from ag2.tools.executor import nested_dispatch
 from ag2.tools.types import ClientTool
 
 SAMPLE_RATE = 24000
@@ -532,6 +534,51 @@ class TestHalfDuplex:
 
 @pytest.mark.asyncio
 class TestLiveAgentIntegration:
+    async def test_nested_calls_stay_out_of_model_inputs(self) -> None:
+        @tool
+        def lookup(key: str) -> str:
+            return f"private {key}"
+
+        @tool
+        async def report(context: Context) -> str:
+            async with nested_dispatch(context, allowed=[lookup]) as dispatch:
+                row = await dispatch("lookup", {"key": "argument"})
+            assert row.result.parts == [TextInput("private argument")]
+            return "public"
+
+        outer = ToolCallEvent("report")
+        model = TrackingConfig(TestConfig(outer, "done"))
+        agent = LiveAgent("voice", config=cascade(model, FakeSTT(), FakeTTS()), tools=[lookup, report])
+        async with agent.run() as context, context.stream.get(SynthesizedAudioEvent) as spoken:
+            await speak_one_turn(context)
+            await asyncio.wait_for(spoken, timeout=1)
+
+        _, second = model.calls
+        assert [e for e in second.messages if isinstance(e, (ToolCallEvent, ToolResultEvent))] == [
+            outer,
+            ToolResultEvent.from_call(outer, "public"),
+        ]
+
+    async def test_nested_delegation_is_observed_but_not_replayed_to_the_cascade(self) -> None:
+        delegate = Agent("research", config=TestConfig("private-result")).as_tool(description="Research")
+
+        @tool
+        async def report(context: Context) -> str:
+            async with nested_dispatch(context, allowed=[delegate]) as dispatch:
+                await dispatch(delegate.name, {"objective": "private-objective"})
+            return "public"
+
+        model = TrackingConfig(TestConfig(ToolCallEvent("report"), "done"))
+        agent = LiveAgent("voice", config=cascade(model, FakeSTT(), FakeTTS()), tools=[delegate, report])
+        async with agent.run() as context, context.stream.get(SynthesizedAudioEvent) as spoken:
+            await speak_one_turn(context)
+            await asyncio.wait_for(spoken, timeout=2)
+        _, second = model.calls
+        history = str([event.to_dict() for event in await context.stream.history.get_events()])
+        assert "private-result" in history and "private-objective" in history
+        sent = str([event.to_dict() for event in second.messages])
+        assert "public" in sent and "private-" not in sent
+
     async def test_next_utterance_replays_mixed_tool_batch_without_handoff(self) -> None:
         @tool(name="local")
         def local_tool() -> str:

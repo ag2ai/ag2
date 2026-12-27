@@ -4,6 +4,7 @@
 
 import asyncio
 import logging
+from importlib.util import find_spec
 from typing import Any
 
 import pytest
@@ -12,6 +13,8 @@ from acp import schema
 from ag2 import Agent, Context
 from ag2.acp import MCPCapabilityError
 from ag2.acp.testing import ACPTurn, FakeACPConfig, fake_acp_config
+from ag2.eval import Suite, run_agent
+from ag2.eval.scorers import final_answer_matches, tool_called
 from ag2.events import (
     BaseEvent,
     ModelMessage,
@@ -747,6 +750,36 @@ async def test_function_tools_are_exposed_and_callable_over_mcp() -> None:
     # the gateway itself was advertised to the agent via session/new
     (gateway_server,) = [s for s in observed["mcp_servers"] if s.name == "ag2"]
     assert gateway_server.url.startswith("http://127.0.0.1:")
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    find_spec("opentelemetry") is None or find_spec("opentelemetry.sdk") is None, reason="run_agent needs ag2[tracing]"
+)
+@pytest.mark.parametrize("final", [False, True])
+async def test_eval_keeps_the_answer_after_a_gateway_tool_call(final: bool) -> None:
+    def add(a: int, b: int) -> ToolResult:
+        """Add two integers."""
+        return ToolResult(str(a + b), final=final)
+
+    async def drive_mcp() -> None:
+        async with gateway_client(cfg) as client:
+            result = await client.call_tool("add", {"a": 2, "b": 3})
+            assert tool_result_text(result) == "5"
+
+    # ACP treats even final tool results as ordinary output. The subsequent
+    # model answer must not be subject to the 8192-character tool result cap.
+    answer = "x" * 9000
+    cfg = fake_acp_config(ACPTurn(updates=[_text_update(answer)], on_prompt=drive_mcp), permission_policy="auto")
+    suite = Suite.from_list([{"inputs": {"input": "Add 2 and 3"}, "reference_outputs": {"answer": answer}}])
+    async with cfg:
+        agent = Agent("acp", config=cfg, tools=[add])
+        run = await run_agent(suite, agent=agent, scorers=[tool_called("add"), final_answer_matches()])
+
+    [task] = run.tasks
+    called, matched = task.feedback
+    assert called.score is True
+    assert matched.score is True
 
 
 @pytest.mark.asyncio

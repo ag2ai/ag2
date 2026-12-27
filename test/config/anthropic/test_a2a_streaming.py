@@ -16,7 +16,7 @@ from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueueLegacy
 from a2a.types import SendMessageRequest, TaskArtifactUpdateEvent, TaskState, TaskStatusUpdateEvent
 
-from ag2 import Agent, Context, MemoryStream
+from ag2 import Agent, Context
 from ag2.a2a import A2AConfig, A2AServer, build_card
 from ag2.a2a.executor import AgentExecutor
 from ag2.a2a.mappers.messages import build_user_message
@@ -112,7 +112,7 @@ def _lookup() -> str:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("edited", ["Edited.", ""], ids=["rewrite", "remove"])
-async def test_middleware_edit_is_applied_before_client_tool_handoff(edited: str) -> None:
+async def test_middleware_edit_is_applied_before_client_tool_handoff(context: Context, edited: str) -> None:
     upstream = TestConfig(
         ModelMessageChunk("Paused. "),
         ModelMessage("Paused. "),
@@ -124,7 +124,7 @@ async def test_middleware_edit_is_applied_before_client_tool_handoff(edited: str
         ),
     )
     lookup = tool(name="lookup")(_lookup)
-    schemas = await lookup.schemas(Context(stream=MemoryStream()))
+    schemas = await lookup.schemas(context)
     message = build_user_message([TextInput("Question")], tool_schemas=schemas)
     request = RequestContext(ServerCallContext(), request=SendMessageRequest(message=message))
     queue = EventQueueLegacy()

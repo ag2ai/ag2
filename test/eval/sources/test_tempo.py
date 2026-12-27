@@ -11,7 +11,7 @@ a running Tempo. A live integration check lives in the agent_judge tryout.
 import httpx
 import pytest
 
-from ag2.eval.sources.tempo import TempoTraceSource
+from ag2.eval import TempoTraceSource, TraceRef
 from ag2.events import ToolCallEvent
 
 _TRACE_DOC = {
@@ -65,11 +65,9 @@ async def test_tempo_lists_and_loads_traces() -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
         source = TempoTraceSource("http://tempo:3200", client=client)
 
-        refs = [ref async for ref in source.list()]
-        assert [r.trace_id for r in refs] == ["abc123"]
-        assert refs[0].metadata["root_service"] == "weather"
+        [ref] = [ref async for ref in source.list()]
+        assert ref == TraceRef("abc123", metadata={"root_service": "weather", "root_span": None})
 
-        trace = await source.load(refs[0])
-        assert [c.name for c in trace.events_of(ToolCallEvent)] == ["get_weather"]
-        assert trace.events_of(ToolCallEvent)[0].arguments == '{"city": "Paris"}'
+        trace = await source.load(ref)
+        assert [(c.name, c.arguments) for c in trace.events_of(ToolCallEvent)] == [("get_weather", '{"city": "Paris"}')]
         assert trace.duration_ms == 300

@@ -2,87 +2,72 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-import json
-
 import httpx2
 import pytest
-from fast_depends.use import SerializerCls
+from dirty_equals import IsPartialDict
 
-from ag2 import Context, MemoryStream
-from ag2.config.openai import OpenAIClient
-from ag2.events import ModelRequest, TextInput
-from ag2.tools import tool
+from ag2 import Agent, Context, tool
+from ag2.events import ModelMessage
+from ag2.exceptions import UnsupportedToolError
+
+from ._helpers import MockAPI, ask_client, chat_config, completion
 
 
-def _capturing_client(captured: dict[str, object]) -> httpx2.AsyncClient:
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        captured["body"] = json.loads(request.content)
-        return httpx2.Response(
-            200,
-            json={
-                "id": "c1",
-                "object": "chat.completion",
-                "created": 0,
-                "model": "gpt-4o",
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": "ok"},
-                        "finish_reason": "stop",
-                    }
-                ],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-            },
-        )
-
-    return httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+@tool(description="Get weather")
+def get_weather(city: str) -> str:
+    return f"Sunny in {city}"
 
 
 @pytest.mark.asyncio
-async def test_empty_tools_omits_tools_field() -> None:
-    captured: dict[str, object] = {}
-    client = OpenAIClient(
-        api_key="test",
-        http_client=_capturing_client(captured),
-        create_options={"model": "gpt-4o"},
-    )
-
-    await client(
-        messages=[ModelRequest([TextInput("capital of France?")])],
-        context=Context(stream=MemoryStream()),
-        tools=[],
-        response_schema=None,
-        serializer=SerializerCls,
-    )
-
-    assert "tools" not in captured["body"]
+async def test_empty_tools_omits_tools_field(context: Context) -> None:
+    api = MockAPI(httpx2.Response(200, json=completion()))
+    result = await ask_client(chat_config(api).create(), context)
+    assert result.message == ModelMessage("ok")
+    assert "tools" not in api.body
 
 
 @pytest.mark.asyncio
-async def test_non_empty_tools_serialized() -> None:
-    captured: dict[str, object] = {}
-    context = Context(stream=MemoryStream())
+async def test_function_schema_call_and_result_round_trip() -> None:
+    call = {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}
+    assistant = {"role": "assistant", "content": None, "tool_calls": [call]}
+    payload = completion(choices=[{"index": 0, "message": assistant, "finish_reason": "tool_calls"}])
+    api = MockAPI(httpx2.Response(200, json=payload), httpx2.Response(200, json=completion("It is sunny.")))
+    agent = Agent("weather", config=chat_config(api), tools=[get_weather])
+    reply = await agent.ask("Weather?")
+    assert reply.body == "It is sunny."
+    first, second = api.bodies
+    assert first == IsPartialDict({
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"title": "City", "type": "string"}},
+                        "required": ["city"],
+                        "additionalProperties": False,
+                    },
+                },
+            }
+        ]
+    })
+    assert second == IsPartialDict({
+        "messages": [
+            {"role": "system", "content": ""},
+            {"role": "user", "content": "Weather?"},
+            assistant,
+            {"role": "tool", "tool_call_id": "call_1", "content": "Sunny in Paris"},
+        ]
+    })
 
-    @tool(description="Get weather")
-    def get_weather(city: str) -> str:
-        return f"Weather in {city}"
 
-    [weather_schema] = await get_weather.schemas(context)
-
-    client = OpenAIClient(
-        api_key="test",
-        http_client=_capturing_client(captured),
-        create_options={"model": "gpt-4o"},
-    )
-
-    await client(
-        messages=[ModelRequest([TextInput("weather?")])],
-        context=context,
-        tools=[weather_schema],
-        response_schema=None,
-        serializer=SerializerCls,
-    )
-
-    tools = captured["body"]["tools"]
-    assert isinstance(tools, list)
-    assert [t["function"]["name"] for t in tools] == ["get_weather"]
+@pytest.mark.asyncio
+async def test_non_function_call_rejected(context: Context) -> None:
+    call = {"id": "call_1", "type": "custom", "custom": {"name": "draw", "input": "a square"}}
+    msg = {"role": "assistant", "tool_calls": [call]}
+    payload = completion(choices=[{"index": 0, "message": msg, "finish_reason": "tool_calls"}])
+    api = MockAPI(httpx2.Response(200, json=payload))
+    with pytest.raises(UnsupportedToolError, match="custom.*openai-completions"):
+        await ask_client(chat_config(api).create(), context)

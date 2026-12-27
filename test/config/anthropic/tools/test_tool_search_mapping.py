@@ -2,34 +2,33 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import Literal
+
+import pytest
+
+from ag2 import Context
 from ag2.config.anthropic.mappers import tool_to_api
-from ag2.tools.builtin.tool_search import ToolSearchToolSchema
-from ag2.tools.final.function_tool import FunctionDefinition, FunctionToolSchema
+from ag2.tools import tool
+from ag2.tools.builtin.tool_search import ToolSearchTool
 
 
-def test_deferred_function_emits_defer_loading():
-    schema = FunctionToolSchema(
-        function=FunctionDefinition(name="get_weather", description="d", parameters={"type": "object"}),
-        defer_loading=True,
-    )
-    result = tool_to_api(schema)
-    assert result["name"] == "get_weather"
-    assert result["defer_loading"] is True
+def get_weather() -> str:
+    """Current weather."""
+    return "Sunny"
 
 
-def test_non_deferred_function_omits_defer_loading():
-    schema = FunctionToolSchema(
-        function=FunctionDefinition(name="get_weather", description="d", parameters={"type": "object"}),
-    )
-    result = tool_to_api(schema)
-    assert "defer_loading" not in result
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["regex", "bm25"])
+async def test_search_defers_only_its_members(context: Context, mode: Literal["regex", "bm25"]) -> None:
+    weather = tool(get_weather)
+    search, deferred = await ToolSearchTool(weather, mode=mode).schemas(context)
+    [eager] = await weather.schemas(context)
 
-
-def test_tool_search_regex_type():
-    result = tool_to_api(ToolSearchToolSchema(mode="regex"))
-    assert result == {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}
-
-
-def test_tool_search_bm25_type():
-    result = tool_to_api(ToolSearchToolSchema(mode="bm25"))
-    assert result == {"type": "tool_search_tool_bm25_20251119", "name": "tool_search_tool_bm25"}
+    expected = {
+        "name": "get_weather",
+        "description": "Current weather.",
+        "input_schema": {"type": "object", "properties": {}},
+    }
+    assert tool_to_api(search) == {"type": f"tool_search_tool_{mode}_20251119", "name": f"tool_search_tool_{mode}"}
+    assert tool_to_api(deferred) == {**expected, "defer_loading": True}
+    assert tool_to_api(eager) == expected

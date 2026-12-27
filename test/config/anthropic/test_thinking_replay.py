@@ -5,7 +5,7 @@
 import json
 from collections import deque
 from collections.abc import Sequence
-from typing import Any, Literal
+from typing import Literal
 
 import httpx2
 import pytest
@@ -25,8 +25,9 @@ from anthropic.types import (
     WebSearchToolResultBlock,
 )
 from dirty_equals import IsPartialDict
-from fast_depends.use import SerializerCls
+from fast_depends.pydantic import PydanticSerializer
 from pydantic import TypeAdapter
+from typing_extensions import TypedDict
 
 from ag2 import Context
 from ag2.compact import TailWindowCompact
@@ -86,22 +87,28 @@ class ServiceRequest(ModelRequest):
     __conversational__ = False
 
 
-def _decode_text_parts(parts: list[dict[str, Any]]) -> list[TextInput]:
+def _decode_text_parts(parts: list[dict[str, object]]) -> list[TextInput]:
     assert all(part["__event__"] == "ag2.events.input_events.TextInput" for part in parts)
     return [TextInput.from_dict(part) for part in parts]
 
 
-def _decode_tool_result(record: dict[str, Any]) -> ToolResult:
-    data = record["data"]
+class _SavedResult(TypedDict):
+    parts: list[dict[str, object]]
+    final: bool
+    metadata: dict[str, object]
+
+
+def _decode_tool_result(record: dict[str, object]) -> ToolResult:
+    data = TypeAdapter(_SavedResult).validate_python(record["data"])
     return ToolResult(parts=_decode_text_parts(data["parts"]), final=data["final"], metadata=data["metadata"])
 
 
-def _decode_tool_results(results: list[dict[str, Any]]) -> list[ToolResultEvent]:
+def _decode_tool_results(results: list[dict[str, object]]) -> list[ToolResultEvent]:
     assert all(result["__event__"] == "ag2.events.tool_events.ToolResultEvent" for result in results)
     return [ToolResultEvent.from_dict(result, field_decoders={"result": _decode_tool_result}) for result in results]
 
 
-def _decode_content_blocks(blocks: list[dict[str, Any]]) -> list[ContentBlock]:
+def _decode_content_blocks(blocks: list[dict[str, object]]) -> list[ContentBlock]:
     return TypeAdapter(list[ContentBlock]).validate_python([block["data"] for block in blocks])
 
 
@@ -208,10 +215,11 @@ async def _call(
     *,
     history: Sequence[BaseEvent] | None = None,
 ) -> ModelResponse:
-    assert SerializerCls is not None
     if history is None:
         history = list(await context.stream.history.get_events())
-    return await client(messages=history, context=context, response_schema=None, serializer=SerializerCls, tools=tools)
+    return await client(
+        messages=history, context=context, response_schema=None, serializer=PydanticSerializer(), tools=tools
+    )
 
 
 async def _run_weather_tool(
@@ -1128,10 +1136,12 @@ class TestAnthropicThinkingReplay:
             await log.persist(context.stream.id, await context.stream.history.get_events())
             await _call(client, context, [], history=await _load_replay_history(log, context))
 
-        assert api.requests[-1]["messages"] == [
-            {"role": "user", "content": "Question"},
-            {"role": "user", "content": "Follow-up"},
-        ]
+        assert api.requests[-1] == IsPartialDict({
+            "messages": [
+                {"role": "user", "content": "Question"},
+                {"role": "user", "content": "Follow-up"},
+            ]
+        })
 
     @pytest.mark.parametrize("streaming", [False, True], ids=["json", "sse"])
     async def test_replay_honors_edited_and_added_tool_calls(

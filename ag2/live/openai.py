@@ -342,7 +342,8 @@ class RealTimeConfig(RealtimeConfig):
                 await conn.input_audio_buffer.append(audio=base64.b64encode(event.content).decode())
 
             async def _forward_tool_result(event: ToolResultEvent) -> None:
-                await _send_tool_result(conn, event, serializer)
+                if event.outer_call_id is None:
+                    await _send_tool_result(conn, event, serializer)
 
             with (
                 context.stream.where(RecordedAudioEvent).sub_scope(_pump_audio),

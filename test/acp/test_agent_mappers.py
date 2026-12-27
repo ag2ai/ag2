@@ -39,6 +39,24 @@ from ag2.events.types import HumanMessage, ModelMessage
 from ag2.types import SendableMessage
 
 
+def test_nested_operations_are_not_conversation_updates_or_load_messages() -> None:
+    outer = ToolCallEvent("report")
+    child = ToolCallEvent("lookup", arguments='{"key":"private-key"}', outer_call_id=outer.id)
+    internal = [
+        child,
+        ToolResultEvent.from_call(child, "private-result"),
+        ToolErrorEvent.from_call(child, ValueError("private-error")),
+        HumanInputRequest("private-question", outer_call_id=outer.id),
+        HumanMessage("private-answer", outer_call_id=outer.id),
+    ]
+    assert all(event_to_session_update(event) is None for event in internal)
+    public = ToolResultEvent.from_call(outer, "public")
+    assert history_to_session_updates([outer, *internal, public], session_id="s") == [
+        event_to_session_update(outer),
+        event_to_session_update(public),
+    ]
+
+
 class TestPromptToInputs:
     def test_text_becomes_text_input(self) -> None:
         [mapped] = prompt_to_inputs([schema.TextContentBlock(type="text", text="hello")])

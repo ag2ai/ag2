@@ -10,9 +10,8 @@ given :class:`~ag2.Agent` with a
 :class:`~ag2.middleware.builtin.telemetry.TelemetryMiddleware` exporting to an
 **in-memory** span exporter, then reconstructs the :class:`~ag2.eval.Trace`
 from those spans via ``readable_spans_to_trace`` — exactly the span→Trace path the
-trace-based sources use. So ``run_agent()`` and ``evaluate_traces()`` don't merely match; they share
-the *same* reconstruction and the *same* grading core
-(:func:`~ag2.eval.runtime.evaluate._grade`) — one path, no drift.
+trace-based sources use. Both share the grading core (:func:`~ag2.eval.runtime.evaluate._grade`).
+The agent span records the outcome of ``ask`` after outer middleware has run.
 
 Because the trace is reconstructed from spans, ``run_agent`` inherits the OTEL path's
 fidelity (halt / tool-not-found are stream-only, so never spanned — see
@@ -33,13 +32,14 @@ from uuid import uuid4
 from ag2._import_utils import optional_import_block, require_optional_import
 from ag2.agent import Agent
 from ag2.config import ModelConfig
-from ag2.middleware.builtin import TelemetryMiddleware
 from ag2.stream import MemoryStream, Stream
 
 with optional_import_block():
     from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from ag2.middleware.builtin.telemetry import _AskTelemetry
 
 from ..dataset import Suite, Task
 from ..pairwise import PairwiseComparator, PairwiseRunResult, evaluate_pairwise
@@ -316,15 +316,16 @@ async def _produce_one(
         exception: BaseException | None = None
         duration_ms = 0
 
-        telemetry = TelemetryMiddleware(
+        telemetry = _AskTelemetry(
             tracer_provider=provider,
             agent_name=agent.name,
             capture_content=True,
             span_attributes=task_attributes,
         )
         started = time.perf_counter()
+        reply = None
         try:
-            await agent.ask(
+            reply = await agent.ask(
                 task.inputs["input"],
                 stream=stream,
                 middleware=[telemetry],
@@ -335,16 +336,17 @@ async def _produce_one(
             exception = exc
         finally:
             duration_ms = int((time.perf_counter() - started) * 1000)
+            telemetry.finish(reply.response if reply is not None else None, exception)
 
-        # run_agent()'s Trace is reconstructed from the emitted spans — the same span→Trace path
-        # evaluate_traces() uses, so the two grade identically. A pre-span failure (ask erroring
-        # before the agent span starts) emits no spans → fall back to the caught exception.
         spans = exporter.get_finished_spans()
         # Real root-span trace id, for deep-linking to an external backend; synthetic fallback if no spans.
         otel_trace_id = format(spans[0].context.trace_id, "032x") if spans else uuid4().hex
         trace = readable_spans_to_trace(spans, duration_ms=duration_ms)
         if trace.exception is None and exception is not None:
             trace = Trace(events=trace.events, exception=exception, duration_ms=duration_ms)
+        elif not spans and reply is not None:
+            # A short-circuiting middleware can return without entering telemetry.
+            trace = Trace(events=(), exception=None, duration_ms=duration_ms, _turn_text=reply.body)
         return (TraceRef(trace_id=otel_trace_id, task_id=task.task_id), trace)
 
 
