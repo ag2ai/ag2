@@ -103,6 +103,7 @@ class TestMontyExecution:
             "type": "function",
             "function": {
                 "name": "run_code",
+                "output_schema": {"type": "string"},
                 "description": "Execute code in a sandboxed environment. Supported languages: python.",
                 "parameters": {
                     "type": "object",
