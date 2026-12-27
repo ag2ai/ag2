@@ -50,13 +50,14 @@ from ag2.events import (
     ToolResultEvent,
     UrlInput,
 )
+from ag2.exceptions import HumanInputError
 from ag2.middleware import (
     BaseMiddleware,
     ToolExecution,
     ToolMiddleware,
-    ToolResultType,
 )
 from ag2.tools import ToolResult, Toolkit
+from ag2.tools._outcome import execute_and_publish, register_host, wrap_middleware
 from ag2.tools.final.function_tool import (
     FunctionDefinition,
     FunctionToolSchema,
@@ -222,16 +223,14 @@ class _MCPProxyTool(Tool):
     ) -> None:
         execution: ToolExecution = self
         for hook in reversed(self._middleware):
-            execution = _wrap_middleware(hook, execution)
+            execution = wrap_middleware(hook, execution)
         for mw in middleware:
-            execution = _wrap_middleware(mw.on_tool_execution, execution)
+            execution = wrap_middleware(mw.on_tool_execution, execution)
 
         async def execute(event: "ToolCallEvent", context: "Context") -> None:
-            result = await execution(event.handled_by(self._source), context)
-            await context.send(result)
+            await execute_and_publish(context, event, execution, source=self._source)
 
-        # ``Event.field == value`` builds a Condition at runtime; mypy sees ``bool``.
-        stack.enter_context(context.stream.where(ToolCallEvent.name == self.name).sub_scope(execute))
+        register_host(stack, context, self.name, execute)
 
     async def __call__(self, event: "ToolCallEvent", context: "Context") -> "ToolResultEvent | ToolErrorEvent":
         try:
@@ -240,8 +239,13 @@ class _MCPProxyTool(Tool):
                 result = await self._call(session, event, answerer)
 
         except Exception as e:
-            return ToolErrorEvent.from_call(event, error=_unwrap(e))
+            error = _unwrap(e)
+            if event.outer_call_id is not None and isinstance(error, HumanInputError):
+                raise error
+            return ToolErrorEvent.from_call(event, error=error)
 
+        if event.outer_call_id is not None and answerer.human_error is not None:
+            raise answerer.human_error
         if result.is_error:
             return ToolErrorEvent.from_call(event, error=RuntimeError(str(result)))
 
@@ -431,13 +435,6 @@ def _unwrap(error: Exception) -> Exception:
     while isinstance(error, ExceptionGroup) and len(error.exceptions) == 1:
         error = error.exceptions[0]
     return error
-
-
-def _wrap_middleware(hook: "ToolMiddleware", inner: "ToolExecution") -> "ToolExecution":
-    async def call(event: "ToolCallEvent", context: "Context") -> "ToolResultType":
-        return await hook(inner, event, context)
-
-    return call
 
 
 def _extract_content(result: CallToolResult) -> ToolResult:

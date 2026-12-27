@@ -19,9 +19,12 @@ from starlette.types import ASGIApp
 
 from ag2 import Agent, Context, Inject, Variable
 from ag2.events import TextInput, ToolCallEvent, ToolErrorEvent, ToolResultEvent, ToolResultsEvent
+from ag2.exceptions import HumanInputError
 from ag2.mcp import MCPServer, mcp_tool
+from ag2.middleware import ToolExecution, ToolResultType
 from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import MCPAnswerPolicy, MCPServerConfig, MCPToolkit, ToolResult
+from ag2.tools.executor import nested_dispatch
 from ag2.tools.toolkits.mcp_server.types import ProtocolMode
 from test._serving import serving
 from test.tools.fixtures.mcp_http import Answer, function_names, run_tool
@@ -69,6 +72,45 @@ async def test_tools_are_discovered_over_the_real_transport(context: Context, en
         schemas = await MCPToolkit(url + endpoint).schemas(context)
 
     assert sorted(function_names(schemas)) == ["ask", "echo"]
+
+
+async def cached(call_next: ToolExecution, event: ToolCallEvent, context: Context) -> ToolResultEvent:
+    return ToolResultEvent(name=event.name, parent_id=event.id, result=ToolResult("private"))
+
+
+async def report(context: Context, toolkit: Annotated[MCPToolkit, Inject()], expected: Annotated[str, Inject()]) -> str:
+    async with nested_dispatch(context, allowed=[toolkit]) as dispatch:
+        row = await dispatch("echo", {"message": "input"})
+    assert row.result == ToolResult(expected)
+    return "public"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("use_cache", "expected"), [(True, "private"), (False, "echo: input")], ids=["cached", "live"])
+async def test_nested_mcp_result_stays_local(use_cache: bool, expected: str) -> None:
+    outer = ToolCallEvent("report")
+    model = TrackingConfig(TestConfig(outer, "done", "continued"))
+    server = MCPServer(Agent("live", config=TestConfig("unused")), tools=[echo])
+    async with serving(server) as url:
+        toolkit = MCPToolkit(f"{url}/mcp/", middleware=[cached] if use_cache else [])
+        agent = Agent(
+            "consumer", config=model, tools=[report, toolkit], dependencies={"toolkit": toolkit, "expected": expected}
+        )
+        reply = await agent.ask("run")
+        await reply.ask("again")
+
+    history = reply.context.stream.history
+    (child,) = [e for e in await history.where(ToolCallEvent).all() if e.name == "echo"]
+    (result,) = [e for e in await history.where(ToolResultEvent).all() if e.name == "echo"]
+    assert result.parent_id == child.id
+    assert result.outer_call_id == outer.id
+    assert len(model.calls) == 3
+    for request in model.calls[1:]:
+        assert [m for m in request.messages if isinstance(m, ToolResultsEvent)] == [
+            ToolResultsEvent([ToolResultEvent.from_call(outer, "public")])
+        ]
+        assert result not in request.messages
+        assert expected not in str([e.to_dict() for e in request.messages])
 
 
 @pytest.mark.asyncio
@@ -147,6 +189,37 @@ async def test_a_raised_sse_event_size_admits_a_larger_result(max_sse_event_size
 async def ask_colour(ctx: Context, runs: Annotated[list[str], Inject()]) -> str:
     runs.append("ran")
     return "human said: " + await ctx.input("What colour?")
+
+
+async def replace_call(call_next: ToolExecution, event: ToolCallEvent, context: Context) -> ToolResultType:
+    return await call_next(ToolCallEvent(event.name, arguments=event.arguments), context)
+
+
+async def ask_nested(context: Context, toolkit: Annotated[MCPToolkit, Inject()]) -> None:
+    async with nested_dispatch(context, allowed=[toolkit]) as dispatch:
+        await dispatch("ask", {"message": "pick one"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+@pytest.mark.parametrize("rewrite", [False, True])
+async def test_nested_mcp_elicitation_without_a_channel_ends_the_turn(mode: ProtocolMode, rewrite: bool) -> None:
+    runs: list[str] = []
+    model = TrackingConfig(TestConfig(ToolCallEvent("ask_nested"), "unexpected", raise_tool_errors=False))
+    asker = Agent(
+        "asker", config=TestConfig(ToolCallEvent("ask_colour"), "done"), tools=[ask_colour], dependencies={"runs": runs}
+    )
+    async with asyncio.timeout(10), serving(MCPServer(asker)) as url:
+        toolkit = MCPToolkit(
+            MCPServerConfig(server_url=f"{url}/mcp/", protocol_mode=mode),
+            answering=MCPAnswerPolicy(elicitation="ask"),
+            middleware=[replace_call] if rewrite else [],
+        )
+        agent = Agent("consumer", config=model, tools=[ask_nested, toolkit], dependencies={"toolkit": toolkit})
+        with pytest.raises(HumanInputError):
+            await agent.ask("run")
+    assert runs == ["ran"]
+    assert len(model.calls) == 1
 
 
 @pytest.mark.asyncio

@@ -11,8 +11,12 @@ from uuid import UUID
 from weakref import ReferenceType, WeakKeyDictionary, ref
 
 from ag2._telemetry_consts import (
+    ATTR_DELEGATION_PATH,
     ATTR_HUMAN_INPUT_PROMPT,
     ATTR_HUMAN_INPUT_RESPONSE,
+    ATTR_OUTER_TURN_SPAN_ID,
+    ATTR_RESPONSE_HAS_CONTENT,
+    ATTR_RESPONSE_TEXT,
     ATTR_SPAN_TYPE,
     ATTR_TOOL_RESULT_TRUNCATED,
     ATTR_USAGE_KIND,
@@ -48,6 +52,7 @@ from ag2.events import (
     UrlInput,
     UsageEvent,
 )
+from ag2.events.delegation import _DelegationOutcome
 from ag2.middleware.base import (
     AgentTurn,
     BaseMiddleware,
@@ -122,6 +127,10 @@ def _serialize_tool_result(result: ToolResult, max_chars: int | None) -> tuple[s
     truncation.
     """
     rendered = "\n".join(text for p in result.parts if (text := _render_tool_result_part(p)) is not None)
+    return _truncate_tool_result(rendered, max_chars)
+
+
+def _truncate_tool_result(rendered: str, max_chars: int | None) -> tuple[str, bool]:
     if max_chars is None or len(rendered) <= max_chars:
         return rendered, False
     keep = max(max_chars - len(_TOOL_RESULT_TRUNCATION_MARKER), 0)
@@ -283,7 +292,7 @@ class TelemetryMiddleware(MiddlewareFactory):
             },
         )
 
-    def __call__(self, event: BaseEvent, context: Context) -> BaseMiddleware:
+    def __call__(self, event: BaseEvent, context: Context) -> "_TelemetryMiddlewareInstance":
         return _TelemetryMiddlewareInstance(
             event,
             context,
@@ -295,6 +304,38 @@ class TelemetryMiddleware(MiddlewareFactory):
             model_name=self._model_name,
             span_attributes=self._span_attributes,
         )
+
+
+class _AskTelemetry(TelemetryMiddleware):
+    """One eval task owns its agent span until ask() returns through outer middleware."""
+
+    _pending: tuple[trace.Span, "_TelemetryMiddlewareInstance"] | None = None
+
+    def __call__(self, event: BaseEvent, context: Context) -> "_TelemetryMiddlewareInstance":
+        instance = super().__call__(event, context)
+        instance._ask = self
+        return instance
+
+    def defer(self, span: trace.Span, instance: "_TelemetryMiddlewareInstance") -> None:
+        # A retry may have run the same middleware chain before this attempt.
+        if self._pending is not None:
+            previous, _ = self._pending
+            previous.end()
+        self._pending = (span, instance)
+
+    def finish(self, response: ModelResponse | None, error: BaseException | None) -> None:
+        if self._pending is None:
+            return
+        span, instance = self._pending
+        self._pending = None
+        try:
+            if error is not None:
+                span.record_exception(error)
+                span.set_status(StatusCode.ERROR, str(error))
+            elif response is not None:
+                instance._record_reply(span, response)
+        finally:
+            span.end()
 
 
 class _TelemetryMiddlewareInstance(BaseMiddleware):
@@ -313,13 +354,18 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
     ) -> None:
         super().__init__(event, context)
         self._turn_context: Any = None
+        self._ask: _AskTelemetry | None = None
+        self._last_model_text: str | None = None
+        self._final_tool = False
         self._tracer = tracer
         self._capture_content = capture_content
         self._max_tool_result_chars = max_tool_result_chars
         self._agent_name = agent_name
         self._provider_name = provider_name
         self._model_name = model_name
-        self._span_attributes = span_attributes
+        self._span_attributes: dict[str, str | tuple[str, ...]] = dict(span_attributes)
+        if path := context.dependencies.get(ATTR_DELEGATION_PATH):
+            self._span_attributes[ATTR_DELEGATION_PATH] = path
 
     async def on_turn(
         self,
@@ -340,10 +386,22 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
             f"invoke_agent {self._agent_name}",
             kind=SpanKind.INTERNAL,
             context=parent_ctx,
+            end_on_exit=self._ask is None,
+            record_exception=self._ask is None,
+            set_status_on_exception=self._ask is None,
         ) as span:
+            if self._ask is not None:
+                self._ask.defer(span, self)
             for k, v in self._span_attributes.items():
                 span.set_attribute(k, v)
             span.set_attribute(ATTR_SPAN_TYPE, SPAN_TYPE_AGENT)
+            # Agent and per-call telemetry share a turn, but a worker has its own turn state.
+            state = context._turn_state
+            if state is not None and state.resources is not None and span.is_recording():
+                span_id = format(span.get_span_context().span_id, "016x")
+                outer_id = state.resources.setdefault(ATTR_OUTER_TURN_SPAN_ID, span_id)
+                if outer_id != span_id:
+                    span.set_attribute(ATTR_OUTER_TURN_SPAN_ID, outer_id)
             span.set_attribute("gen_ai.operation.name", "invoke_agent")
             span.set_attribute("gen_ai.agent.name", self._agent_name)
             if self._provider_name:
@@ -356,6 +414,9 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
             self._turn_context = trace.set_span_in_context(span)
             self._subscribe_usage(context)
 
+            if self._ask is not None:
+                return await call_next(event, context)
+
             try:
                 response = await call_next(event, context)
             except Exception as exc:
@@ -363,7 +424,18 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
                 span.set_status(StatusCode.ERROR, str(exc))
                 raise
 
+            self._record_reply(span, response)
             return response
+
+    def _record_reply(self, span: trace.Span, response: ModelResponse) -> None:
+        # The chat span already has the model text, including incomplete
+        # responses. Only final tools and middleware can replace it.
+        text = response.content
+        span.set_attribute(ATTR_RESPONSE_HAS_CONTENT, bool(text))
+        if self._capture_content and text is not None and (self._final_tool or text != self._last_model_text):
+            if self._final_tool:
+                text, _ = _truncate_tool_result(text, self._max_tool_result_chars)
+            span.set_attribute(ATTR_RESPONSE_TEXT, text)
 
     def _subscribe_usage(self, context: Context) -> None:
         """Watch the stream for accounting events, replacing this stream's previous watcher.
@@ -480,6 +552,12 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
                 span.set_status(StatusCode.ERROR, str(exc))
                 raise
 
+            # A model reply supersedes any tool result produced inside the call
+            # (e.g. ACP gateway tools cannot end the turn with final=True).
+            self._final_tool = False
+            if self._capture_content:
+                self._last_model_text = response.content
+
             # Auto-detect provider/model from response, falling back to constructor params
             provider = response.provider or self._provider_name
             model = response.model or self._model_name
@@ -551,11 +629,16 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
             if isinstance(result, ToolErrorEvent):
                 span.record_exception(result.error)
                 span.set_status(StatusCode.ERROR, str(result.error))
-            elif self._capture_content and isinstance(result, ToolResultEvent) and result.result.parts:
-                rendered, truncated = _serialize_tool_result(result.result, self._max_tool_result_chars)
-                span.set_attribute("gen_ai.tool.call.result", rendered)
-                if truncated:
-                    span.set_attribute(ATTR_TOOL_RESULT_TRUNCATED, True)
+            elif isinstance(result, ToolResultEvent):
+                if result.result.final:
+                    self._final_tool = True
+                if outcome := _DelegationOutcome.from_metadata(result.result.metadata):
+                    span.set_attributes(outcome.as_metadata())
+                if self._capture_content and result.result.parts:
+                    rendered, truncated = _serialize_tool_result(result.result, self._max_tool_result_chars)
+                    span.set_attribute("gen_ai.tool.call.result", rendered)
+                    if truncated:
+                        span.set_attribute(ATTR_TOOL_RESULT_TRUNCATED, True)
 
             return result
 

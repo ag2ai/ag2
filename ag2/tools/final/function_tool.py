@@ -21,9 +21,8 @@ from ag2.middleware import (
     DescribedMiddleware,
     ToolExecution,
     ToolMiddleware,
-    ToolResultType,
 )
-from ag2.stream import EventHandler
+from ag2.tools._outcome import NestedFinal, execute_and_publish, register_host, wrap_middleware
 from ag2.tools.schemas import ToolSchema
 from ag2.tools.tool import Tool
 from ag2.utils import CONTEXT_OPTION_NAME, _validate_timeout, build_model
@@ -87,6 +86,8 @@ class FunctionTool(Tool):
 
         self.name = name
 
+    _supports_nested = True
+
     @property
     def source(self) -> str:
         """The implementation behind this tool: its function and the name it is called by."""
@@ -116,6 +117,9 @@ class FunctionTool(Tool):
         Does not modify the original tool.
         """
         cloned = deepcopy(self)
+        # A different policy is a distinct grant, including for subagent tools
+        # that intentionally retain the original agent during deepcopy.
+        cloned._registration = None
         cloned._middleware = tuple(middleware) + self._middleware
         return cloned
 
@@ -124,7 +128,11 @@ class FunctionTool(Tool):
 
     @staticmethod
     def ensure_tool(func: "Tool | Callable[..., Any]") -> "Tool":
-        return deepcopy(func) if isinstance(func, Tool) else tool(func)
+        if not isinstance(func, Tool):
+            return tool(func)
+        cloned = deepcopy(func)
+        cloned._bind_registration(func)
+        return cloned
 
     def register(
         self,
@@ -135,17 +143,14 @@ class FunctionTool(Tool):
     ) -> None:
         execution: ToolExecution = self
         for hook in reversed(self._middleware):
-            execution = _wrap_middleware(hook, execution)
+            execution = wrap_middleware(hook, execution)
         for mw in middleware:
-            execution = _wrap_middleware(mw.on_tool_execution, execution)
+            execution = wrap_middleware(mw.on_tool_execution, execution)
 
         async def execute(event: "ToolCallEvent", context: "Context") -> None:
-            result = await execution(event.handled_by(self.source), context)
-            await context.send(result)
+            await execute_and_publish(context, event, execution, source=self.source)
 
-        stack.enter_context(
-            context.stream.where(ToolCallEvent.name == self.schema.function.name).sub_scope(EventHandler(execute))
-        )
+        register_host(stack, context, self.schema.function.name, execute, nested=self._supports_nested)
 
     async def __call__(self, event: "ToolCallEvent", context: "Context") -> "ToolResultEvent":
         # _execute converts the tool's own TimeoutError into a result, so only
@@ -157,24 +162,32 @@ class FunctionTool(Tool):
             return ToolErrorEvent.from_call(event, error=error)
 
     async def _execute(self, event: "ToolCallEvent", context: "Context") -> "ToolResultEvent":
+        scope = context._tool_scope.invocation() if context._tool_scope else None
+        invocation = replace(context, tool_call_id=event.id, _tool_scope=scope)
         try:
             result = await guarded_call(
                 self.model,
                 event.serialized_arguments,
-                replace(context, tool_call_id=event.id),
+                invocation,
                 provider=context.dependency_provider,
             )
 
             return ToolResultEvent.from_call(event, result=result)
+
+        except NestedFinal as final:
+            return ToolResultEvent.from_call(event, final.result)
 
         # The human-input channel failing is not this tool failing: recording it
         # as a tool result would hand the model a question that was never put,
         # dressed as a tool that broke. Let it end the turn.
         except HumanInputError:
             raise
-
         except Exception as e:
             return ToolErrorEvent.from_call(event, error=e)
+        finally:
+            # Retaining a tool context must not authorize dispatch into a later turn.
+            if scope:
+                scope.close()
 
 
 @overload
@@ -271,10 +284,3 @@ def _normalize_parameters(schema: FunctionParameters | None, call_model: CallMod
         generated.get("properties", {}).pop(kwargs_name, None)
         generated["additionalProperties"] = True
     return generated
-
-
-def _wrap_middleware(hook: "ToolMiddleware", inner: "ToolExecution") -> "ToolExecution":
-    async def call(event: "ToolCallEvent", context: "Context") -> "ToolResultType":
-        return await hook(inner, event, context)
-
-    return call

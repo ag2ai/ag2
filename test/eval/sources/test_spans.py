@@ -20,6 +20,7 @@ from ag2.eval.sources import (
     spans_to_trace,
 )
 from ag2.events import (
+    ChildEvent,
     HumanInputRequest,
     HumanMessage,
     ModelResponse,
@@ -549,6 +550,17 @@ class TestAG2GenAIConvention:
 class TestOpenInferenceConvention:
     """The OpenInference dialect (openinference.span.kind + llm.*/tool.*) reconstructs into typed Trace events."""
 
+    def test_worker_llm_under_delegation_tool_is_not_a_parent_step(self) -> None:
+        # A provider may export a chat span without an intervening worker agent span.
+        tool = _tool_span(1, name="custom", call_id="call")
+        delegation = replace(tool, attributes={**tool.attributes, "ag2.subagent.status": "completed"})
+        chat = replace(_oi_llm(2, content="private plan"), parent_id=delegation.span_id)
+        trace = spans_to_trace([_agent_span(), delegation, chat])
+
+        [reply] = trace.events_of(ModelResponse)
+        assert [event.inner for event in trace.events if isinstance(event, ChildEvent)] == [reply]
+        assert not trace.has_final_answer
+
     def test_llm_reconstructs_model_response(self) -> None:
         trace = spans_to_trace([
             _oi_agent(),
@@ -665,6 +677,27 @@ class TestTraceAssembly:
             "ToolResultEvent",
         ]
         assert [c.name for c in trace.events_of(ToolCallEvent)] == ["first", "second"]
+
+    def test_legacy_replay_distinguishes_a_gateway_call_from_a_follow_up_tool(self) -> None:
+        chat = _llm_span(10 * _MS, content="done")
+        gateway = _tool_span(20 * _MS, name="add", call_id="call")
+        follow_up = _tool_span(70 * _MS, name="add", call_id="call")
+
+        assert spans_to_trace([_agent_span(), chat, gateway]).has_final_answer
+        assert not spans_to_trace([_agent_span(), chat, follow_up]).has_final_answer
+
+    def test_legacy_stacked_telemetry_keeps_the_model_answer_local(self) -> None:
+        # Agent-level and ask-level telemetry used to record the same turn twice
+        # without an outer span ID: invoke_agent -> invoke_agent -> chat -> chat.
+        outer = _agent_span()
+        inner = replace(outer, span_id="inner", parent_id=outer.span_id, start_ns=1)
+        chat = replace(_llm_span(2, content="ready"), parent_id=inner.span_id)
+        duplicate = replace(chat, span_id="inner-chat", parent_id=chat.span_id, start_ns=3)
+
+        trace = spans_to_trace([outer, inner, chat, duplicate])
+
+        assert trace.has_final_answer
+        assert not any(isinstance(event, ChildEvent) for event in trace.events)
 
     def test_duration_from_root_agent_span(self) -> None:
         trace = spans_to_trace([_agent_span(start_ns=0, end_ns=750 * _MS), _llm_span(100 * _MS)])

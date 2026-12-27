@@ -90,6 +90,10 @@ ATTR_NET_AUDIENCE = "ag2.network.audience"
 # ``RESUME_SOURCE_TENANT`` / ``RESUME_SOURCE_OBSERVED`` from
 # ``ag2.network.hub.audit`` so the span value matches the audit record.
 ATTR_AGENT_ID = "ag2.agent.id"
+# Additional telemetry layers can record the same invocation in another exporter.
+ATTR_OUTER_TURN_SPAN_ID = "ag2.turn.outer_span_id"
+# The worker's own delegation path, independent of the exporter's span hierarchy.
+ATTR_DELEGATION_PATH = "ag2.delegation.path"
 ATTR_AGENT_CAPABILITY = "ag2.agent.capability"
 ATTR_AGENT_OUTCOME = "ag2.agent.outcome"
 ATTR_AGENT_RESUME_SOURCE = "ag2.agent.resume_source"
@@ -125,10 +129,19 @@ ATTR_USAGE_TOTAL = "ag2.usage.total_tokens"  # provider-reported total; gen_ai s
 ATTR_HUMAN_INPUT_PROMPT = "ag2.human_input.prompt"
 ATTR_HUMAN_INPUT_RESPONSE = "ag2.human_input.response"
 
+# Presence of a non-empty turn reply, including a final tool result, even without content capture.
+ATTR_RESPONSE_HAS_CONTENT = "ag2.response.has_content"
+# A final tool can supply the turn's reply without another chat span.
+ATTR_RESPONSE_TEXT = "ag2.response.text"
+
 # ── Tool-result capture ──────────────────────────────────────────────────────
 # Set when ``gen_ai.tool.call.result`` was cut at ``max_tool_result_chars``;
 # the eval trace reconstructor copies it onto the result part's metadata.
 ATTR_TOOL_RESULT_TRUNCATED = "ag2.tool.call.result.truncated"
+
+# ToolResult metadata preserved even without tool content capture.
+ATTR_SUBAGENT_NAME = "ag2.subagent.name"
+ATTR_SUBAGENT_STATUS = "ag2.subagent.status"
 
 # ── Checkpoint capture (span-events on the active span) ──────────────────────
 # Emitted by ``HubBackedCheckpointStore`` write/read so task checkpoint

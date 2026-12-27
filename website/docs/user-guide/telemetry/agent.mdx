@@ -111,6 +111,15 @@ Spans carry standard [OpenTelemetry GenAI attributes](https://opentelemetry.io/d
 | `gen_ai.tool.name` | tool | Tool function name |
 | `gen_ai.tool.call.id` | tool | Tool call ID |
 | `gen_ai.tool.type` | tool | Tool type (always `function`) |
+| `ag2.delegation.path` | worker spans | Task IDs from the first delegated worker to the current worker. Evaluation uses this path to distinguish the worker's operations from its parent's. |
+| `ag2.turn.outer_span_id` | agent | When multiple telemetry layers record the same turn, the ID of its outermost agent span. Replay uses that span's outcome when available. |
+| `ag2.response.has_content` | agent | Whether the turn returned non-empty text, including a final tool result. Intermediate model text does not count. |
+| `ag2.subagent.name` | tool | Worker name, independent of the delegation tool's name. |
+| `ag2.subagent.status` | tool | Worker outcome: `completed`, `failed`, or `cancelled`. |
+
+`#!python Agent.as_tool()` and `#!python subagent_tool()` record the worker outcome even if the tool result is truncated. These two delegation fields are the only `#!python ToolResult.metadata` entries copied to the span. If argument validation fails before the worker starts, the tool span records an error instead.
+
+Evaluation keeps nested worker operations in `#!python ChildEvent` observations. On older traces without a delegation path, check the span hierarchy before sending a trace to a judge: if parent and worker spans are siblings, the judge may see private worker messages.
 
 ## Content Capture
 
@@ -124,12 +133,15 @@ TelemetryMiddleware(
 )
 ```
 
+With `#!python capture_content=False`, the worker name, status and `ag2.response.has_content` still let [failure attribution](/docs/user-guide/evaluation/scorers#failure-attribution-failure_attribution) recognize recovery without storing the answer. `#!python run_agent()` captures content independently for grading.
+
 When content capture is enabled (the default), spans include these additional attributes:
 
 | Attribute | Span type | Content |
 |---|---|---|
 | `gen_ai.input.messages` | llm | JSON request messages (see below) |
 | `gen_ai.output.messages` | llm | JSON response messages (see below) |
+| `ag2.response.text` | agent | Answer supplied by a final tool or changed by middleware after the model call |
 | `gen_ai.tool.call.arguments` | tool | Tool call arguments (JSON) |
 | `gen_ai.tool.call.result` | tool | Tool execution result (see below) |
 | `ag2.tool.call.result.truncated` | tool | Present and `true` when the result was truncated |
@@ -160,6 +172,8 @@ The tool result is always recorded as a string:
 - multi-part results as the above joined with newlines.
 
 Binary and provider-file parts (inline images, audio, documents) have no text and are omitted.
+
+A `#!python ToolResult("cached answer", final=True)` can end the turn without another model call. The agent span records the selected answer in `ag2.response.text`, subject to `#!python max_tool_result_chars`. Model replies stay on the `chat` span and are not subject to the tool limit. To capture a middleware fallback for replay, place telemetry before that middleware so it observes the returned answer.
 
 Results longer than `max_tool_result_chars` (default 8192) end with `...[truncated]` and carry
 `ag2.tool.call.result.truncated`; traces reconstructed by `ag2.eval` expose that flag as

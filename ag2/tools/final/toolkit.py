@@ -44,9 +44,15 @@ class Toolkit(Tool):
         """Copy the discovered state before resolving members for one turn."""
         return copy(self)
 
+    def _bind_registration(self, declaration: Tool) -> None:
+        super()._bind_registration(declaration)
+        if isinstance(declaration, Toolkit):
+            for name, member in self._tools.items():
+                member._bind_registration(declaration._tools[name])
+
     def _add_tool(self, tool: Tool | Callable[..., Any], *, unsafe: bool = False) -> None:
         t = FunctionTool.ensure_tool(tool)
-        if isinstance(t, FunctionTool):
+        if self._middleware and isinstance(t, FunctionTool):
             t = t.with_middleware(*self._middleware)
 
         if not unsafe and t.name in self._tools:

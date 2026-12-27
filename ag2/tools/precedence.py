@@ -5,7 +5,7 @@
 import logging
 from collections.abc import Iterable, Iterator
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from ag2.annotations import Context
 
@@ -24,6 +24,7 @@ class ResolvedTools:
     tools: list[Tool]
     schemas: list[ToolSchema]
     known_tools: set[str]
+    nested_targets: dict[str, tuple[object, ...]] = field(default_factory=dict)
 
 
 @dataclass(slots=True, eq=False)
@@ -32,6 +33,7 @@ class _Leaf:
     keys: list[tuple[str, bool]]
     """``(name, is_function)`` for each schema: function name, or built-in type."""
     source: str
+    declarations: tuple[object, ...]
 
 
 async def resolve_tools(tools: Iterable[Tool], context: Context) -> ResolvedTools:
@@ -60,15 +62,19 @@ async def resolve_tools(tools: Iterable[Tool], context: Context) -> ResolvedTool
     for index, tool in enumerate(declared):
         declared[index] = await _collect_leaves(tool, context, "", leaves)
 
-    keep = iter(_select(leaves))
+    selected, targets = _select(leaves)
+    keep = iter(selected)
     resolved = [pruned for tool in declared if (pruned := _prune(tool, keep)) is not None]
 
     schemas = [schema for tool in resolved for schema in await tool.schemas(context)]
     known_tools = {s.function.name if isinstance(s, FunctionToolSchema) else s.type for s in schemas}
-    return ResolvedTools(resolved, schemas, known_tools)
+    return ResolvedTools(resolved, schemas, known_tools, targets)
 
 
-async def _collect_leaves(tool: Tool, context: Context, parent: str, out: list[_Leaf]) -> Tool:
+async def _collect_leaves(
+    tool: Tool, context: Context, parent: str, out: list[_Leaf], ancestors: tuple[object, ...] = ()
+) -> Tool:
+    declarations = (tool._registration_key, *ancestors)
     source = f"{parent}{type(tool).__name__}({tool.name!r})"
     if isinstance(tool, Toolkit | ToolSearchTool):
         # A toolkit may discover its members here (e.g. ``MCPToolkit``).
@@ -78,18 +84,20 @@ async def _collect_leaves(tool: Tool, context: Context, parent: str, out: list[_
         # operate on the members discovered for this turn, including nesting.
         snapshot = tool._snapshot()
         members = tuple(snapshot._tools.items())
-        snapshot._tools = {name: await _collect_leaves(child, context, f"{source} > ", out) for name, child in members}
+        snapshot._tools = {
+            name: await _collect_leaves(child, context, f"{source} > ", out, declarations) for name, child in members
+        }
         return snapshot
 
     keys = [
         (s.function.name, True) if isinstance(s, FunctionToolSchema) else (s.type, False)
         for s in await tool.schemas(context)
     ]
-    out.append(_Leaf(tool, keys, source))
+    out.append(_Leaf(tool, keys, source, declarations))
     return tool
 
 
-def _select(leaves: list[_Leaf]) -> list[bool]:
+def _select(leaves: list[_Leaf]) -> tuple[list[bool], dict[str, tuple[object, ...]]]:
     """Whether each leaf, in order, keeps its place in the turn."""
     owners: dict[str, list[tuple[_Leaf, bool]]] = {}
     kept: list[_Leaf] = []
@@ -116,7 +124,9 @@ def _select(leaves: list[_Leaf]) -> list[bool]:
         for name, is_function in leaf.keys:
             owners.setdefault(name, []).append((leaf, is_function))
 
-    return [leaf in kept for leaf in leaves]
+    # Repeated builtins are valid provider schemas, not unique host recipients.
+    targets = {name: entries[0][0].declarations for name, entries in owners.items() if len(entries) == 1}
+    return [leaf in kept for leaf in leaves], targets
 
 
 def _report(winner: _Leaf, loser: _Leaf) -> None:
