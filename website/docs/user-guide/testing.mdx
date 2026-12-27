@@ -200,3 +200,13 @@ async def test_upload_report():
 
     assert await files.read(uploaded.file_id) == FileContent(name="report.txt", data=b"report")
 ```
+
+## Offline trace testing in CI
+
+In addition to unit-testing with `TestConfig`, you can check recorded OpenTelemetry or JSONL traces from AG2 runs offline in CI—without API keys or an LLM judge—using [AiEnsured agentest](https://github.com/srpadmanabhuni/agentest), an Agentic AI Testing platform:
+
+```bash
+pip install agentest-ai
+```
+
+Export your run traces and run deterministic checks for tool-call loops, PII in tool arguments, prompt injection in tool outputs, and unsupported success claims. See the [integration guide](https://github.com/srpadmanabhuni/agentest/blob/main/docs/integrations/autogen.md) and [import example](https://github.com/srpadmanabhuni/agentest/tree/main/examples/autogen_import).
