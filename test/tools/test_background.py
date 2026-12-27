@@ -11,13 +11,12 @@ from ag2.events import (
     DrainedModelRequest,
     HumanInputRequest,
     MessageEnqueued,
-    ModelMessage,
     ModelRequest,
-    ModelResponse,
+    TaskCompleted,
     TaskFailed,
     TextInput,
     ToolCallEvent,
-    ToolResult,
+    ToolResultEvent,
     ToolResultsEvent,
 )
 from ag2.exceptions import HumanInputError, HumanInputFailedError, HumanInputNotProvidedError, HumanInputTimeoutError
@@ -46,10 +45,9 @@ async def _await_delivery(ctx: Context, gate: Gate) -> str:
 
 @pytest.mark.asyncio
 class TestBackgroundDelivery:
-    async def test_delivery_via_enqueue(self) -> None:
-        """Background tool returns a task id; its enqueued result lands in the
-        inbox before the next LLM call thanks to a follow-up tool that waits
-        until the bg subagent has delivered its message."""
+    @pytest.mark.parametrize("fail", [False, True], ids=["completed", "failed"])
+    async def test_delivery_via_enqueue(self, fail: bool) -> None:
+        """The parent sees the task ID first and a single outcome after the worker finishes."""
         gate = Gate()
 
         @tool
@@ -58,7 +56,7 @@ class TestBackgroundDelivery:
 
         researcher = Agent(
             "researcher",
-            config=TestConfig(gate, ModelResponse(ModelMessage("Research findings."))),
+            config=TestConfig(gate, ConnectionError("offline") if fail else "Research findings."),
         )
 
         bg_tool = background_agent_tool(
@@ -66,13 +64,11 @@ class TestBackgroundDelivery:
             description="Run researcher in the background.",
         )
 
+        start = ToolCallEvent("background_task_researcher", arguments='{"objective": "Find X"}')
+        config = TrackingConfig(TestConfig(start, ToolCallEvent("wait_for_bg"), "Final reply incorporating research."))
         orchestrator = Agent(
             "orchestrator",
-            config=TestConfig(
-                ToolCallEvent(name="background_task_researcher", arguments='{"objective": "Find X"}'),
-                ToolCallEvent(name="wait_for_bg", arguments="{}"),
-                ModelResponse(ModelMessage("Final reply incorporating research.")),
-            ),
+            config=config,
             tools=[bg_tool, wait_for_bg],
         )
 
@@ -80,9 +76,22 @@ class TestBackgroundDelivery:
 
         assert reply.body == "Final reply incorporating research."
 
-        events = list(await reply.context.stream.history.get_events())
-        drained = [e for e in events if isinstance(e, DrainedModelRequest)]
-        assert any("Research findings." in p.content for r in drained for p in r.parts if hasattr(p, "content"))
+        if fail:
+            [failure] = await reply.history.where(TaskFailed).all()
+            assert isinstance(failure.error, ConnectionError)
+            assert not await reply.history.where(TaskCompleted).all()
+            task_id, outcome = failure.task_id, "failed:\noffline"
+        else:
+            [completed] = await reply.history.where(TaskCompleted).all()
+            assert not await reply.history.where(TaskFailed).all()
+            task_id, outcome = completed.task_id, "completed:\nResearch findings."
+        _, waiting, final = config.calls
+        assert waiting.input_texts == ("What's X?",)
+        assert ToolResultEvent.from_call(start, f"Background task started: {task_id}") in waiting.messages
+        assert [message for message in final.messages if isinstance(message, DrainedModelRequest)] == [
+            DrainedModelRequest([TextInput(f"Background task {task_id} (Find X) {outcome}")])
+        ]
+        assert reply.context.pending_messages == []
 
     async def test_enqueue_merges_multiple_calls(self) -> None:
         """Multiple ctx.enqueue() calls coalesce into a single DrainedModelRequest."""
@@ -94,19 +103,13 @@ class TestBackgroundDelivery:
             ctx.enqueue("second part")
             return "queued"
 
-        agent = Agent(
-            "agent",
-            config=TestConfig(
-                ToolCallEvent(name="double_enqueue", arguments="{}"),
-                ModelResponse(ModelMessage("Done.")),
-            ),
-            tools=[double_enqueue],
-        )
+        config = TrackingConfig(TestConfig(ToolCallEvent("double_enqueue"), "Done."))
+        agent = Agent("agent", config=config, tools=[double_enqueue])
 
         reply = await agent.ask("go")
 
-        events = list(await reply.context.stream.history.get_events())
-        drained = [e for e in events if isinstance(e, DrainedModelRequest)]
+        assert reply.context.pending_messages == []
+        drained = [e for e in config.calls[-1].messages if isinstance(e, DrainedModelRequest)]
         assert drained == [DrainedModelRequest([TextInput("first part"), TextInput("second part")])]
 
     async def test_background_does_not_block_ask(self) -> None:
@@ -128,16 +131,14 @@ class TestBackgroundDelivery:
 
         agent = Agent(
             "agent",
-            config=TestConfig(
-                ToolCallEvent(name="fire_and_forget", arguments="{}"),
-                ModelResponse(ModelMessage("done")),
-            ),
+            config=TestConfig(ToolCallEvent("fire_and_forget"), "done"),
             tools=[fire_and_forget],
         )
 
         try:
             reply = await asyncio.wait_for(agent.ask("go"), timeout=1.0)
             assert reply.body == "done"
+            await gate.wait_until_running()
             assert gate.running == 1
             assert not bg_finished.is_set()
         finally:
@@ -148,25 +149,20 @@ class TestBackgroundDelivery:
         """An exception inside a spawn_background coroutine is captured by the
         done-callback (logged) instead of propagating out of ask()."""
 
-        bg_failed = asyncio.Event()
+        finished = asyncio.Event()
 
         async def failing_bg() -> None:
-            try:
-                raise ValueError("background boom")
-            finally:
-                bg_failed.set()
+            raise ValueError("background boom")
 
         @tool
         async def start_failing(ctx: Context) -> str:
-            ctx.spawn_background(failing_bg())
+            task = ctx.spawn_background(failing_bg())
+            task.add_done_callback(lambda _: finished.set())
             return "started"
 
         agent = Agent(
             "agent",
-            config=TestConfig(
-                ToolCallEvent(name="start_failing", arguments="{}"),
-                ModelResponse(ModelMessage("ok")),
-            ),
+            config=TestConfig(ToolCallEvent("start_failing"), "ok"),
             tools=[start_failing],
         )
 
@@ -175,14 +171,10 @@ class TestBackgroundDelivery:
             # timed out on loaded CI runners.
             reply = await asyncio.wait_for(agent.ask("go"), timeout=10.0)
 
-        # Give the done-callback a chance to fire after the task raised.
-        await asyncio.wait_for(bg_failed.wait(), timeout=10.0)
-        await asyncio.sleep(0)
+            await asyncio.wait_for(finished.wait(), timeout=10.0)
 
         assert reply.body == "ok"
-        assert any(
-            "background boom" in rec.message or "Background task raised" in rec.message for rec in caplog.records
-        )
+        assert "ValueError: background boom" in caplog.text
 
     @pytest.mark.parametrize(
         ("hook", "error_type"),
@@ -236,7 +228,8 @@ class TestBackgroundDelivery:
             for result in message.results
             if result.parent_id == start.id
         ]
-        assert started.result == ToolResult(f"Background task started: {failure.task_id}")
+        assert started == ToolResultEvent.from_call(start, f"Background task started: {failure.task_id}")
+        assert not await reply.history.where(TaskCompleted).all()
         # Compare every request part so a separate diagnostic or duplicate also fails.
         assert [part for message in final_input if isinstance(message, ModelRequest) for part in message.parts] == [
             TextInput("What's X?"),
@@ -256,7 +249,7 @@ class TestBackgroundDelivery:
             "researcher", config=TestConfig(ToolCallEvent("ask_human")), tools=[ask_human], hitl_hook=_failing_hook
         )
         start = ToolCallEvent("background_task_researcher", arguments='{"objective": "Find X"}')
-        config = TrackingConfig(TestConfig(start, "Started.", "Done."))
+        config = TrackingConfig(TestConfig(start, "Started.", "Done.", persistent=True))
         orchestrator = Agent(
             "orchestrator",
             config=config,
@@ -271,7 +264,8 @@ class TestBackgroundDelivery:
                 gate.release()
                 failure = await failed
                 await enqueued
-            await first.ask("Any news?")
+            second = await first.ask("Any news?")
+            assert second.body == "Done."
 
         assert isinstance(failure.error, HumanInputFailedError)
         requests = [message for message in config.calls[-1].messages if isinstance(message, ModelRequest)]
@@ -287,14 +281,18 @@ class TestBackgroundDelivery:
 
 @pytest.mark.asyncio
 class TestLifecycle:
-    async def test_enqueue_outside_ask_does_not_raise(self) -> None:
-        """ctx.enqueue outside a live ask() silently appends to the inbox; no
-        runtime check guards it."""
-        ctx = Context(stream=MemoryStream())
+    async def test_enqueue_outside_ask_reaches_the_next_turn(self, context: Context) -> None:
+        config = TrackingConfig(TestConfig("done"))
+        agent = Agent("agent", config=config)
+        context.enqueue("hello")
+        [pending] = context.pending_messages
+        assert pending.origin == "service"
+        assert pending.parts == [TextInput("hello")]
 
-        ctx.enqueue("hello")
+        await agent.ask("go", stream=context.stream)
 
-        assert ctx.pending_messages == [ModelRequest([TextInput("hello")], origin="service")]
+        assert config.calls[0].input_texts == ("hello", "go")
+        assert context.pending_messages == []
 
     async def test_pending_messages_initialized_empty(self) -> None:
         """A turn without background work leaves the inbox empty."""
@@ -323,11 +321,8 @@ class TestLifecycle:
             ctx.spawn_background(deliver_later(ctx))
             return "started"
 
-        first_config = TestConfig(
-            ToolCallEvent(name="start_bg", arguments="{}"),
-            ModelResponse(ModelMessage("kicked off bg")),
-        )
-        second_config = TestConfig(ModelResponse(ModelMessage("got it")))
+        first_config = TestConfig(ToolCallEvent("start_bg"), "kicked off bg")
+        second_config = TrackingConfig(TestConfig("got it"))
 
         agent = Agent("agent", config=first_config, tools=[start_bg])
 
@@ -352,11 +347,9 @@ class TestLifecycle:
 
         # The merged request from the second ask carries both the leftover
         # bg message and the new user msg as parts of one ModelRequest.
-        events = list(await second.context.stream.history.get_events())
-        requests = [e for e in events if isinstance(e, ModelRequest)]
-        merged = requests[-1]
-        contents = [p.content for p in merged.parts if hasattr(p, "content")]
-        assert "late bg result" in contents
-        assert "anything?" in contents
-        # Order: bg leftover prepended before the new user message.
-        assert contents.index("late bg result") < contents.index("anything?")
+        [call] = second_config.calls
+        assert [e for e in call.messages if isinstance(e, ModelRequest)] == [
+            ModelRequest([TextInput("go")]),
+            ModelRequest([TextInput("late bg result"), TextInput("anything?")]),
+        ]
+        assert stream.pending_messages == []

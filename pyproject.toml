@@ -487,6 +487,7 @@ files = [
     "test/test_usage.py",
     "test/test_watch.py",
     "test/test_watch_advanced.py",
+    "test/tools",
 ]
 
 strict = true
