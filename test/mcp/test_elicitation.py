@@ -10,8 +10,6 @@ pauses, nothing is stored. The modern era's pause-and-resume path is covered in
 ``test_pause_and_resume.py``.
 """
 
-from typing import Any
-
 import pytest
 from dirty_equals import IsPartialDict
 from mcp.client.session import ClientRequestContext
@@ -22,12 +20,14 @@ from ag2.mcp import MCPServer
 from ag2.mcp.elicitation import ANSWER_FIELD
 from ag2.mcp.testing import connect
 
-from ._helpers import Asked, answering, asking_agent, first_text, refusing
+from ._helpers import Asked, ElicitationCallback, answering, asking_agent, first_text, refusing
 
 
-async def _tool_result_text(server: MCPServer, **session_kwargs: Any) -> tuple[bool, str]:
+async def _tool_result_text(
+    server: MCPServer, *, elicitation_callback: ElicitationCallback | None = None
+) -> tuple[bool, str]:
     """Call ``ask`` once and return ``(is_error, the first text block)``."""
-    async with connect(server, raise_exceptions=False, **session_kwargs) as session:
+    async with connect(server, raise_exceptions=False, elicitation_callback=elicitation_callback) as session:
         result = await session.call_tool("ask", {"message": "go"})
     return bool(result.is_error), first_text(result)
 
@@ -36,25 +36,17 @@ async def _tool_result_text(server: MCPServer, **session_kwargs: Any) -> tuple[b
 class TestHandshakeEraElicitation:
     async def test_a_question_reaches_the_client_and_the_answer_continues_the_turn(self) -> None:
         seen: list[str] = []
-        server = MCPServer(asking_agent())
+        asked = Asked()
+        server = MCPServer(asking_agent(asked))
 
         async with connect(server, elicitation_callback=answering("blue", seen=seen)) as session:
             result = await session.call_tool("ask", {"message": "go"})
 
-        assert seen == ["What colour?"], "the client was not asked the tool's question"
+        assert seen == ["What colour?"]
+        assert asked.answers == ["blue"]
         assert result.is_error is False
         reply, _trailer = result.content
         assert reply == TextContent(type="text", text="done")
-
-    async def test_the_answer_is_what_the_tool_receives(self) -> None:
-        """``context.input()`` returns the client's answer, not merely a completion."""
-        asked = Asked()
-        server = MCPServer(asking_agent(asked))
-
-        async with connect(server, elicitation_callback=answering("teal")) as session:
-            await session.call_tool("ask", {"message": "go"})
-
-        assert asked.answers == ["teal"]
 
     async def test_a_client_that_cannot_answer_is_never_asked(self) -> None:
         """No elicitation callback means no advertised capability, so nothing is sent."""
@@ -62,12 +54,6 @@ class TestHandshakeEraElicitation:
 
         assert is_error is True
         assert "Human input was requested but not provided" in text
-
-    async def test_with_no_hook_the_failure_names_the_hook(self) -> None:
-        is_error, text = await _tool_result_text(MCPServer(asking_agent()))
-
-        assert is_error is True
-        # The existing instructional message, not a silent decline.
         assert "Agent(..., hitl_hook=func)" in text
 
     async def test_the_agents_own_hook_answers_when_the_client_cannot(self) -> None:

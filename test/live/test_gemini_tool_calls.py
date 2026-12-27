@@ -16,6 +16,7 @@ from websockets.exceptions import ConnectionClosedOK
 from ag2 import MemoryStream
 from ag2.events import ModelResponse, SynthesizedAudioEvent, ToolCallEvent, ToolErrorEvent, ToolResultEvent
 from ag2.live import LiveAgent, gemini
+from ag2.testing import Gate
 
 from ._gemini_server import Certificate, LiveServer
 from ._gemini_server import certificate as certificate
@@ -24,14 +25,14 @@ from ._nested import finish, report
 
 class GatedTool:
     def __init__(self) -> None:
-        self.started: asyncio.Queue[str] = asyncio.Queue()
-        self.release = asyncio.Event()
+        self.started: list[str] = []
+        self.gate = Gate()
         self.finished = asyncio.Event()
 
     async def lookup(self, item: str) -> str:
-        self.started.put_nowait(item)
+        self.started.append(item)
         try:
-            await self.release.wait()
+            await self.gate.pause()
             return f"found {item}"
         finally:
             self.finished.set()
@@ -82,8 +83,9 @@ class TestGeminiToolCalls:
             ):
                 assert await audio_seen == SynthesizedAudioEvent(audio)
                 await response_done
-                assert {await lookup.started.get(), await lookup.started.get()} == {"weather", "traffic"}
-                lookup.release.set()
+                await lookup.gate.wait_until_running(2)
+                assert lookup.started == IsList("weather", "traffic", check_order=False)
+                lookup.gate.release()
                 replies = [await server.receive(), await server.receive()]
 
         assert replies == IsList(
@@ -135,6 +137,7 @@ class TestGeminiToolCalls:
             )
 
             async with asyncio.timeout(5), agent.run():
-                assert await lookup.started.get() == "weather"
+                await lookup.gate.wait_until_running()
+                assert lookup.started == ["weather"]
 
             assert lookup.finished.is_set()

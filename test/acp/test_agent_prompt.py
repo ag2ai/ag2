@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
+import json
 import threading
-from collections.abc import Sequence
-from typing import Any, Self
+from typing import Any, Never
 
 import pytest
 from acp import schema
@@ -15,95 +15,33 @@ from ag2 import Agent, Context
 from ag2.acp import ACPAgent
 from ag2.acp.executor import META_VARIABLE, AgentExecutor, UpdateDeliveryError
 from ag2.acp.sessions import SessionStore
-from ag2.acp.testing import RecordingClient, connect
-from ag2.config import LLMClient, ModelConfig
-from ag2.events import BaseEvent, ModelMessageChunk, ModelResponse, ToolCallEvent
-from ag2.testing import TestConfig
+from ag2.acp.testing import RecordingClient, connect, tool_call_text
+from ag2.acp.types import McpServer, SessionUpdate
+from ag2.events import ModelMessageChunk, ModelRequest, TextInput, ToolCallEvent
+from ag2.testing import TestConfig, TrackingConfig, Turn
 
 
-class _RecordingClient(LLMClient):
-    """Wraps another client, capturing the full message list sent on each call."""
-
-    def __init__(
-        self,
-        client: LLMClient,
-        sink: list[list[BaseEvent]],
-        variables: list[dict[Any, Any]],
-        prompts: list[list[str]],
-    ) -> None:
-        self.client = client
-        self.sink = sink
-        self.variables = variables
-        self.prompts = prompts
-
-    async def __call__(self, messages: Sequence[BaseEvent], context: Context, **kwargs: Any) -> ModelResponse:
-        self.sink.append(list(messages))
-        self.variables.append(dict(context.variables))
-        self.prompts.append(list(context.prompt))
-        return await self.client(messages, context=context, **kwargs)
-
-
-class _RecordingConfig(ModelConfig):
-    """Records every message list the framework sends to the LLM, per turn."""
-
-    def __init__(self, config: ModelConfig) -> None:
-        self.config = config
-        self.calls: list[list[BaseEvent]] = []
-        self.variables: list[dict[Any, Any]] = []
-        self.prompts: list[list[str]] = []
-
-    def copy(self) -> Self:
-        return self
-
-    def create(self) -> _RecordingClient:
-        return _RecordingClient(self.config.create(), self.calls, self.variables, self.prompts)
-
-    def create_files_client(self) -> None:
-        raise NotImplementedError
-
-
-class _StreamingClient(LLMClient):
-    """Emits the reply as chunks first, the way a streaming provider does."""
-
-    def __init__(self, client: LLMClient, chunks: Sequence[str]) -> None:
-        self.client = client
-        self.chunks = chunks
-
-    async def __call__(self, messages: Sequence[BaseEvent], context: Context, **kwargs: Any) -> ModelResponse:
-        for chunk in self.chunks:
-            await context.send(ModelMessageChunk(chunk))
-        return await self.client(messages, context=context, **kwargs)
-
-
-class _StreamingConfig(ModelConfig):
-    """Streams ``chunks`` and then returns their concatenation as the final reply."""
-
-    def __init__(self, *chunks: str) -> None:
-        self.chunks = chunks
-        self.config = TestConfig("".join(chunks))
-
-    def copy(self) -> Self:
-        return self
-
-    def create(self) -> _StreamingClient:
-        return _StreamingClient(self.config.create(), self.chunks)
-
-    def create_files_client(self) -> None:
-        raise NotImplementedError
-
-
-def _agent(*turns: object) -> Agent:
+def _agent(*turns: Turn) -> Agent:
     return Agent("workie", config=TestConfig(*(turns or ("ok",))))
 
 
-def _recording_agent(*turns: object) -> tuple[Agent, _RecordingConfig]:
-    config = _RecordingConfig(TestConfig(*(turns or ("ok",))))
+def _recording_agent() -> tuple[Agent, TrackingConfig]:
+    config = TrackingConfig(TestConfig("ok"))
     return Agent("workie", config=config), config
 
 
-def _texts(updates: list[Any]) -> list[str]:
-    """The text of every ``agent_message_chunk``, in arrival order."""
-    return [u.content.text for u in updates if isinstance(u, schema.AgentMessageChunk)]
+def add(a: int, b: int) -> int:
+    """Add two numbers."""
+    return a + b
+
+
+def _streaming_agent(*chunks: str) -> Agent:
+    return _agent(*(ModelMessageChunk(chunk) for chunk in chunks), "".join(chunks))
+
+
+class _ExplodingConfig(TestConfig):
+    def create(self) -> Never:
+        raise RuntimeError("Could not resolve authentication method.")
 
 
 @pytest.mark.asyncio
@@ -117,7 +55,7 @@ class TestPromptTurn:
             )
 
         assert response.stop_reason == "end_turn"
-        assert _texts(recorder.updates_for(session.session_id)) == ["200"]
+        assert recorder.agent_texts_for(session.session_id) == ["200"]
 
     async def test_an_unknown_session_is_a_protocol_error(self) -> None:
         async with connect(ACPAgent(_agent())) as (conn, _):
@@ -133,7 +71,8 @@ class TestPromptTurn:
                 session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="hello agent")]
             )
 
-        assert "hello agent" in str(config.calls[-1])
+        [call] = config.calls
+        assert call.input_texts == ("hello agent",)
 
     async def test_multiple_text_blocks_all_reach_the_agent(self) -> None:
         agent, config = _recording_agent()
@@ -148,9 +87,8 @@ class TestPromptTurn:
                 ],
             )
 
-        rendered = str(config.calls[-1])
-        assert "first" in rendered
-        assert "second" in rendered
+        [call] = config.calls
+        assert call.input_texts == ("first", "second")
 
     async def test_an_embedded_text_resource_reaches_the_agent(self) -> None:
         agent, config = _recording_agent()
@@ -163,7 +101,8 @@ class TestPromptTurn:
             session = await conn.new_session(cwd="/tmp")
             await conn.prompt(session_id=session.session_id, prompt=[resource])
 
-        assert "the embedded body" in str(config.calls[-1])
+        [call] = config.calls
+        assert call.input_texts == ("the embedded body",)
 
     async def test_an_image_block_is_accepted(self) -> None:
         image = schema.ImageContentBlock(
@@ -177,7 +116,7 @@ class TestPromptTurn:
             response = await conn.prompt(session_id=session.session_id, prompt=[image])
 
         assert response.stop_reason == "end_turn"
-        assert _texts(recorder.updates_for(session.session_id)) == ["saw it"]
+        assert recorder.agent_texts_for(session.session_id) == ["saw it"]
 
     async def test_a_resource_link_is_referenced_but_never_fetched(self) -> None:
         agent, config = _recording_agent()
@@ -187,9 +126,11 @@ class TestPromptTurn:
             session = await conn.new_session(cwd="/tmp")
             await conn.prompt(session_id=session.session_id, prompt=[link])
 
-        rendered = str(config.calls[-1])
-        assert "file:///etc/passwd" in rendered  # the reference is visible
-        assert "root:" not in rendered  # the file itself was not read
+        [call] = config.calls
+        [reference] = call.input_texts
+        assert "file:///etc/passwd" in reference
+        assert call.messages == (ModelRequest([TextInput(reference)]),)
+        assert "root:" not in json.dumps([message.to_dict() for message in call.messages])
 
     async def test_an_unhandled_turn_failure_becomes_a_protocol_error(self) -> None:
         agent = _agent(ToolCallEvent(name="boom", arguments="{}"), "recovered")
@@ -230,23 +171,14 @@ class TestPromptTurn:
     async def test_a_config_failure_reaches_the_client(self) -> None:
         """The common real-world case: the model rejected the request."""
 
-        class _Exploding(ModelConfig):
-            def copy(self) -> Self:
-                return self
-
-            def create(self) -> LLMClient:
-                raise RuntimeError("Could not resolve authentication method.")
-
-            def create_files_client(self) -> None:
-                raise NotImplementedError
-
-        async with connect(ACPAgent(Agent("workie", config=_Exploding()))) as (conn, _):
+        async with connect(ACPAgent(Agent("workie", config=_ExplodingConfig()))) as (conn, _):
             session = await conn.new_session(cwd="/tmp")
             with pytest.raises(RequestError) as caught:
                 await conn.prompt(
                     session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="go")]
                 )
 
+        assert isinstance(caught.value.data, dict)
         assert "authentication" in caught.value.data["reason"]
 
     async def test_a_failing_tool_is_reported_before_the_turn_dies(self) -> None:
@@ -267,7 +199,7 @@ class TestPromptTurn:
 
         [progress] = [u for u in recorder.updates_for(session.session_id) if isinstance(u, schema.ToolCallProgress)]
         assert progress.status == "failed"
-        assert "kaboom" in progress.content[0].content.text
+        assert "kaboom" in tool_call_text(progress)
 
     async def test_a_failed_turn_does_not_leave_the_session_locked(self) -> None:
         """A failure must release the turn lock, or the session would hang forever.
@@ -298,12 +230,7 @@ class TestUpdateProjection:
     @staticmethod
     def _adding_agent() -> Agent:
         agent = _agent(ToolCallEvent(name="add", arguments='{"a": 100, "b": 100}'), "200")
-
-        @agent.tool
-        def add(a: int, b: int) -> int:
-            """Add two numbers."""
-            return a + b
-
+        agent.tool(add)
         return agent
 
     async def test_tool_activity_is_reported_in_order(self) -> None:
@@ -325,7 +252,7 @@ class TestUpdateProjection:
 
         [progress] = [u for u in recorder.updates_for(session.session_id) if isinstance(u, schema.ToolCallProgress)]
         assert progress.status == "completed"
-        assert progress.content[0].content.text == "200"
+        assert tool_call_text(progress) == "200"
 
     async def test_a_tool_call_and_its_result_share_an_id(self) -> None:
         async with connect(ACPAgent(self._adding_agent())) as (conn, recorder):
@@ -356,10 +283,10 @@ class TestUpdateProjection:
             session = await conn.new_session(cwd="/tmp")
             await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="hi")])
 
-        assert _texts(recorder.updates_for(session.session_id)) == ["just once"]
+        assert recorder.agent_texts_for(session.session_id) == ["just once"]
 
     async def test_streamed_chunks_reach_the_client_in_order(self) -> None:
-        agent = Agent("workie", config=_StreamingConfig("Paris is ", "the capital ", "of France."))
+        agent = _streaming_agent("Paris is ", "the capital ", "of France.")
 
         async with connect(ACPAgent(agent)) as (conn, recorder):
             session = await conn.new_session(cwd="/tmp")
@@ -367,7 +294,7 @@ class TestUpdateProjection:
                 session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="capital of France?")]
             )
 
-        assert _texts(recorder.updates_for(session.session_id)) == [
+        assert recorder.agent_texts_for(session.session_id) == [
             "Paris is ",
             "the capital ",
             "of France.",
@@ -375,7 +302,7 @@ class TestUpdateProjection:
 
     async def test_a_streamed_reply_is_not_repeated_at_the_end(self) -> None:
         """The final response echoes the whole answer; re-sending it would double it."""
-        agent = Agent("workie", config=_StreamingConfig("Paris is ", "the capital ", "of France."))
+        agent = _streaming_agent("Paris is ", "the capital ", "of France.")
 
         async with connect(ACPAgent(agent)) as (conn, recorder):
             session = await conn.new_session(cwd="/tmp")
@@ -383,7 +310,7 @@ class TestUpdateProjection:
                 session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="capital of France?")]
             )
 
-        assembled = "".join(_texts(recorder.updates_for(session.session_id)))
+        assembled = "".join(recorder.agent_texts_for(session.session_id))
         assert assembled == "Paris is the capital of France."
 
     async def test_reasoning_is_withheld_by_default(self) -> None:
@@ -410,8 +337,10 @@ class TestSessionIsolation:
                 session_id=second.session_id, prompt=[schema.TextContentBlock(type="text", text="hello second")]
             )
 
-        assert "secret to first" not in str(config.calls[-1])
-        assert "hello second" in str(config.calls[-1])
+        first_call, second_call = config.calls
+        assert first_call.input_texts == ("secret to first",)
+        assert second_call.input_texts == ("hello second",)
+        assert "secret to first" not in json.dumps([message.to_dict() for message in second_call.messages])
 
     async def test_history_accumulates_within_one_session(self) -> None:
         agent, config = _recording_agent()
@@ -425,7 +354,8 @@ class TestSessionIsolation:
                 session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="and now")]
             )
 
-        assert "remember this" in str(config.calls[-1])
+        _, follow_up = config.calls
+        assert follow_up.input_texts == ("remember this", "and now")
 
     async def test_every_update_is_tagged_with_its_own_session(self) -> None:
         async with connect(ACPAgent(_agent("reply"))) as (conn, recorder):
@@ -470,7 +400,7 @@ class TestSessionContext:
         shape ``NewSessionRequest.mcp_servers`` admits is pinned once, here.
         """
         server = ACPAgent(_agent())
-        declared = [
+        declared: list[McpServer] = [
             schema.HttpMcpServer(type="http", name="over-http", url="http://127.0.0.1:9/mcp", headers=[]),
             schema.SseMcpServer(type="sse", name="over-sse", url="http://127.0.0.1:9/sse", headers=[]),
             schema.AcpMcpServer(type="acp", name="over-acp", server_id="peer-1"),
@@ -490,7 +420,7 @@ class TestDeliveryFailures:
     """A turn must not report success for output the Client never received."""
 
     class _DeadClient(RecordingClient):
-        async def session_update(self, *, session_id: str, update: Any, **kwargs: Any) -> None:
+        async def session_update(self, *, session_id: str, update: SessionUpdate, **kwargs: Any) -> None:
             raise ConnectionResetError("client went away")
 
     async def test_an_undeliverable_turn_is_not_reported_as_end_turn(self) -> None:
@@ -502,7 +432,7 @@ class TestDeliveryFailures:
             await executor.run_turn(
                 session=session,
                 store=store,
-                client=self._DeadClient(),
+                client=self._DeadClient().as_client(),
                 blocks=[schema.TextContentBlock(type="text", text="hi")],
             )
 
@@ -516,7 +446,7 @@ class TestDeliveryFailures:
             await executor.run_turn(
                 session=session,
                 store=store,
-                client=self._DeadClient(),
+                client=self._DeadClient().as_client(),
                 blocks=[schema.TextContentBlock(type="text", text="hi")],
             )
 
@@ -531,7 +461,8 @@ class TestRequestMetadata:
         server = ACPAgent(_agent())
 
         async with connect(server) as (conn, _):
-            created = await conn.new_session(cwd="/tmp", **{"ag2.space": {"room": "!r"}})
+            meta: dict[str, Any] = {"ag2.space": {"room": "!r"}}
+            created = await conn.new_session(cwd="/tmp", **meta)
             session = await server.sessions.get(created.session_id)
 
         assert session.meta == {"ag2.space": {"room": "!r"}}
@@ -557,7 +488,8 @@ class TestRequestMetadata:
                 **{"ag2.space": {"event": "$abc"}},
             )
 
-        assert config.variables[-1][META_VARIABLE] == {"ag2.space": {"event": "$abc"}}
+        [call] = config.calls
+        assert call.variables[META_VARIABLE] == {"ag2.space": {"event": "$abc"}}
 
 
 @pytest.mark.asyncio
@@ -582,10 +514,11 @@ class TestDynamicPrompt:
                 session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="refund me")]
             )
 
-        assert config.prompts[-1] == ["POLICY: decline refunds."]
+        [call] = config.calls
+        assert call.prompt == ("POLICY: decline refunds.",)
 
     async def test_the_static_prompt_still_comes_first(self) -> None:
-        config = _RecordingConfig(TestConfig("ok"))
+        config = TrackingConfig(TestConfig("ok"))
         agent = Agent("workie", prompt="You are workie.", config=config)
 
         @agent.prompt
@@ -596,10 +529,11 @@ class TestDynamicPrompt:
             session = await conn.new_session(cwd="/tmp")
             await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="hi")])
 
-        assert config.prompts[-1] == ["You are workie.", "POLICY: decline refunds."]
+        [call] = config.calls
+        assert call.prompt == ("You are workie.", "POLICY: decline refunds.")
 
     async def test_a_dynamic_prompt_reads_a_context_variable(self) -> None:
-        config = _RecordingConfig(TestConfig("ok"))
+        config = TrackingConfig(TestConfig("ok"))
         agent = Agent("workie", config=config, variables={"tier": "enterprise"})
 
         @agent.prompt
@@ -610,7 +544,8 @@ class TestDynamicPrompt:
             session = await conn.new_session(cwd="/tmp")
             await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="hi")])
 
-        assert config.prompts[-1] == ["Caller tier: enterprise."]
+        [call] = config.calls
+        assert call.prompt == ("Caller tier: enterprise.",)
 
     async def test_a_dynamic_prompt_reads_the_client_meta(self) -> None:
         """The Client's ``_meta`` is per-request, so a hook is where it gets used."""
@@ -626,16 +561,17 @@ class TestDynamicPrompt:
         await AgentExecutor(agent).run_turn(
             session=session,
             store=store,
-            client=RecordingClient(),
+            client=RecordingClient().as_client(),
             blocks=[schema.TextContentBlock(type="text", text="hi")],
             meta={"ag2.space": {"room": "!r"}},
         )
 
-        assert config.prompts[-1] == ["Room: !r."]
+        [call] = config.calls
+        assert call.prompt == ("Room: !r.",)
 
     async def test_the_prompt_matches_what_ask_sends(self) -> None:
         """Parity is the whole point: one agent, one prompt, whatever the transport."""
-        config = _RecordingConfig(TestConfig("ok"))
+        config = TrackingConfig(TestConfig("ok"))
         agent = Agent("workie", prompt="You are workie.", config=config)
 
         @agent.prompt
@@ -646,44 +582,10 @@ class TestDynamicPrompt:
             session = await conn.new_session(cwd="/tmp")
             await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="hi")])
 
-        over_acp = config.prompts[-1]
         await agent.ask("hi")
 
-        assert over_acp == config.prompts[-1]
-
-
-class _MultiCallConfig(ModelConfig):
-    """Streams a different script on each model call of one turn.
-
-    A tool-using turn makes two LLM calls; a chatty model may stream text in both
-    (a "let me check..." preamble, then the answer).
-    """
-
-    def __init__(self, *scripts: Sequence[str], inner: ModelConfig) -> None:
-        self.scripts = scripts
-        self.inner = inner
-
-    def copy(self) -> Self:
-        return self
-
-    def create(self) -> LLMClient:
-        return _MultiCallClient(self.inner.create(), self.scripts)
-
-    def create_files_client(self) -> None:
-        raise NotImplementedError
-
-
-class _MultiCallClient(LLMClient):
-    def __init__(self, client: LLMClient, scripts: Sequence[Sequence[str]]) -> None:
-        self.client = client
-        self.scripts = scripts
-        self.call = 0
-
-    async def __call__(self, messages: Sequence[BaseEvent], context: Context, **kwargs: Any) -> ModelResponse:
-        for chunk in self.scripts[min(self.call, len(self.scripts) - 1)]:
-            await context.send(ModelMessageChunk(chunk))
-        self.call += 1
-        return await self.client(messages, context=context, **kwargs)
+        over_acp, direct = config.calls
+        assert over_acp.prompt == direct.prompt
 
 
 @pytest.mark.asyncio
@@ -691,57 +593,42 @@ class TestStreamingToolTurns:
     """De-dup must compare against the final model call, not the whole turn."""
 
     @staticmethod
-    def _agent_streaming_both_calls() -> Agent:
-        config = _MultiCallConfig(
-            ["Let me calculate. "],
-            ["The answer is 4."],
-            inner=TestConfig(ToolCallEvent(name="add", arguments='{"a": 2, "b": 2}'), "The answer is 4."),
+    def _adding_agent(*preamble: ModelMessageChunk) -> Agent:
+        agent = _agent(
+            *preamble,
+            ToolCallEvent(name="add", arguments='{"a": 2, "b": 2}'),
+            ModelMessageChunk("The answer is 4."),
+            "The answer is 4.",
         )
-        agent = Agent("workie", config=config)
-
-        @agent.tool
-        def add(a: int, b: int) -> int:
-            """Add two numbers."""
-            return a + b
-
+        agent.tool(add)
         return agent
 
     async def test_the_answer_is_not_sent_twice(self) -> None:
-        async with connect(ACPAgent(self._agent_streaming_both_calls())) as (conn, recorder):
+        agent = self._adding_agent(ModelMessageChunk("Let me calculate. "))
+        async with connect(ACPAgent(agent)) as (conn, recorder):
             session = await conn.new_session(cwd="/tmp")
             await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="2+2")])
 
-        assert _texts(recorder.updates_for(session.session_id)) == [
+        assert recorder.agent_texts_for(session.session_id) == [
             "Let me calculate. ",
             "The answer is 4.",
         ]
 
     async def test_the_preamble_still_reaches_the_client(self) -> None:
-        async with connect(ACPAgent(self._agent_streaming_both_calls())) as (conn, recorder):
-            session = await conn.new_session(cwd="/tmp")
-            await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="2+2")])
-
-        assert "Let me calculate. " in _texts(recorder.updates_for(session.session_id))
-
-    async def test_a_silent_first_call_still_delivers_the_answer(self) -> None:
-        """The common shape: the tool-selection call streams nothing."""
-        config = _MultiCallConfig(
-            [],
-            ["The answer is 4."],
-            inner=TestConfig(ToolCallEvent(name="add", arguments='{"a": 2, "b": 2}'), "The answer is 4."),
-        )
-        agent = Agent("workie", config=config)
-
-        @agent.tool
-        def add(a: int, b: int) -> int:
-            """Add two numbers."""
-            return a + b
-
+        agent = self._adding_agent(ModelMessageChunk("Let me calculate. "))
         async with connect(ACPAgent(agent)) as (conn, recorder):
             session = await conn.new_session(cwd="/tmp")
             await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="2+2")])
 
-        assert _texts(recorder.updates_for(session.session_id)) == ["The answer is 4."]
+        assert "Let me calculate. " in recorder.agent_texts_for(session.session_id)
+
+    async def test_a_silent_first_call_still_delivers_the_answer(self) -> None:
+        """The common shape: the tool-selection call streams nothing."""
+        async with connect(ACPAgent(self._adding_agent())) as (conn, recorder):
+            session = await conn.new_session(cwd="/tmp")
+            await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="2+2")])
+
+        assert recorder.agent_texts_for(session.session_id) == ["The answer is 4."]
 
 
 @pytest.mark.asyncio

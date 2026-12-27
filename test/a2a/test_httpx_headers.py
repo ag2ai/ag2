@@ -2,11 +2,10 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Any
-
 import httpx
 import pytest
 from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ag2 import Agent
 from ag2.a2a import A2AConfig, A2AServer
@@ -19,16 +18,16 @@ from ._http_server import serve_over_http
 class _HeaderSpy:
     """ASGI wrapper recording ``header``'s value on every request, by path."""
 
-    def __init__(self, app: object, header: str) -> None:
+    def __init__(self, app: ASGIApp, header: str) -> None:
         self.app = app
         self.header = header.lower().encode()
         self.seen: dict[str, str | None] = {}
 
-    async def __call__(self, scope: dict[str, Any], receive: object, send: object) -> None:
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
             raw = dict(scope["headers"]).get(self.header)
             self.seen[scope["path"]] = raw.decode() if raw is not None else None
-        await self.app(scope, receive, send)  # type: ignore[operator]
+        await self.app(scope, receive, send)
 
 
 @pytest.mark.asyncio
@@ -40,7 +39,7 @@ async def test_configured_headers_reach_the_server() -> None:
     server = A2AServer(agent)
     spy: _HeaderSpy | None = None
 
-    def build_app(url: str) -> object:
+    def build_app(url: str) -> ASGIApp:
         nonlocal spy
         spy = _HeaderSpy(server.build_jsonrpc(url=url), "X-Tenant")
         return spy

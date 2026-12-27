@@ -2,294 +2,145 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Any
-from unittest.mock import MagicMock
-
 import pytest
 
-from ag2 import Agent, Context
-from ag2.events import BaseEvent, ToolCallEvent, ToolResultEvent, ToolResultsEvent
-from ag2.middleware import BaseMiddleware, Middleware, ToolExecution, ToolMiddleware
+from ag2 import Agent, Context, ToolResult, tool
+from ag2.events import BaseEvent, TextInput, ToolCallEvent, ToolErrorEvent, ToolResultEvent, ToolResultsEvent
+from ag2.middleware import BaseMiddleware, Middleware, ToolExecution, ToolMiddleware, ToolResultType
 from ag2.testing import TestConfig, TrackingConfig
-from ag2.tools import Toolkit, tool
+from ag2.tools import Toolkit
 
 
-class OrderingMiddleware(BaseMiddleware):
-    def __init__(
-        self,
-        event: BaseEvent,
-        ctx: Context,
-        mock: MagicMock,
-        position: int,
-    ) -> None:
-        super().__init__(event, ctx)
-        self.mock = mock
-        self.position = position
+class RecordExecution(BaseMiddleware):
+    def __init__(self, event: BaseEvent, context: Context, log: list[str], tag: str) -> None:
+        super().__init__(event, context)
+        self.log = log
+        self.tag = tag
 
     async def on_tool_execution(
-        self,
-        call_next: ToolExecution,
-        event: ToolCallEvent,
-        ctx: Context,
-    ) -> ToolResultEvent:
-        self.mock.enter(self.position)
-        result = await call_next(event, ctx)
-        self.mock.exit(self.position)
+        self, call_next: ToolExecution, event: ToolCallEvent, context: Context
+    ) -> ToolResultType:
+        self.log.append(f"{self.tag}: {event.name}")
+        result = await call_next(event, context)
+        assert result == ToolResultEvent.from_call(event, "ok")
+        self.log.append(f"{self.tag}: done")
         return result
 
 
+class RecoverError(BaseMiddleware):
+    async def on_tool_execution(
+        self, call_next: ToolExecution, event: ToolCallEvent, context: Context
+    ) -> ToolResultType:
+        result = await call_next(event, context)
+        assert isinstance(result, ToolErrorEvent)
+        assert isinstance(result.error, ValueError)
+        return ToolResultEvent.from_call(event, f"Recovered: {result.error}")
+
+
+class Increment(BaseMiddleware):
+    async def on_tool_execution(
+        self, call_next: ToolExecution, event: ToolCallEvent, context: Context
+    ) -> ToolResultType:
+        event.serialized_arguments["x"] += 1
+        result = await call_next(event, context)
+        assert isinstance(result, ToolResultEvent)
+        [part] = result.result.parts
+        assert isinstance(part, TextInput)
+        part.content += "!"
+        return result
+
+
+@pytest.mark.asyncio
 class TestToolExecutionMiddleware:
-    @pytest.mark.asyncio()
-    async def test_basic(self, mock: MagicMock) -> None:
-        class MockMiddleware(BaseMiddleware):
-            def __init__(
-                self,
-                event: BaseEvent,
-                ctx: Context,
-                mock: MagicMock,
-            ) -> None:
-                super().__init__(event, ctx)
-                self.mock = mock
+    @pytest.mark.parametrize("local_hooks", [False, True])
+    async def test_agent_hooks_wrap_tool_hooks(self, local_hooks: bool) -> None:
+        log: list[str] = []
 
-            async def on_tool_execution(
-                self,
-                call_next: ToolExecution,
-                event: ToolCallEvent,
-                ctx: Context,
-            ) -> ToolResultEvent:
-                self.mock.enter(event.name)
-                r = await call_next(event, ctx)
-                self.mock.exit(r.result.parts[0].content)
-                return r
-
-        def my_tool() -> str:
-            return "tool executed"
-
-        agent = Agent(
-            "",
-            config=TestConfig(
-                ToolCallEvent(name="my_tool"),
-                "result",
-            ),
-            tools=[my_tool],
-            middleware=[Middleware(MockMiddleware, mock=mock)],
-        )
-
-        await agent.ask("Hi!")
-
-        mock.enter.assert_called_once_with("my_tool")
-        mock.exit.assert_called_once_with("tool executed")
-
-    @pytest.mark.asyncio()
-    async def test_call_sequence(self, mock: MagicMock) -> None:
-        def my_tool() -> str:
-            return "ok"
-
-        agent = Agent(
-            "",
-            config=TestConfig(
-                ToolCallEvent(name="my_tool"),
-                "result",
-            ),
-            tools=[my_tool],
-            middleware=[Middleware(OrderingMiddleware, mock=mock, position=i) for i in range(1, 4)],
-        )
-
-        await agent.ask("Hi!")
-
-        assert [c.args[0] for c in mock.enter.call_args_list] == [1, 2, 3]
-        assert [c.args[0] for c in mock.exit.call_args_list] == [3, 2, 1]
-
-    @pytest.mark.asyncio()
-    async def test_capture_error(self, mock: MagicMock) -> None:
-        class MockMiddleware(BaseMiddleware):
-            def __init__(
-                self,
-                event: BaseEvent,
-                ctx: Context,
-                mock: MagicMock,
-            ) -> None:
-                super().__init__(event, ctx)
-                self.mock = mock
-
-            async def on_tool_execution(
-                self,
-                call_next: ToolExecution,
-                event: ToolCallEvent,
-                ctx: Context,
-            ) -> ToolResultEvent:
-                r = await call_next(event, ctx)
-                self.mock.exit(repr(r.error))
-                # suppress the error
-                return ToolResultEvent.from_call(event, result="tool executed")
-
-        def my_tool() -> str:
-            raise ValueError("tool execution error")
-
-        tracking_config = TrackingConfig(TestConfig(ToolCallEvent(name="my_tool"), "result"))
-
-        agent = Agent(
-            "",
-            config=tracking_config,
-            tools=[my_tool],
-            middleware=[Middleware(MockMiddleware, mock=mock)],
-        )
-
-        await agent.ask("Hi!")
-
-        mock.exit.assert_called_once_with("ValueError('tool execution error')")
-
-        tool_results_event: ToolResultsEvent = tracking_config.mock.call_args_list[1].args[0]
-        assert tool_results_event.results[0].result.parts[0].content == "tool executed"
-
-    @pytest.mark.asyncio()
-    async def test_mutates_arguments_and_result(self) -> None:
-        class MutatingToolMiddleware(BaseMiddleware):
-            async def on_tool_execution(
-                self,
-                call_next: ToolExecution,
-                event: ToolCallEvent,
-                ctx: Context,
-            ) -> ToolResultEvent:
-                event.serialized_arguments["x"] += 1
-                result = await call_next(event, ctx)
-                result.result.parts[0].content += "!"
+        def record(tag: str) -> ToolMiddleware:
+            async def hook(call_next: ToolExecution, event: ToolCallEvent, context: Context) -> ToolResultType:
+                log.append(f"{tag}: {event.name}")
+                result = await call_next(event, context)
+                log.append(f"{tag}: done")
                 return result
 
-        recorded_args = MagicMock()
+            return hook
 
-        @tool
-        def my_tool(x: int) -> str:
-            recorded_args(x)
-            return f"{x}"
-
-        tracking_config = TrackingConfig(
-            TestConfig(
-                ToolCallEvent(name="my_tool", arguments='{"x": 1}'),
-                "done",
-            ),
-        )
-
-        agent = Agent(
-            "",
-            config=tracking_config,
-            tools=[my_tool],
-            middleware=[MutatingToolMiddleware, MutatingToolMiddleware, MutatingToolMiddleware],
-        )
-
-        await agent.ask("Hi!")
-
-        recorded_args.assert_called_once_with(4)
-
-        tool_results_event = tracking_config.mock.call_args_list[1].args[0]
-        assert tool_results_event.results[0].result.parts[0].content == "4!!!"
-
-    @pytest.mark.asyncio()
-    async def test_tool_local_then_agent_middleware_order(self, mock: MagicMock) -> None:
-        def hook_factory(pos: int) -> ToolMiddleware:
-            async def _hook(
-                call_next: ToolExecution,
-                event: ToolCallEvent,
-                ctx: Context,
-            ) -> ToolResultEvent:
-                mock.enter(pos)
-                r = await call_next(event, ctx)
-                mock.exit(pos)
-                return r
-
-            return _hook
-
-        @tool(middleware=[hook_factory(2), hook_factory(3)])
-        def my_tool() -> str:
+        @tool(middleware=[record("b"), record("c")] if local_hooks else [])
+        def run() -> str:
+            log.append("executed")
             return "ok"
 
         agent = Agent(
-            "",
-            config=TestConfig(
-                ToolCallEvent(name="my_tool"),
-                "result",
-            ),
-            tools=[my_tool],
-            middleware=[Middleware(OrderingMiddleware, mock=mock, position=1)],
+            "test",
+            config=TestConfig(ToolCallEvent("run"), "done"),
+            tools=[run],
+            middleware=[Middleware(RecordExecution, tag=tag, log=log) for tag in ("a" if local_hooks else "abc")],
         )
+        await agent.ask("Go")
 
-        await agent.ask("Hi!")
+        assert log == ["a: run", "b: run", "c: run", "executed", "c: done", "b: done", "a: done"]
 
-        assert [c.args[0] for c in mock.enter.call_args_list] == [1, 2, 3]
-        assert [c.args[0] for c in mock.exit.call_args_list] == [3, 2, 1]
+    async def test_replaces_a_tool_error_before_it_reaches_the_model(self) -> None:
+        def fail() -> str:
+            raise ValueError("tool execution error")
 
+        call = ToolCallEvent("fail")
+        config = TrackingConfig(TestConfig(call, "done"))
+        agent = Agent("test", config=config, tools=[fail], middleware=[RecoverError])
+        await agent.ask("Go")
 
-class TestToolMiddlewareRegistration:
-    @pytest.mark.asyncio()
-    async def test_agent_tool_consumes_middleware(self, mock: MagicMock) -> None:
-        async def tool_hook(
-            call_next: ToolExecution,
-            event: ToolCallEvent,
-            ctx: Context,
-        ) -> ToolResultEvent:
-            mock.tool_middleware()
-            return await call_next(event, ctx)
+        _, follow_up = config.calls
+        assert follow_up.messages[-1] == ToolResultsEvent([
+            ToolResultEvent.from_call(call, "Recovered: tool execution error")
+        ])
 
-        agent = Agent(
-            "",
-            config=TestConfig(
-                ToolCallEvent(name="my_tool"),
-                "result",
-            ),
-        )
+    async def test_mutates_arguments_and_result(self) -> None:
+        received: list[int] = []
 
-        @agent.tool(middleware=[tool_hook])
-        def my_tool() -> str:
-            return "from agent.tool"
+        @tool
+        def echo(x: int) -> str:
+            received.append(x)
+            return str(x)
 
-        await agent.ask("Hi!")
+        call = ToolCallEvent("echo", arguments='{"x": 1}')
+        config = TrackingConfig(TestConfig(call, "done"))
+        agent = Agent("test", config=config, tools=[echo], middleware=[Increment] * 3)
+        await agent.ask("Go")
 
-        mock.tool_middleware.assert_called_once()
+        assert received == [4]
+        _, follow_up = config.calls
+        assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, "4!!!")])
 
-    @pytest.mark.asyncio()
-    async def test_toolkit_tool_consumes_middleware(self, mock: MagicMock) -> None:
-        async def tool_hook(
-            call_next: ToolExecution,
-            event: ToolCallEvent,
-            ctx: Context,
-        ) -> ToolResultEvent:
-            mock.tool_middleware()
-            return await call_next(event, ctx)
+    @pytest.mark.parametrize("use_toolkit", [False, True])
+    async def test_tool_decorator_registers_middleware(self, use_toolkit: bool) -> None:
+        calls: list[str] = []
 
-        tk = Toolkit()
+        async def hook(call_next: ToolExecution, event: ToolCallEvent, context: Context) -> ToolResultType:
+            calls.append(event.name)
+            return await call_next(event, context)
 
-        @tk.tool(middleware=[tool_hook])
-        def my_tool() -> str:
-            return "from toolkit.tool"
+        config = TestConfig(ToolCallEvent("run"), "done")
+        target = Toolkit() if use_toolkit else Agent("test", config=config)
 
-        agent = Agent(
-            "",
-            config=TestConfig(
-                ToolCallEvent(name="my_tool"),
-                "result",
-            ),
-            tools=[tk],
-        )
+        @target.tool(middleware=[hook])
+        def run() -> str:
+            return "ok"
 
-        await agent.ask("Hi!")
-
-        mock.tool_middleware.assert_called_once()
+        agent = Agent("test", config=config, tools=[target]) if isinstance(target, Toolkit) else target
+        await agent.ask("Go")
+        assert calls == ["run"]
 
 
 class CountingMiddleware:
-    """Class-based tool middleware keeping its count on the instance."""
-
     def __init__(self) -> None:
         self.calls = 0
 
-    async def __call__(
-        self,
-        call_next: ToolExecution,
-        event: ToolCallEvent,
-        ctx: Context,
-    ) -> ToolResultEvent:
+    async def __call__(self, call_next: ToolExecution, event: ToolCallEvent, context: Context) -> ToolResultType:
         self.calls += 1
-        return await call_next(event, ctx)
+        result = await call_next(event, context)
+        assert isinstance(result, ToolResultEvent)
+        result.result.parts.append(TextInput(f"call {self.calls}"))
+        return result
 
 
 class SharedCounter:
@@ -298,108 +149,63 @@ class SharedCounter:
 
 
 class BudgetMiddleware:
-    """Settings only: the count it guards lives in ``context.dependencies``."""
-
-    async def __call__(
-        self,
-        call_next: ToolExecution,
-        event: ToolCallEvent,
-        ctx: Context,
-    ) -> ToolResultEvent:
-        ctx.dependencies[SharedCounter].calls += 1
-        return await call_next(event, ctx)
+    async def __call__(self, call_next: ToolExecution, event: ToolCallEvent, context: Context) -> ToolResultType:
+        context.dependencies[SharedCounter].calls += 1
+        return await call_next(event, context)
 
 
 def first() -> str:
-    """First."""
     return "a"
 
 
 def second() -> str:
-    """Second."""
     return "b"
 
 
-@pytest.mark.asyncio()
+@pytest.fixture
+def tool_calls() -> tuple[ToolCallEvent, ToolCallEvent]:
+    return ToolCallEvent("first"), ToolCallEvent("second")
+
+
+@pytest.fixture
+def config(tool_calls: tuple[ToolCallEvent, ToolCallEvent]) -> TrackingConfig:
+    return TrackingConfig(TestConfig(*tool_calls, "done"))
+
+
+@pytest.mark.asyncio
 class TestSharedToolMiddleware:
-    """A hook instance is not shared between tools; a dependency is."""
-
-    @staticmethod
-    def _two_tool_agent(*tools: Any, **kwargs: Any) -> Agent:
-        return Agent(
-            "",
-            config=TestConfig(
-                ToolCallEvent(name="first"),
-                ToolCallEvent(name="second"),
-                "result",
-            ),
-            tools=list(tools),
-            **kwargs,
-        )
-
-    async def test_class_hook_is_copied_per_tool(self) -> None:
+    @pytest.mark.parametrize("toolkit", [False, True])
+    async def test_class_hook_is_copied_per_tool(
+        self, config: TrackingConfig, tool_calls: tuple[ToolCallEvent, ToolCallEvent], toolkit: bool
+    ) -> None:
         shared = CountingMiddleware()
-
-        agent = self._two_tool_agent(tool(first, middleware=[shared]), tool(second, middleware=[shared]))
-
-        await agent.ask("Hi!")
-
-        # Registering deep-copies each tool, so neither ran the instance passed in.
-        assert shared.calls == 0
-        hooks = [t.middleware[0].middleware for t in agent.tools]
-        assert hooks[0] is not hooks[1]
-
-    async def test_toolkit_copies_per_tool_too(self) -> None:
-        shared = CountingMiddleware()
-
-        tk = Toolkit(tool(first, middleware=[shared]), tool(second, middleware=[shared]))
-        agent = self._two_tool_agent(tk)
-
-        await agent.ask("Hi!")
+        tools = [tool(first, middleware=[shared]), tool(second, middleware=[shared])]
+        agent = Agent("test", config=config, tools=[Toolkit(*tools)] if toolkit else tools)
+        await agent.ask("Go")
 
         assert shared.calls == 0
+        for follow_up, call, value in zip(config.calls[1:], tool_calls, ("a", "b"), strict=True):
+            expected = ToolResultEvent.from_call(call, ToolResult(value, "call 1"))
+            assert follow_up.messages[-1] == ToolResultsEvent([expected])
 
-    async def test_function_hook_stays_shared(self, mock: MagicMock) -> None:
-        async def hook(
-            call_next: ToolExecution,
-            event: ToolCallEvent,
-            ctx: Context,
-        ) -> ToolResultEvent:
-            mock.hook()
-            return await call_next(event, ctx)
+    async def test_function_hook_stays_shared(self, config: TrackingConfig) -> None:
+        calls: list[str] = []
 
-        agent = self._two_tool_agent(tool(first, middleware=[hook]), tool(second, middleware=[hook]))
+        async def hook(call_next: ToolExecution, event: ToolCallEvent, context: Context) -> ToolResultType:
+            calls.append(event.name)
+            return await call_next(event, context)
 
-        await agent.ask("Hi!")
+        tools = [tool(first, middleware=[hook]), tool(second, middleware=[hook])]
+        await Agent("test", config=config, tools=tools).ask("Go")
+        assert calls == ["first", "second"]
 
-        # deepcopy returns functions as-is, so both tools call the same object.
-        assert mock.hook.call_count == 2
-
-    async def test_dependency_gives_a_combined_allowance(self) -> None:
+    async def test_dependency_is_shared_across_tools_and_asks(self, config: TrackingConfig) -> None:
         counter = SharedCounter()
-        budget = BudgetMiddleware()
+        hook = BudgetMiddleware()
+        tools = [tool(first, middleware=[hook]), tool(second, middleware=[hook])]
+        agent = Agent("test", config=config, tools=tools, dependencies={SharedCounter: counter})
 
-        agent = self._two_tool_agent(
-            tool(first, middleware=[budget]),
-            tool(second, middleware=[budget]),
-            dependencies={SharedCounter: counter},
-        )
-
-        await agent.ask("Hi!")
-
+        await agent.ask("Go")
         assert counter.calls == 2
-
-    async def test_dependency_survives_a_second_ask(self) -> None:
-        counter = SharedCounter()
-        budget = BudgetMiddleware()
-
-        agent = self._two_tool_agent(
-            tool(first, middleware=[budget]),
-            tool(second, middleware=[budget]),
-            dependencies={SharedCounter: counter},
-        )
-
-        await agent.ask("Hi!")
-        await agent.ask("Again!")
-
+        await agent.ask("Again")
         assert counter.calls == 4

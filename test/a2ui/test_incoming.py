@@ -4,6 +4,7 @@
 
 import pytest
 
+from ag2.a2ui._types import JsonObject
 from ag2.a2ui.incoming import (
     A2UIFunctionError,
     A2UIIncomingAction,
@@ -74,17 +75,6 @@ class TestParseIncomingAction:
             context={},
             user_message="Submitted the form",
             metadata={"extensions": {"a2ui_trace": "t-1"}},
-        )
-
-    def test_v0_9_action_has_no_user_message_or_metadata(self) -> None:
-        result = parse_incoming_message({"action": {"name": "click"}})
-        assert isinstance(result, A2UIIncomingActionResult)
-        assert result.action == A2UIIncomingAction(
-            name="click",
-            surface_id="",
-            source_component_id="",
-            timestamp="",
-            context={},
         )
 
     def test_arguments_are_the_event_context(self) -> None:
@@ -181,23 +171,13 @@ class TestParseIncomingFunctionResponse:
             {"functionCallId": "fc-2", "error": "boom"},
         ],
     )
-    def test_malformed_response_is_unknown(self, payload: dict) -> None:
+    def test_malformed_response_is_unknown(self, payload: JsonObject) -> None:
         result = parse_incoming_message({"rendererFunctionResponse": payload})
         assert isinstance(result, A2UIIncomingUnknownResult)
 
     def test_the_pre_release_function_response_key_is_unknown(self) -> None:
         result = parse_incoming_message({"functionResponse": {"functionCallId": "fc-1", "call": "x"}})
         assert isinstance(result, A2UIIncomingUnknownResult)
-
-
-class TestFunctionResponsePrompt:
-    def test_names_the_function_when_known(self) -> None:
-        response = A2UIIncomingFunctionResponse(function_call_id="fc-1", value=1)
-        assert "function=getLocation" in function_response_to_prompt(response, "getLocation")
-
-    def test_unnamed_by_default(self) -> None:
-        response = A2UIIncomingFunctionResponse(function_call_id="fc-1", value=1)
-        assert "function=" not in function_response_to_prompt(response)
 
 
 class TestParseIncomingError:
@@ -224,9 +204,9 @@ class TestParseIncomingError:
             "error": {"code": "RUNTIME_ERROR", "surfaceId": "s1", "message": "Oops"},
         })
         assert isinstance(result, A2UIIncomingErrorResult)
-        assert isinstance(result.error, A2UIIncomingSurfaceError)
-        assert result.error.code == "RUNTIME_ERROR"
-        assert result.error.path is None
+        assert result.error == A2UIIncomingSurfaceError(
+            code="RUNTIME_ERROR", surface_id="s1", message="Oops", path=None
+        )
 
     def test_v1_0_function_call_error(self) -> None:
         result = parse_incoming_message({
@@ -234,8 +214,9 @@ class TestParseIncomingError:
             "error": {"code": "TIMEOUT", "message": "function timed out", "functionCallId": "fc-9"},
         })
         assert isinstance(result, A2UIIncomingErrorResult)
-        assert isinstance(result.error, A2UIIncomingFunctionError)
-        assert result.error.function_call_id == "fc-9"
+        assert result.error == A2UIIncomingFunctionError(
+            code="TIMEOUT", message="function timed out", function_call_id="fc-9"
+        )
 
 
 class TestParseIncomingUnknown:
@@ -298,6 +279,11 @@ class TestErrorToPrompt:
 
 
 class TestFunctionResponseToPrompt:
+    def test_names_the_function_only_when_known(self) -> None:
+        response = A2UIIncomingFunctionResponse(function_call_id="fc-1", value=1)
+        assert "function=getLocation" in function_response_to_prompt(response, "getLocation")
+        assert "function=" not in function_response_to_prompt(response)
+
     def test_includes_call_id_and_value(self) -> None:
         fr = A2UIIncomingFunctionResponse(function_call_id="fc-1", value=[1920, 1080])
         prompt = function_response_to_prompt(fr)
@@ -329,6 +315,7 @@ class TestFunctionResponseToPrompt:
         assert "<a2ui-json>" not in function_response_to_prompt(fr)
 
     def test_non_serializable_value_falls_back_to_placeholder(self) -> None:
+        # Deliberately pass a non-JSON value to exercise the serialization fallback.
         fr = A2UIIncomingFunctionResponse(function_call_id="fc-1", value=object())  # type: ignore[arg-type]
         prompt = function_response_to_prompt(fr)
         assert "<non-serializable>" in prompt
@@ -336,7 +323,7 @@ class TestFunctionResponseToPrompt:
 
 class TestIterIncomingPrompts:
     def test_function_call_is_never_a_prompt(self) -> None:
-        envelopes = [
+        envelopes: list[JsonObject] = [
             {"callAgentFunction": {"surfaceId": "s", "functionCallId": "fc", "callFunction": {"@call": "ping"}}},
         ]
         assert list(iter_incoming_prompts(envelopes, lambda name: None)) == []

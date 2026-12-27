@@ -186,6 +186,15 @@ class _ToolScope:
 
 
 @dataclass(slots=True)
+class _TurnState:
+    # All tool contexts share the holder, including copies retained past exit.
+    resources: dict[object, Any] | None = field(default_factory=dict, repr=False)
+
+    def close(self) -> None:
+        self.resources = None
+
+
+@dataclass(slots=True)
 class ConversationContext:
     stream: Stream = field(repr=False)
     dependency_provider: "Provider | None" = field(default=None, repr=False)
@@ -201,6 +210,10 @@ class ConversationContext:
 
     tool_call_id: str | None = field(default=None, repr=False)
     """The tool call this context was handed to, when it is a tool's; `None` for the agent's own."""
+
+    # Tool contexts made with dataclasses.replace share this turn's ephemeral
+    # resources. Unlike dependencies, these must not propagate to subagents.
+    _turn_state: _TurnState | None = field(default=None, kw_only=True, repr=False, compare=False)
 
     _tool_scope: _ToolScope | None = field(default=None, kw_only=True, repr=False, compare=False)
     # A delegation inherits HITL provenance, never the dispatch grant.

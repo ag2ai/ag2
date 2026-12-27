@@ -7,7 +7,7 @@
 import asyncio
 import gc
 import logging
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from typing import Any
 
 import pytest
@@ -40,7 +40,7 @@ from ag2 import Agent, ToolResult
 from ag2.ag_ui import UNSUPPORTED_PROTOCOL_VERSION, AGUIStream
 from ag2.events import ModelMessage, ModelMessageChunk, ModelResponse, ToolCallEvent, ToolCallsEvent
 from ag2.middleware import Middleware
-from ag2.testing import TestConfig, TrackingConfig
+from ag2.testing import Gate, TestConfig, TrackingConfig, Turn
 from ag2.tools import tool
 from test.ag_ui.harness import (
     decode_events,
@@ -510,8 +510,8 @@ async def _drain_until(chunks: AsyncIterator[str], kind: type) -> None:
     raise AssertionError(f"the run ended without emitting {kind.__name__}")
 
 
-def _parked_run(park: Any, *turns: Any) -> tuple[AGUIStream, RunAgentInput]:
-    agent = Agent("test_agent", config=TestConfig(ToolCallEvent(name="park", arguments="{}"), *turns), tools=[park])
+def _parked_run(pause: Callable[[], Awaitable[object]], *turns: Turn) -> tuple[AGUIStream, RunAgentInput]:
+    agent = Agent("test_agent", config=TestConfig(ToolCallEvent(name="pause"), *turns), tools=[pause])
     return AGUIStream(agent), run_input(UserMessage(id="m1", content="go"))
 
 
@@ -523,37 +523,38 @@ class TestATurnOutlivesItsExchange:
     """
 
     async def test_turn_runs_on_past_the_end_of_its_exchange(self) -> None:
-        gate, reached = asyncio.Event(), asyncio.Event()
+        gate = Gate()
+        reached = asyncio.Event()
 
-        @tool
-        async def park() -> str:
+        async def pause() -> str:
             """Wait for the test to let the turn through."""
-            await gate.wait()
+            await gate.pause()
             reached.set()
             return "through"
 
-        stream, incoming = _parked_run(park, "done")
+        stream, incoming = _parked_run(pause, "done")
 
         chunks = stream.dispatch(incoming)
         await _drain_until(chunks, ToolCallArgsEvent)
         await chunks.aclose()
 
-        gate.set()
+        await gate.wait_until_running(timeout=_NEVER)
+        gate.release()
         await asyncio.wait_for(reached.wait(), timeout=_NEVER)
 
         await stream.aclose()
 
     async def test_a_turn_nobody_awaits_does_not_report_an_unretrieved_exception(self) -> None:
-        gate, reached = asyncio.Event(), asyncio.Event()
+        gate = Gate()
+        reached = asyncio.Event()
 
-        @tool
-        async def park() -> str:
+        async def pause() -> str:
             """Fail once the test lets the turn through."""
-            await gate.wait()
+            await gate.pause()
             reached.set()
             raise RuntimeError("nobody is listening")
 
-        stream, incoming = _parked_run(park)
+        stream, incoming = _parked_run(pause)
 
         reported: list[dict[str, Any]] = []
         loop = asyncio.get_running_loop()
@@ -564,7 +565,8 @@ class TestATurnOutlivesItsExchange:
             await _drain_until(chunks, ToolCallArgsEvent)
             await chunks.aclose()
 
-            gate.set()
+            await gate.wait_until_running(timeout=_NEVER)
+            gate.release()
             await asyncio.wait_for(reached.wait(), timeout=_NEVER)
 
             await stream.aclose()
@@ -580,26 +582,14 @@ class TestATurnOutlivesItsExchange:
         assert reported == []
 
     async def test_a_turn_still_running_is_cancelled_on_shutdown(self) -> None:
-        gate, parked, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
-
-        @tool
-        async def park() -> str:
-            """Park until cancelled, and say so on the way out."""
-            parked.set()
-            try:
-                await gate.wait()
-            except asyncio.CancelledError:
-                cancelled.set()
-                raise
-            return "through"
-
-        stream, incoming = _parked_run(park, "done")
+        gate = Gate()
+        stream, incoming = _parked_run(gate.pause, "done")
 
         chunks = stream.dispatch(incoming)
         await _drain_until(chunks, ToolCallArgsEvent)
         await chunks.aclose()
-        await asyncio.wait_for(parked.wait(), timeout=_NEVER)
+        await gate.wait_until_running(timeout=_NEVER)
 
         await stream.aclose()
 
-        await asyncio.wait_for(cancelled.wait(), timeout=_NEVER)
+        assert gate.cancelled

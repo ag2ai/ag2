@@ -2,187 +2,66 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prompt caching is what the application configures, not what the API defaults to.
-
-Both OpenAI surfaces, because an application that moves between them should not
-have to rediscover its own cache identity.
-"""
-
-import json
-from collections.abc import Awaitable, Callable
-from typing import Any
-
 import httpx2
 import pytest
-from fast_depends.use import SerializerCls
+from dirty_equals import IsPartialDict
 
-from ag2 import Context, MemoryStream
+from ag2 import Context
 from ag2.config import OpenAICompletionsConfig, OpenAIResponsesConfig
-from ag2.events import ModelRequest, TextInput
 
-CHAT_COMPLETION: dict[str, Any] = {
-    "id": "chatcmpl_1",
-    "object": "chat.completion",
-    "created": 0,
-    "model": "m",
-    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
-    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-}
-
-RESPONSE: dict[str, Any] = {
-    "id": "resp_1",
-    "object": "response",
-    "created_at": 0,
-    "model": "m",
-    "status": "completed",
-    "output": [],
-    "usage": None,
-    "parallel_tool_calls": True,
-    "tool_choice": "auto",
-    "tools": [],
-    "instructions": None,
-    "metadata": {},
-    "text": {"format": {"type": "text"}},
-}
+from ._helpers import MockAPI, ask_client, completion, response
 
 
-def _capturing_client(captured: dict[str, Any], payload: dict[str, Any]) -> httpx2.AsyncClient:
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        captured["body"] = json.loads(request.content)
-        return httpx2.Response(200, json=payload)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chat", [True, False], ids=["completions", "responses"])
+class TestPromptCache:
+    @pytest.mark.parametrize("empty", [False, True])
+    async def test_unset_and_empty_options_are_omitted(self, context: Context, chat: bool, empty: bool) -> None:
+        api = MockAPI(httpx2.Response(200, json=completion() if chat else response()))
+        async with api.client() as http:
+            config_type = OpenAICompletionsConfig if chat else OpenAIResponsesConfig
+            config = config_type(model="test-model", api_key="test", http_client=http)
+            if empty:
+                config = config.copy(prompt_cache_options={})
+            await ask_client(config.create(), context)
+        assert {"prompt_cache_options", "prompt_cache_key", "user"}.isdisjoint(api.body)
 
-    return httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-
-
-async def _ask(config: OpenAICompletionsConfig | OpenAIResponsesConfig) -> None:
-    await config.create()(
-        messages=[ModelRequest([TextInput("capital of France?")])],
-        context=Context(stream=MemoryStream()),
-        tools=[],
-        response_schema=None,
-        serializer=SerializerCls,
+    @pytest.mark.parametrize(
+        ("options", "expected"),
+        [
+            ("key", {"prompt_cache_key": "checkout-agent"}),
+            ("user", {"prompt_cache_key": "checkout-agent", "user": "u-42"}),
+            ("mode", {"prompt_cache_key": "checkout-agent", "prompt_cache_options": {"mode": "explicit"}}),
+            ("ttl", {"prompt_cache_options": {"ttl": "30m"}}),
+            ("both", {"prompt_cache_options": {"mode": "explicit", "ttl": "30m"}}),
+        ],
     )
-
-
-async def _chat_body(**overrides: Any) -> dict[str, Any]:
-    captured: dict[str, Any] = {}
-    await _ask(
-        OpenAICompletionsConfig(
-            model="m",
-            api_key="test",
-            base_url="http://test/v1",
-            http_client=_capturing_client(captured, CHAT_COMPLETION),
-            **overrides,
-        )
-    )
-    return captured["body"]  # type: ignore[no-any-return]
-
-
-async def _responses_body(**overrides: Any) -> dict[str, Any]:
-    captured: dict[str, Any] = {}
-    await _ask(
-        OpenAIResponsesConfig(
-            model="m",
-            api_key="test",
-            base_url="http://test/v1",
-            http_client=_capturing_client(captured, RESPONSE),
-            **overrides,
-        )
-    )
-    return captured["body"]  # type: ignore[no-any-return]
-
-
-BOTH_SURFACES = pytest.mark.parametrize("body_of", (_chat_body, _responses_body), ids=("chat", "responses"))
-
-Surface = Callable[..., Awaitable[dict[str, Any]]]
-
-
-@BOTH_SURFACES
-@pytest.mark.asyncio
-async def test_prompt_cache_fields_are_absent_when_unset(body_of: Surface) -> None:
-    body = await body_of()
-
-    assert "prompt_cache_key" not in body
-    assert "prompt_cache_options" not in body
-
-
-@BOTH_SURFACES
-@pytest.mark.asyncio
-async def test_an_empty_options_object_is_not_a_setting(body_of: Surface) -> None:
-    """Setting neither ``mode`` nor ``ttl`` is not a request to cache differently.
-
-    An empty object on the wire is not harmless: a model without the feature refuses
-    the whole request over it.
-    """
-    body = await body_of(prompt_cache_options={})
-
-    assert "prompt_cache_options" not in body
-
-
-@BOTH_SURFACES
-@pytest.mark.asyncio
-async def test_the_cache_key_reaches_the_request_unchanged(body_of: Surface) -> None:
-    body = await body_of(prompt_cache_key="checkout-agent")
-
-    assert body["prompt_cache_key"] == "checkout-agent"
-
-
-@BOTH_SURFACES
-@pytest.mark.asyncio
-async def test_the_cache_options_reach_the_request_unchanged(body_of: Surface) -> None:
-    body = await body_of(prompt_cache_options={"mode": "explicit", "ttl": "30m"})
-
-    assert body["prompt_cache_options"] == {"mode": "explicit", "ttl": "30m"}
-
-
-@BOTH_SURFACES
-@pytest.mark.asyncio
-async def test_one_option_travels_without_the_other(body_of: Surface) -> None:
-    body = await body_of(prompt_cache_options={"ttl": "30m"})
-
-    assert body["prompt_cache_options"] == {"ttl": "30m"}
+    async def test_copy_preserves_independent_cache_and_user_settings(
+        self, context: Context, chat: bool, options: str, expected: dict[str, object]
+    ) -> None:
+        api = MockAPI(httpx2.Response(200, json=completion() if chat else response()))
+        async with api.client() as http:
+            config_type = OpenAICompletionsConfig if chat else OpenAIResponsesConfig
+            config = config_type(model="test-model", api_key="test", http_client=http)
+            if options == "key":
+                config = config.copy(prompt_cache_key="checkout-agent")
+            elif options == "user":
+                config = config.copy(prompt_cache_key="checkout-agent", user="u-42")
+            elif options == "mode":
+                config = config.copy(prompt_cache_key="checkout-agent", prompt_cache_options={"mode": "explicit"})
+            elif options == "ttl":
+                config = config.copy(prompt_cache_options={"ttl": "30m"})
+            elif options == "both":
+                config = config.copy(prompt_cache_options={"mode": "explicit", "ttl": "30m"})
+            await ask_client(config.create(), context)
+        assert {
+            key: value for key, value in api.body.items() if key in {"prompt_cache_key", "user", "prompt_cache_options"}
+        } == expected
 
 
 @pytest.mark.asyncio
-async def test_twelve_hour_retention_reaches_the_responses_request() -> None:
-    """Responses only: Chat Completions answers ``ttl: "12h"`` with a 400 (probed 2026-11-05, ``gpt-5.6``)."""
-    body = await _responses_body(prompt_cache_options={"ttl": "12h"})
-
-    assert body["prompt_cache_options"] == {"ttl": "12h"}
-
-
-@BOTH_SURFACES
-@pytest.mark.asyncio
-async def test_a_cache_key_does_not_drag_in_an_end_user_identifier(body_of: Surface) -> None:
-    body = await body_of(prompt_cache_key="checkout-agent")
-
-    assert "user" not in body
-
-
-@BOTH_SURFACES
-@pytest.mark.asyncio
-async def test_the_cache_and_the_end_user_are_named_separately(body_of: Surface) -> None:
-    body = await body_of(prompt_cache_key="checkout-agent", user="u-42")
-
-    assert body["prompt_cache_key"] == "checkout-agent"
-    assert body["user"] == "u-42"
-
-
-def test_chat_cache_settings_survive_a_copy() -> None:
-    config = OpenAICompletionsConfig(model="m").copy(
-        prompt_cache_key="checkout-agent",
-        prompt_cache_options={"mode": "explicit"},
-    )
-
-    assert config.prompt_cache_key == "checkout-agent"
-    assert config.prompt_cache_options == {"mode": "explicit"}
-
-
-def test_responses_cache_settings_survive_a_copy() -> None:
-    config = OpenAIResponsesConfig(model="m").copy(
-        prompt_cache_key="checkout-agent",
-        prompt_cache_options={"mode": "explicit"},
-    )
-
-    assert config.prompt_cache_key == "checkout-agent"
-    assert config.prompt_cache_options == {"mode": "explicit"}
+async def test_twelve_hour_retention_reaches_responses(
+    context: Context, responses_config: OpenAIResponsesConfig, responses_api: MockAPI
+) -> None:
+    await ask_client(responses_config.copy(prompt_cache_options={"ttl": "12h"}).create(), context)
+    assert responses_api.body == IsPartialDict({"prompt_cache_options": {"ttl": "12h"}})

@@ -3,22 +3,23 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from mcp.types import TextContent
+from mcp.types import LoggingMessageNotificationParams, TextContent
 
 from ag2 import Agent
-from ag2.events import ToolCallEvent
+from ag2.events import ModelMessageChunk, ToolCallEvent
 from ag2.mcp import MCPServer
 from ag2.mcp.testing import connect
 from ag2.testing import TestConfig
 
-from ._helpers import ChunkConfig
+
+def _streamer(*chunks: str) -> Agent:
+    return Agent("streamer", config=TestConfig(*(ModelMessageChunk(chunk) for chunk in chunks), "".join(chunks)))
 
 
 @pytest.mark.asyncio
 class TestProgress:
     async def test_chunks_forwarded_as_progress(self) -> None:
-        agent = Agent("streamer", config=ChunkConfig("Hello, ", "world!", final="Hello, world!"))
-        server = MCPServer(agent)
+        server = MCPServer(_streamer("Hello, ", "world!"))
 
         updates: list[tuple[float, float | None, str | None]] = []
 
@@ -37,8 +38,7 @@ class TestProgress:
         assert reply == TextContent(type="text", text="Hello, world!")
 
     async def test_no_progress_without_token(self) -> None:
-        agent = Agent("streamer", config=ChunkConfig("a", "b"))
-        server = MCPServer(agent)
+        server = MCPServer(_streamer("a", "b"))
 
         # No progress_callback => no progressToken => the call still succeeds.
         async with connect(server) as session:
@@ -47,8 +47,7 @@ class TestProgress:
         assert result.is_error is False
 
     async def test_progress_disabled(self) -> None:
-        agent = Agent("streamer", config=ChunkConfig("a", "b"))
-        server = MCPServer(agent, stream_progress=False)
+        server = MCPServer(_streamer("a", "b"), stream_progress=False)
 
         updates: list[str | None] = []
 
@@ -70,9 +69,15 @@ class TestProgress:
         def ping() -> str:
             return "pong"
 
-        async with connect(MCPServer(agent)) as session:
+        logs: list[object] = []
+
+        async def record(params: LoggingMessageNotificationParams) -> None:
+            logs.append(params.data)
+
+        async with connect(MCPServer(agent), logging_callback=record) as session:
             result = await session.call_tool("ask", {"message": "go"})
 
+        assert logs == ["tool call: ping", "tool result: ping"]
         assert result.is_error is False
         reply, _trailer = result.content
         assert reply == TextContent(type="text", text="done")

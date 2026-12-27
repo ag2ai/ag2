@@ -17,7 +17,7 @@ from freezegun.api import FrozenDateTimeFactory
 from ag2 import Agent, Context, Plugin, Toolkit, tool
 from ag2.events import ToolCallEvent, ToolErrorEvent, ToolResultEvent, ToolResultsEvent
 from ag2.middleware import ToolExecution, ToolResultType
-from ag2.testing import TestConfig, TrackingConfig
+from ag2.testing import Gate, TestConfig, TrackingConfig
 
 
 @contextmanager
@@ -37,9 +37,8 @@ def _frozen_clock() -> Generator[FrozenDateTimeFactory]:
 
 
 async def _wait_for_release(context: Context) -> str:
-    context.dependencies["started"].set()
     try:
-        await context.dependencies["release"].wait()
+        await context.dependencies["gate"].pause()
         return "released"
     finally:
         context.dependencies["settled"].set()
@@ -75,8 +74,7 @@ async def _use_resource(context: Context, resource: Annotated[str, Depends(_reso
 
 
 async def _wait_in_middleware(call_next: ToolExecution, event: ToolCallEvent, context: Context) -> ToolResultType:
-    context.dependencies["started"].set()
-    await context.dependencies["release"].wait()
+    await context.dependencies["gate"].pause()
     return await call_next(event, context)
 
 
@@ -87,27 +85,23 @@ async def test_timeout_returns_error_and_parallel_sibling_result() -> None:
     config = TrackingConfig(TestConfig([call, sibling], "done", raise_tool_errors=False))
     settled = asyncio.Event()
     cleaned_up = asyncio.Event()
-    started = asyncio.Event()
+    gate = Gate()
     agent = Agent(
         "test",
         config=config,
         tools=[tool(_immediate, name="sibling")],
-        dependencies={
-            "started": started,
-            "release": asyncio.Event(),
-            "settled": settled,
-            "cleaned_up": cleaned_up,
-        },
+        dependencies={"gate": gate, "settled": settled, "cleaned_up": cleaned_up},
     )
     agent.tool(name="work", timeout=30)(_use_resource)
 
     with _frozen_clock() as clock:
         task = asyncio.create_task(agent.ask("Run both tools"))
-        await started.wait()
+        await gate.wait_until_running()
         clock.tick(31)
         reply = await task
 
     assert reply.body == "done"
+    assert gate.cancelled
     assert settled.is_set()
     assert cleaned_up.is_set()
     results = config.mock.call_args_list[1].args[0]
@@ -127,8 +121,8 @@ def test_invalid_timeout(timeout: float) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("registration", ["toolkit", "plugin", "agent"])
 async def test_timeout_applies_through_every_registration_helper(registration: str) -> None:
-    started = asyncio.Event()
-    dependencies = {"started": started, "release": asyncio.Event(), "settled": asyncio.Event()}
+    gate = Gate()
+    dependencies = {"gate": gate, "settled": asyncio.Event()}
     config = TestConfig(ToolCallEvent(name="work"), "done")
 
     if registration == "toolkit":
@@ -145,10 +139,11 @@ async def test_timeout_applies_through_every_registration_helper(registration: s
 
     with _frozen_clock() as clock:
         task = asyncio.create_task(agent.ask("Run work"))
-        await started.wait()
+        await gate.wait_until_running()
         clock.tick(31)
         with pytest.raises(TimeoutError, match="^Tool 'work' timed out after 30 seconds$"):
             await task
+    assert gate.cancelled
 
 
 @pytest.mark.asyncio
@@ -180,19 +175,20 @@ async def test_sync_timeout_stops_waiting_but_thread_finishes_later() -> None:
 
 @pytest.mark.asyncio
 async def test_caller_cancellation_propagates() -> None:
-    started = asyncio.Event()
+    gate = Gate()
     settled = asyncio.Event()
     agent = Agent(
         "test",
         config=TestConfig(ToolCallEvent(name="work"), "done", raise_tool_errors=False),
         tools=[tool(_wait_for_release, name="work", timeout=60)],
-        dependencies={"started": started, "release": asyncio.Event(), "settled": settled},
+        dependencies={"gate": gate, "settled": settled},
     )
     task = asyncio.create_task(agent.ask("Run work"))
-    await started.wait()
+    await gate.wait_until_running()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+    assert gate.cancelled
     assert settled.is_set()
 
 
@@ -207,24 +203,23 @@ async def test_tool_raised_timeout_keeps_original_message() -> None:
 
 @pytest.mark.asyncio
 async def test_timeout_starts_after_tool_middleware() -> None:
-    started = asyncio.Event()
-    release = asyncio.Event()
+    gate = Gate()
     agent = Agent(
         "test",
         config=TestConfig(ToolCallEvent(name="work"), "done"),
         tools=[tool(_immediate, name="work", timeout=30, middleware=[_wait_in_middleware])],
-        dependencies={"started": started, "release": release},
+        dependencies={"gate": gate},
     )
     with _frozen_clock() as clock:
         task = asyncio.create_task(agent.ask("Run work"))
         try:
-            await started.wait()
+            await gate.wait_until_running()
             clock.tick(31)
             # Let expired timer callbacks and their waiters run.
             await asyncio.sleep(0)
             await asyncio.sleep(0)
             assert not task.done()
         finally:
-            release.set()
+            gate.release()
             reply = await task
     assert reply.body == "done"
