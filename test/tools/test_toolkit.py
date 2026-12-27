@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from ag2 import Agent, Context, tool
+from ag2 import Agent, Context, ToolResult, tool
 from ag2.events import ToolCallEvent, ToolNotFoundEvent, ToolResultEvent
 from ag2.exceptions import ToolConflictError, ToolNotFoundError
 from ag2.middleware import ToolExecution, ToolMiddleware, ToolResultType
@@ -224,7 +224,10 @@ class TestToolkitMiddleware:
 
         assert reply.body == "done"
         assert calls == ["enter kit:task_child", "exit kit:task_child"]
-        assert ToolResultEvent.from_call(delegate, "child answer") in config.calls[-1].messages
+        expected = ToolResult(
+            "child answer", metadata={"ag2.subagent.name": "child", "ag2.subagent.status": "completed"}
+        )
+        assert ToolResultEvent.from_call(delegate, expected) in config.calls[-1].messages
 
     async def test_wraps_decorator_tools(self) -> None:
         calls: list[str] = []

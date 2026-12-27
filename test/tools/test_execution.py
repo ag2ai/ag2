@@ -261,9 +261,10 @@ async def test_subagent_tool_surfaces_failure_to_caller() -> None:
 
     assert reply.body == "done"
     _, follow_up = config.calls
-    assert follow_up.messages[-1] == ToolResultsEvent([
-        events.ToolResultEvent.from_call(call, "Sub-task 'worker' failed: boom")
-    ])
+    expected = ToolResult(
+        "Sub-task 'worker' failed: boom", metadata={"ag2.subagent.name": "worker", "ag2.subagent.status": "failed"}
+    )
+    assert follow_up.messages[-1] == ToolResultsEvent([events.ToolResultEvent.from_call(call, expected)])
 
 
 @pytest.mark.asyncio

@@ -8,7 +8,7 @@ from typing import Annotated
 
 import pytest
 
-from ag2 import Agent, Context, Inject, MemoryStream, Scope, ScopedValue, Variable, tool
+from ag2 import Agent, Context, Inject, MemoryStream, Scope, ScopedValue, ToolResult, Variable, tool
 from ag2.context import StreamId
 from ag2.events import (
     BaseEvent,
@@ -128,10 +128,11 @@ class TestSpecialistDelegation:
         assert reply.body == "Based on research, X is true."
         [request] = research.calls
         assert request.input_texts == ("Find info about X",)
-        assert (
-            ToolResultsEvent([ToolResultEvent.from_call(call, "Research findings: X is true.")])
-            in config.calls[-1].messages
+        expected = ToolResult(
+            "Research findings: X is true.",
+            metadata={"ag2.subagent.name": "researcher", "ag2.subagent.status": "completed"},
         )
+        assert ToolResultsEvent([ToolResultEvent.from_call(call, expected)]) in config.calls[-1].messages
 
     async def test_with_context_param(self) -> None:
         config = TrackingConfig(TestConfig("Found data."))
@@ -176,7 +177,11 @@ class TestSpecialistDelegation:
             ToolResultEvent.from_call(lookup_call, "Definition of quantum: something important")
             in research.calls[-1].messages
         )
-        assert ToolResultEvent.from_call(delegate, "Quantum means something important.") in config.calls[-1].messages
+        expected = ToolResult(
+            "Quantum means something important.",
+            metadata={"ag2.subagent.name": "researcher", "ag2.subagent.status": "completed"},
+        )
+        assert ToolResultEvent.from_call(delegate, expected) in config.calls[-1].messages
         assert lookup_call not in config.calls[-1].messages
         [completed] = await reply.history.where(TaskCompleted).all()
         history = await reply.history.storage.get_history(completed.task_stream)
@@ -218,7 +223,10 @@ class TestSpecialistDelegation:
         reply = await agent.ask("Do complex analysis")
 
         assert reply.body == "All sub-tasks complete."
-        assert ToolResultEvent.from_call(call, "Sub-task A done.") in config.calls[-1].messages
+        expected = ToolResult(
+            "Sub-task A done.", metadata={"ag2.subagent.name": "analyst", "ag2.subagent.status": "completed"}
+        )
+        assert ToolResultEvent.from_call(call, expected) in config.calls[-1].messages
 
 
 @pytest.mark.asyncio
@@ -276,7 +284,11 @@ class TestLifecycleEvents:
         assert isinstance(failed.error, RuntimeError)
         assert "RuntimeError: provider failed" in failed.content
         assert not await reply.history.where(TaskCompleted).all()
-        assert ToolResultEvent.from_call(call, "Sub-task 'broken' failed: provider failed") in config.calls[-1].messages
+        expected = ToolResult(
+            "Sub-task 'broken' failed: provider failed",
+            metadata={"ag2.subagent.name": "broken", "ag2.subagent.status": "failed"},
+        )
+        assert ToolResultEvent.from_call(call, expected) in config.calls[-1].messages
 
 
 @pytest.mark.asyncio
