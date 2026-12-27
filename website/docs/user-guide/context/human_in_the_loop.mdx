@@ -58,7 +58,9 @@ agent = Agent(
 
 To handle the input requests made by `context.input()`, you must register a **HITL hook** on your `Agent`.
 
-A **HITL** hook is a callback function that consumes a `HumanInputRequest` event and returns a `HumanMessage`. Like tools, HITL hooks support all context features, including dependency injection and variables.
+A **HITL hook** receives a `#!python HumanInputRequest`. For a question from `#!python context.input()`, return a string or a `#!python HumanMessage`. Like tools, hooks support dependency injection and variables.
+
+Some requests also accept a structured reply. For example, an [MCP form](/docs/user-guide/tools/mcp_servers#answer-an-mcp-form) accepts the MCP SDK's `#!python ElicitResult` so the user can submit, decline, or dismiss the form.
 
 ### By Argument
 

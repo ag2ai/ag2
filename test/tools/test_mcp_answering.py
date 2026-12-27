@@ -4,8 +4,10 @@
 
 """What a third-party MCP server can ask of the calling agent, over the SDK's HTTP transport."""
 
-from contextlib import AsyncExitStack
+from collections.abc import AsyncGenerator
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
@@ -25,6 +27,8 @@ from mcp.types import (
     ElicitRequestFormParams,
     ElicitRequestURLParams,
     ElicitResult,
+    ElicitationCapability,
+    FormElicitationCapability,
     ImageContent,
     InputRequests,
     InputRequiredResult,
@@ -41,8 +45,9 @@ from mcp.types import (
 from ag2 import Agent, Context
 from ag2.events import BinaryInput, BinaryType, ModelRequest, TextInput, ToolCallEvent, ToolErrorEvent, ToolResultEvent
 from ag2.exceptions import HumanInputNotProvidedError
+from ag2.hitl import HumanHook
 from ag2.testing import TestConfig, TrackingConfig
-from ag2.tools import MCPAnswerPolicy, MCPServerConfig, MCPToolkit, ToolResult
+from ag2.tools import MCPAnswerPolicy, MCPElicitationRequest, MCPServerConfig, MCPToolkit, ToolResult
 from test.tools.fixtures.mcp_http import Answer, page, run_tool, serve_mcp
 
 
@@ -104,6 +109,85 @@ async def ask(
     return result
 
 
+async def submit_false(event: MCPElicitationRequest) -> ElicitResult:
+    assert event.server == "preferences"
+    assert event.content == event.params.message == "Receive updates?"
+    assert isinstance(event.params, ElicitRequestFormParams)
+    assert event.params.requested_schema["properties"] == {"subscribe": {"type": "boolean"}}
+    return ElicitResult(action="accept", content={"subscribe": False})
+
+
+@pytest.mark.asyncio
+class TestFormActions:
+    @asynccontextmanager
+    async def preferences(
+        self, hook: HumanHook, properties: dict[str, dict[str, str]] | None = None
+    ) -> AsyncGenerator[tuple[Agent, ThirdPartyServer]]:
+        if properties is None:
+            properties = {"subscribe": {"type": "boolean"}}
+        request = ElicitRequest(
+            params=ElicitRequestFormParams(
+                message="Receive updates?",
+                requested_schema={"type": "object", "properties": properties, "required": list(properties)},
+            )
+        )
+        server = ThirdPartyServer({"q": request})
+        async with serve_mcp(server.server) as url:
+            toolkit = MCPToolkit(
+                MCPServerConfig(server_url=url, server_label="preferences", protocol_mode="auto"),
+                answering=MCPAnswerPolicy(elicitation="ask"),
+            )
+            agent = Agent(
+                "caller", config=TestConfig(ToolCallEvent(name="needs_input"), "done"), tools=[toolkit], hitl_hook=hook
+            )
+            yield agent, server
+
+    async def test_false_is_a_form_value_not_a_refusal(self) -> None:
+        async with self.preferences(submit_false) as (agent, server):
+            await agent.ask("go")
+        assert server.received == [{"q": ElicitResult(action="accept", content={"subscribe": False})}]
+
+    @pytest.mark.parametrize("action", ["decline", "cancel"])
+    async def test_no_form_data_is_sent_without_acceptance(self, action: Literal["decline", "cancel"]) -> None:
+        hook = Answer(ElicitResult(action=action, content={"subscribe": True}))
+        async with self.preferences(hook) as (agent, server):
+            await agent.ask("go")
+        assert server.received == [{"q": ElicitResult(action=action)}]
+
+    async def test_approval_only_requires_an_explicit_empty_submission(self) -> None:
+        hook = Answer(ElicitResult(action="accept", content={}))
+        async with self.preferences(hook, {}) as (agent, server):
+            await agent.ask("go")
+        assert server.received == [{"q": ElicitResult(action="accept", content={})}]
+
+    async def test_text_does_not_approve_an_empty_form(self) -> None:
+        async with self.preferences(Answer("no"), {}) as (agent, server):
+            await agent.ask("go")
+        assert server.received == [{"q": ElicitResult(action="decline")}]
+
+    async def test_multiple_fields_retain_their_names_and_types(self) -> None:
+        fields = {"subscribe": {"type": "boolean"}, "name": {"type": "string"}}
+        hook = Answer(ElicitResult(action="accept", content={"subscribe": True, "name": "Ana"}))
+        async with self.preferences(hook, fields) as (agent, server):
+            await agent.ask("go")
+        assert server.received == [{"q": ElicitResult(action="accept", content={"subscribe": True, "name": "Ana"})}]
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            "no",
+            ElicitResult(action="accept"),
+            ElicitResult(action="accept", content={}),
+            ElicitResult(action="accept", content={"subscribe": True, "extra": 1}),
+        ],
+    )
+    async def test_invalid_submissions_never_reach_the_server(self, answer: str | ElicitResult) -> None:
+        async with self.preferences(Answer(answer)) as (agent, server):
+            with pytest.raises(MCPError, match="does not match the requested MCP form schema"):
+                await agent.ask("go")
+        assert server.received == []
+
+
 @pytest.mark.asyncio
 class TestAnsweringAQuestion:
     @pytest.mark.parametrize(
@@ -120,31 +204,35 @@ class TestAnsweringAQuestion:
         assert server.states == [None, "state:1+"]
         assert result.result == ToolResult("served after 1 answers")
 
-    @pytest.mark.parametrize(
-        "request_params",
-        [
-            ElicitRequestFormParams(
-                message="Name and address?",
-                requested_schema={
-                    "type": "object",
-                    "properties": {"name": {"type": "string"}, "address": {"type": "string"}},
-                },
-            ),
-            ElicitRequestURLParams(message="Open in browser?", url="https://example.com/confirm"),
-        ],
-        ids=["multiple-fields", "browser"],
-    )
-    async def test_unanswerable_questions_are_declined_without_asking_the_human(
-        self, request_params: ElicitRequestFormParams | ElicitRequestURLParams
-    ) -> None:
-        server = ThirdPartyServer({"q": ElicitRequest(params=request_params)})
+    async def test_text_is_not_split_across_multiple_fields(self) -> None:
+        params = ElicitRequestFormParams(
+            message="Name and address?",
+            requested_schema={
+                "type": "object",
+                "properties": {"name": {"type": "string"}, "address": {"type": "string"}},
+            },
+        )
+        server = ThirdPartyServer({"q": ElicitRequest(params=params)})
+        human = Answer("no")
+
+        result = await ask(server, MCPAnswerPolicy(elicitation="ask"), human=human)
+
+        assert human.questions == ["Name and address?"]
+        assert server.received == [{"q": ElicitResult(action="decline")}]
+        assert result.result == ToolResult("served after 1 answers")
+
+    async def test_form_only_client_rejects_browser_requests_before_asking_the_human(self) -> None:
+        params = ElicitRequestURLParams(message="Open in browser?", url="https://example.com/confirm")
+        server = ThirdPartyServer({"q": ElicitRequest(params=params)})
         human = Answer("unreachable")
 
         result = await ask(server, MCPAnswerPolicy(elicitation="ask"), human=human)
 
+        assert isinstance(result, ToolErrorEvent)
+        assert isinstance(result.error, MCPError)
+        assert "Elicitation mode 'url' not supported" in result.error.message
         assert human.questions == []
-        assert server.received == [{"q": ElicitResult(action="decline")}]
-        assert result.result == ToolResult("served after 1 answers")
+        assert server.received == []
 
     async def test_with_no_human_hook_the_existing_failure_surfaces_rather_than_a_decline(self) -> None:
         server = ThirdPartyServer({"q": elicitation("What colour?")})
@@ -185,7 +273,8 @@ async def test_only_enabled_capabilities_are_advertised(enabled: str, tmp_path: 
 
     assert result.result == ToolResult("served after 0 answers")
     assert server.capabilities is not None
-    assert (server.capabilities.elicitation is not None) == (enabled == "elicitation")
+    expected = ElicitationCapability(form=FormElicitationCapability()) if enabled == "elicitation" else None
+    assert server.capabilities.elicitation == expected
     assert (server.capabilities.sampling is not None) == (enabled == "sampling")
     assert (server.capabilities.roots is not None) == (enabled == "roots")
 

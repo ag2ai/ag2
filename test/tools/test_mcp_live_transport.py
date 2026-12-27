@@ -5,12 +5,13 @@
 """AG2 agents on both ends of a live streamable HTTP MCP connection."""
 
 import asyncio
-from typing import Annotated
+from typing import Annotated, Literal
 
 import pytest
 
 pytest.importorskip("mcp")
 
+from mcp.types import ElicitResult
 from starlette.datastructures import Headers
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import Request
@@ -188,7 +189,9 @@ async def test_a_raised_sse_event_size_admits_a_larger_result(max_sse_event_size
 
 async def ask_colour(ctx: Context, runs: Annotated[list[str], Inject()]) -> str:
     runs.append("ran")
-    return "human said: " + await ctx.input("What colour?")
+    answer = await ctx.input("What colour?")
+    runs.append("answered")
+    return "human said: " + answer
 
 
 async def replace_call(call_next: ToolExecution, event: ToolCallEvent, context: Context) -> ToolResultType:
@@ -224,10 +227,11 @@ async def test_nested_mcp_elicitation_without_a_channel_ends_the_turn(mode: Prot
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("mode", "round_trips"), [("auto", 2), ("legacy", 1)])
-async def test_a_served_question_is_answered_by_the_calling_agents_human(mode: ProtocolMode, round_trips: int) -> None:
+@pytest.mark.parametrize("text", ["no", "cancel", "!decline", "!cancel", "", " blue "])
+async def test_answers_reach_the_served_tool_verbatim(mode: ProtocolMode, round_trips: int, text: str) -> None:
     """Legacy asks inline. Modern retries the call but must resume, not restart, the served turn."""
     runs: list[str] = []
-    human = Answer("blue")
+    human = Answer(text)
     call = ToolCallEvent(name="ask_colour")
     tracking = TrackingConfig(TestConfig(call, "done"))
     agent = Agent("asker", config=tracking, tools=[ask_colour], dependencies={"runs": runs})
@@ -239,12 +243,38 @@ async def test_a_served_question_is_answered_by_the_calling_agents_human(mode: P
         )
         result = await run_tool(toolkit, ToolCallEvent(name="ask", arguments='{"message": "pick one"}'), human=human)
 
-    assert human.questions == ["What colour?"]
+    [asked] = human.requests
+    assert asked.content == "What colour?"
+    assert asked.server == f"{url}/mcp"
+    assert asked.params.requested_schema["required"] == ["answer"]
     _, follow_up = tracking.calls
-    assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, "human said: blue")])
+    assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, f"human said: {text}")])
     assert TextInput(content="done") in result.result.parts
     assert server.methods.count("tools/call") == round_trips
+    assert runs == ["ran", "answered"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["legacy", "auto"])
+@pytest.mark.parametrize("action", ["decline", "cancel"])
+async def test_decline_and_cancel_end_the_turn_without_an_answer(
+    mode: ProtocolMode, action: Literal["decline", "cancel"]
+) -> None:
+    runs: list[str] = []
+    human = Answer(ElicitResult(action=action))
+    agent = Agent(
+        "asker", config=TestConfig(ToolCallEvent("ask_colour"), "done"), tools=[ask_colour], dependencies={"runs": runs}
+    )
+    async with serving(MCPServer(agent)) as url, asyncio.timeout(15):
+        toolkit = MCPToolkit(
+            MCPServerConfig(server_url=f"{url}/mcp/", protocol_mode=mode),
+            answering=MCPAnswerPolicy(elicitation="ask"),
+        )
+        result = await run_tool(toolkit, ToolCallEvent(name="ask", arguments='{"message": "pick one"}'), human=human)
+
     assert runs == ["ran"]
+    assert isinstance(result, ToolErrorEvent)
+    assert repr(action) in str(result.error)
 
 
 @pytest.mark.asyncio

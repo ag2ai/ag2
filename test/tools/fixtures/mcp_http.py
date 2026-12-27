@@ -10,7 +10,14 @@ from contextlib import asynccontextmanager
 from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, PaginatedRequestParams, TextContent
+from mcp.types import (
+    CallToolRequestParams,
+    CallToolResult,
+    ElicitResult,
+    ListToolsResult,
+    PaginatedRequestParams,
+    TextContent,
+)
 from mcp.types import Tool as MCPTool
 from starlette.applications import Starlette
 from starlette.routing import Mount
@@ -19,7 +26,7 @@ from ag2 import Agent
 from ag2.events import HumanInputRequest, ToolCallEvent, ToolResultEvent, ToolResultsEvent
 from ag2.hitl import HumanHook
 from ag2.testing import TestConfig, TrackingConfig
-from ag2.tools import MCPToolkit
+from ag2.tools import MCPElicitationRequest, MCPToolkit
 from ag2.tools.types import FunctionToolSchema, ToolSchema
 from test._serving import serving
 
@@ -65,12 +72,17 @@ class Catalog:
 
 
 class Answer:
-    def __init__(self, answer: str) -> None:
+    def __init__(self, answer: str | ElicitResult) -> None:
         self.answer = answer
-        self.questions: list[str] = []
+        self.requests: list[MCPElicitationRequest] = []
 
-    def __call__(self, request: HumanInputRequest) -> str:
-        self.questions.append(request.content)
+    @property
+    def questions(self) -> list[str]:
+        return [request.content for request in self.requests]
+
+    def __call__(self, request: HumanInputRequest) -> str | ElicitResult:
+        assert isinstance(request, MCPElicitationRequest)
+        self.requests.append(request)
         return self.answer
 
 
