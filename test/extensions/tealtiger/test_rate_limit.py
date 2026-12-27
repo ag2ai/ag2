@@ -148,6 +148,15 @@ class TestRateLimitScopes:
 
         await check_limits(governance, ["search", "search", "read_file"], ["ALLOW", "DENY", "DENY"])
 
+    async def test_rate_limit_denial_leaves_budget_for_another_tool(self) -> None:
+        governance = TealTigerMiddleware(
+            [GovernancePolicy.rate_limit(1, 60, tool="search", on_exceeded="deny")],
+            budget_limit=2.0,
+            cost_per_call=1.0,
+        )
+
+        await check_limits(governance, ["search", "search", "read_file"], ["ALLOW", "DENY", "ALLOW"])
+
     async def test_observe_skips_limits(self) -> None:
         decisions: list[GovernanceDecision] = []
         governance = TealTigerMiddleware(
@@ -223,6 +232,51 @@ class TestParallelCalls:
         assert allowed == "POLICY_ALLOW"
         assert waits and all(wait == IsStr(regex=r"RATE_LIMIT_WAIT:\d+\.\d+s") for wait in waits)
         assert governance.total_cost == pytest.approx(2 * governance.cost_per_call)
+
+    @pytest.mark.parametrize(
+        ("policies", "budget"),
+        [
+            pytest.param([GovernancePolicy.cost_limit(2.0)], float("inf"), id="cost_limit"),
+            pytest.param([], 2.0, id="budget_limit"),
+        ],
+    )
+    async def test_waiting_calls_reserve_budget(self, policies: list[GovernancePolicy], budget: float) -> None:
+        governance = TealTigerMiddleware(
+            [*policies, GovernancePolicy.rate_limit(1, 0.1)], budget_limit=budget, cost_per_call=1.0
+        )
+        requests = [ToolCallEvent("search") for _ in range(4)]
+        config = TrackingConfig(TestConfig(requests, "Done", raise_tool_errors=False))
+        agent = Agent("assistant", config=config, tools=[search], middleware=[governance])
+
+        await agent.ask("Search four times")
+
+        assert governance.total_cost == 2.0
+        decisions = governance.decisions
+        assert any(code.startswith("RATE_LIMIT_WAIT:") for decision in decisions for code in decision.reason_codes)
+        denied = [decision.reason_codes for decision in decisions if decision.action == "DENY"]
+        assert denied == [["BUDGET_EXCEEDED"], ["BUDGET_EXCEEDED"]]
+        _, follow_up = config.calls
+        results = results_sent_to_model(follow_up)
+        assert sum(type(result) is ToolResultEvent for result in results) == 2
+        assert sum(type(result) is ToolErrorEvent for result in results) == 2
+
+    async def test_cancellation_refunds_only_the_waiting_call(self) -> None:
+        gate = Gate()
+        governance = TealTigerMiddleware([GovernancePolicy.rate_limit(1, 60)], cost_per_call=1.0)
+        requests = [ToolCallEvent("gated_search") for _ in range(2)]
+        agent = Agent("assistant", config=TestConfig(requests, "Done"), tools=[gated_search], middleware=[governance])
+
+        async with asyncio.TaskGroup() as group:
+            task = group.create_task(agent.ask("Search twice", dependencies={"gate": gate}))
+            await gate.wait_until_running()
+            # Both calls have reserved budget, but only one has entered the tool.
+            assert governance.total_cost == 2.0
+            task.cancel()
+
+        assert task.cancelled()
+        assert gate.cancelled
+        assert gate.peak == 1
+        assert governance.total_cost == 1.0
 
     async def test_in_flight_calls_reserve_slots_before_the_tool_finishes(self) -> None:
         gate = Gate()
