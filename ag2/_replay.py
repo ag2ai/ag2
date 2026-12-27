@@ -41,6 +41,7 @@ from ag2.events import (
     ToolResultEvent,
     ToolResultsEvent,
     is_conversational,
+    is_nested_tool_event,
 )
 
 
@@ -55,7 +56,7 @@ def _answerable_ids(events: Sequence[BaseEvent]) -> set[str]:
     for event in events:
         if isinstance(event, ModelResponse) and is_conversational(event) and event.tool_calls:
             ids.update(call.id for call in event.tool_calls.calls)
-        elif isinstance(event, BuiltinToolCallEvent):
+        elif isinstance(event, BuiltinToolCallEvent) and not is_nested_tool_event(event):
             ids.add(event.id)
     return ids
 
@@ -64,7 +65,7 @@ def _required_ids(event: BaseEvent) -> set[str]:
     """Call ids this event is a result for; empty for everything else."""
     if isinstance(event, ToolResultsEvent):
         return {result.parent_id for result in event.results if result.parent_id}
-    if isinstance(event, ToolResultEvent) and event.outer_call_id is None and event.parent_id:
+    if isinstance(event, ToolResultEvent) and event.parent_id:
         return {event.parent_id}
     return set()
 
@@ -138,7 +139,11 @@ def _prune(events: Sequence[BaseEvent], cut: int) -> list[BaseEvent]:
         kept.append(event)
 
     answerable = _answerable_ids(kept)
-    return [event for event in kept if _required_ids(event) <= answerable and _announced_ids(event) <= answerable]
+    return [
+        event
+        for event in kept
+        if is_nested_tool_event(event) or (_required_ids(event) <= answerable and _announced_ids(event) <= answerable)
+    ]
 
 
 def _announced_ids(event: BaseEvent) -> set[str]:
@@ -152,11 +157,7 @@ def _announced_ids(event: BaseEvent) -> set[str]:
     """
     if isinstance(event, ToolCallsEvent):
         return {call.id for call in event.calls}
-    if (
-        isinstance(event, (ToolCallEvent, ClientToolCallEvent))
-        and event.outer_call_id is None
-        and not isinstance(event, BuiltinToolCallEvent)
-    ):
+    if isinstance(event, (ToolCallEvent, ClientToolCallEvent)) and not isinstance(event, BuiltinToolCallEvent):
         return {event.id}
     return set()
 

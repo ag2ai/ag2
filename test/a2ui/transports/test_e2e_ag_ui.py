@@ -21,15 +21,25 @@ import pytest
 from dirty_equals import IsPartialDict
 
 pytest.importorskip("ag_ui")
+from ag_ui.core import AssistantMessage, FunctionCall, RunAgentInput, ToolCall, ToolMessage, UserMessage
 from ag_ui.core import Context as AGUIContext
-from ag_ui.core import RunAgentInput
 
-from ag2 import Agent, Context, Depends
+from ag2 import Agent, Context, Depends, ToolResult
 from ag2.a2ui import A2UIServer, a2ui_action
 from ag2.a2ui.transports import AgUiTransport
-from ag2.events import ModelMessage, ModelRequest, ModelResponse, TextInput, ToolCallEvent, Usage
+from ag2.events import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextInput,
+    ToolCallEvent,
+    ToolErrorEvent,
+    ToolResultsEvent,
+    Usage,
+)
 from ag2.middleware.base import BaseMiddleware
 from ag2.testing import TestConfig, TrackingConfig
+from ag2.tools.executor import nested_dispatch
 
 _CATALOG = "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json"
 _A2UI_RESPONSE = (
@@ -127,6 +137,59 @@ async def test_plain_text_emits_no_activity_snapshot() -> None:
     assert [e["type"] for e in events if e["type"] == "ACTIVITY_SNAPSHOT"] == []
     [text] = [e for e in events if e["type"] == "TEXT_MESSAGE_CHUNK"]
     assert text["delta"] == "Just text."
+
+
+@pytest.mark.asyncio
+async def test_only_outer_tool_reaches_the_wire_and_client_replay() -> None:
+    outer = ToolCallEvent(name="report")
+    tracking = TrackingConfig(TestConfig(outer, "Done.", "Next turn.", persistent=True))
+    agent = Agent(name="ui", config=tracking)
+
+    @agent.tool
+    def lookup(key: str) -> str:
+        if key == "private-missing":
+            raise ValueError("private error")
+        return "private result"
+
+    @agent.tool
+    async def report(context: Context) -> str:
+        async with nested_dispatch(context, allowed=[lookup]) as dispatch:
+            row = await dispatch("lookup", {"key": "private-key"})
+            missing = await dispatch("lookup", {"key": "private-missing"})
+        assert row.result == ToolResult("private result")
+        assert isinstance(missing, ToolErrorEvent)
+        return "public"
+
+    server = A2UIServer(agent, transport=AgUiTransport(), validate_responses=False)
+    incoming = _run_input("Report")
+    events = await _dispatch_events(server, incoming)
+
+    assert events[-1] == IsPartialDict({"type": "RUN_FINISHED"})
+    assert "private" not in json.dumps(events)
+    tools = [e for e in events if e["type"].startswith("TOOL_CALL_")]
+    assert tools == [
+        IsPartialDict({"type": "TOOL_CALL_START", "toolCallId": outer.id, "toolCallName": "report"}),
+        IsPartialDict({"type": "TOOL_CALL_ARGS", "toolCallId": outer.id, "delta": "{}"}),
+        IsPartialDict({"type": "TOOL_CALL_END", "toolCallId": outer.id}),
+        IsPartialDict({"type": "TOOL_CALL_RESULT", "toolCallId": outer.id, "content": "public"}),
+    ]
+
+    # The client replays the wire events as ordinary messages, without any nested-call provenance.
+    start, args, _, result = tools
+    [text] = [e for e in events if e["type"] == "TEXT_MESSAGE_CHUNK"]
+    function = FunctionCall(name=start["toolCallName"], arguments=args["delta"])
+    incoming.run_id = "r2"
+    incoming.messages.extend([
+        AssistantMessage(id="m2", tool_calls=[ToolCall(id=start["toolCallId"], function=function)]),
+        ToolMessage(id=result["messageId"], tool_call_id=result["toolCallId"], content=result["content"]),
+        AssistantMessage(id=text["messageId"], content=text["delta"]),
+        UserMessage(id="m3", content="Continue"),
+    ])
+    follow_up = await _dispatch_events(server, incoming)
+
+    assert follow_up[-1] == IsPartialDict({"type": "RUN_FINISHED"})
+    [batch] = [e for e in tracking.calls[-1].messages if isinstance(e, ToolResultsEvent)]
+    assert [(r.parent_id, r.name, r.result) for r in batch.results] == [(outer.id, "report", ToolResult("public"))]
 
 
 @pytest.mark.asyncio

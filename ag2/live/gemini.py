@@ -220,7 +220,8 @@ class RealTimeConfig(RealtimeConfig):
                 )
 
             async def _forward_tool_result(event: ToolResultEvent) -> None:
-                await _send_tool_result(session, event, serializer)
+                if event.outer_call_id is None:
+                    await _send_tool_result(session, event, serializer)
 
             with (
                 context.stream.where(RecordedAudioEvent).sub_scope(_pump_audio),
@@ -259,8 +260,6 @@ async def _send_tool_result(
     event: ToolResultEvent,
     serializer: SerializerProto,
 ) -> None:
-    if event.outer_call_id is not None:
-        return
     chunks: list[str] = []
     for part in event.result.parts:
         if isinstance(part, TextInput):

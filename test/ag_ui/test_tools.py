@@ -28,7 +28,7 @@ from ag_ui.core import (
 )
 from dirty_equals import IsList, IsStr
 
-from ag2 import Agent, ToolResult
+from ag2 import Agent, Context, ToolResult, tool
 from ag2.ag_ui import AGUIStream
 from ag2.events import (
     AudioInput,
@@ -44,6 +44,7 @@ from ag2.events import (
     UrlInput,
 )
 from ag2.testing import TestConfig
+from ag2.tools.executor import nested_dispatch
 from test.ag_ui.harness import dispatch_events, each, kinds_of, recording_history, run_input, sole, weather_tool, wire
 
 pytestmark = pytest.mark.asyncio
@@ -110,6 +111,30 @@ class TestBackendTools:
 
         assert json.loads(sole(events, ToolCallArgsEvent).delta) == {"a": 5, "b": 3}
         assert sole(events, ToolCallResultEvent).content == "8"
+
+    async def test_nested_lookup_is_not_part_of_the_conversation(self) -> None:
+        @tool
+        def lookup(key: str) -> str:
+            return f"private {key}"
+
+        @tool
+        async def report(context: Context) -> str:
+            async with nested_dispatch(context, allowed=[lookup]) as dispatch:
+                row = await dispatch("lookup", {"key": "intermediate"})
+            assert row.result == ToolResult("private intermediate")
+            return "public"
+
+        outer = ToolCallEvent(name="report")
+        agent = Agent("test_agent", config=TestConfig(outer, "Done"), tools=[report, lookup])
+
+        events = await dispatch_events(AGUIStream(agent), run_input(UserMessage(id="m1", content="Report")))
+
+        assert [e.tool_call_name for e in each(events, ToolCallStartEvent)] == ["report"]
+        assert [e.delta for e in each(events, ToolCallArgsEvent)] == ["{}"]
+        assert [e.tool_call_id for e in each(events, ToolCallEndEvent)] == [outer.id]
+        assert [e.content for e in each(events, ToolCallResultEvent)] == ["public"]
+        assert each(events, ToolCallChunkEvent) == []
+        assert sole(events, TextMessageChunkEvent).delta == "Done"
 
     async def test_parallel_calls_are_each_answered(self) -> None:
         agent = Agent(

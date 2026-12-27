@@ -23,6 +23,7 @@ from ag2.events import (
     ToolResultEvent,
     ToolResultsEvent,
     Usage,
+    is_nested_tool_event,
 )
 from ag2.exceptions import UnsupportedInputError, UnsupportedToolError
 from ag2.response import ResponseProto
@@ -179,7 +180,7 @@ def convert_messages(
     messages: Iterable[BaseEvent],
     serializer: SerializerProto,
 ) -> list[dict[str, Any]]:
-    event_list = list(messages)
+    event_list = [message for message in messages if not is_nested_tool_event(message)]
     wrapped_result_ids = {
         result.parent_id for event in event_list if isinstance(event, ToolResultsEvent) for result in event.results
     }
@@ -222,7 +223,7 @@ def convert_messages(
             result.append({"role": "user", "content": f"[Summary of earlier conversation]\n{message.summary}"})
 
         elif isinstance(message, (ToolResultEvent, ToolErrorEvent)):
-            if message.outer_call_id is not None or message.parent_id in wrapped_result_ids:
+            if message.parent_id in wrapped_result_ids:
                 continue
             result.append({
                 "role": "tool",

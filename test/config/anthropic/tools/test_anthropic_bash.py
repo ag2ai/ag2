@@ -5,12 +5,14 @@
 from contextlib import ExitStack
 
 import pytest
+from fast_depends.use import SerializerCls
 
-from ag2 import Context, MemoryStream, ToolResult
-from ag2.config.anthropic.mappers import tool_to_api
+from ag2 import Agent, Context, MemoryStream, ToolResult
+from ag2.config.anthropic.mappers import convert_messages, tool_to_api
 from ag2.events import ToolCallEvent, ToolResultEvent
 from ag2.exceptions import UnsupportedToolError
-from ag2.middleware import BaseMiddleware, ToolExecution
+from ag2.middleware import BaseMiddleware, ToolExecution, ToolResultType
+from ag2.testing import TestConfig
 from ag2.tools.builtin.anthropic_bash import AnthropicBashTool
 from ag2.tools.builtin.shell import ShellTool
 from ag2.tools.sandbox import LocalEnvironment
@@ -73,3 +75,27 @@ async def test_middleware_wraps_execution(tmp_path) -> None:  # type: ignore[no-
 
     assert seen == ["bash"]
     assert result.result == ToolResult("denied by policy")
+
+
+@pytest.mark.asyncio
+async def test_direct_bash_replays_arguments_rewritten_by_middleware() -> None:
+    class Restart(BaseMiddleware):
+        async def on_tool_execution(
+            self, call_next: ToolExecution, event: ToolCallEvent, context: Context
+        ) -> ToolResultType:
+            event.arguments = '{"restart": true}'
+            return await call_next(event, context)
+
+    call = ToolCallEvent("bash", arguments='{"command": "echo original"}')
+    agent = Agent("assistant", config=TestConfig(call, "done"), tools=[AnthropicBashTool()], middleware=[Restart])
+    reply = await agent.ask("run")
+    history = reply.context.stream.history
+    (result,) = await history.where(ToolResultEvent).all()
+    assert result.result == ToolResult("No persistent bash session to restart; each command runs in a fresh sandbox.")
+    (recorded,) = await history.where(ToolCallEvent).all()
+    assert recorded.arguments == '{"restart": true}'
+    replay = convert_messages(await history.get_events(), SerializerCls)
+    assert replay[1] == {
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": call.id, "name": "bash", "input": {"restart": True}}],
+    }

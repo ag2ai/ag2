@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from .alert import HaltEvent, ObserverAlert, Severity
-from .base import BaseEvent, Field, ProviderReplay, is_conversational
+from .base import BaseEvent, Field, ProviderReplay, is_conversational, is_nested_tool_event
 from .conditions import Condition
 from .delegation import ChildEvent, DeliveryFailed, DownEvent, InertEvent, TransientChildEvent, TransientDownEvent
 from .input_events import (
@@ -162,5 +162,6 @@ __all__ = (
     "VideoInput",
     "estimated_tokens",
     "is_conversational",
+    "is_nested_tool_event",
     "render_for_prompt",
 )

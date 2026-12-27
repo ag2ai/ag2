@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from ag2.types import SendableMessage
 
-from .base import BaseEvent, Field, ToolEvent, truncate_repr
+from .base import BaseEvent, Field, _ToolScopedEvent, truncate_repr
 from .input_events import Input
 
 
@@ -57,6 +57,10 @@ class ToolResultsEvent(BaseEvent):
     """Container event holding results (or errors) produced by tools."""
 
     results: list["ToolResultEvent"] = Field(kw_only=False)
+
+
+class ToolEvent(_ToolScopedEvent):
+    """Base class for all tool-related events."""
 
 
 class ToolCallEvent(ToolEvent):
