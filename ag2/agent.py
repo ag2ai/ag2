@@ -45,14 +45,11 @@ from .events import (
     DrainedModelRequest,
     HumanInputRequest,
     Input,
-    ModelReasoning,
     ModelRequest,
     ModelResponse,
-    ProviderReplay,
-    StatusObservation,
     ToolResultsEvent,
     UsageEvent,
-    is_conversational,
+    is_nested_tool_event,
 )
 from .events.lifecycle import (
     ObserverCompleted,
@@ -1363,6 +1360,8 @@ class Agent(PluginTarget, Generic[TResult]):
         stream = stream or MemoryStream()
         *history, trigger = events
         _require_decoded_events(events)
+        if is_nested_tool_event(trigger):
+            raise ValueError("Cannot resume a nested operation outside its invoking tool")
         stream.history._require_replayable()
         await stream.history.replace(history)
 
@@ -1691,7 +1690,7 @@ class Agent(PluginTarget, Generic[TResult]):
                 # the DrainedModelRequest subtype rather than a mutable flag
                 # on Context, so the contract is checkable by isinstance and
                 # independent of subscriber ordering.
-                if isinstance(event, DrainedModelRequest):
+                if isinstance(event, DrainedModelRequest) or is_nested_tool_event(event):
                     return
 
                 # Drain any pending enqueued input into the conversation before
@@ -1703,12 +1702,7 @@ class Agent(PluginTarget, Generic[TResult]):
                 if merged is not None:
                     await context.send(DrainedModelRequest(merged.parts, origin=merged.origin))
 
-                messages = [
-                    message
-                    for message in await context.stream.history._get_replay_events()
-                    if is_conversational(message)
-                    or isinstance(message, (ModelReasoning, ProviderReplay, StatusObservation))
-                ]
+                messages = await context.stream.history._get_replay_events()
                 result = await llm_call(model_inputs(messages), context)
                 # Emit usage at the point it is spent, decoupled from the
                 # response, so token accounting never depends on a response
@@ -1759,6 +1753,7 @@ class Agent(PluginTarget, Generic[TResult]):
                     context,
                     tools=resolved_tools.tools,
                     known_tools=resolved_tools.known_tools,
+                    nested_targets=resolved_tools.nested_targets,
                     middleware=middleware_instances,
                 )
 

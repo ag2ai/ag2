@@ -8,7 +8,17 @@ from collections.abc import Iterable
 from copy import deepcopy
 from typing import Literal
 
-from ag2.events import BaseEvent, ClientToolHandoff, Field, Input, ModelRequest, StatusObservation
+from ag2.events import (
+    BaseEvent,
+    ClientToolHandoff,
+    Field,
+    Input,
+    ModelReasoning,
+    ModelRequest,
+    ProviderReplay,
+    StatusObservation,
+    is_conversational,
+)
 
 
 class _StatusRequest(ModelRequest):
@@ -40,4 +50,5 @@ def model_inputs(events: Iterable[BaseEvent]) -> list[BaseEvent]:
         observation_request(event) if isinstance(event, StatusObservation) else event
         for event in events
         if not isinstance(event, ClientToolHandoff)
+        and (is_conversational(event) or isinstance(event, (ModelReasoning, ProviderReplay, StatusObservation)))
     ]

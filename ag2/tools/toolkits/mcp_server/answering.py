@@ -48,6 +48,7 @@ from mcp.types import (
 from ag2.annotations import Context
 from ag2.context import ConversationContext
 from ag2.events import BaseEvent, BinaryInput, BinaryType, Input, ModelMessage, ModelRequest, TextInput
+from ag2.exceptions import HumanInputError
 from ag2.hitl import ElicitationPolicy
 from ag2.stream import MemoryStream
 from ag2.utils import MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY
@@ -114,11 +115,12 @@ class InputRequestAnswerer:
     agent's human and the agent's model both are.
     """
 
-    __slots__ = ("_policy", "_context")
+    __slots__ = ("_policy", "_context", "human_error")
 
     def __init__(self, policy: MCPAnswerPolicy, context: Context) -> None:
         self._policy = policy
         self._context = context
+        self.human_error: HumanInputError | None = None
 
     def session_kwargs(self) -> dict[str, Any]:
         """The ``ClientSession`` callbacks for the enabled request types, and only those.
@@ -140,9 +142,9 @@ class InputRequestAnswerer:
     ) -> ElicitResult | ErrorData:
         """Put a server's question to the agent's own human.
 
-        A ``HumanInputError`` is deliberately **not** caught: an absent channel is
-        not a refusal, and reporting it as one would hand the server a decline
-        the operator never made.
+        A ``HumanInputError`` is not a refusal. Retain the local failure for
+        the duration of this call: the legacy back-channel converts callback
+        exceptions to protocol errors, which the peer can return as tool data.
         """
         if self._policy.elicitation != "ask":
             return _declined()
@@ -157,7 +159,11 @@ class InputRequestAnswerer:
             # Splitting one free-text answer across fields is fabricating data.
             logger.debug("declining an MCP elicitation whose form is not a single property")
             return _declined()
-        answer = await self._context.input(params.message)
+        try:
+            answer = await self._context.input(params.message)
+        except HumanInputError as exc:
+            self.human_error = exc
+            raise
         return ElicitResult(action="accept", content={field: answer})
 
     async def on_sampling(

@@ -61,7 +61,7 @@ from ag2.ag_ui.stream import (
     tool_result_event,
 )
 from ag2.ag_ui.thought_signature import encrypted_signature_of, signature_event
-from ag2.events import TextInput, ToolCallEvent, ToolResultEvent
+from ag2.events import TextInput, ToolCallEvent, ToolResultEvent, is_nested_tool_event
 
 from .._types import JsonObject, JsonValue, ServerToClientMessage
 from ..dispatch import A2UIMessageFrame, A2UIProseFrame, TaskEvent
@@ -320,6 +320,9 @@ async def _report_delegation(output: TurnOutput, event: TaskEvent) -> None:
 
 
 async def _report_tool_call(output: TurnOutput, event: ToolCallEvent) -> None:
+    # AG-UI clients replay every reported call and result as conversation history.
+    if is_nested_tool_event(event):
+        return
     timestamp = timestamp_ms()
     await output.send(
         ToolCallStartEvent(
@@ -336,6 +339,8 @@ async def _report_tool_call(output: TurnOutput, event: ToolCallEvent) -> None:
 
 
 async def _report_tool_result(output: TurnOutput, agent: "Agent", predates_parts: bool, event: ToolResultEvent) -> None:
+    if is_nested_tool_event(event):
+        return
     await output.send(
         tool_result_event(
             event,

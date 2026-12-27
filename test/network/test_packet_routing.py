@@ -12,17 +12,28 @@ wins across both static (``ToolCalled`` graph rule) and dynamic
 
 import json
 
-from ag2.events import DataInput, ToolCallEvent, ToolResult, ToolResultEvent
+import pytest
+
+from ag2 import Agent, Context, tool
+from ag2.events import DataInput, TextInput, ToolCallEvent, ToolResult, ToolResultEvent
+from ag2.knowledge import MemoryKnowledgeStore
 from ag2.network import (
     AgentTarget,
+    ChannelMetadata,
+    ChannelState,
     Finish,
     Handoff,
+    Hub,
+    HubClient,
+    LocalLink,
     TerminateTarget,
     ToolCalled,
     Transition,
     TransitionGraph,
 )
-from ag2.network.adapters.workflow import _resolve_routing
+from ag2.network.adapters.workflow import WorkflowAdapter, WorkflowState, _resolve_routing
+from ag2.testing import TestConfig
+from ag2.tools.executor import nested_dispatch
 
 
 def _call(name: str, *, call_id: str = "id1", reason: str = "") -> ToolCallEvent:
@@ -49,6 +60,42 @@ def _graph(*tools: str) -> TransitionGraph:
         transitions=transitions,
         default_target=TerminateTarget(reason="default"),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "value", ["ok", Handoff(target="bob", reason="private-handoff"), Finish(summary="private-finish")]
+)
+async def test_nested_routing_is_not_a_workflow_transition(value: str | Handoff | Finish) -> None:
+    @tool
+    def route(reason: str) -> str | Handoff | Finish:
+        return value
+
+    @tool
+    async def report(context: Context) -> str:
+        async with nested_dispatch(context, allowed=[route]) as dispatch:
+            result = await dispatch("route", {"reason": "private-reason"})
+        assert result.result == ToolResult.ensure_result(value)
+        return "public"
+
+    agent = Agent("alice", tools=[report, route], config=TestConfig(ToolCallEvent("report"), "done"))
+    reply = await agent.ask("run")
+    history = list(await reply.context.stream.history.get_events())
+    adapter = WorkflowAdapter()
+    metadata = ChannelMetadata("c", adapter.manifest, "alice", [], ChannelState.ACTIVE, "now")
+    hub = await Hub.open(MemoryKnowledgeStore(), ttl_sweep_interval=0, expectation_sweep_interval=0)
+    try:
+        state = WorkflowState(graph_data=_graph("route").to_dict())
+        packet = adapter.build_round_envelope(metadata, "alice", reply, history, state, HubClient(LocalLink(hub)))
+        assert packet is not None
+        assert packet.event_data == {
+            "routing": {"kind": "text"},
+            "context_updates": {"set": {}, "delete": []},
+            "body": "done",
+        }
+        assert adapter.extract_turn_input(packet) == [TextInput("done")]
+    finally:
+        await hub.close()
 
 
 class TestResolveRouting:

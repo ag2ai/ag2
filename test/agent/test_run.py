@@ -315,6 +315,19 @@ class TestStart:
         assert reply.body == "hello"
         assert len(config.calls) == 1
 
+    async def test_leaving_after_model_response_cancels_queued_tools(self) -> None:
+        started = []
+
+        @tool
+        async def write() -> None:
+            started.append("write")
+
+        agent = Agent("test", config=TestConfig(ToolCallEvent("write"), "done"), tools=[write])
+        async with agent.run("run") as run, run.stream.get(ModelResponse) as response:
+            run.start()
+            assert (await response).tool_calls
+        assert not started
+
     async def test_leaving_block_cancels_started_turn(self) -> None:
         gate = Gate()
         agent = Agent("runner", config=TestConfig(ToolCallEvent(name="pause"), "unreachable"), tools=[gate.pause])

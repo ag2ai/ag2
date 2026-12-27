@@ -16,6 +16,19 @@ from .schemas import ToolSchema
 class Tool(ABC):
     name: str
 
+    _registration: object | None = None
+
+    @property
+    def _registration_key(self) -> object:
+        # A framework copy represents the original declaration, even through
+        # a toolkit. Keep only the identity, not a reference to the original.
+        if self._registration is None:
+            object.__setattr__(self, "_registration", object())
+        return self._registration
+
+    def _bind_registration(self, declaration: "Tool") -> None:
+        object.__setattr__(self, "_registration", declaration._registration_key)
+
     declared_in_code: ClassVar[bool] = True
     """``False`` for a tool a remote peer (an MCP server, a client) provides at runtime.
 
