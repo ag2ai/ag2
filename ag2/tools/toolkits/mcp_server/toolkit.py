@@ -234,7 +234,9 @@ class _MCPProxyTool(Tool):
     async def __call__(self, event: "ToolCallEvent", context: "Context") -> "ToolResultEvent | ToolErrorEvent":
         try:
             resolved = _resolve_config(self._config, context)
-            answerer = InputRequestAnswerer(self._answering, context)
+            answerer = InputRequestAnswerer(
+                self._answering, context, server=str(resolved.server_label or _endpoint(resolved))
+            )
             async with _mcp_session(resolved, **answerer.session_kwargs()) as session:
                 result = await self._call(session, event, answerer)
 
