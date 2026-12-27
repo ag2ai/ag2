@@ -137,6 +137,7 @@ USAGE_REASONING_KEYS = ("gen_ai.usage.reasoning.output_tokens", "gen_ai.usage.th
 ATTR_USAGE_EVENT_ID = "ag2.usage.event_id"
 ATTR_USAGE_KIND = "ag2.usage.kind"  # "model_call" / "subtask" / "compaction" / "aggregation"
 ATTR_USAGE_LABEL = "ag2.usage.label"  # attribution, e.g. the worker's name on a subtask rollup
+ATTR_USAGE_MISSING_COUNTS_UNKNOWN = "ag2.usage.missing_counts_unknown"
 ATTR_USAGE_TOTAL = "ag2.usage.total_tokens"  # provider-reported total; gen_ai semconv has no key for it
 
 # ── Human-input capture ─────────────────────────────────────────────────────

@@ -48,7 +48,6 @@ from .events import (
     ModelRequest,
     ModelResponse,
     ToolResultsEvent,
-    UsageEvent,
     is_nested_tool_event,
 )
 from .events.lifecycle import (
@@ -1707,16 +1706,8 @@ class Agent(PluginTarget, Generic[TResult]):
                 # Emit usage at the point it is spent, decoupled from the
                 # response, so token accounting never depends on a response
                 # being produced. UsageReport reads these events alone.
-                if result.usage:
-                    await context.send(
-                        UsageEvent(
-                            result.usage,
-                            kind="model_call",
-                            model=result.model,
-                            provider=result.provider,
-                            finish_reason=result.finish_reason,
-                        )
-                    )
+                for usage_event in result._usage_events():
+                    await context.send(usage_event)
                 await context.send(result)
 
             with ExitStack() as stack:

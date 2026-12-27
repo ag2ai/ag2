@@ -13,6 +13,8 @@ from acp import schema
 from ag2 import Agent, Context
 from ag2.acp import MCPCapabilityError
 from ag2.acp.testing import ACPTurn, FakeACPConfig, fake_acp_config
+from ag2.aggregate import ConversationSummaryAggregate
+from ag2.compact import SummarizeCompact
 from ag2.eval import Suite, run_agent
 from ag2.eval.scorers import final_answer_matches, tool_called
 from ag2.events import (
@@ -20,6 +22,7 @@ from ag2.events import (
     ModelMessage,
     ModelMessageChunk,
     ModelReasoning,
+    ModelRequest,
     ModelResponse,
     ToolCallEvent,
     ToolResultEvent,
@@ -28,12 +31,14 @@ from ag2.events import (
 from ag2.events.tool_events import BuiltinToolCallEvent, BuiltinToolResultEvent, ToolResult
 from ag2.exceptions import HumanInputNotProvidedError, UnsupportedToolError
 from ag2.history import HUMAN_INPUT_ABANDONED_TOOL_RESULT
+from ag2.knowledge import MemoryKnowledgeStore
 from ag2.mcp.testing import tool_result_text
 from ag2.stream import MemoryStream
 from ag2.testing import Gate
 from ag2.tools.builtin.mcp_server import MCPServerTool
 from ag2.tools.builtin.web_search import WebSearchTool
 from ag2.tools.final.function_tool import FunctionTool
+from ag2.usage import UsageReport
 from test.acp._helpers import GatewayToolSnapshots, gateway_client
 
 
@@ -129,6 +134,61 @@ async def test_ask_streams_thoughts_tools_and_returns_text() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("requested", [None, "requested"])
+async def test_usage_preserves_model_calls_instead_of_billing_the_session_model(requested: str | None) -> None:
+    cfg = fake_acp_config(
+        ACPTurn(
+            updates=[
+                schema.SessionUpdateTokenUsage(model="primary", usage=schema.Usage(total_tokens=8)),
+                schema.SessionUpdateTokenUsage(model="helper", usage=schema.Usage(total_tokens=3)),
+                schema.SessionUpdateTokenUsage(model="helper", usage=schema.Usage(total_tokens=3)),
+                schema.SessionUpdateTokenUsage(usage=schema.Usage(total_tokens=1)),
+                _text_update("done"),
+            ]
+        ),
+        model=requested,
+    )
+    try:
+        reply = await Agent("acp", config=cfg).ask("one")
+    finally:
+        await cfg.aclose()
+
+    report = await reply.usage()
+    assert report.by_model == {"primary": Usage(total_tokens=8), "helper": Usage(total_tokens=6)}
+    assert [r.model for r in report.records] == ["primary", "helper", "helper", None]
+    assert report.total == reply.response.usage == Usage(total_tokens=15)
+    assert report.by_provider == {"acp": report.total}
+    assert report.by_kind == {"model_call": report.total}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["compaction", "aggregation"])
+async def test_summary_usage_retains_the_models_that_did_the_work(kind: str) -> None:
+    cfg = fake_acp_config(
+        ACPTurn(
+            updates=[
+                schema.SessionUpdateTokenUsage(model="primary", usage=schema.Usage(total_tokens=8)),
+                schema.SessionUpdateTokenUsage(model="helper", usage=schema.Usage(total_tokens=3)),
+                _text_update("summary"),
+            ]
+        )
+    )
+    context = Context(MemoryStream())
+    events: list[BaseEvent] = [ModelRequest.ensure_request(["one"]), ModelResponse(ModelMessage("two"))]
+    try:
+        if kind == "compaction":
+            await SummarizeCompact(target=1, config=cfg).compact(events, context, store=None)
+        else:
+            await ConversationSummaryAggregate(cfg).aggregate(events, context, MemoryKnowledgeStore())
+    finally:
+        await cfg.aclose()
+
+    report = UsageReport.from_events(await context.stream.history.get_events())
+    assert report.by_kind == {kind: Usage(total_tokens=11)}
+    assert report.by_model == {"primary": Usage(total_tokens=8), "helper": Usage(total_tokens=3)}
+
+
+@pytest.mark.asyncio
 async def test_usage_sums_only_token_updates_for_the_current_turn() -> None:
     snapshot = schema.UsageUpdate(used=10, size=100, cumulative_usage=schema.CumulativeUsage(total_tokens=90))
     cfg = fake_acp_config(
@@ -150,10 +210,40 @@ async def test_usage_sums_only_token_updates_for_the_current_turn() -> None:
     finally:
         await cfg.aclose()
 
-    expected = Usage(prompt_tokens=6, completion_tokens=2, total_tokens=11, cache_read_input_tokens=4)
+    # The second call reported a total but no breakdown. The first call's
+    # input, output and cache counts are not counts for the whole turn.
+    expected = Usage(total_tokens=11)
     assert first.response.usage == expected
     assert second.response.usage == Usage()
-    assert (await second.usage()).total == expected
+    report = await second.usage()
+    assert report.total == report.by_provider["acp"] == report.by_kind["model_call"] == expected
+    assert report.by_model == {
+        "a": Usage(prompt_tokens=6, completion_tokens=2, total_tokens=8, cache_read_input_tokens=4),
+        "b": Usage(total_tokens=3),
+    }
+
+
+@pytest.mark.asyncio
+async def test_partial_counts_stay_unknown_across_calls_to_the_same_model() -> None:
+    cfg = fake_acp_config(
+        ACPTurn(
+            updates=[
+                schema.SessionUpdateTokenUsage(model="a", usage=schema.Usage(input_tokens=2, total_tokens=5)),
+                schema.SessionUpdateTokenUsage(
+                    model="a", usage=schema.Usage(input_tokens=0, output_tokens=2, total_tokens=2, thought_tokens=1)
+                ),
+                _text_update("done"),
+            ]
+        )
+    )
+    try:
+        reply = await Agent("acp", config=cfg).ask("one")
+    finally:
+        await cfg.aclose()
+
+    report = await reply.usage()
+    assert report.total == report.by_model["a"] == reply.response.usage == Usage(prompt_tokens=2, total_tokens=7)
+    assert report.records[1].usage == Usage(prompt_tokens=0, completion_tokens=2, total_tokens=2, thinking_tokens=1)
 
 
 @pytest.mark.asyncio

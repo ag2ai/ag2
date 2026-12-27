@@ -22,7 +22,6 @@ from ag2.events import (
     SynthesizedAudioEvent,
     TextInput,
     ToolResultsEvent,
-    UsageEvent,
 )
 from ag2.events.input_events import ModelRequest
 from ag2.tools.schemas import ToolSchema
@@ -199,16 +198,8 @@ class CascadeConfig(RealtimeConfig):
                         serializer=serializer,
                     )
 
-                    if response.usage:
-                        await context.send(
-                            UsageEvent(
-                                response.usage,
-                                kind="model_call",
-                                model=response.model,
-                                provider=response.provider,
-                                finish_reason=response.finish_reason,
-                            )
-                        )
+                    for usage_event in response._usage_events():
+                        await context.send(usage_event)
                     await context.send(response)
 
                     # Every model response is its own reply: words said before a

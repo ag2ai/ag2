@@ -18,7 +18,7 @@ import acp
 from acp import schema
 from acp.meta import CLIENT_METHODS
 
-from ag2.events.types import BinaryResult, ModelMessage, Usage
+from ag2.events.types import BinaryResult, ModelMessage, UsageEvent
 from ag2.exceptions import HumanInputError
 
 from .dispatch import InOrderUpdates
@@ -159,7 +159,8 @@ class BridgeState:
         self._turn_messages: list[str] = []
         self._current_message_id: str | None = None
         self._turn_files: list[BinaryResult] = []
-        self.turn_usage = Usage()
+        self.usage_session_id: str | None = None
+        self.turn_usage: list[UsageEvent] = []
         self._turn_worked = False
         # Set when a tool served over the gateway asked a human and could not
         # reach one. The gateway runs each ``tools/call`` on the HTTP server's
@@ -176,7 +177,7 @@ class BridgeState:
         self._turn_messages = []
         self._current_message_id = None
         self._turn_files = []
-        self.turn_usage = Usage()
+        self.turn_usage.clear()
         self._turn_worked = False
         self.channel_failure = None
         self.channel_failed.clear()
@@ -215,10 +216,6 @@ class BridgeState:
 
     async def handle_update(self, update: SessionUpdate) -> None:
         """Route one ``session/update`` to the stream + accumulate agent output."""
-        if isinstance(update, schema.SessionUpdateTokenUsage):
-            # Only token_usage reports new usage. usage_update is a session snapshot.
-            self.turn_usage += map_usage(update.usage)
-            return
         if isinstance(update, schema.AgentMessageChunk):
             closed = self._add_message_text(block_text(update.content), update.message_id)
             if closed is not None and self.context is not None:
@@ -298,6 +295,14 @@ class ACPBridge(acp.Client):
         self.state = state
 
     async def session_update(self, session_id: str, update: SessionUpdate, **kwargs: Any) -> None:
+        if isinstance(update, schema.SessionUpdateTokenUsage):
+            # Record synchronously, before any wait behind a stream subscriber.
+            # Other sessions and idle work do not belong to this prompt.
+            if session_id == self.state.usage_session_id:
+                self.state.turn_usage.append(
+                    UsageEvent(map_usage(update.usage), model=update.model, provider="acp", missing_counts_unknown=True)
+                )
+            return
         # Serialized: the SDK spawns a task per notification, so without this the
         # handlers can interleave and chunks land out of order (see `dispatch`).
         async with self.state.updates.in_order():

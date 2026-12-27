@@ -36,6 +36,7 @@ from ag2.events.types import ModelMessage, ModelResponse
 from ag2.response import ResponseProto
 from ag2.tools.final import FunctionToolSchema
 from ag2.tools.schemas import ToolSchema
+from ag2.usage import _sum_usage
 from ag2.utils import CONFIGURED_PROMPT_CONTEXT_KEY
 
 from .bridge import make_bridge
@@ -212,6 +213,7 @@ class ACPClient:
         blocks, new_count = new_prompt_blocks(messages, session.sent_count, session.prompt_capabilities)
 
         async def _run_turn() -> schema.PromptResponse:
+            state.usage_session_id = session_id
             try:
                 # ACP 0.11 dropped PromptRequest.message_id; extra kwargs would only
                 # end up in the request's `_meta`, so send none.
@@ -223,6 +225,9 @@ class ACPClient:
                 # A connection that dropped mid-turn must not read as an agent
                 # with nothing to say; name the transport and fail the turn.
                 raise ACPTransportError(self.config._transport_label, e) from e
+            finally:
+                # Close accounting at the prompt boundary, before notifying observers.
+                state.usage_session_id = None
 
         try:
             timed_out, response = await self._drive_turn(session, _run_turn, state)
@@ -263,6 +268,7 @@ class ACPClient:
 
         # The bridge closed every earlier message as its successor began; only the
         # last one is still open, and the turn being over is what closes it.
+        usage_sources = tuple(state.turn_usage)
         texts = state.turn_messages
         reply = ModelMessage(texts[-1]) if texts else None
         if reply is not None:
@@ -284,7 +290,8 @@ class ACPClient:
 
         return ModelResponse(
             message=reply,
-            usage=state.turn_usage,
+            usage=_sum_usage(usage_sources),
+            _usage_sources=usage_sources,
             files=state.turn_files,
             finish_reason=finish_reason,
             provider="acp",

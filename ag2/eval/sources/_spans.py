@@ -71,6 +71,7 @@ from ag2._telemetry_consts import (
     ATTR_USAGE_INPUT,
     ATTR_USAGE_KIND,
     ATTR_USAGE_LABEL,
+    ATTR_USAGE_MISSING_COUNTS_UNKNOWN,
     ATTR_USAGE_OUTPUT,
     ATTR_USAGE_TOTAL,
     SPAN_TYPE_AGENT,
@@ -673,6 +674,7 @@ def _usage_span_to_event(span: SpanData) -> UsageEvent:
         _usage_from_attributes(a, total_tokens=a.get(ATTR_USAGE_TOTAL)),
         event_id=a.get(ATTR_USAGE_EVENT_ID) or span.span_id,
         kind=a.get(ATTR_USAGE_KIND, "model_call"),
+        missing_counts_unknown=a.get(ATTR_USAGE_MISSING_COUNTS_UNKNOWN, False),
         # ``None``, not ``""`` — the live event documents ``None`` for anything
         # that is not a sub-task rollup, and callers test it with ``is None``.
         label=a.get(ATTR_USAGE_LABEL),
