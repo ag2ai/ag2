@@ -2,151 +2,166 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from collections.abc import AsyncGenerator, AsyncIterator
+from dataclasses import dataclass, field
 
+import grpc
 import pytest
+import pytest_asyncio
+from dirty_equals import IsPartialDict
 from google.protobuf.timestamp_pb2 import Timestamp
-from xai_sdk.proto import files_pb2, files_pb2_grpc
+from xai_sdk.proto import files_pb2
 
 from ag2.config import XAIConfig
-from ag2.config.xai import XAIFilesClient
 from ag2.files import FilesAPI
 from ag2.files.types import FileContent, FileProvider, UploadedFile
 
-from ._helpers import serve_files
+from ._helpers import serve
 
 
-class PaginatedFilesServer(files_pb2_grpc.FilesServicer):
-    def __init__(self, page_count: int) -> None:
-        self.page_count = page_count
-        self.requests: list[files_pb2.ListFilesRequest] = []
+@dataclass
+class FilesServer:
+    file: files_pb2.File = field(default_factory=files_pb2.File)
+    pages: list[files_pb2.ListFilesResponse] = field(default_factory=list)
+    uploads: list[files_pb2.UploadFileChunk] = field(default_factory=list)
+    listings: list[files_pb2.ListFilesRequest] = field(default_factory=list)
+    reads: list[files_pb2.RetrieveFileRequest | files_pb2.RetrieveFileContentRequest] = field(default_factory=list)
+    deletes: list[files_pb2.DeleteFileRequest] = field(default_factory=list)
+    metadata: dict[str, str | bytes] = field(default_factory=dict)
 
-    async def ListFiles(  # noqa: N802
-        self, request: files_pb2.ListFilesRequest, context: object
+    def handler(self) -> grpc.GenericRpcHandler:
+        return grpc.method_handlers_generic_handler(
+            "xai_api.Files",
+            {
+                "UploadFile": grpc.stream_unary_rpc_method_handler(
+                    self.upload,
+                    request_deserializer=files_pb2.UploadFileChunk.FromString,
+                    response_serializer=files_pb2.File.SerializeToString,
+                ),
+                "ListFiles": grpc.unary_unary_rpc_method_handler(
+                    self.list_files,
+                    request_deserializer=files_pb2.ListFilesRequest.FromString,
+                    response_serializer=files_pb2.ListFilesResponse.SerializeToString,
+                ),
+                "RetrieveFile": grpc.unary_unary_rpc_method_handler(
+                    self.retrieve,
+                    request_deserializer=files_pb2.RetrieveFileRequest.FromString,
+                    response_serializer=files_pb2.File.SerializeToString,
+                ),
+                "RetrieveFileContent": grpc.unary_stream_rpc_method_handler(
+                    self.content,
+                    request_deserializer=files_pb2.RetrieveFileContentRequest.FromString,
+                    response_serializer=files_pb2.FileContentChunk.SerializeToString,
+                ),
+                "DeleteFile": grpc.unary_unary_rpc_method_handler(
+                    self.delete,
+                    request_deserializer=files_pb2.DeleteFileRequest.FromString,
+                    response_serializer=files_pb2.DeleteFileResponse.SerializeToString,
+                ),
+            },
+        )
+
+    async def upload(
+        self, requests: AsyncIterator[files_pb2.UploadFileChunk], context: grpc.aio.ServicerContext
+    ) -> files_pb2.File:
+        self.uploads = [request async for request in requests]
+        return self.file
+
+    async def list_files(
+        self, request: files_pb2.ListFilesRequest, context: grpc.aio.ServicerContext
     ) -> files_pb2.ListFilesResponse:
-        self.requests.append(request)
-        page = len(self.requests)
-        return files_pb2.ListFilesResponse(
-            data=[files_pb2.File(id=f"file-{page}", filename=f"{page}.txt", size=page, created_at={"seconds": 123})]
-            if self.page_count
-            else [],
-            pagination_token=f"page-{page + 1}" if page < self.page_count else "",
-        )
+        self.listings.append(request)
+        return self.pages.pop(0)
+
+    async def retrieve(
+        self, request: files_pb2.RetrieveFileRequest, context: grpc.aio.ServicerContext
+    ) -> files_pb2.File:
+        self.reads.append(request)
+        return self.file
+
+    async def content(
+        self, request: files_pb2.RetrieveFileContentRequest, context: grpc.aio.ServicerContext
+    ) -> AsyncGenerator[files_pb2.FileContentChunk]:
+        self.reads.append(request)
+        yield files_pb2.FileContentChunk(data=b"file-")
+        yield files_pb2.FileContentChunk(data=b"bytes")
+
+    async def delete(
+        self, request: files_pb2.DeleteFileRequest, context: grpc.aio.ServicerContext
+    ) -> files_pb2.DeleteFileResponse:
+        self.deletes.append(request)
+        self.metadata = dict(context.invocation_metadata() or ())
+        return files_pb2.DeleteFileResponse(id=request.file_id, deleted=True)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("page_count", [0, 1, 3])
-async def test_list_follows_sdk_pages(page_count: int) -> None:
-    servicer = PaginatedFilesServer(page_count)
-    async with serve_files(servicer) as address:
-        files = await FilesAPI(XAIConfig(model="test", api_key="test", api_host=address)).list()
-
-    assert files == [
-        UploadedFile(
-            file_id=f"file-{page}",
-            filename=f"{page}.txt",
-            provider=FileProvider.XAI,
-            bytes_count=page,
-            created_at=123.0,
-        )
-        for page in range(1, page_count + 1)
-    ]
-    assert servicer.requests == [
-        files_pb2.ListFilesRequest(),
-        *[files_pb2.ListFilesRequest(pagination_token=f"page-{page + 1}") for page in range(1, page_count)],
-    ]
+@pytest.fixture
+def server() -> FilesServer:
+    return FilesServer()
 
 
-@patch("ag2.config.xai.files.AsyncClient")
-def test_files_api_can_be_created_for_xai(mock_async_client: MagicMock) -> None:
-    config = XAIConfig(model="grok-4-fast", api_key="test-key")
-
-    client = config.create_files_client()
-
-    assert isinstance(client, XAIFilesClient)
-    mock_async_client.assert_called_once_with(
-        api_key="test-key",
-        api_host="api.x.ai",
-        timeout=None,
-        metadata=None,
-        channel_options=None,
-    )
+@pytest_asyncio.fixture
+async def files(server: FilesServer) -> AsyncGenerator[FilesAPI]:
+    async with serve(server.handler()) as address:
+        config = XAIConfig(model="test", api_key="test", api_host=address, metadata=(("x-tenant", "acme"),))
+        yield FilesAPI(config)
 
 
 @pytest.mark.asyncio
 class TestXAIFilesClient:
-    @patch("ag2.config.xai.files.AsyncClient")
-    async def test_upload(self, mock_async_client: MagicMock) -> None:
-        mock_client = AsyncMock()
-        mock_async_client.return_value = mock_client
-        mock_client.files.upload.return_value = SimpleNamespace(
-            id="file_123",
-            filename="hello.txt",
-            size=5,
-            created_at=Timestamp(seconds=123),
+    @pytest.mark.parametrize(("seconds", "nanos"), [(0, 0), (123, 0), (1_700_000_000, 125_000_000)])
+    async def test_upload_and_list_preserve_server_creation_time(
+        self, files: FilesAPI, server: FilesServer, seconds: int, nanos: int
+    ) -> None:
+        server.file = files_pb2.File(
+            id="file-1", filename="hello.txt", size=5, created_at=Timestamp(seconds=seconds, nanos=nanos)
         )
+        server.pages = [files_pb2.ListFilesResponse(data=[server.file])]
 
-        result = await XAIFilesClient(XAIConfig(model="grok-4-fast")).upload(
-            b"hello",
-            "hello.txt",
-            "assistants",
+        uploaded = await files.upload(b"hello", "hello.txt", purpose="assistants")
+        [listed] = await files.list()
+
+        assert server.uploads == [
+            files_pb2.UploadFileChunk(init=files_pb2.UploadFileInit(name="hello.txt")),
+            files_pb2.UploadFileChunk(data=b"hello"),
+        ]
+        assert server.listings == [files_pb2.ListFilesRequest()]
+        assert uploaded == UploadedFile(
+            file_id="file-1", filename="hello.txt", provider=FileProvider.XAI, bytes_count=5, purpose="assistants"
         )
+        assert listed == UploadedFile(file_id="file-1", filename="hello.txt", provider=FileProvider.XAI, bytes_count=5)
+        # BaseEvent equality excludes created_at.
+        assert uploaded.created_at == listed.created_at == seconds + nanos / 1_000_000_000
 
-        assert result == UploadedFile(
-            file_id="file_123",
-            filename="hello.txt",
-            provider=FileProvider.XAI,
-            bytes_count=5,
-            purpose="assistants",
-            created_at=123.0,
-        )
-        mock_client.files.upload.assert_awaited_once_with(b"hello", filename="hello.txt")
+    @pytest.mark.parametrize("page_count", [0, 3])
+    async def test_list_follows_sdk_pages(self, files: FilesAPI, server: FilesServer, page_count: int) -> None:
+        server.pages = [
+            files_pb2.ListFilesResponse(
+                data=[files_pb2.File(id=f"file-{page}", filename=f"{page}.txt", size=page)],
+                pagination_token=f"page-{page + 1}" if page < page_count else "",
+            )
+            for page in range(1, page_count + 1)
+        ] or [files_pb2.ListFilesResponse()]
 
-    @patch("ag2.config.xai.files.AsyncClient")
-    async def test_read(self, mock_async_client: MagicMock) -> None:
-        mock_client = AsyncMock()
-        mock_async_client.return_value = mock_client
-        mock_client.files.get.return_value = SimpleNamespace(filename="hello.txt")
-        mock_client.files.content.return_value = b"file-bytes"
-
-        result = await XAIFilesClient(XAIConfig(model="grok-4-fast")).read("file_123")
-
-        assert result == FileContent(name="hello.txt", data=b"file-bytes")
-
-    @patch("ag2.config.xai.files.AsyncClient")
-    async def test_list(self, mock_async_client: MagicMock) -> None:
-        mock_client = AsyncMock()
-        mock_async_client.return_value = mock_client
-        mock_client.files.list.return_value = SimpleNamespace(
-            pagination_token="",
-            data=[
-                SimpleNamespace(
-                    id="file_1",
-                    filename="a.txt",
-                    size=100,
-                    created_at=Timestamp(seconds=123),
-                ),
-            ],
-        )
-
-        result = await XAIFilesClient(XAIConfig(model="grok-4-fast")).list()
-
-        assert result == [
-            UploadedFile(
-                file_id="file_1",
-                filename="a.txt",
-                provider=FileProvider.XAI,
-                bytes_count=100,
-                created_at=123.0,
-            ),
+        assert await files.list() == [
+            UploadedFile(file_id=f"file-{page}", filename=f"{page}.txt", provider=FileProvider.XAI, bytes_count=page)
+            for page in range(1, page_count + 1)
+        ]
+        assert server.listings == [
+            files_pb2.ListFilesRequest(),
+            *[files_pb2.ListFilesRequest(pagination_token=f"page-{page}") for page in range(2, page_count + 1)],
         ]
 
-    @patch("ag2.config.xai.files.AsyncClient")
-    async def test_delete(self, mock_async_client: MagicMock) -> None:
-        mock_client = AsyncMock()
-        mock_async_client.return_value = mock_client
+    async def test_read_joins_content_chunks_with_metadata(self, files: FilesAPI, server: FilesServer) -> None:
+        server.file = files_pb2.File(id="file-1", filename="hello.txt")
 
-        await XAIFilesClient(XAIConfig(model="grok-4-fast")).delete("file_123")
+        assert await files.read("file-1") == FileContent(name="hello.txt", data=b"file-bytes")
+        assert server.reads == [
+            files_pb2.RetrieveFileRequest(file_id="file-1"),
+            files_pb2.RetrieveFileContentRequest(file_id="file-1"),
+        ]
 
-        mock_client.files.delete.assert_awaited_once_with("file_123")
+    async def test_delete_uses_configured_credentials_and_metadata(self, files: FilesAPI, server: FilesServer) -> None:
+        await files.delete("file-1")
+
+        assert server.deletes == [files_pb2.DeleteFileRequest(file_id="file-1")]
+        assert server.metadata == IsPartialDict({"authorization": "Bearer test", "x-tenant": "acme"})

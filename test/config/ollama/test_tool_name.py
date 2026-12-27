@@ -2,13 +2,14 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+
 import pytest
 from dirty_equals import IsPartialDict
-from fast_depends.use import SerializerCls
 
-from ag2.config.ollama.mappers import convert_messages
+from ag2 import Context
+from ag2.config import OllamaConfig
 from ag2.events import (
-    BaseEvent,
     ModelRequest,
     TextInput,
     ToolCallEvent,
@@ -18,71 +19,71 @@ from ag2.events import (
     ToolResultsEvent,
 )
 from ag2.exceptions import ToolNotFoundError
-from test.config.ollama._helpers import FakeOllama, ask
-
-
-def _round(*results: ToolResultEvent) -> list[BaseEvent]:
-    return [ModelRequest([TextInput("go")]), ToolResultsEvent(results=list(results))]
-
-
-def _result(name: str | None, text: str, call_id: str = "c") -> ToolResultEvent:
-    return ToolResultEvent(parent_id=call_id, name=name, result=ToolResult(TextInput(text)))
-
-
-def _tool_messages(ollama: FakeOllama) -> list[dict[str, object]]:
-    return [m for m in ollama.body["messages"] if m["role"] == "tool"]
+from test.config.ollama._helpers import FakeOllama, ask, make_call, make_chunk
 
 
 @pytest.mark.asyncio
-async def test_single_result_names_its_tool(ollama: FakeOllama) -> None:
-    await ask(ollama.config(), _round(_result("get_weather", "sunny")))
+class TestToolResultReplay:
+    @pytest.mark.parametrize(
+        "turn",
+        [
+            pytest.param([("get_weather", "Paris", "sunny")], id="single"),
+            pytest.param([("get_weather", "Paris", "sunny"), ("get_time", "Tokyo", "noon")], id="different-tools"),
+            pytest.param([("get_weather", "Paris", "sunny"), ("get_weather", "Tokyo", "rainy")], id="same-tool-twice"),
+        ],
+    )
+    async def test_names_and_order_survive_round_trip(
+        self, ollama: FakeOllama, ollama_config: OllamaConfig, context: Context, turn: list[tuple[str, str, str]]
+    ) -> None:
+        request = ModelRequest([TextInput("go")])
+        calls = [make_call(name, city=city) for name, city, _ in turn]
+        ollama.chunks = [make_chunk(content="Checking.", tool_calls=calls, done=True)]
+        response, _ = await ask(ollama_config, context, messages=[request])
+        results = ToolResultsEvent([
+            ToolResultEvent.from_call(call, ToolResult(text))
+            for call, (_, _, text) in zip(response.tool_calls.calls, turn, strict=True)
+        ])
+        ollama.chunks = [make_chunk(content="done", done=True)]
 
-    assert _tool_messages(ollama) == [{"role": "tool", "content": "sunny", "tool_name": "get_weather"}]
+        reply, _ = await ask(ollama_config, context, messages=[request, response, results])
 
+        _, replay = ollama.requests
+        assert json.loads(replay.content) == IsPartialDict({
+            "messages": [
+                {"role": "user", "content": "go"},
+                {
+                    "role": "assistant",
+                    "content": "Checking.",
+                    "tool_calls": [{"function": {"name": name, "arguments": {"city": city}}} for name, city, _ in turn],
+                },
+                *({"role": "tool", "tool_name": name, "content": text} for name, _, text in turn),
+            ]
+        })
+        assert reply.content == "done"
 
-@pytest.mark.asyncio
-async def test_different_tools_in_one_turn_each_carry_their_name(ollama: FakeOllama) -> None:
-    await ask(ollama.config(), _round(_result("get_weather", "sunny", "a"), _result("get_time", "noon", "b")))
+    async def test_unnamed_result_omits_tool_name(
+        self, ollama: FakeOllama, ollama_config: OllamaConfig, context: Context
+    ) -> None:
+        event = ToolResultsEvent([ToolResultEvent(parent_id="call", result=ToolResult("sunny"))])
 
-    assert _tool_messages(ollama) == [
-        {"role": "tool", "content": "sunny", "tool_name": "get_weather"},
-        {"role": "tool", "content": "noon", "tool_name": "get_time"},
-    ]
+        await ask(ollama_config, context, messages=[event])
 
+        assert json.loads(ollama.request.content) == IsPartialDict({"messages": [{"role": "tool", "content": "sunny"}]})
 
-@pytest.mark.asyncio
-async def test_same_tool_twice_keeps_call_order_and_names_both(ollama: FakeOllama) -> None:
-    await ask(ollama.config(), _round(_result("get_weather", "Paris", "a"), _result("get_weather", "Tokyo", "b")))
+    async def test_hallucinated_tool_preserves_name_and_error(
+        self, ollama: FakeOllama, ollama_config: OllamaConfig, context: Context
+    ) -> None:
+        call = ToolCallEvent(name="ghost_tool")
+        event = ToolResultsEvent([ToolNotFoundEvent.from_call(call, ToolNotFoundError("ghost_tool"))])
 
-    assert _tool_messages(ollama) == [
-        {"role": "tool", "content": "Paris", "tool_name": "get_weather"},
-        {"role": "tool", "content": "Tokyo", "tool_name": "get_weather"},
-    ]
+        await ask(ollama_config, context, messages=[event])
 
-
-@pytest.mark.asyncio
-async def test_result_without_a_name_sends_no_tool_name(ollama: FakeOllama) -> None:
-    await ask(ollama.config(), _round(_result(None, "sunny")))
-
-    assert _tool_messages(ollama) == [{"role": "tool", "content": "sunny"}]
-
-
-@pytest.mark.asyncio
-async def test_error_for_hallucinated_tool_names_that_tool(ollama: FakeOllama) -> None:
-    call = ToolCallEvent(id="c", name="ghost_tool")
-
-    await ask(ollama.config(), _round(ToolNotFoundEvent.from_call(call, ToolNotFoundError("ghost_tool"))))
-
-    assert _tool_messages(ollama) == [IsPartialDict({"role": "tool", "tool_name": "ghost_tool"})]
-
-
-def test_each_part_of_a_multi_part_result_is_its_own_message_naming_the_tool() -> None:
-    # Mapper-level: the SDK rejects list `content`, so each part crosses the seam as a plain-string message.
-    result = ToolResultEvent(parent_id="c", name="get_weather", result=ToolResult(TextInput("a"), TextInput("b")))
-
-    messages = convert_messages([], _round(result)[1:], SerializerCls)
-
-    assert messages == [
-        {"role": "tool", "content": "a", "tool_name": "get_weather"},
-        {"role": "tool", "content": "b", "tool_name": "get_weather"},
-    ]
+        assert json.loads(ollama.request.content) == IsPartialDict({
+            "messages": [
+                {
+                    "role": "tool",
+                    "tool_name": "ghost_tool",
+                    "content": "ag2.exceptions.ToolNotFoundError: Tool `ghost_tool` not found\n",
+                }
+            ]
+        })

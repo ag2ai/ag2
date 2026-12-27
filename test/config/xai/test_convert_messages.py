@@ -2,16 +2,15 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-import base64
-
 import pytest
-from fast_depends.use import SerializerCls
+from fast_depends.pydantic import PydanticSerializer
 from xai_sdk.chat import Response as XAIResponse
-from xai_sdk.chat import assistant, chat_pb2, tool_result, user
+from xai_sdk.chat import assistant, file, image, system, tool_result, user
+from xai_sdk.proto import chat_pb2
 
 from ag2 import Context, ToolResult
 from ag2.compact import CompactionSummary
-from ag2.config.xai.events import XAIAssistantEvent
+from ag2.config.xai import XAIAssistantEvent
 from ag2.config.xai.mappers import convert_messages
 from ag2.events import (
     AudioInput,
@@ -22,6 +21,7 @@ from ag2.events import (
     DocumentInput,
     FileIdInput,
     ImageInput,
+    Input,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -31,262 +31,186 @@ from ag2.events import (
     ToolNotFoundEvent,
     ToolResultEvent,
     ToolResultsEvent,
+    UrlInput,
     VideoInput,
 )
 from ag2.exceptions import ToolNotFoundError, UnsupportedInputError
 from ag2.policies import ConversationPolicy, SlidingWindowPolicy
-from ag2.stream import MemoryStream
+
+from ._helpers import completion
 
 
-def _content_texts(msg: chat_pb2.Message) -> list[str]:
-    return [c.text for c in msg.content if c.HasField("text")]
+@pytest.mark.parametrize(
+    ("prompt", "expected"),
+    [([], []), (["", ""], []), (["be helpful", "", "be terse"], [system("be helpful\nbe terse")])],
+)
+def test_system_prompt(prompt: list[str], expected: list[chat_pb2.Message]) -> None:
+    assert convert_messages(prompt, [], PydanticSerializer()) == expected
 
 
-def _content_kinds(msg: chat_pb2.Message) -> list[str]:
-    return [c.WhichOneof("content") for c in msg.content]
+@pytest.mark.parametrize(
+    ("parts", "expected"),
+    [
+        pytest.param([TextInput("hello")], user("hello"), id="text"),
+        pytest.param([TextInput("hi"), TextInput("there")], user("hi", "there"), id="multiple-text"),
+        pytest.param([DataInput({"key": "value"})], user('{"key":"value"}'), id="data"),
+        pytest.param(
+            [ImageInput(url="https://example.com/image.png")],
+            user(image("https://example.com/image.png")),
+            id="image-url",
+        ),
+        pytest.param(
+            [
+                TextInput("describe"),
+                UrlInput("https://example.com/a.png", kind=BinaryType.IMAGE, metadata={"detail": "low"}),
+            ],
+            user("describe", image("https://example.com/a.png", detail="low")),
+            id="interleaved-image-detail",
+        ),
+        pytest.param(
+            [ImageInput(data=b"\x89PNG\r\n", media_type="image/png")],
+            user(image("data:image/png;base64,iVBORw0K")),
+            id="base64-image",
+        ),
+        pytest.param(
+            [DocumentInput(data=b"%PDF", media_type="application/pdf")],
+            user(file(data=b"%PDF", filename="file.pdf", mime_type="application/pdf")),
+            id="inferred-filename",
+        ),
+        pytest.param(
+            [BinaryInput(b"abc", media_type="text/plain", vendor_metadata={"filename": "notes.txt"})],
+            user(file(data=b"abc", filename="notes.txt", mime_type="text/plain")),
+            id="explicit-filename",
+        ),
+        pytest.param(
+            [UrlInput("https://example.com/a.pdf", kind=BinaryType.DOCUMENT, metadata={"filename": "report.pdf"})],
+            user(file(url="https://example.com/a.pdf", filename="report.pdf")),
+            id="document-url",
+        ),
+        pytest.param([FileIdInput("file-abc", filename="ignored.txt")], user(file(file_id="file-abc")), id="file-id"),
+    ],
+)
+def test_user_content(parts: list[Input], expected: chat_pb2.Message) -> None:
+    assert convert_messages([], [ModelRequest(parts)], PydanticSerializer()) == [expected]
 
 
-class TestSystemPrompt:
-    def test_no_system_messages_when_prompt_empty(self) -> None:
-        result = convert_messages([], [], SerializerCls)
-        assert result == []
-
-    def test_system_prompts_joined_with_newline(self) -> None:
-        result = convert_messages(["be helpful", "be terse"], [], SerializerCls)
-
-        assert len(result) == 1
-        assert result[0].role == chat_pb2.ROLE_SYSTEM
-        assert _content_texts(result[0]) == ["be helpful\nbe terse"]
-
-
-class TestUserContent:
-    IMG_URL = "https://example.com/image.png"
-    PNG = b"\x89PNG\r\n"
-
-    def test_text_only_request(self) -> None:
-        [msg] = convert_messages([], [ModelRequest([TextInput("hello")])], SerializerCls)
-
-        assert msg.role == chat_pb2.ROLE_USER
-        assert _content_texts(msg) == ["hello"]
-
-    def test_multiple_text_parts(self) -> None:
-        [msg] = convert_messages([], [ModelRequest([TextInput("hi"), TextInput("there")])], SerializerCls)
-
-        assert _content_texts(msg) == ["hi", "there"]
-
-    def test_data_input_serialized_via_serializer(self) -> None:
-        [msg] = convert_messages([], [ModelRequest([DataInput({"key": "value"})])], SerializerCls)
-
-        assert _content_texts(msg) == ['{"key":"value"}']
-
-    def test_image_url(self) -> None:
-        [msg] = convert_messages([], [ModelRequest([ImageInput(url=self.IMG_URL)])], SerializerCls)
-
-        assert msg.role == chat_pb2.ROLE_USER
-        # Image is a Content oneof — not text
-        kinds = _content_kinds(msg)
-        assert "image_url" in kinds
-
-    def test_image_binary_base64(self) -> None:
-        [msg] = convert_messages([], [ModelRequest([ImageInput(data=self.PNG, media_type="image/png")])], SerializerCls)
-
-        kinds = _content_kinds(msg)
-        assert "image_url" in kinds
-
-        # Confirm the data URL ended up in the proto
-        b64 = base64.b64encode(self.PNG).decode()
-        image_block = next(c for c in msg.content if c.WhichOneof("content") == "image_url")
-        assert f"data:image/png;base64,{b64}" in image_block.image_url.image_url
-
-    def test_pdf_binary_becomes_file(self) -> None:
-        [msg] = convert_messages(
-            [], [ModelRequest([DocumentInput(data=b"%PDF", media_type="application/pdf")])], SerializerCls
-        )
-
-        kinds = _content_kinds(msg)
-        assert "file" in kinds
-        file_block = next(c for c in msg.content if c.WhichOneof("content") == "file")
-        assert file_block.file.data == b"%PDF"
-        assert file_block.file.mime_type == "application/pdf"
-
-    def test_text_plus_image_interleaved(self) -> None:
-        [msg] = convert_messages(
-            [],
-            [ModelRequest([TextInput("describe"), ImageInput(url=self.IMG_URL)])],
-            SerializerCls,
-        )
-
-        kinds = _content_kinds(msg)
-        assert kinds == ["text", "image_url"]
-
-    def test_audio_input_unsupported(self) -> None:
-        with pytest.raises(UnsupportedInputError, match="xai"):
-            convert_messages(
-                [],
-                [
-                    ModelRequest([
-                        BinaryInput(b"\x00", media_type="audio/wav", kind=BinaryType.AUDIO),
-                    ])
-                ],
-                SerializerCls,
-            )
-
-    def test_video_input_unsupported(self) -> None:
-        with pytest.raises(UnsupportedInputError, match="xai"):
-            convert_messages(
-                [],
-                [ModelRequest([VideoInput(url="https://example.com/clip.mp4")])],
-                SerializerCls,
-            )
-
-    def test_audio_url_input_unsupported(self) -> None:
-        with pytest.raises(UnsupportedInputError, match="xai"):
-            convert_messages(
-                [],
-                [ModelRequest([AudioInput(url="https://example.com/a.wav")])],
-                SerializerCls,
-            )
-
-    def test_file_id_input_passes_through(self) -> None:
-        [msg] = convert_messages([], [ModelRequest([FileIdInput(file_id="file-abc")])], SerializerCls)
-
-        kinds = _content_kinds(msg)
-        assert "file" in kinds
-        file_block = next(c for c in msg.content if c.WhichOneof("content") == "file")
-        assert file_block.file.file_id == "file-abc"
+@pytest.mark.parametrize(
+    ("part", "kind"),
+    [
+        (BinaryInput(b"\x00", media_type="audio/wav", kind=BinaryType.AUDIO), "BinaryInput(audio)"),
+        (VideoInput(url="https://example.com/clip.mp4"), "UrlInput(video)"),
+        (AudioInput(url="https://example.com/a.wav"), "UrlInput(audio)"),
+        (Input(), "Input"),
+    ],
+)
+def test_unsupported_user_content(part: Input, kind: str) -> None:
+    with pytest.raises(UnsupportedInputError, match="xai") as exc:
+        convert_messages([], [ModelRequest([part])], PydanticSerializer())
+    assert f"`{kind}`" in str(exc.value)
 
 
 class TestToolResult:
-    def test_text_only_tool_result(self) -> None:
-        event = ToolResultsEvent(results=[ToolResultEvent(parent_id="tc_1", name="t", result=ToolResult("ok"))])
+    @pytest.mark.parametrize(
+        ("result", "payload"),
+        [
+            (ToolResult("ok"), "ok"),
+            (ToolResult(DataInput({"n": 2})), '{"n":2}'),
+            (ToolResult("first", "second"), '["first", "second"]'),
+            (ToolResult("résumé", DataInput([1, 2])), '["résumé", "[1,2]"]'),
+        ],
+    )
+    def test_preserves_part_boundaries_and_call_id(self, result: ToolResult, payload: str) -> None:
+        event = ToolResultsEvent([ToolResultEvent(parent_id="tc_1", name="t", result=result)])
 
-        [msg] = convert_messages([], [event], SerializerCls)
+        assert convert_messages([], [event], PydanticSerializer()) == [tool_result(payload, tool_call_id="tc_1")]
 
-        assert msg.role == chat_pb2.ROLE_TOOL
-        assert msg.tool_call_id == "tc_1"
-        assert _content_texts(msg) == ["ok"]
+    @pytest.mark.parametrize(
+        "part", [ImageInput(url="https://x/img.png"), ImageInput(data=b"png", media_type="image/png")]
+    )
+    def test_non_text_result_unsupported(self, part: Input) -> None:
+        event = ToolResultsEvent([ToolResultEvent(parent_id="tc_1", name="t", result=ToolResult(part))])
 
-    def test_multi_text_tool_result_serialises_to_json_array(self) -> None:
-        event = ToolResultsEvent(
-            results=[
-                ToolResultEvent(
-                    parent_id="tc_1",
-                    name="t",
-                    result=ToolResult(TextInput("first"), TextInput("second")),
-                )
-            ]
-        )
-
-        [msg] = convert_messages([], [event], SerializerCls)
-
-        assert _content_texts(msg) == ['["first", "second"]']
-
-    def test_binary_in_tool_result_unsupported(self) -> None:
-        event = ToolResultsEvent(
-            results=[
-                ToolResultEvent(
-                    parent_id="tc_1",
-                    name="t",
-                    result=ToolResult(ImageInput(url="https://x/img.png")),
-                )
-            ]
-        )
-
-        with pytest.raises(UnsupportedInputError, match="tool_result"):
-            convert_messages([], [event], SerializerCls)
+        with pytest.raises(UnsupportedInputError, match=f"tool_result/{type(part).__name__}.*xai"):
+            convert_messages([], [event], PydanticSerializer())
 
     def test_hallucinated_tool_call_maps_with_error_text(self) -> None:
-        # Regression: a not-found tool call used to leave result=None and crash on r.result.parts.
         call = ToolCallEvent(id="tc_1", name="ghost_tool")
-        event = ToolResultsEvent(results=[ToolNotFoundEvent.from_call(call, ToolNotFoundError("ghost_tool"))])
+        event = ToolResultsEvent([ToolNotFoundEvent.from_call(call, ToolNotFoundError("ghost_tool"))])
 
-        [msg] = convert_messages([], [event], SerializerCls)
-
-        assert msg.role == chat_pb2.ROLE_TOOL
-        assert msg.tool_call_id == "tc_1"
-        assert _content_texts(msg) == ["ag2.exceptions.ToolNotFoundError: Tool `ghost_tool` not found\n"]
+        assert convert_messages([], [event], PydanticSerializer()) == [
+            tool_result("ag2.exceptions.ToolNotFoundError: Tool `ghost_tool` not found\n", tool_call_id="tc_1")
+        ]
 
 
-class TestAssistantRoundTrip:
-    def test_xai_assistant_event_round_trips_as_response(self) -> None:
-        proto = chat_pb2.GetChatCompletionResponse()
-        event = XAIAssistantEvent(
-            proto_bytes=proto.SerializeToString(),
-            model="grok-4-fast",
-            finish_reason="stop",
+@pytest.mark.parametrize("with_companion", [False, True])
+def test_assistant_event_replays_native_response_once(with_companion: bool) -> None:
+    proto = completion("Hello", reasoning="thought")
+    events: list[BaseEvent] = [
+        ModelRequest([TextInput("first")]),
+        XAIAssistantEvent(proto_bytes=proto.SerializeToString()),
+    ]
+    if with_companion:
+        events.append(ModelResponse(ModelMessage("Hello")))
+    events.append(ModelRequest([TextInput("second")]))
+
+    [first, replay, second] = convert_messages([], events, PydanticSerializer())
+
+    assert (first, second) == (user("first"), user("second"))
+    assert isinstance(replay, XAIResponse)
+    assert replay.proto == proto
+
+
+def test_orphan_model_response_falls_back_to_assistant_text() -> None:
+    assert convert_messages([], [ModelResponse(ModelMessage("Hi"))], PydanticSerializer()) == [assistant("Hi")]
+
+
+@pytest.mark.asyncio
+class TestReplayPolicies:
+    async def test_survives_conversation_policy(self, context: Context) -> None:
+        proto = completion("Hello", reasoning="thought")
+        event = XAIAssistantEvent(proto_bytes=proto.SerializeToString())
+        events = [event, ModelResponse(ModelMessage("Hello"))]
+
+        _, filtered = await ConversationPolicy().apply([], events, context)
+        [replay] = convert_messages([], filtered, PydanticSerializer())
+
+        assert isinstance(replay, XAIResponse)
+        assert replay.proto == proto
+
+    async def test_window_trim_never_orphans_tool_results(self, context: Context) -> None:
+        # Dropping just the proto would orphan the result: the fallback cannot replay calls.
+        call = ToolCallEvent(id="tc_1", name="multiply")
+        proto = completion(
+            tool_calls=[
+                chat_pb2.ToolCall(
+                    id=call.id,
+                    type=chat_pb2.TOOL_CALL_TYPE_CLIENT_SIDE_TOOL,
+                    function=chat_pb2.FunctionCall(name=call.name, arguments=call.arguments),
+                )
+            ]
         )
-
-        [replay] = convert_messages([], [event], SerializerCls)
-
-        assert isinstance(replay, XAIResponse)
-        assert replay.proto.SerializeToString() == proto.SerializeToString()
-
-    def test_companion_model_response_after_assistant_event_is_skipped(self) -> None:
-        """An ``XAIAssistantEvent`` shadows the next ``ModelResponse`` for the same turn."""
-        proto = chat_pb2.GetChatCompletionResponse()
-        event = XAIAssistantEvent(proto_bytes=proto.SerializeToString())
-        mr = ModelResponse(message=ModelMessage("Hello"))
-
-        [replay] = convert_messages([], [event, mr], SerializerCls)
-
-        assert isinstance(replay, XAIResponse)
-        assert replay.proto.SerializeToString() == proto.SerializeToString()
-
-    def test_orphan_model_response_falls_back_to_assistant_text(self) -> None:
-        """When no XAIAssistantEvent precedes it, ModelResponse becomes ``assistant(text)``."""
-        mr = ModelResponse(message=ModelMessage("Hi"))
-
-        [msg] = convert_messages([], [mr], SerializerCls)
-
-        assert msg.role == chat_pb2.ROLE_ASSISTANT
-        assert _content_texts(msg) == ["Hi"]
-
-    @pytest.mark.asyncio
-    async def test_survives_conversation_policy(self) -> None:
-        proto = chat_pb2.GetChatCompletionResponse()
-        event = XAIAssistantEvent(proto_bytes=proto.SerializeToString())
-        events = [event, ModelResponse(message=ModelMessage("Hello"))]
-
-        _, filtered = await ConversationPolicy().apply([], events, Context(stream=MemoryStream()))
-
-        [replay] = convert_messages([], filtered, SerializerCls)
-
-        assert isinstance(replay, XAIResponse)
-        assert replay.proto.SerializeToString() == proto.SerializeToString()
-
-    @pytest.mark.asyncio
-    async def test_window_trim_never_orphans_tool_results(self) -> None:
-        # Trimming the proto away but keeping the response rebuilds the turn
-        # text-only: tool_calls are lost and the tool results below reference
-        # calls the model was never told it made. The whole turn goes instead.
-        proto = chat_pb2.GetChatCompletionResponse()
         events = [
             XAIAssistantEvent(proto_bytes=proto.SerializeToString()),
-            ModelResponse(tool_calls=ToolCallsEvent(calls=[ToolCallEvent(id="tc_1", name="multiply")])),
-            ToolResultsEvent(results=[ToolResultEvent(parent_id="tc_1", name="multiply", result=ToolResult("ok"))]),
+            ModelResponse(tool_calls=ToolCallsEvent([call])),
+            ToolResultsEvent([ToolResultEvent.from_call(call, ToolResult("ok"))]),
             ModelRequest([TextInput("next")]),
         ]
 
-        _, trimmed = await SlidingWindowPolicy(max_events=3).apply([], events, Context(stream=MemoryStream()))
+        _, trimmed = await SlidingWindowPolicy(max_events=3).apply([], events, context)
 
-        messages = convert_messages([], trimmed, SerializerCls)
-        assert [msg.role for msg in messages] == [chat_pb2.ROLE_USER]
+        assert convert_messages([], trimmed, PydanticSerializer()) == [user("next")]
 
 
 def test_compaction_summary_renders_as_user_turn() -> None:
     summary = CompactionSummary(summary="Looked up Paris and Tokyo.", event_count=6)
 
-    [msg] = convert_messages([], [summary], SerializerCls)
-
-    assert msg.role == chat_pb2.ROLE_USER
-    assert _content_texts(msg) == ["[Summary of earlier conversation]\nLooked up Paris and Tokyo."]
+    assert convert_messages([], [summary], PydanticSerializer()) == [
+        user("[Summary of earlier conversation]\nLooked up Paris and Tokyo.")
+    ]
 
 
 def test_final_tool_history_replays_each_result_once(final_turn_history: list[BaseEvent]) -> None:
-    """A ``final=True`` turn replays both results of its batch exactly once."""
-    # Without an XAIAssistantEvent the tool-call turn cannot be rebuilt, so
-    # only its results are replayed.
-    assert convert_messages([], final_turn_history, SerializerCls) == [
+    assert convert_messages([], final_turn_history, PydanticSerializer()) == [
         user("first turn"),
         tool_result("sent", tool_call_id="final-call"),
         tool_result("lookup result", tool_call_id="lookup-call"),

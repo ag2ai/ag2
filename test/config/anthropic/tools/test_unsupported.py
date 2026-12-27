@@ -7,70 +7,31 @@ import pytest
 from ag2 import Context
 from ag2.config.anthropic.mappers import tool_to_api
 from ag2.exceptions import UnsupportedToolError
-from ag2.tools.builtin.file_search import FileSearchTool
-from ag2.tools.builtin.google_maps import GoogleMapsTool
-from ag2.tools.builtin.image_generation import ImageGenerationTool
+from ag2.tools import FileSearchTool, GoogleMapsTool, ImageGenerationTool, ShellTool, Skill, SkillsTool, XSearchTool
 from ag2.tools.builtin.retrieval import RetrievalTool
-from ag2.tools.builtin.shell import ShellTool
-from ag2.tools.builtin.x_search import XSearchTool
+from ag2.tools.tool import Tool
 
 
 @pytest.mark.asyncio
-async def test_image_generation(context: Context) -> None:
-    tool = ImageGenerationTool()
-
+@pytest.mark.parametrize(
+    "tool,name",
+    [
+        (ImageGenerationTool(), "image_generation"),
+        (ShellTool(), "shell"),
+        (XSearchTool(), "x_search"),
+        (RetrievalTool("kb_123"), "retrieval"),
+        (FileSearchTool(vector_store_ids=["vs_1"]), "file_search"),
+        (GoogleMapsTool(), "google_maps"),
+        pytest.param(SkillsTool("pptx", "xlsx"), "skills", id="skills-default"),
+        pytest.param(
+            SkillsTool(Skill("pptx", version="20251013"), Skill("xlsx", version="latest")),
+            "skills",
+            id="skills-versioned",
+        ),
+    ],
+)
+async def test_unsupported_standalone_tool(context: Context, tool: Tool, name: str) -> None:
     [schema] = await tool.schemas(context)
 
-    with pytest.raises(UnsupportedToolError):
-        tool_to_api(schema)
-
-
-@pytest.mark.asyncio
-async def test_shell(context: Context) -> None:
-    """ShellTool is unsupported on Anthropic (client-side bash; use SandboxShellTool)."""
-    tool = ShellTool()
-
-    [schema] = await tool.schemas(context)
-
-    with pytest.raises(UnsupportedToolError):
-        tool_to_api(schema)
-
-
-@pytest.mark.asyncio
-async def test_x_search(context: Context) -> None:
-    tool = XSearchTool()
-
-    [schema] = await tool.schemas(context)
-
-    with pytest.raises(UnsupportedToolError):
-        tool_to_api(schema)
-
-
-@pytest.mark.asyncio
-async def test_retrieval(context: Context) -> None:
-    tool = RetrievalTool("kb_123")
-
-    [schema] = await tool.schemas(context)
-
-    with pytest.raises(UnsupportedToolError):
-        tool_to_api(schema)
-
-
-@pytest.mark.asyncio
-async def test_file_search(context: Context) -> None:
-    tool = FileSearchTool(vector_store_ids=["vs_1"])
-
-    [schema] = await tool.schemas(context)
-
-    with pytest.raises(UnsupportedToolError):
-        tool_to_api(schema)
-
-
-@pytest.mark.asyncio
-async def test_google_maps(context: Context) -> None:
-    tool = GoogleMapsTool()
-
-    [schema] = await tool.schemas(context)
-
-    with pytest.raises(UnsupportedToolError):
+    with pytest.raises(UnsupportedToolError, match=f"`{name}`.*`anthropic`"):
         tool_to_api(schema)
