@@ -13,13 +13,14 @@ pytest.importorskip("mcp")
 from mcp.server.context import ServerRequestContext
 from mcp.shared.exceptions import MCPError
 from mcp.types import ListToolsResult, PaginatedRequestParams
+from mcp.types import Tool as MCPTool
 
 from ag2 import Agent, Context
 from ag2.events import ToolCallEvent, ToolResultEvent, ToolResultsEvent
 from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import MCPServerConfig, MCPToolkit
 from ag2.tools.toolkits.mcp_server.types import ProtocolMode
-from ag2.tools.types import FunctionToolSchema
+from ag2.tools.types import FunctionDefinition, FunctionToolSchema
 from test.tools.fixtures.mcp_http import Catalog, function_names, page, serve_mcp
 
 
@@ -53,43 +54,62 @@ async def test_discovers_all_pages_and_caches_the_complete_catalog(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("mode", "search_schema"), [("legacy", {"type": "object"}), ("auto", {})])
-async def test_discovery_preserves_output_schemas_without_calling_tools(
-    context: Context, mode: ProtocolMode, search_schema: dict[str, str]
-) -> None:
-    first = page("lookup", "hidden", next_cursor="next")
-    first.tools[0].output_schema = {"title": "Record", "type": "object"}
-    second = page("blocked", "search")
-    # Only the modern protocol accepts an empty output schema.
-    second.tools[1].output_schema = search_schema
-    catalog = Catalog({None: first, "next": second})
-    allowed = ["lookup", "search", "blocked"]
-    async with serve_mcp(catalog.server) as url:
-        toolkit = MCPToolkit(
-            MCPServerConfig(
-                server_url=url,
-                protocol_mode=mode,
-                allowed_tools=allowed,
-                blocked_tools=["blocked"],
-                tool_name_prefix="remote_",
-            )
+@pytest.mark.parametrize("mode", ["legacy", "auto"])
+class TestMCPOutputSchema:
+    async def test_filtered_pages_preserve_output_schemas(self, context: Context, mode: ProtocolMode) -> None:
+        # Only the modern protocol accepts an empty output schema.
+        search_schema = {} if mode == "auto" else {"type": "object"}
+        lookup = MCPTool(
+            name="lookup", inputSchema={"type": "object"}, outputSchema={"title": "Record", "type": "object"}
         )
-        lookup, search = await toolkit.schemas(context)
+        search = MCPTool(name="search", inputSchema={"type": "object"}, outputSchema=search_schema)
+        catalog = Catalog({
+            None: page(lookup, "hidden", next_cursor="next"),
+            "next": page("blocked", search),
+        })
+        async with serve_mcp(catalog.server) as url:
+            toolkit = MCPToolkit(
+                MCPServerConfig(
+                    server_url=url,
+                    protocol_mode=mode,
+                    allowed_tools=["lookup", "search", "blocked"],
+                    blocked_tools=["blocked"],
+                    tool_name_prefix="remote_",
+                )
+            )
+            first, second = await toolkit.schemas(context)
 
-        catalog.pages = {None: page("lookup", "search")}
-        allowed.remove("search")
-        [refreshed] = await toolkit.schemas(context)
+        assert catalog.calls == []
+        assert catalog.cursors == [None, "next"]
+        assert isinstance(first, FunctionToolSchema)
+        assert isinstance(second, FunctionToolSchema)
+        assert first.function == FunctionDefinition(
+            name="remote_lookup", parameters={"type": "object"}, output_schema={"title": "Record", "type": "object"}
+        )
+        assert second.function == FunctionDefinition(
+            name="remote_search", parameters={"type": "object"}, output_schema=search_schema
+        )
 
-    assert catalog.calls == []
-    assert catalog.cursors == [None, "next", None]
-    assert isinstance(lookup, FunctionToolSchema)
-    assert isinstance(search, FunctionToolSchema)
-    assert isinstance(refreshed, FunctionToolSchema)
-    assert lookup.function.name == refreshed.function.name == "remote_lookup"
-    assert lookup.function.output_schema == {"title": "Record", "type": "object"}
-    assert search.function.name == "remote_search"
-    assert search.function.output_schema == search_schema
-    assert refreshed.function.output_schema is None
+    async def test_rediscovery_drops_a_removed_declaration(self, context: Context, mode: ProtocolMode) -> None:
+        lookup = MCPTool(name="lookup", inputSchema={"type": "object"}, outputSchema={"type": "object"})
+        catalog = Catalog({None: page(lookup, "search")})
+        allowed = ["lookup"]
+        async with serve_mcp(catalog.server) as url:
+            toolkit = MCPToolkit(MCPServerConfig(server_url=url, protocol_mode=mode, allowed_tools=allowed))
+            [original] = await toolkit.schemas(context)
+
+            catalog.pages = {None: page("lookup", "search")}
+            allowed.append("search")
+            refreshed, _ = await toolkit.schemas(context)
+
+        assert catalog.calls == []
+        assert catalog.cursors == [None, None]
+        assert isinstance(original, FunctionToolSchema)
+        assert isinstance(refreshed, FunctionToolSchema)
+        assert original.function == FunctionDefinition(
+            name="lookup", parameters={"type": "object"}, output_schema={"type": "object"}
+        )
+        assert refreshed.function == FunctionDefinition(name="lookup", parameters={"type": "object"})
 
 
 @pytest.mark.asyncio
