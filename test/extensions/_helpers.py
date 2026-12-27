@@ -22,10 +22,13 @@ from ag2.testing import ModelCall
 def lazy_modules() -> list[str]:
     # Freezegun inspects module attributes on entry. Loading lazy SDK models
     # under FakeDatetime can fail schema generation and leave time frozen.
+    # Ignoring asyncio (lazy since 3.14) would bypass the clock in its callbacks.
     return [
         name
         for name, module in list(sys.modules.items())
-        if module is not None and ("__getattr__" in vars(module) or hasattr(type(module), "__getattr__"))
+        if module is not None
+        and not name.startswith("asyncio")
+        and ("__getattr__" in vars(module) or hasattr(type(module), "__getattr__"))
     ]
 
 
