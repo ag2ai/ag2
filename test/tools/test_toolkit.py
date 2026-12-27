@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from contextlib import ExitStack
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -13,6 +14,7 @@ from ag2.exceptions import ToolConflictError
 from ag2.middleware import ToolExecution, ToolResultType
 from ag2.testing import TestConfig
 from ag2.tools import Toolkit
+from ag2.tools.tool import Tool
 
 
 @pytest.mark.asyncio
@@ -495,3 +497,30 @@ class TestMergeMiddleware:
         merged = left | right
 
         assert await run_toolkit(merged, "shared") == ["tool:shared", "body:second"]
+
+
+def test_toolkit_middleware_forwarded_to_non_function_tool() -> None:
+    """Toolkit middleware reaches non-FunctionTool members via register()."""
+    forwarded: list[tuple] = []
+
+    class RecordingTool(Tool):
+        name = "recording"
+
+        async def schemas(self, context):  # type: ignore[override]
+            return []
+
+        def register(self, stack, context, *, middleware=()):  # type: ignore[override]
+            forwarded.append(tuple(middleware))
+
+    async def approval_middleware(call_next, event, context):  # type: ignore[no-untyped-def]
+        return await call_next(event, context)
+
+    toolkit = Toolkit(RecordingTool(), RecordingTool(), middleware=[approval_middleware])
+    with ExitStack() as stack:
+        # A generator must reach every tool, not just the first one.
+        toolkit.register(stack, context=None, middleware=(m for m in [approval_middleware]))  # type: ignore[arg-type]
+
+    assert forwarded == [
+        (approval_middleware, approval_middleware),
+        (approval_middleware, approval_middleware),
+    ]
