@@ -42,6 +42,7 @@ from ag2.events import (
     ToolErrorEvent,
     ToolResultEvent,
     ToolResultsEvent,
+    UsageEvent,
     is_nested_tool_event,
 )
 from ag2.events.input_events import BinaryInput, BinaryType, FileIdInput, UrlInput
@@ -335,6 +336,9 @@ def event_to_session_update(event: BaseEvent, *, stream_thoughts: bool = False) 
     # as a new conversational builtin call or result.
     if is_nested_tool_event(event):
         return None
+    if isinstance(event, UsageEvent):
+        return _token_usage_update(event)
+
     if isinstance(event, ModelMessageChunk):
         return schema.AgentMessageChunk(content=text_block(event.content))
 
@@ -348,6 +352,41 @@ def event_to_session_update(event: BaseEvent, *, stream_thoughts: bool = False) 
         return _tool_call_start(event)
 
     return None
+
+
+def _token_count(value: float | None) -> int | None:
+    # AG2 allows floats; ACP accepts only non-negative whole token counts.
+    if value is None or value < 0 or not float(value).is_integer():
+        return None
+    return int(value)
+
+
+def _token_usage_update(event: UsageEvent) -> schema.SessionUpdateTokenUsage | None:
+    usage = event.usage
+    prompt = _token_count(usage.prompt_tokens)
+    completion = _token_count(usage.completion_tokens)
+    total = _token_count(usage.total_tokens)
+    if total is None:
+        if prompt is None or completion is None:
+            return None  # ACP requires a total. A single part isn't enough to infer one.
+        total = prompt + completion
+
+    # ACP requires the two parts to sum to the total when both are present.
+    total = max(total, (prompt or 0) + (completion or 0))
+    if prompt is not None and completion is not None and total > prompt + completion:
+        prompt = completion = None
+
+    return schema.SessionUpdateTokenUsage(
+        model=event.model,
+        usage=schema.Usage(
+            total_tokens=total,
+            input_tokens=prompt,
+            output_tokens=completion,
+            cached_read_tokens=_token_count(usage.cache_read_input_tokens),
+            cached_write_tokens=_token_count(usage.cache_creation_input_tokens),
+            thought_tokens=_token_count(usage.thinking_tokens),
+        ),
+    )
 
 
 def _tool_call_start(event: ToolCallEvent) -> SessionUpdate:
