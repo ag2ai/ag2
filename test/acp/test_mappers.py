@@ -152,9 +152,10 @@ def test_tool_progress_skips_a_session_reference() -> None:
 
 
 def test_usage_update_is_not_logged_as_unmapped(caplog: Any) -> None:
-    """usage_update is consumed by map_usage by design, so it is not a gap."""
+    """Neither turn usage nor session snapshots have a separate stream event."""
     with caplog.at_level(logging.DEBUG, logger="ag2.acp.mappers"):
         assert map_session_update(schema.UsageUpdate(session_update="usage_update", used=10, size=100)) is None
+        assert map_session_update(schema.SessionUpdateTokenUsage(usage=schema.Usage(total_tokens=10))) is None
     assert caplog.text == ""
 
 
@@ -209,15 +210,10 @@ def test_map_usage() -> None:
     assert usage == Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15, thinking_tokens=3)
 
 
-def test_map_usage_adds_the_cache_to_the_input() -> None:
-    """ACP's ``inputTokens`` leaves out the cache, which ``totalTokens`` adds beside it.
-
-    The figures are the protocol's own example: 35000 + 12000 + 5000 + 1000 = 53000.
-    ``prompt_tokens`` is the whole input, cache included (ADR 0036).
-    """
+def test_map_usage_counts_cache_and_thinking_only_once() -> None:
     usage = map_usage(
         schema.Usage(
-            input_tokens=35000,
+            input_tokens=41000,
             output_tokens=12000,
             total_tokens=53000,
             thought_tokens=5000,
@@ -236,9 +232,11 @@ def test_map_usage_adds_the_cache_to_the_input() -> None:
 
 
 def test_map_usage_does_not_believe_a_total_below_input_plus_output() -> None:
-    usage = map_usage(schema.Usage(input_tokens=10, output_tokens=5, total_tokens=15, cached_read_tokens=20))
+    usage = map_usage(schema.Usage(input_tokens=30, output_tokens=5, total_tokens=15, cached_read_tokens=20))
     assert usage == Usage(prompt_tokens=30, completion_tokens=5, total_tokens=35, cache_read_input_tokens=20)
 
 
-def test_map_usage_none() -> None:
-    assert not map_usage(None)  # falsy empty Usage
+def test_map_usage_preserves_unreported_counts_and_explicit_zero() -> None:
+    assert map_usage(schema.Usage(total_tokens=12)) == Usage(total_tokens=12)
+    assert map_usage(schema.Usage(total_tokens=12, input_tokens=0)) == Usage(total_tokens=12, prompt_tokens=0)
+    assert map_usage(schema.Usage(total_tokens=12, output_tokens=2)) == Usage(total_tokens=12, completion_tokens=2)

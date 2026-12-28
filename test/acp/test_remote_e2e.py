@@ -29,7 +29,7 @@ from mcp.client.streamable_http import streamable_http_client
 from ag2 import Agent
 from ag2.acp import ACPRemoteConfig, ACPTransportError, MCPCapabilityError
 from ag2.acp.testing import ACPTurn, FakeACPConnection, FakeACPRemoteConfig, fake_acp_config, fake_remote_acp_config
-from ag2.events import BaseEvent, ModelReasoning
+from ag2.events import BaseEvent, ModelReasoning, Usage
 from ag2.events.tool_events import BuiltinToolCallEvent
 from ag2.mcp.testing import tool_result_text
 from ag2.tools.final.function_tool import FunctionTool
@@ -68,8 +68,8 @@ async def test_ask_against_a_remote_agent_returns_a_reply() -> None:
                 schema.AgentThoughtChunk(session_update="agent_thought_chunk", content=_text("planning")),
                 _text_update("done"),
                 schema.ToolCallStart(session_update="tool_call", tool_call_id="t1", title="Echo", status="pending"),
+                schema.SessionUpdateTokenUsage(usage=schema.Usage(input_tokens=3, output_tokens=1, total_tokens=4)),
             ],
-            usage=schema.Usage(input_tokens=3, output_tokens=1, total_tokens=4),
         ),
         url="https://box.internal/acp",
         permission_policy="auto",
@@ -86,6 +86,7 @@ async def test_ask_against_a_remote_agent_returns_a_reply() -> None:
         await cfg.aclose()
 
     assert reply.body == "done"
+    assert reply.response.usage == Usage(prompt_tokens=3, completion_tokens=1, total_tokens=4)
     assert any(isinstance(e, ModelReasoning) and e.content == "planning" for e in seen)
     assert any(isinstance(e, BuiltinToolCallEvent) and e.name == "Echo" for e in seen)
 
