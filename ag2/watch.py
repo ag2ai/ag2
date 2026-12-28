@@ -198,6 +198,8 @@ class IntervalWatch(_BaseWatch):
     """
 
     def __init__(self, seconds: float) -> None:
+        if seconds <= 0:
+            raise ValueError(f"IntervalWatch 'seconds' must be positive, got {seconds}")
         super().__init__()
         self._seconds = seconds
         self._task: asyncio.Task[Any] | None = None
