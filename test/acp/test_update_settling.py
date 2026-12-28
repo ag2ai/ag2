@@ -66,24 +66,20 @@ class LegacyAgent(FakeACPConnection):
     async def prompt(self, **kwargs: Any) -> schema.PromptResponse:
         response = await super().prompt(**kwargs)
         return LegacyResponse(
-            stop_reason=response.stop_reason,
-            usage=schema.Usage(
-                input_tokens=3, output_tokens=2, cached_read_tokens=4, cached_write_tokens=1, total_tokens=10
-            ),
+            stop_reason=response.stop_reason, usage=schema.Usage(input_tokens=8, output_tokens=2, total_tokens=10)
         )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("update_total", [None, 0, 7])
-async def test_legacy_prompt_usage_is_only_a_fallback(update_total: int | None) -> None:
-    turn = ACPTurn(usage=schema.Usage(total_tokens=update_total) if update_total is not None else None)
+async def test_only_token_usage_updates_count(update_total: int | None, caplog: pytest.LogCaptureFixture) -> None:
+    usage = schema.Usage(total_tokens=update_total) if update_total is not None else None
+    turn = ACPTurn(updates=[_chunk("done")], usage=usage)
     async with duplex_acp_config(partial(LegacyAgent, turns=iter([turn]))) as cfg:
         reply = await Agent("acp", config=cfg).ask("hello")
 
-    legacy = Usage(
-        prompt_tokens=8, completion_tokens=2, total_tokens=10, cache_read_input_tokens=4, cache_creation_input_tokens=1
-    )
-    assert reply.response.usage == (legacy if update_total is None else Usage(total_tokens=update_total))
+    assert reply.response.usage == Usage(total_tokens=update_total)
+    assert not any("usage" in message.lower() for message in caplog.messages)
 
 
 async def _hang_after_partial_reply(conn: acp.Client) -> None:

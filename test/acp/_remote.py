@@ -5,10 +5,9 @@
 
 import asyncio
 import json
-from asyncio.subprocess import Process
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import partial
 from typing import Any, cast
 
@@ -16,14 +15,11 @@ import acp
 import httpx2
 import uvicorn
 from acp import schema
-from acp._transport import Transport, memory_transport_pair
-from acp.core import AgentSideConnection, ClientSideConnection
+from acp.core import AgentSideConnection
 from acp.http.asgi import create_asgi_app
 
 from ag2.acp import ACPRemoteConfig
-from ag2.acp.bridge import ACPBridge, connect_client
 from ag2.acp.events import ACPModeChange
-from ag2.acp.remote import _observe_post
 from ag2.acp.testing import FAKE_SESSION_ID, ACPTurn, FakeACPConnection
 
 
@@ -33,59 +29,82 @@ def _scripted_agent(turns: tuple[ACPTurn, ...], conn: AgentSideConnection) -> ac
     return cast(acp.Agent, FakeACPConnection(conn, iter(turns)))
 
 
+def _frame(update: schema.SessionUpdateTokenUsage | schema.CurrentModeUpdate) -> bytes:
+    params = schema.SessionNotification(session_id=FAKE_SESSION_ID, update=update)
+    frame = json.dumps({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": params.model_dump(by_alias=True, exclude_none=True),
+    })
+    return f"data: {frame}\n\n".encode()
+
+
 @dataclass
-class _DelayedPost:
-    """Simulate a POST whose body starts between receipt and dispatch of idle usage."""
+class _Stream(httpx2.AsyncByteStream):
+    stream: httpx2.AsyncByteStream
+    wrap: Callable[[httpx2.AsyncByteStream], AsyncIterator[bytes]]
 
-    stream: Transport
-    agent: AgentSideConnection
-    client: ACPBridge
-    idle: schema.Usage
-    received: asyncio.Event = field(default_factory=asyncio.Event)
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self.wrap(self.stream)
 
-    async def receive(self) -> dict[str, Any] | None:
-        message = await self.stream.receive()
-        if message and message.get("method") == "session/update":
-            self.received.set()
-        return message
+    async def aclose(self) -> None:
+        await self.stream.aclose()
 
-    async def send(self, message: dict[str, Any]) -> None:
-        if message.get("method") == "session/prompt":
-            request = httpx2.Request("POST", "https://example.com/acp", json=message)
-            await _observe_post(self.client.state, request)
-            self.received.clear()
-            await self.agent.session_update(FAKE_SESSION_ID, schema.SessionUpdateTokenUsage(usage=self.idle))
-            # Wait directly: receive() must wake this sender before the SDK
-            # schedules the notification handler, with no intermediate task.
-            await self.received.wait()
-            await request.extensions["trace"]("http11.send_request_body.started", {})
-        await self.stream.send(message)
 
-    async def close(self) -> None:
-        await self.stream.close()
+class IdleBeforePost(httpx2.AsyncHTTPTransport):
+    """Keep the real loopback transport but interleave idle SSE with the second POST."""
+
+    def __init__(self, idle: schema.Usage, stage: str) -> None:
+        super().__init__()
+        self.idle = idle
+        self.stage = stage
+        self.sending = asyncio.Event()
+        self.received = asyncio.Event()
+        self.handled = asyncio.Event()
+        self.prompts = 0
+
+    async def on_mode(self, event: ACPModeChange) -> None:
+        self.handled.set()
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        if request.method == "POST" and json.loads(request.content).get("method") == "session/prompt":
+            self.prompts += 1
+            if self.prompts == 2:
+                assert isinstance(request.stream, httpx2.AsyncByteStream)
+                request.stream = _Stream(request.stream, self._body)
+        response = await super().handle_async_request(request)
+        if request.method == "GET" and "acp-session-id" in request.headers:
+            assert isinstance(response.stream, httpx2.AsyncByteStream)
+            response.stream = _Stream(response.stream, self._sse)
+        return response
+
+    async def _body(self, stream: httpx2.AsyncByteStream) -> AsyncIterator[bytes]:
+        self.sending.set()
+        await self.received.wait()
+        if self.stage == "handled":
+            await self.handled.wait()
+        async for chunk in stream:
+            yield chunk
+
+    async def _sse(self, stream: httpx2.AsyncByteStream) -> AsyncIterator[bytes]:
+        async for chunk in stream:
+            yield chunk
+            if b'"stopReason"' in chunk and not self.received.is_set():
+                await self.sending.wait()
+                # Wake the sender before or after the SDK puts this frame in its inbox.
+                if self.stage == "inbox":
+                    self.received.set()
+                yield _frame(schema.SessionUpdateTokenUsage(usage=self.idle))
+                self.received.set()
+                yield _frame(schema.CurrentModeUpdate(current_mode_id="idle"))
 
 
 @dataclass(slots=True, kw_only=True)
 class QueuedPostConfig(ACPRemoteConfig):
-    """Run the real SDK dispatch loop with a deterministic POST start."""
+    http: httpx2.AsyncBaseTransport
 
-    url: str = "https://example.com/acp"
-    expose_tools: bool = False
-    turn_timeout: float | None = 5
-    turn: ACPTurn
-    idle: schema.Usage
-
-    @asynccontextmanager
-    async def _connect_transport(
-        self, client: acp.Client
-    ) -> AsyncGenerator[tuple[ClientSideConnection, Process | None]]:
-        assert isinstance(client, ACPBridge)
-        local, peer = memory_transport_pair()
-        async with (
-            AgentSideConnection(partial(_scripted_agent, (self.turn,)), peer) as agent,
-            connect_client(client, _DelayedPost(local, agent, client, self.idle)) as conn,
-        ):
-            yield conn, None
+    def _http_transport(self) -> httpx2.AsyncBaseTransport:
+        return self.http
 
 
 class EarlyResponse:
@@ -107,13 +126,7 @@ class EarlyResponse:
                 schema.SessionUpdateTokenUsage(usage=self.idle),
                 schema.CurrentModeUpdate(current_mode_id="idle"),
             ):
-                params = schema.SessionNotification(session_id=FAKE_SESSION_ID, update=update)
-                frame = json.dumps({
-                    "jsonrpc": "2.0",
-                    "method": "session/update",
-                    "params": params.model_dump(by_alias=True, exclude_none=True),
-                })
-                await send({**message, "body": f"data: {frame}\n\n".encode()})
+                await send({**message, "body": _frame(update)})
 
 
 class _RecordingApp:

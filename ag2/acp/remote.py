@@ -132,12 +132,16 @@ class ACPRemoteConfig(ACPConfig):
     def _connect_transport(
         self, client: acp.Client
     ) -> AbstractAsyncContextManager[tuple[ClientSideConnection, Process | None]]:
-        return open_remote_connection(
+        return _open_remote_connection(
             client,
             url=self.url,
             transport=resolve_transport(self.url, self.transport),
             headers=self.headers,
+            http_transport=self._http_transport(),
         )
+
+    def _http_transport(self) -> httpx2.AsyncBaseTransport | None:
+        return None
 
     def _gateway_address(self) -> GatewayAddress:
         if self.gateway_address is None:
@@ -159,27 +163,35 @@ async def _observe_post(state: BridgeState, request: httpx2.Request) -> None:
         and state.usage_session_id is not None
         and json.loads(request.content).get("method") == AGENT_METHODS["session_prompt"]
     ):
-        request.extensions["trace"] = partial(_prompt_trace, state)
+        request.stream = _PromptBody(state, request.content)
 
 
-async def _prompt_trace(state: BridgeState, event: str, info: object) -> None:
-    # The session SSE stream can deliver idle work while POST waits for a
-    # connection. Start at the body write, not the POST acknowledgement:
-    # the prompt response itself can arrive over SSE before that ack.
-    if event.endswith(".send_request_body.started") and state.usage_session_id is not None:
-        # The SDK queues a task per notification. Queue the reset behind any
-        # already received idle updates, but ahead of updates for this POST.
-        asyncio.get_running_loop().call_soon(state.reset_usage)
+@dataclass(slots=True)
+class _PromptBody(httpx2.AsyncByteStream):
+    """Start accounting when HTTP pulls the prompt body, not at POST acknowledgement."""
+
+    state: BridgeState
+    content: bytes
+
+    async def __aiter__(self) -> AsyncGenerator[bytes]:
+        # SDK 1.2 first wakes the inbox reader, which in turn schedules each
+        # notification handler. A direct call_soon(reset_usage) can overtake
+        # those handlers. Wake this sender *from* the queued callback instead,
+        # so they run first and the agent cannot yet answer this prompt.
+        ready = asyncio.Event()
+        asyncio.get_running_loop().call_soon(ready.set)
+        await ready.wait()
+        self.state.reset_usage()
+        yield self.content
 
 
-@asynccontextmanager
-async def open_remote_connection(
+def open_remote_connection(
     client: acp.Client,
     *,
     url: str,
     transport: ACPTransport,
     headers: Mapping[str, str] | None = None,
-) -> AsyncGenerator[tuple[ClientSideConnection, Process | None]]:
+) -> AbstractAsyncContextManager[tuple[ClientSideConnection, Process | None]]:
     """Open an ACP connection to a remote agent; yield it with no process handle.
 
     The third implementation of the connection hook, alongside the subprocess
@@ -193,11 +205,25 @@ async def open_remote_connection(
         transport: Which transport to open, already resolved.
         headers: Extra headers to send, e.g. ``Authorization``.
     """
+    return _open_remote_connection(client, url=url, transport=transport, headers=headers)
+
+
+@asynccontextmanager
+async def _open_remote_connection(
+    client: acp.Client,
+    *,
+    url: str,
+    transport: ACPTransport,
+    headers: Mapping[str, str] | None,
+    http_transport: httpx2.AsyncBaseTransport | None = None,
+) -> AsyncGenerator[tuple[ClientSideConnection, Process | None]]:
     sent_headers = dict(headers) if headers else None
     async with AsyncExitStack() as stack:
         stream: Transport
         if transport == "http":
-            http = await stack.enter_async_context(httpx2.AsyncClient(http2=True, timeout=None))
+            http = await stack.enter_async_context(
+                httpx2.AsyncClient(http2=True, timeout=None, transport=http_transport)
+            )
             if isinstance(client, ACPBridge):
                 http.event_hooks["request"].append(partial(_observe_post, client.state))
             stream = create_http_stream(url, client=http, headers=sent_headers)

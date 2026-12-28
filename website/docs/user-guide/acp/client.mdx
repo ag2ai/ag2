@@ -289,8 +289,10 @@ reports only a total for some calls, the input and output counts cover only
 what it reported. If only cache or reasoning counts are available, they give
 lower bounds for input or output. AG2 ignores cumulative session totals and idle work.
 
-If there are no `token_usage` updates, AG2 uses the prompt response's `usage`
-field from older agents when available. Otherwise, usage is empty.
+**Upgrading to ACP SDK 1.2:** AG2 no longer reads `usage` from the prompt
+response. If the agent sends no `token_usage` updates, `#!python reply.response.usage`
+is empty. For Claude Code or Codex, update the ACP adapter with the `npm install`
+command at the top of this page to get token counts.
 
 ## Your tools inside the CLI agent
 

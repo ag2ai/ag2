@@ -22,8 +22,7 @@ import logging
 from collections.abc import Sequence
 from typing import Any, cast
 
-from acp import WIRE_VALIDATION_CONTEXT, schema
-from pydantic import ValidationError
+from acp import schema
 
 from ag2.events import (
     AudioInput,
@@ -154,14 +153,12 @@ def _tool_call_result(content: list[ToolCallContent] | None, status: "schema.Too
     return ToolResult(parts=parts) if parts else ToolResult(status or "")
 
 
-def map_usage(usage: schema.Usage | None) -> Usage:
-    """Map an ACP ``Usage`` onto AG2's :class:`Usage` (absent -> empty).
+def map_usage(usage: schema.Usage) -> Usage:
+    """Map the counts from a ``token_usage`` update onto AG2's :class:`Usage`.
 
     Since SDK 1.2, ``inputTokens`` includes the cache and ``outputTokens``
     includes reasoning, as in ADR 0036. Only ``totalTokens`` is required.
     """
-    if usage is None:
-        return Usage()
     # An agent can report just the parts. Count at least those known tokens
     # before summing calls, so cached input cannot exceed the combined input.
     cached = (usage.cached_read_tokens or 0) + (usage.cached_write_tokens or 0)
@@ -176,19 +173,6 @@ def map_usage(usage: schema.Usage | None) -> Usage:
         cache_creation_input_tokens=usage.cached_write_tokens,
         thinking_tokens=thinking,
     )
-
-
-def map_legacy_usage(raw: object) -> Usage:
-    """SDK 1.2 discards older agents' optional prompt result.usage on deserialization."""
-    try:
-        usage = schema.Usage.model_validate(raw, context=WIRE_VALIDATION_CONTEXT)
-    except ValidationError:
-        return Usage()
-    if usage.input_tokens is None or usage.output_tokens is None:
-        return Usage()  # Both were required on the old response.
-    # AG2 counted the old input as uncached (ADR 0036).
-    prompt = usage.input_tokens + (usage.cached_read_tokens or 0) + (usage.cached_write_tokens or 0)
-    return map_usage(usage.model_copy(update={"input_tokens": prompt}))
 
 
 def map_session_update(update: SessionUpdate) -> BaseEvent | None:

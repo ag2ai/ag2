@@ -26,7 +26,7 @@ from ag2.exceptions import HumanInputError
 
 from .dispatch import InOrderUpdates
 from .elicitation import resolve_elicitation_response
-from .mappers import block_text, block_to_files, map_legacy_usage, map_session_update, map_usage
+from .mappers import block_text, block_to_files, map_session_update, map_usage
 from .permissions import resolve_permission_option_id
 from .types import SessionUpdate
 
@@ -208,19 +208,16 @@ class BridgeState:
         if event.direction == StreamDirection.OUTGOING:
             if message.get("method") == AGENT_METHODS["session_prompt"]:
                 self._prompt_id = request_id
-        elif "method" not in message and isinstance(result := message.get("result"), dict):
+        elif "method" not in message and "result" in message:
             # The SDK schedules async observers and notifications in wire order.
             # A synchronous snapshot could miss updates buffered with the response.
-            return self._snapshot_usage(request_id, result.get("usage"))
+            return self._snapshot_usage(request_id)
         return None
 
-    async def _snapshot_usage(self, request_id: int | str, legacy: object) -> None:
+    async def _snapshot_usage(self, request_id: int | str) -> None:
         # HTTP can deliver the SSE response before the outgoing POST observer
         # knows the request ID. Match it only once prompt() has returned.
-        usage = self._token_usage
-        if usage.total_tokens is None and legacy is not None:
-            usage = map_legacy_usage(legacy)
-        self._usage_at_response.setdefault(request_id, usage)
+        self._usage_at_response.setdefault(request_id, self._token_usage)
 
     @property
     def turn_usage(self) -> Usage:

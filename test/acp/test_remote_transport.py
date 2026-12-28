@@ -15,7 +15,7 @@ from ag2.acp import ACPRemoteConfig
 from ag2.acp.events import ACPModeChange
 from ag2.acp.testing import ACPTurn
 from ag2.events import Usage
-from test.acp._remote import EarlyResponse, QueuedPostConfig, served_agent
+from test.acp._remote import EarlyResponse, IdleBeforePost, QueuedPostConfig, served_agent
 
 REPLY = "hi from the wire"
 
@@ -42,12 +42,22 @@ async def test_a_turn_crosses_a_real_connection(scheme: str, turn: ACPTurn) -> N
 
 
 @pytest.mark.asyncio
-async def test_http_prompt_excludes_idle_usage_queued_before_post_start(turn: ACPTurn) -> None:
-    async with QueuedPostConfig(turn=turn, idle=schema.Usage(total_tokens=100)) as cfg:
-        reply = await Agent("acp", config=cfg).ask("hello")
+@pytest.mark.parametrize("stage", ["inbox", "dispatched", "handled"])
+async def test_http_prompt_excludes_idle_usage_queued_before_post_start(turn: ACPTurn, stage: str) -> None:
+    http = IdleBeforePost(idle=schema.Usage(total_tokens=100), stage=stage)
+    stream = MemoryStream()
+    stream.where(ACPModeChange).subscribe(http.on_mode)
+    async with (
+        served_agent(turn, turn) as (port, _),
+        QueuedPostConfig(url=f"http://127.0.0.1:{port}/acp", http=http, expose_tools=False, turn_timeout=5) as cfg,
+    ):
+        first = await Agent("acp", config=cfg).ask("one", stream=stream)
+        second = await first.ask("two")
 
-    assert reply.body == REPLY
-    assert reply.response.usage == Usage(total_tokens=8)
+    assert http.handled.is_set()
+    assert first.body == second.body == REPLY
+    assert first.response.usage == second.response.usage == Usage(total_tokens=8)
+    assert (await second.usage()).total == Usage(total_tokens=16)
 
 
 @pytest.mark.asyncio
