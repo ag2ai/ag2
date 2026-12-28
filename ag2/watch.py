@@ -420,16 +420,55 @@ def _parse_cron_field(spec: str, min_val: int, max_val: int, *, allow_names: boo
             values.update(range(min_val, max_val + 1))
         elif "/" in part:
             base, step = part.split("/")
-            start = min_val if base == "*" else int(base)
-            values.update(range(start, max_val + 1, int(step)))
+            if base == "*":
+                start = min_val
+            else:
+                start = int(base)
+                if not min_val <= start <= max_val:
+                    raise ValueError(f"Invalid cron field {spec!r}: step base {start} out of range {min_val}-{max_val}")
+            step_value = int(step)
+            if step_value < 1:
+                raise ValueError(f"Invalid cron field {spec!r}: step {step_value} must be >= 1")
+            values.update(range(start, max_val + 1, step_value))
         elif "-" in part:
             lo, hi = part.split("-")
-            values.update(range(int(lo), int(hi) + 1))
+            lo_value, hi_value = int(lo), int(hi)
+            if not min_val <= lo_value <= max_val:
+                raise ValueError(
+                    f"Invalid cron field {spec!r}: range start {lo_value} out of range {min_val}-{max_val}"
+                )
+            if not min_val <= hi_value <= max_val:
+                raise ValueError(f"Invalid cron field {spec!r}: range end {hi_value} out of range {min_val}-{max_val}")
+            if lo_value > hi_value:
+                raise ValueError(f"Invalid cron field {spec!r}: range start {lo_value} is after end {hi_value}")
+            values.update(range(lo_value, hi_value + 1))
         elif allow_names and part.upper() in _DOW_NAMES:
             values.add(_DOW_NAMES[part.upper()])
         else:
-            values.add(int(part))
+            value = int(part)
+            if not min_val <= value <= max_val:
+                raise ValueError(f"Invalid cron field {spec!r}: value {value} out of range {min_val}-{max_val}")
+            values.add(value)
     return values
+
+
+def _validate_cron_expression(expression: str) -> None:
+    """Parse a 5-field cron expression, raising ValueError if it is invalid.
+
+    Runs the same parsing as ``CronWatch._next_fire_time`` so an invalid
+    expression fails at construction instead of silently killing the armed
+    background task (or silently degrading to the 1-hour fallback).
+    """
+    fields = expression.split()
+    if len(fields) != 5:
+        raise ValueError(f"Invalid cron expression: {expression!r} (need 5 fields)")
+
+    minute_spec, hour_spec, dom_spec, month_spec, dow_spec = fields
+    _parse_cron_field(minute_spec, 0, 59)
+    _parse_cron_field(hour_spec, 0, 23)
+    _parse_cron_field(dom_spec, 1, 31)
+    _parse_cron_field(month_spec, 1, 12)
+    _parse_cron_field(dow_spec, 0, 7, allow_names=True)
 
 
 class CronWatch(_BaseWatch):
@@ -446,6 +485,7 @@ class CronWatch(_BaseWatch):
 
     def __init__(self, expression: str) -> None:
         super().__init__()
+        _validate_cron_expression(expression)
         self._expression = expression
         self._task: asyncio.Task[Any] | None = None
         self._callback: WatchCallback | None = None
