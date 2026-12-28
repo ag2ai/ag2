@@ -135,8 +135,16 @@ Minimal dependencies are installed by default. Install the extra that matches yo
 
 Each provider config reads its standard environment variable, so keys never need to be hardcoded or checked in:
 
+**Bash or Zsh**
+
 ```bash
 export OPENAI_API_KEY="<your-api-key>"     # or ANTHROPIC_API_KEY, GEMINI_API_KEY, ...
+```
+
+**PowerShell**
+
+```powershell
+$env:OPENAI_API_KEY = "<your-api-key>"
 ```
 
 You can also pass a key explicitly with `OpenAICompletionsConfig(model="gpt-4o-mini", api_key=...)` — useful when each request brings its own key.
