@@ -17,6 +17,7 @@ this passes every notification through the SDK's real dispatch queue.
 import asyncio
 from collections.abc import Callable
 from functools import partial
+from pathlib import Path
 from typing import Any, cast
 
 import acp
@@ -90,7 +91,7 @@ async def test_only_token_usage_updates_count(update_total: int | None, caplog: 
 
 @pytest.mark.asyncio
 class TestPromptUsageWindow:
-    async def test_idle_update_queued_before_prompt_is_not_charged(self) -> None:
+    async def test_idle_update_queued_before_prompt_is_not_charged(self, tmp_path: Path) -> None:
         bridge = make_bridge(ACPConfig())
         client_stream, agent_stream = memory_transport_pair()
         turn = ACPTurn(usage=schema.Usage(total_tokens=8))
@@ -100,7 +101,7 @@ class TestPromptUsageWindow:
             connect_client(bridge, client_stream) as client,
         ):
             await client.initialize(protocol_version=acp.PROTOCOL_VERSION)
-            session = await client.new_session(cwd="/tmp")
+            session = await client.new_session(cwd=str(tmp_path))
             await agent.session_update(
                 session.session_id, schema.SessionUpdateTokenUsage(usage=schema.Usage(total_tokens=100))
             )
