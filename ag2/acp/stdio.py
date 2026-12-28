@@ -16,6 +16,8 @@ import acp
 from acp.core import ClientSideConnection
 from acp.transports import spawn_stdio_transport
 
+from .bridge import connect_client
+
 
 class StdioConnection:
     """Connection to an ACP agent launched as a subprocess; an async context manager.
@@ -49,11 +51,7 @@ class StdioConnection:
         self._transport = spawn_stdio_transport(self._command, *self._args, env=self._env, cwd=self._cwd)
         reader, writer, process = await self._transport.__aenter__()
         try:
-            # `use_unstable_protocol` is what registers the `elicitation/*` routes on the
-            # client side; without it the SDK answers the agent's question with
-            # method-not-found before the bridge ever sees it. Elicitation is the only
-            # unstable route a Client serves, so this enables nothing else.
-            self._conn = ClientSideConnection(self._client, writer, reader, use_unstable_protocol=True)
+            self._conn = connect_client(self._client, writer, reader)
         except BaseException:
             await self._transport.__aexit__(*sys.exc_info())
             raise
