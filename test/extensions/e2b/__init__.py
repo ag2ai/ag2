@@ -4,4 +4,4 @@
 
 import pytest
 
-e2b = pytest.importorskip("e2b")
+pytest.importorskip("e2b")

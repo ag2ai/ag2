@@ -49,16 +49,19 @@ See the [Built-in Tools page](/docs/user-guide/tools/builtin_tools#code-executio
 
 Choose **Monty** for short Python calculations, **Docker** for a local container, or **E2B**, **Tenki**, **Daytona** or **boxd** for hosted execution. You can also implement your own backend.
 
+!!! warning "Deprecated import paths"
+    These examples use the bundled `monty`, `tenki`, `e2b` and `boxd` extensions, which AG2 1.6.0 will remove. Once [ag2-extensions](https://github.com/ag2ai/ag2-extensions){.external-link target="_blank"} is on PyPI, install the matching extra (for example, `ag2-extensions[monty]`) and change the import prefix from `ag2.extensions` to `ag2_extensions`. Docker and Daytona imports stay the same.
+
 <Tabs>
   <Tab title="Monty">
 Install AG2 and the Monty runtime separately:
 
 ```bash
-pip install "ag2>=1.4.4" "pydantic-monty>=1.7.0,<2"
+pip install "ag2>=1.4.4,<1.6" "pydantic-monty>=1.7.0,<2"
 ```
 
 !!! note "Upgrading from AG2 1.4.3"
-    Replace `ag2[monty]` in your dependencies with the two packages above. Import `MontyEnvironment` and `MontyMount` from `ag2.extensions.monty` instead of `ag2.tools`. `SandboxCodeTool` stays in `ag2.tools`.
+    The `ag2[monty]` extra was removed in 1.4.4. For the bundled version shown below, use the two packages above. `MontyEnvironment` and `MontyMount` moved out of `ag2.tools`; `SandboxCodeTool` stays there.
 
 ```python
 from ag2 import Agent
@@ -231,7 +234,7 @@ Session and execution options accept an AG2 `Variable` resolved per invocation, 
 [Tenki](https://tenki.cloud/){.external-link target="_blank"} provides managed, isolated cloud sandboxes with a bounded server-side lifetime.
 
 ```bash
-pip install "ag2[anthropic]" "tenki>=1.4.0,<2"
+pip install "ag2[anthropic]<1.6" "tenki>=1.4.0,<2"
 ```
 
 ```python linenums="1"
@@ -258,7 +261,7 @@ async with env:
 [E2B](https://e2b.dev/){.external-link target="_blank"} provides isolated, managed cloud sandboxes with a bounded server-side lifetime.
 
 ```bash
-pip install "ag2[anthropic]" "e2b>=2.0.0,<3"
+pip install "ag2[anthropic]<1.6" "e2b>=2.0.0,<3"
 ```
 
 ```python linenums="1"
@@ -311,7 +314,7 @@ print(await reply.content())
 [boxd](https://boxd.sh/?ref=ag2){.external-link target="_blank"} runs each sandbox as a full Linux microVM (KVM) with a persistent disk. A machine starts in about a second.
 
 ```bash
-pip install "ag2[anthropic]" "boxd>=0.3.0,<1"
+pip install "ag2[anthropic]<1.6" "boxd>=0.3.0,<1"
 ```
 
 ```python linenums="1"

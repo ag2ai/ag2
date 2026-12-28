@@ -2,12 +2,13 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from contextlib import ExitStack
-
 import pytest
 
-from ag2 import Context
-from ag2.tools.builtin.skills import Skill, SkillsTool, SkillsToolSchema
+from ag2 import Agent, Context, MemoryStream
+from ag2.events import BuiltinToolCallEvent, ToolResultEvent
+from ag2.testing import TestConfig, TrackingConfig
+from ag2.tools import Skill, SkillsTool
+from ag2.tools.builtin.skills import SkillsToolSchema
 
 
 @pytest.mark.asyncio
@@ -23,13 +24,13 @@ async def test_strings_become_skill_objects(context: Context) -> None:
 
 @pytest.mark.asyncio
 async def test_skill_objects_preserved(context: Context) -> None:
-    t = SkillsTool(Skill("openai-spreadsheets"), Skill("skill_abc123", version=2))
+    t = SkillsTool(Skill("openai-spreadsheets"), Skill("skill_abc123", version="2"))
 
     [schema] = await t.schemas(context)
 
     assert schema.skills == [
         Skill(id="openai-spreadsheets", version=None),
-        Skill(id="skill_abc123", version=2),
+        Skill(id="skill_abc123", version="2"),
     ]
 
 
@@ -55,8 +56,16 @@ async def test_no_args_produces_empty_skills(context: Context) -> None:
 
 
 @pytest.mark.asyncio
-async def test_register_is_noop(context: Context) -> None:
-    t = SkillsTool("pptx")
+async def test_provider_skill_call_has_no_local_result() -> None:
+    stream = MemoryStream()
+    results: list[ToolResultEvent] = []
+    stream.where(ToolResultEvent).subscribe(results.append)
+    tracking = TrackingConfig(TestConfig(BuiltinToolCallEvent(name="skills"), "done"))
+    agent = Agent("slides", config=tracking, tools=[SkillsTool("pptx")])
 
-    with ExitStack() as stack:
-        t.register(stack, context)  # must not raise
+    reply = await agent.ask("Make slides", stream=stream)
+
+    assert reply.body == "done"
+    [call] = tracking.calls
+    assert call.tools == (SkillsToolSchema(skills=[Skill("pptx")]),)
+    assert results == []

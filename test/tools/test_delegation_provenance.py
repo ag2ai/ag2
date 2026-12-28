@@ -5,11 +5,12 @@
 import asyncio
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import pytest
+from dirty_equals import IsList
 
-from ag2 import Agent, Context, MemoryStream, observer
+from ag2 import Agent, Context, MemoryStream, observer, tool
 from ag2.compact import CompactTrigger, TailWindowCompact
 from ag2.events import (
     BaseEvent,
@@ -29,17 +30,9 @@ from ag2.events import (
 from ag2.events.task_events import TaskEvent
 from ag2.knowledge import KnowledgePlugin, KnowledgeStore, MemoryKnowledgeStore
 from ag2.observers import BaseObserver
-from ag2.testing import Gate, TestConfig
+from ag2.testing import Gate, TestConfig, TrackingConfig
 from ag2.usage import UsageReport
 from ag2.watch import EventWatch
-
-
-@dataclass
-class Journal:
-    events: list[BaseEvent] = field(default_factory=list)
-
-    async def record(self, event: BaseEvent) -> None:
-        self.events.append(event)
 
 
 class Diagnostic(InertEvent):
@@ -78,33 +71,26 @@ async def test_custom_inert_event_does_not_trigger_ancestor_compaction() -> None
 
     reply = await root.ask("start")
 
-    assert any(isinstance(event, Diagnostic) for event in await reply.history.get_events())
+    assert await reply.history.where(Diagnostic).all() == [Diagnostic(text="diagnostic")]
     assert compaction.calls == 0
 
 
-def spending(name: str, tokens: int, *calls: ToolCallEvent, tools: list | None = None) -> Agent:
-    return Agent(
-        name,
-        config=TestConfig(
-            *calls,
-            ModelResponse(ModelMessage(f"{name} done"), usage=Usage(total_tokens=tokens), model=f"{name}-model"),
-        ),
-        tools=tools or [],
-    )
+def billed_response(name: str, tokens: int) -> ModelResponse:
+    return ModelResponse(ModelMessage(f"{name} done"), usage=Usage(total_tokens=tokens), model=f"{name}-model")
 
 
 def three_levels() -> Agent:
-    leaf = spending("leaf", 30)
-    worker = spending(
+    leaf = Agent("leaf", config=TestConfig(billed_response("leaf", 30)))
+    worker = Agent(
         "worker",
-        20,
-        ToolCallEvent(name="task_leaf", arguments='{"objective": "dig"}'),
+        config=TestConfig(ToolCallEvent("task_leaf", arguments='{"objective": "dig"}'), billed_response("worker", 20)),
         tools=[leaf.as_tool(description="Dig")],
     )
-    return spending(
+    return Agent(
         "root",
-        10,
-        ToolCallEvent(name="task_worker", arguments='{"objective": "organize"}'),
+        config=TestConfig(
+            ToolCallEvent("task_worker", arguments='{"objective": "organize"}'), billed_response("root", 10)
+        ),
         tools=[worker.as_tool(description="Organize")],
     )
 
@@ -117,7 +103,7 @@ def reload_accounting_records(events: list[BaseEvent]) -> list[BaseEvent]:
     ]
 
 
-def task_ids(events: list[BaseEvent]) -> dict[str, str]:
+def task_ids(events: Sequence[BaseEvent]) -> dict[str, str]:
     return {event.agent_name: event.task_id for event in events if isinstance(event, TaskStarted)}
 
 
@@ -128,16 +114,17 @@ async def test_stored_usage_names_its_spender_at_every_level() -> None:
     history = reload_accounting_records(list(await reply.history.get_events()))
 
     ids = task_ids(history)
-    spent = sorted(
-        (event.agent_name or "", event.task_id or "", list(event.path), event.usage.total_tokens)
+    spent = [
+        (event.agent_name, event.task_id, event.path, event.usage.total_tokens)
         for event in history
         if isinstance(event, UsageEvent)
+    ]
+    assert spent == IsList(
+        (None, None, (), 10),
+        ("worker", ids["worker"], (ids["worker"],), 20),
+        ("leaf", ids["leaf"], (ids["worker"], ids["leaf"]), 30),
+        check_order=False,
     )
-    assert spent == sorted([
-        ("", "", [], 10),
-        ("worker", ids["worker"], [ids["worker"]], 20),
-        ("leaf", ids["leaf"], [ids["worker"], ids["leaf"]], 30),
-    ])
     assert UsageReport.from_events(history).total.total_tokens == 60
     assert UsageReport.from_events([*history, *reload_accounting_records(history)]).total.total_tokens == 60
 
@@ -151,7 +138,7 @@ async def test_descendant_usage_keeps_its_spender_through_compaction() -> None:
         expose_tool=False,
         write_event_log=False,
     )
-    leaf = spending("leaf", 30)
+    leaf = Agent("leaf", config=TestConfig(billed_response("leaf", 30)))
     worker = Agent(
         "worker",
         config=TestConfig(ToolCallEvent(name="task_leaf", arguments='{"objective": "dig"}'), "worker done"),
@@ -175,16 +162,20 @@ async def test_descendant_usage_keeps_its_spender_through_compaction() -> None:
 
 @pytest.mark.asyncio
 async def test_typed_lifecycle_observer_on_root_sees_child_and_grandchild() -> None:
-    journal = Journal()
+    lifecycle: list[TaskEvent] = []
 
-    await three_levels().ask("start", observers=[observer(TaskStarted | TaskCompleted, callback=journal.record)])
+    @observer(TaskStarted | TaskCompleted)
+    async def record(event: TaskEvent) -> None:
+        lifecycle.append(event)
 
-    ids = task_ids(journal.events)
-    assert [(type(event).__name__, event.agent_name, list(event.path)) for event in journal.events] == [
-        ("TaskStarted", "worker", [ids["worker"]]),
-        ("TaskStarted", "leaf", [ids["worker"], ids["leaf"]]),
-        ("TaskCompleted", "leaf", [ids["worker"], ids["leaf"]]),
-        ("TaskCompleted", "worker", [ids["worker"]]),
+    await three_levels().ask("start", observers=[record])
+
+    ids = task_ids(lifecycle)
+    assert [(type(event), event.agent_name, event.path) for event in lifecycle] == [
+        (TaskStarted, "worker", (ids["worker"],)),
+        (TaskStarted, "leaf", (ids["worker"], ids["leaf"])),
+        (TaskCompleted, "leaf", (ids["worker"], ids["leaf"])),
+        (TaskCompleted, "worker", (ids["worker"],)),
     ]
 
 
@@ -194,34 +185,33 @@ async def test_lifecycle_events_are_not_wrapped_at_any_ancestor() -> None:
 
     history = list(await reply.history.get_events())
     assert not any(isinstance(event, ChildEvent) and isinstance(event.inner, TaskEvent) for event in history)
-    assert {(type(event).__name__, event.agent_name) for event in history if isinstance(event, TaskEvent)} == {
-        ("TaskStarted", "worker"),
-        ("TaskStarted", "leaf"),
-        ("TaskCompleted", "leaf"),
-        ("TaskCompleted", "worker"),
-    }
-
-
-class LeafStopper:
-    async def stop(self, event: TaskStarted) -> None:
-        if event.agent_name == "leaf":
-            await event.origin.send(HaltEvent(reason="not needed", source="root"))
+    assert [(type(event), event.agent_name) for event in history if isinstance(event, TaskEvent)] == [
+        (TaskStarted, "worker"),
+        (TaskStarted, "leaf"),
+        (TaskCompleted, "leaf"),
+        (TaskCompleted, "worker"),
+    ]
 
 
 @pytest.mark.asyncio
 async def test_root_halts_grandchild_through_its_forwarded_lifecycle_event() -> None:
-    journal = Journal()
-    stopper = LeafStopper()
+    cancelled: list[TaskCancelled] = []
 
-    reply = await three_levels().ask(
-        "start",
-        observers=[observer(TaskStarted, callback=stopper.stop), observer(TaskCancelled, callback=journal.record)],
-    )
+    @observer(TaskStarted)
+    async def stop_leaf(event: TaskStarted) -> None:
+        if event.agent_name == "leaf":
+            await event.origin.send(HaltEvent(reason="not needed", source="root"))
+
+    @observer(TaskCancelled)
+    async def record(event: TaskCancelled) -> None:
+        cancelled.append(event)
+
+    reply = await three_levels().ask("start", observers=[stop_leaf, record])
 
     assert reply.body == "root done"
-    assert [(event.agent_name, len(event.path), event.reason) for event in journal.events] == [
-        ("leaf", 2, "not needed")
-    ]
+    [leaf] = cancelled
+    assert (leaf.agent_name, len(leaf.path), leaf.reason) == ("leaf", 2, "not needed")
+    assert [event.agent_name for event in await reply.history.where(TaskCompleted).all()] == ["worker"]
 
 
 class SpendByModel(BaseObserver):
@@ -229,7 +219,7 @@ class SpendByModel(BaseObserver):
 
     def __init__(self) -> None:
         super().__init__("spend-by-model", watch=EventWatch(UsageEvent))
-        self.tokens: dict[str | None, int] = {}
+        self.tokens: dict[str | None, float] = {}
 
     async def process(self, events: list[BaseEvent], ctx: Context) -> None:
         for event in events:
@@ -246,94 +236,99 @@ async def test_usage_watch_on_root_counts_each_descendant_call_once() -> None:
     assert spend.tokens == {"root-model": 10, "worker-model": 20, "leaf-model": 30}
 
 
-@dataclass
-class Calls:
-    count: int = 0
-
-    async def probe(self) -> str:
-        """Count a call."""
-        self.count += 1
-        return "probed"
-
-
-@dataclass
-class Hook:
-    questions: list[str] = field(default_factory=list)
-
-    async def answer(self, event: HumanInputRequest) -> str:
-        self.questions.append(event.content)
-        return "yes"
-
-
 @pytest.mark.asyncio
 async def test_forwarded_events_do_not_run_the_roots_tools_model_or_hitl() -> None:
-    leaf_calls, root_calls, hook = Calls(), Calls(), Hook()
+    questions: list[tuple[str, str]] = []
+    calls: list[str] = []
+
+    @tool(name="probe")
+    async def leaf_probe(ctx: Context) -> str:
+        """Ask whether to continue."""
+        calls.append("leaf")
+        return await ctx.input("Continue?", timeout=1)
+
+    @tool(name="probe")
+    async def root_probe() -> str:
+        """Record an unexpected call at the root."""
+        calls.append("root")
+        return "unexpected"
+
+    def leaf_hook(event: HumanInputRequest) -> str:
+        questions.append(("leaf", event.content))
+        return "yes"
+
+    def root_hook(event: HumanInputRequest) -> str:
+        questions.append(("root", event.content))
+        return "no"
+
     leaf = Agent(
         "leaf",
         config=TestConfig(
             ToolCallEvent(name="probe", arguments="{}"),
             ModelResponse(ModelMessage("leaf done"), usage=Usage(total_tokens=30)),
         ),
-        tools=[leaf_calls.probe],
+        tools=[leaf_probe],
+        hitl_hook=leaf_hook,
     )
     worker = Agent(
         "worker",
         config=TestConfig(ToolCallEvent(name="task_leaf", arguments='{"objective": "dig"}'), "worker done"),
         tools=[leaf.as_tool(description="Dig")],
     )
+    config = TrackingConfig(
+        TestConfig(ToolCallEvent("task_worker", arguments='{"objective": "organize"}'), "root done")
+    )
     root = Agent(
         "root",
-        config=TestConfig(ToolCallEvent(name="task_worker", arguments='{"objective": "organize"}'), "root done"),
-        tools=[worker.as_tool(description="Organize"), root_calls.probe],
-        hitl_hook=hook.answer,
+        config=config,
+        tools=[worker.as_tool(description="Organize"), root_probe],
+        hitl_hook=root_hook,
     )
 
     reply = await root.ask("start")
 
     assert reply.body == "root done"
-    assert (leaf_calls.count, root_calls.count, hook.questions) == (1, 0, [])
-    history = list(await reply.history.get_events())
-    assert len([event for event in history if isinstance(event, ModelResponse)]) == 2
-
-
-@dataclass
-class UsageHold:
-    gate: Gate = field(default_factory=Gate)
-    context: Context | None = None
-
-    async def hold(self, event: UsageEvent, ctx: Context) -> None:
-        self.context = ctx
-        await self.gate.pause()
+    assert calls == ["leaf"]
+    assert questions == [("leaf", "Continue?")]
+    assert [call.input_texts for call in config.calls] == [("start",), ("start",)]
+    assert len(await reply.history.where(ModelResponse).all()) == 2
 
 
 @pytest.mark.asyncio
 async def test_root_cancel_keeps_grandchild_usage_once_at_every_level() -> None:
-    hold = UsageHold()
+    gate = Gate()
+    middle_stream = MemoryStream()
+    leaf_stream = MemoryStream()
+
+    @observer(UsageEvent, interrupt=True)
+    async def hold(event: UsageEvent) -> None:
+        await gate.pause()
+
     leaf = Agent("leaf", config=TestConfig(UsageEvent(Usage(total_tokens=30)), "leaf done"))
     middle = Agent(
         "middle",
         config=TestConfig(ToolCallEvent(name="task_leaf", arguments='{"objective": "dig"}'), "middle done"),
-        tools=[leaf.as_tool(description="Dig")],
-        observers=[observer(UsageEvent, callback=hold.hold, interrupt=True)],
+        tools=[leaf.as_tool(description="Dig", stream=leaf_stream)],
+        observers=[hold],
     )
     root = Agent(
         "root",
         config=TestConfig(ToolCallEvent(name="task_middle", arguments='{"objective": "organize"}'), "root done"),
-        tools=[middle.as_tool(description="Organize")],
+        tools=[middle.as_tool(description="Organize", stream=middle_stream)],
     )
     stream = MemoryStream()
 
     turn = asyncio.create_task(root.ask("start", stream=stream))
-    await hold.gate.wait_until_running(timeout=2)
+    await gate.wait_until_running(timeout=2)
     turn.cancel()
     with pytest.raises(asyncio.CancelledError):
         await turn
 
-    assert hold.gate.cancelled
-    assert hold.context is not None
+    assert gate.cancelled
+    assert UsageReport.from_events(await leaf_stream.history.get_events()).total == Usage(total_tokens=30)
     for history, cancelled in (
         (list(await stream.history.get_events()), "middle"),
-        (list(await hold.context.stream.history.get_events()), "leaf"),
+        (list(await middle_stream.history.get_events()), "leaf"),
     ):
         records = [index for index, event in enumerate(history) if isinstance(event, UsageEvent)]
         terminals = [

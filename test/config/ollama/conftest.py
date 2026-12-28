@@ -2,11 +2,29 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-import pytest
+from collections.abc import AsyncGenerator
 
-from test.config.ollama._helpers import FakeOllama
+import httpx
+import pytest
+import pytest_asyncio
+from fast_depends.library.serializer import SerializerProto
+from fast_depends.pydantic import PydanticSerializer
+
+from ag2.config import OllamaConfig
+from test.config.ollama._helpers import FakeOllama, make_chunk
+
+
+@pytest.fixture
+def serializer() -> SerializerProto:
+    return PydanticSerializer()
 
 
 @pytest.fixture
 def ollama() -> FakeOllama:
-    return FakeOllama()
+    return FakeOllama(chunks=[make_chunk(content="ok", done=True)])
+
+
+@pytest_asyncio.fixture
+async def ollama_config(ollama: FakeOllama) -> AsyncGenerator[OllamaConfig]:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(ollama.handle)) as client:
+        yield OllamaConfig(model="m1", http_client=client)

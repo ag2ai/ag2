@@ -29,7 +29,14 @@ from .sandbox import LocalEnvironment
 from .search import DuckDuckSearchTool, PerplexitySearchToolkit, TavilySearchTool
 from .shell import SandboxShellTool
 from .skills import MemorySkill, SkillPlugin, SkillSearchToolkit, SkillsToolkit
-from .toolkits import FilesystemToolkit, MCPAnswerPolicy, MCPServerConfig, MCPStdioServerConfig, MCPToolkit
+from .toolkits import (
+    FilesystemToolkit,
+    MCPAnswerPolicy,
+    MCPElicitationRequest,
+    MCPServerConfig,
+    MCPStdioServerConfig,
+    MCPToolkit,
+)
 
 __all__ = (
     "AnthropicBashTool",
@@ -43,6 +50,7 @@ __all__ = (
     "ImageGenerationTool",
     "LocalEnvironment",
     "MCPAnswerPolicy",
+    "MCPElicitationRequest",
     "MCPServerConfig",
     "MCPServerTool",
     "MCPStdioServerConfig",

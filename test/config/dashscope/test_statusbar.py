@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from fast_depends.use import SerializerCls
+from fast_depends.pydantic import PydanticSerializer
 
 from ag2 import TextInput
 from ag2.config.dashscope.mappers import convert_messages
@@ -16,7 +16,7 @@ async def test_status_follows_the_tool_result_in_dashscope(persist: bool) -> Non
     messages = await status_model_inputs(TextInput("saved"), persist=persist)
 
     status = {"role": "user", "content": "saved"}
-    assert convert_messages([], list(messages), SerializerCls) == [
+    assert convert_messages([], messages, PydanticSerializer()) == [
         {"role": "user", "content": "start"},
         *([status] if persist else []),
         {

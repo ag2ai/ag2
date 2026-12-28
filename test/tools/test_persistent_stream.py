@@ -3,138 +3,80 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-from unittest.mock import MagicMock
 
 import pytest
+from dirty_equals import IsList
 
-from ag2 import Agent, Context, tool
-from ag2.events import ModelMessage, ModelResponse, ToolCallEvent, ToolCallsEvent, Usage
-from ag2.history import MemoryStorage
-from ag2.stream import MemoryStream
+from ag2 import Agent, Context, MemoryStream, tool
+from ag2.events import ModelMessage, ModelResponse, TaskCompleted, TaskFailed, ToolCallEvent, ToolCallsEvent, Usage
 from ag2.testing import Gate, TestConfig, TrackingConfig
-from ag2.tools.subagents.persistent_stream import persistent_stream
+from ag2.tools.subagents import persistent_stream
 from ag2.tools.subagents.run_task import run_task
 from ag2.usage import UsageReport
 from test._helpers import release_and_check_serialized_turns
 
 
-@pytest.fixture()
-def storage() -> MemoryStorage:
-    return MemoryStorage()
-
-
-@pytest.fixture()
-def parent_stream(storage: MemoryStorage) -> MemoryStream:
-    return MemoryStream(storage=storage)
-
-
-@pytest.fixture()
-def ctx(parent_stream: MemoryStream) -> Context:
-    return Context(stream=parent_stream, dependencies={})
-
-
-def _make_agent(name: str = "helper") -> MagicMock:
-    agent = MagicMock()
-    agent.name = name
-    return agent
-
-
 class TestPersistentStream:
-    def test_returns_memory_stream(self, ctx: Context) -> None:
+    def test_reuses_worker_stream_on_parent_storage(self, context: Context) -> None:
         factory = persistent_stream()
-        agent = _make_agent()
+        worker = Agent("helper", config=TestConfig("done"))
 
-        result = factory(agent, ctx)
+        first = factory(worker, context)
+        second = factory(worker, context)
 
-        assert isinstance(result, MemoryStream)
+        assert isinstance(first, MemoryStream)
+        assert first.history.storage is context.stream.history.storage
+        assert first.id == second.id != context.stream.id
 
-    def test_reuses_same_stream_id_on_second_call(self, ctx: Context) -> None:
+    def test_different_agents_get_different_streams(self, context: Context) -> None:
         factory = persistent_stream()
-        agent = _make_agent()
+        alice = Agent("alice", config=TestConfig("done"))
+        bob = Agent("bob", config=TestConfig("done"))
 
-        first = factory(agent, ctx)
-        second = factory(agent, ctx)
+        assert factory(alice, context).id != factory(bob, context).id
 
-        assert first.id == second.id
-
-    def test_different_agents_get_different_streams(self, ctx: Context) -> None:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("share_dependencies", [True, False])
+    async def test_history_follows_dependencies_not_storage(self, context: Context, share_dependencies: bool) -> None:
+        config = TrackingConfig(TestConfig("done"))
+        worker = Agent("helper", config=config)
         factory = persistent_stream()
-        agent_a = _make_agent("alice")
-        agent_b = _make_agent("bob")
+        first = factory(worker, context)
+        await worker.ask("first", stream=first)
 
-        stream_a = factory(agent_a, ctx)
-        stream_b = factory(agent_b, ctx)
+        other = Context(
+            stream=MemoryStream(history_source=context.stream.history),
+            dependencies=context.dependencies.copy() if share_dependencies else {},
+        )
+        second = factory(worker, other)
+        await worker.ask("second", stream=second)
 
-        assert stream_a.id != stream_b.id
-
-    def test_stores_stream_id_in_dependencies(self, ctx: Context) -> None:
-        factory = persistent_stream()
-        agent = _make_agent("helper")
-
-        stream = factory(agent, ctx)
-
-        assert ctx.dependencies["ag:helper:stream"] == stream.id
-
-    def test_uses_parent_storage_backend(self, ctx: Context, storage: MemoryStorage) -> None:
-        factory = persistent_stream()
-        agent = _make_agent()
-
-        stream = factory(agent, ctx)
-
-        assert stream.history.storage is storage
-
-    def test_independent_contexts_get_independent_streams(self, storage: MemoryStorage) -> None:
-        factory = persistent_stream()
-        agent = _make_agent()
-
-        ctx1 = Context(stream=MemoryStream(storage=storage), dependencies={})
-        ctx2 = Context(stream=MemoryStream(storage=storage), dependencies={})
-
-        stream1 = factory(agent, ctx1)
-        stream2 = factory(agent, ctx2)
-
-        assert stream1.id != stream2.id
+        assert (first.id == second.id) is share_dependencies
+        assert config.calls[-1].input_texts == (("first", "second") if share_dependencies else ("second",))
 
 
 @pytest.mark.asyncio
 class TestUsageAccountingOnAReusedStream:
-    """Delegating repeatedly to the same long-lived worker must add up linearly.
+    """The worker reports a running total; the parent counts each source call only once."""
 
-    The rollup the parent receives carries *this invocation's* spend; the
-    ``TaskResult.usage`` field keeps the cumulative reading of the worker's
-    stream. On a fresh stream per call the two coincide — reusing the stream is
-    what tells them apart.
-    """
-
-    async def test_repeated_delegations_do_not_inflate_the_parent_total(self, ctx: Context) -> None:
+    async def test_repeated_delegations_do_not_inflate_the_parent_total(self, context: Context) -> None:
         billed = Usage(prompt_tokens=100, completion_tokens=10, total_tokens=110)
-        worker = Agent(
-            "worker",
-            config=TestConfig(*(ModelResponse(ModelMessage("done"), usage=billed) for _ in range(3))),
-        )
+        worker = Agent("worker", config=TestConfig(ModelResponse(ModelMessage("done"), usage=billed)))
         factory = persistent_stream()
 
         readings = [
-            (await run_task(worker, "go", parent_context=ctx, stream=factory(worker, ctx))).usage for _ in range(3)
+            (await run_task(worker, "go", parent_context=context, stream=factory(worker, context))).usage
+            for _ in range(3)
         ]
 
-        # The field is the worker's running total across the session.
-        assert readings == [billed, billed + billed, billed + billed + billed]
-
-        # The parent's report equals what was actually spent — not the sum of
-        # three cumulative readings.
         spent = billed + billed + billed
-        report = UsageReport.from_events(await ctx.stream.history.get_events())
+        assert readings == [billed, billed + billed, spent]
+        report = UsageReport.from_events(await context.stream.history.get_events())
+        assert [record.usage for record in report.records] == [billed] * 3
         assert report.total == spent
         assert report.by_kind == {"model_call": spent}
 
-    async def test_a_failed_delegation_on_a_reused_stream_reports_only_its_own_spend(self, ctx: Context) -> None:
-        """The failure path must not carry the over-count either.
-
-        The worker's downstream API works once and then breaks, so the second
-        delegation dies after billing. The parent must be told what that attempt
-        spent, not everything the worker has ever spent.
-        """
+    async def test_a_failed_delegation_on_a_reused_stream_reports_only_its_own_spend(self, context: Context) -> None:
         calls = 0
 
         @tool
@@ -151,76 +93,65 @@ class TestUsageAccountingOnAReusedStream:
         worker = Agent(
             "worker",
             config=TestConfig(
-                ModelResponse(
-                    tool_calls=ToolCallsEvent(calls=[ToolCallEvent(name="flaky", arguments="{}")]),
-                    usage=dispatch,
-                ),
+                ModelResponse(tool_calls=ToolCallsEvent([ToolCallEvent("flaky")]), usage=dispatch),
                 ModelResponse(ModelMessage("done"), usage=wrapup),
             ),
             tools=[flaky],
         )
         factory = persistent_stream()
 
-        ok = await run_task(worker, "go", parent_context=ctx, stream=factory(worker, ctx))
-        failed = await run_task(worker, "go again", parent_context=ctx, stream=factory(worker, ctx))
+        ok = await run_task(worker, "go", parent_context=context, stream=factory(worker, context))
+        failed = await run_task(worker, "go again", parent_context=context, stream=factory(worker, context))
 
-        assert ok.completed is True
-        assert failed.completed is False
-        # Cumulative on the field: everything this worker has spent on its stream.
+        assert ok.completed and not failed.completed
+        assert isinstance(failed.error, RuntimeError)
+        assert str(failed.error) == "downstream API is down"
+        [completed] = await context.stream.history.where(TaskCompleted).all()
+        [failure] = await context.stream.history.where(TaskFailed).all()
+        assert completed.task_id == ok.task_id
+        assert failure.task_id == failed.task_id != ok.task_id
         assert failed.usage == dispatch + wrapup + dispatch
 
-        # Per-invocation on the parent: the successful attempt's two calls, then
-        # the failed attempt's single call.
-        report = UsageReport.from_events(await ctx.stream.history.get_events())
+        report = UsageReport.from_events(await context.stream.history.get_events())
+        assert [record.usage for record in report.records] == [dispatch, wrapup, dispatch]
         assert report.total == dispatch + wrapup + dispatch
         assert report.by_kind == {"model_call": dispatch + wrapup + dispatch}
 
 
 @pytest.mark.asyncio
 class TestConcurrentDelegationsToOnePersistentWorker:
-    """Two sibling delegations into one persistent worker — the ``asyncio.gather``
-    shape ``run_task``'s docstring anticipates.
-
-    They run one after another rather than interleaving their writes into the
-    history they share, and the parent is billed for what the worker really
-    spent.
-    """
-
-    async def test_concurrent_delegations_do_not_interleave(self, ctx: Context) -> None:
+    async def test_concurrent_delegations_do_not_interleave(self, context: Context) -> None:
         gate = Gate()
-        config = TrackingConfig(TestConfig(ToolCallEvent(name="pause"), "done"))
+        config = TrackingConfig(TestConfig(ToolCallEvent("pause"), "done"))
         worker = Agent("worker", config=config, tools=[gate.pause])
         factory = persistent_stream()
 
         async with asyncio.TaskGroup() as tasks:
-            first = tasks.create_task(run_task(worker, "first", parent_context=ctx, stream=factory(worker, ctx)))
+            first = tasks.create_task(
+                run_task(worker, "first", parent_context=context, stream=factory(worker, context))
+            )
             await gate.wait_until_running()
-            second = tasks.create_task(run_task(worker, "second", parent_context=ctx, stream=factory(worker, ctx)))
+            second = tasks.create_task(
+                run_task(worker, "second", parent_context=context, stream=factory(worker, context))
+            )
             await release_and_check_serialized_turns(gate, config, first, second)
 
         assert first.result().completed and second.result().completed
 
-    async def test_concurrent_delegations_do_not_inflate_the_parent_total(self, ctx: Context) -> None:
+    async def test_concurrent_delegations_do_not_inflate_the_parent_total(self, context: Context) -> None:
         billed = Usage(prompt_tokens=100, completion_tokens=10, total_tokens=110)
-        worker = Agent(
-            "worker",
-            config=TestConfig(*(ModelResponse(ModelMessage("done"), usage=billed) for _ in range(2))),
-        )
+        worker = Agent("worker", config=TestConfig(ModelResponse(ModelMessage("done"), usage=billed)))
         factory = persistent_stream()
 
         first, second = await asyncio.gather(
-            run_task(worker, "first", parent_context=ctx, stream=factory(worker, ctx)),
-            run_task(worker, "second", parent_context=ctx, stream=factory(worker, ctx)),
+            run_task(worker, "first", parent_context=context, stream=factory(worker, context)),
+            run_task(worker, "second", parent_context=context, stream=factory(worker, context)),
         )
 
-        # The parent is billed once per delegation — not once per delegation
-        # times every sibling whose events its accumulator could see.
+        assert first.completed and second.completed
         spent = billed + billed
-        report = UsageReport.from_events(await ctx.stream.history.get_events())
+        report = UsageReport.from_events(await context.stream.history.get_events())
         assert report.total == spent
         assert report.by_kind == {"model_call": spent}
-
-        # The field keeps its documented meaning: the worker's running total on
-        # its stream. Whichever delegation went second reads both.
-        readings = sorted([first.usage, second.usage], key=lambda usage: usage.total_tokens)
-        assert readings == [billed, spent]
+        # Whichever delegation went second sees the cumulative usage of both.
+        assert [first.usage, second.usage] == IsList(billed, spent, check_order=False)

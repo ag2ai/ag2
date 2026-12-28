@@ -2,31 +2,27 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import json
+import subprocess
 import sys
 import threading
-from collections.abc import AsyncGenerator, Sequence
-from contextlib import asynccontextmanager
-from dataclasses import asdict
-from pathlib import Path, PurePosixPath
-from unittest.mock import patch
+from pathlib import Path
 
 import pytest
 from dirty_equals import IsPartialDict
 
-from ag2 import Context, TextInput
-from ag2.events import ToolCallEvent, ToolErrorEvent
+from ag2 import Context, MemoryStream, TextInput
+from ag2.events import ToolCallEvent, ToolErrorEvent, ToolResultEvent
 from ag2.exceptions import SkillNotFoundError
 from ag2.tools import SkillsToolkit
-from ag2.tools.sandbox import ExecResult, Sandbox
-from ag2.tools.sandbox.adapter import ShellAdapter
+from ag2.tools.final import FunctionToolSchema
 from ag2.tools.sandbox.local import LocalSandbox
 from ag2.tools.skills import LocalRuntime, MemoryRuntime, MemorySkill
-from ag2.tools.skills.runtime.local.loader import SkillLoader
+from test.tools.sandbox._helpers import RecordingFactory, RecordingSandbox
 
 
 def _write_script_skill(base: Path, name: str, script_body: str | None = None) -> Path:
-    """Write a skill with an optional ``scripts/go.sh`` and return *base*."""
     skill_dir = base / name
     skill_dir.mkdir(parents=True)
     (skill_dir / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {name}\n---\n# {name}\n")
@@ -37,425 +33,323 @@ def _write_script_skill(base: Path, name: str, script_body: str | None = None) -
 
 
 def _symlink_or_skip(link: Path, target: Path) -> None:
-    """Create ``link`` -> ``target``, skipping the test where symlinks are unsupported."""
     try:
         link.symlink_to(target)
-    except (OSError, NotImplementedError):  # pragma: no cover - e.g. Windows without privilege
+    except (OSError, NotImplementedError):  # e.g. Windows without privilege
         pytest.skip("symlinks are not supported on this platform")
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="needs a real Windows interpreter lookup")
-@pytest.mark.parametrize("shebang", ["", "#!/usr/bin/env python3\n"])
 @pytest.mark.asyncio
-async def test_local_python_script_on_windows(tmp_path: Path, context: Context, shebang: str) -> None:
-    base = _write_script_skill(tmp_path, "python-skill")
-    scripts = base / "python-skill" / "scripts"
-    scripts.mkdir()
-    (scripts / "hello.py").write_text(shebang + "import sys\nprint(sys.argv[1])\n", encoding="utf-8")
+class TestLocalRuntime:
+    @pytest.mark.parametrize(
+        "shebang",
+        [
+            "",
+            "#!/usr/bin/env python3\n",
+            pytest.param(
+                "#!/nonexistent/python3\n",
+                marks=pytest.mark.skipif(sys.platform != "win32", reason="only Windows ignores the shebang"),
+                id="windows-host-interpreter",
+            ),
+        ],
+    )
+    async def test_local_python_script_preserves_arguments(
+        self, skill_tree: Path, context: Context, shebang: str
+    ) -> None:
+        script = skill_tree / "react-best-practices" / "scripts" / "hello.py"
+        script.write_text(shebang + "import sys\nprint(sys.argv[1])\n", encoding="utf-8")
+        runtime = LocalRuntime(dir=skill_tree)
 
-    runtime = LocalRuntime(dir=base)
-    result = await runtime.execute("python-skill", "hello.py", context, args=["hello from Python"])
+        result = await runtime.execute("react-best-practices", "hello.py", context, args=["hello from Python"])
 
-    assert result == "hello from Python"
+        assert result == "hello from Python"
 
+    async def test_supplied_sandbox_never_receives_host_interpreter(self, skill_tree: Path, context: Context) -> None:
+        sandbox = RecordingSandbox()
+        runtime = LocalRuntime(dir=skill_tree, sandbox=RecordingFactory(sandbox))
 
-@pytest.mark.asyncio
-async def test_local_python_script_uses_host_interpreter_on_windows(tmp_path: Path, context: Context) -> None:
-    # The shebang names an interpreter that does not exist, so the script only
-    # runs if the Windows branch bypasses it in favour of sys.executable.
-    base = _write_script_skill(tmp_path, "python-skill")
-    scripts = base / "python-skill" / "scripts"
-    scripts.mkdir()
-    (scripts / "hello.py").write_text("#!/nonexistent/python3\nprint('host python')\n", encoding="utf-8")
-
-    runtime = LocalRuntime(dir=base)
-    with patch("sys.platform", "win32"):
-        result = await runtime.execute("python-skill", "hello.py", context)
-
-    assert result == "host python"
-
-
-@pytest.mark.asyncio
-async def test_supplied_sandbox_never_receives_host_interpreter_on_windows(skill_tree: Path, context: Context) -> None:
-    factory = _RemoteFactory()
-    runtime = LocalRuntime(dir=skill_tree, sandbox=factory)
-
-    with patch("sys.platform", "win32"):
         await runtime.execute("react-best-practices", "scaffold.py", context)
 
-    assert factory.sandbox.execs == [["sh", "-c", "python3 ./scaffold.py"]]
+        assert sandbox.execs == [["sh", "-c", "python3 ./scaffold.py"]]
+
+    async def test_shell_uses_supplied_sandbox_workdir(self, tmp_path: Path) -> None:
+        sandbox_dir = tmp_path / "box"
+        sandbox_dir.mkdir()
+        (sandbox_dir / "marker.txt").write_text("present")
+        runtime = LocalRuntime(dir=tmp_path / "skills", sandbox=LocalSandbox(path=sandbox_dir))
+
+        result = await runtime.shell(tmp_path / "unused-scripts-dir").run("cat marker.txt")
+
+        assert result == "present"
 
 
-@pytest.mark.asyncio
-async def test_run_script_routes_to_last_runtime(tmp_path: Path, context: Context) -> None:
-    # On a name clash, execution routes to the last runtime (project > global).
-    glob = _write_script_skill(tmp_path / "global", "dup", "echo GLOBAL\n")
-    proj = _write_script_skill(tmp_path / "project", "dup", "echo PROJECT\n")
-    run_tool = SkillsToolkit(LocalRuntime(dir=glob), LocalRuntime(dir=proj)).run_skill_script()
+async def check_read_responsiveness(root: Path) -> None:
+    loop = asyncio.get_running_loop()
+    observed: set[str] = set()
 
-    args = json.dumps({"name": "dup", "script": "go.sh"})
-    result = await run_tool(ToolCallEvent(name="run_skill_script", arguments=args), context)
+    def on_open(event: str, args: tuple[object, ...]) -> None:
+        if event != "open" or not isinstance(args[0], str):
+            return
+        path = Path(args[0])
+        if path.name in {"SKILL.md", "guide.md"} and path.is_relative_to(root):
+            # Hold the read until the event loop has serviced another callback.
+            ready = threading.Event()
+            loop.call_soon_threadsafe(ready.set)
+            assert ready.wait(5), f"opening {path} blocked the event loop"
+            observed.add(path.name)
 
-    assert not isinstance(result, ToolErrorEvent)
-    assert "PROJECT" in result.result.parts[0].content
-    assert "GLOBAL" not in result.result.parts[0].content
-
-
-@pytest.mark.asyncio
-async def test_run_script_falls_through_on_skill_not_found(tmp_path: Path, context: Context) -> None:
-    # The last runtime does not own the skill (SkillNotFoundError), so the chain
-    # falls through to the global runtime that does.
-    glob = _write_script_skill(tmp_path / "global", "only-global", "echo HELLO\n")
-    proj = tmp_path / "project"
-    proj.mkdir()
-    run_tool = SkillsToolkit(LocalRuntime(dir=glob), LocalRuntime(dir=proj)).run_skill_script()
-
-    args = json.dumps({"name": "only-global", "script": "go.sh"})
-    result = await run_tool(ToolCallEvent(name="run_skill_script", arguments=args), context)
-
-    assert not isinstance(result, ToolErrorEvent)
-    assert "HELLO" in result.result.parts[0].content
+    sys.addaudithook(on_open)
+    context = Context(stream=MemoryStream())
+    runtime = LocalRuntime(dir=root)
+    assert "React Best Practices" in await runtime.read("react-best-practices", context)
+    resource = await runtime.read_resource("react-best-practices", "references/guide.md", context)
+    assert "Detailed React guidance." in resource
+    assert observed == {"SKILL.md", "guide.md"}
 
 
-@pytest.mark.asyncio
-async def test_run_skill_script_executes_nested_script(tmp_path: Path, context: Context) -> None:
-    skills_root = tmp_path / "skills"
-    skill_dir = skills_root / "nested-script"
-    scripts_dir = skill_dir / "scripts" / "helpers"
-    scripts_dir.mkdir(parents=True)
-    (skill_dir / "SKILL.md").write_text(
-        "---\nname: nested-script\ndescription: Runs a nested script\n---\n# Nested script\n"
+def test_local_reads_keep_the_event_loop_responsive(skill_tree: Path) -> None:
+    # Audit hooks cannot be removed, so observe filesystem access in a child process.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import asyncio, sys; from pathlib import Path; "
+            "from test.tools.skills.test_toolkit import check_read_responsiveness; "
+            "asyncio.run(check_read_responsiveness(Path(sys.argv[1])))",
+            str(skill_tree.resolve()),
+        ],
+        check=True,
+        timeout=30,
     )
-    (scripts_dir / "report.py").write_text('print("NESTED SCRIPT RAN")\n')
-    run_tool = SkillsToolkit(LocalRuntime(dir=skills_root)).run_skill_script()
-
-    args = json.dumps({"name": "nested-script", "script": "helpers/report.py"})
-    result = await run_tool(ToolCallEvent(name="run_skill_script", arguments=args), context)
-
-    assert not isinstance(result, ToolErrorEvent)
-    [output] = result.result.parts
-    assert isinstance(output, TextInput)
-    assert "NESTED SCRIPT RAN" in output.content
 
 
 @pytest.mark.asyncio
-async def test_run_script_routes_named_args_to_memory_runtime(tmp_path: Path, context: Context) -> None:
-    skill = MemorySkill(name="calc", description="Double a number")
+class TestRunSkillScript:
+    async def test_routes_to_last_runtime(self, tmp_path: Path, context: Context) -> None:
+        glob = _write_script_skill(tmp_path / "global", "dup", "echo GLOBAL\n")
+        proj = _write_script_skill(tmp_path / "project", "dup", "echo PROJECT\n")
+        run = SkillsToolkit(LocalRuntime(dir=glob), LocalRuntime(dir=proj)).run_skill_script()
+        call = ToolCallEvent("run_skill_script", arguments='{"name": "dup", "script": "go.sh"}')
 
-    @skill.script
-    def double(value: int) -> str:
-        return str(2 * value)
+        result = await run(call, context)
 
-    run_tool = SkillsToolkit(MemoryRuntime(skill), LocalRuntime(dir=tmp_path)).run_skill_script()
-    args = json.dumps({"name": "calc", "script": "double", "args": {"value": 2}})
+        assert result == ToolResultEvent.from_call(call, "PROJECT")
 
-    result = await run_tool(ToolCallEvent(name="run_skill_script", arguments=args), context)
+    async def test_falls_through_on_skill_not_found(self, tmp_path: Path, context: Context) -> None:
+        glob = _write_script_skill(tmp_path / "global", "only-global", "echo HELLO\n")
+        run = SkillsToolkit(glob, tmp_path / "project").run_skill_script()
+        call = ToolCallEvent("run_skill_script", arguments='{"name": "only-global", "script": "go.sh"}')
 
-    assert not isinstance(result, ToolErrorEvent)
-    assert result.result.parts == [TextInput(content="4")]
+        result = await run(call, context)
+
+        assert result == ToolResultEvent.from_call(call, "HELLO")
+
+    async def test_executes_nested_script(self, tmp_path: Path, context: Context) -> None:
+        root = _write_script_skill(tmp_path, "nested-script")
+        scripts = root / "nested-script" / "scripts" / "helpers"
+        scripts.mkdir(parents=True)
+        (scripts / "report.py").write_text('print("NESTED SCRIPT RAN")\n')
+        run = SkillsToolkit(root).run_skill_script()
+        call = ToolCallEvent("run_skill_script", arguments='{"name": "nested-script", "script": "helpers/report.py"}')
+
+        result = await run(call, context)
+
+        assert result == ToolResultEvent.from_call(call, "NESTED SCRIPT RAN")
+
+    async def test_routes_named_args_to_memory_runtime(self, tmp_path: Path, context: Context) -> None:
+        skill = MemorySkill(name="calc", description="Double a number")
+
+        @skill.script
+        def double(value: int) -> str:
+            return str(2 * value)
+
+        run = SkillsToolkit(MemoryRuntime(skill), LocalRuntime(dir=tmp_path)).run_skill_script()
+        call = ToolCallEvent("run_skill_script", arguments='{"name":"calc", "script":"double", "args":{"value":2}}')
+
+        result = await run(call, context)
+
+        assert result == ToolResultEvent.from_call(call, "4")
+
+    @pytest.mark.parametrize("script_args", [None, [], {}, {"value": 2}])
+    async def test_unknown_skill(self, tmp_path: Path, context: Context, script_args: object) -> None:
+        # Empty catalogs leave the name unconstrained, so the call reaches routing.
+        run = SkillsToolkit(MemoryRuntime(), LocalRuntime(dir=tmp_path)).run_skill_script()
+        args = json.dumps({"name": "missing", "script": "double", "args": script_args})
+
+        result = await run(ToolCallEvent("run_skill_script", arguments=args), context)
+
+        assert isinstance(result, ToolErrorEvent)
+        assert isinstance(result.error, SkillNotFoundError)
+        assert "Skill 'missing' not found in any runtime" in str(result.error)
+
+    @pytest.mark.parametrize("script_body", ["echo LOCAL\n", None])
+    @pytest.mark.parametrize("script_args", [{}, {"value": 2}])
+    async def test_local_script_rejects_named_args_without_falling_through(
+        self, tmp_path: Path, context: Context, script_body: str | None, script_args: dict[str, int]
+    ) -> None:
+        local = _write_script_skill(tmp_path, "dup", script_body)
+        skill = MemorySkill(name="dup", description="Fallback must not run")
+        calls: list[int] = []
+
+        @skill.script(name="go.sh")
+        def fallback(value: int = 0) -> str:
+            calls.append(value)
+            return "MEMORY"
+
+        run = SkillsToolkit(MemoryRuntime(skill), LocalRuntime(dir=local)).run_skill_script()
+        args = json.dumps({"name": "dup", "script": "go.sh", "args": script_args})
+
+        result = await run(ToolCallEvent("run_skill_script", arguments=args), context)
+
+        assert isinstance(result, ToolErrorEvent)
+        assert isinstance(result.error, TypeError)
+        assert "requires positional string arguments" in str(result.error)
+        assert calls == []
+
+    async def test_missing_script_in_owning_runtime_does_not_fall_through(
+        self, tmp_path: Path, context: Context
+    ) -> None:
+        glob = _write_script_skill(tmp_path / "global", "dup", "echo GLOBAL\n")
+        proj = _write_script_skill(tmp_path / "project", "dup")
+        run = SkillsToolkit(glob, proj).run_skill_script()
+        call = ToolCallEvent("run_skill_script", arguments='{"name": "dup", "script": "go.sh"}')
+
+        result = await run(call, context)
+
+        assert isinstance(result, ToolErrorEvent)
+        assert isinstance(result.error, FileNotFoundError)
+        assert str(result.error) == f"script 'go.sh' not found in {proj / 'dup' / 'scripts'}"
+
+    async def test_rejects_symlinked_script_escape(self, tmp_path: Path, context: Context) -> None:
+        root = _write_script_skill(tmp_path / "skills", "evil-skill", "echo SAFE\n")
+        outside = tmp_path / "outside.sh"
+        outside.write_text("echo OUTSIDE\n")
+        _symlink_or_skip(root / "evil-skill" / "scripts" / "evil.sh", outside)
+        run = SkillsToolkit(root).run_skill_script()
+        call = ToolCallEvent("run_skill_script", arguments='{"name": "evil-skill", "script": "evil.sh"}')
+
+        result = await run(call, context)
+
+        assert isinstance(result, ToolErrorEvent)
+        assert isinstance(result.error, FileNotFoundError)
+        assert "script 'evil.sh' not found" in str(result.error)
+
+    async def test_executes_in_scripts_dir(self, skill_tree: Path, context: Context) -> None:
+        run = SkillsToolkit(skill_tree).run_skill_script()
+        call = ToolCallEvent("run_skill_script", arguments='{"name": "react-best-practices", "script": "scaffold.py"}')
+
+        result = await run(call, context)
+
+        assert result == ToolResultEvent.from_call(call, "scaffold")
+
+    async def test_remote_backend_runs_in_active_event_loop(self, skill_tree: Path, context: Context) -> None:
+        sandbox = RecordingSandbox()
+        runtime = LocalRuntime(dir=skill_tree, sandbox=RecordingFactory(sandbox))
+        run = SkillsToolkit(runtime).run_skill_script()
+        call = ToolCallEvent("run_skill_script", arguments='{"name": "react-best-practices", "script": "scaffold.py"}')
+
+        result = await run(call, context)
+
+        assert result == ToolResultEvent.from_call(call, "ok")
+        assert sandbox.loops == [asyncio.get_running_loop()]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("script_args", [None, [], {}, {"value": 2}])
-async def test_run_script_unknown_skill(tmp_path: Path, context: Context, script_args: object) -> None:
-    # Empty catalogs leave the name unconstrained, so the call reaches routing.
-    run_tool = SkillsToolkit(MemoryRuntime(), LocalRuntime(dir=tmp_path)).run_skill_script()
-    args = json.dumps({"name": "missing", "script": "double", "args": script_args})
+class TestSkillSchemas:
+    async def test_exposes_all_functions(self, skill_tree: Path, context: Context) -> None:
+        schemas = await SkillsToolkit(skill_tree).schemas(context)
 
-    result = await run_tool(ToolCallEvent(name="run_skill_script", arguments=args), context)
+        names = []
+        for schema in schemas:
+            assert isinstance(schema, FunctionToolSchema)
+            names.append(schema.function.name)
+        assert sorted(names) == ["list_skills", "load_skill", "read_skill_resource", "run_skill_script"]
 
-    assert isinstance(result, ToolErrorEvent)
-    assert isinstance(result.error, SkillNotFoundError)
-    assert "Skill 'missing' not found in any runtime" in str(result.error)
+    async def test_run_skill_script_schema(self, skill_tree: Path, context: Context) -> None:
+        run = SkillsToolkit(skill_tree).run_skill_script()
 
+        [schema] = await run.schemas(context)
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("script_body", ["echo LOCAL\n", None])
-@pytest.mark.parametrize("script_args", [{}, {"value": 2}])
-async def test_local_script_rejects_named_args_without_falling_through(
-    tmp_path: Path, context: Context, script_body: str | None, script_args: dict[str, int]
-) -> None:
-    local = _write_script_skill(tmp_path, "dup", script_body)
-    skill = MemorySkill(name="dup", description="Fallback must not run")
-    calls: list[int] = []
-
-    @skill.script(name="go.sh")
-    def fallback(value: int = 0) -> str:
-        calls.append(value)
-        return "MEMORY"
-
-    run_tool = SkillsToolkit(MemoryRuntime(skill), LocalRuntime(dir=local)).run_skill_script()
-    args = json.dumps({"name": "dup", "script": "go.sh", "args": script_args})
-
-    result = await run_tool(ToolCallEvent(name="run_skill_script", arguments=args), context)
-
-    assert isinstance(result, ToolErrorEvent)
-    assert isinstance(result.error, TypeError)
-    assert "requires positional string arguments" in str(result.error)
-    assert calls == []
-
-
-@pytest.mark.asyncio
-async def test_missing_script_in_owning_runtime_does_not_fall_through(tmp_path: Path, context: Context) -> None:
-    # The last runtime OWNS the skill but lacks the script: that is a genuine
-    # error, not SkillNotFoundError, so the chain must NOT fall through and run
-    # the global runtime's same-named script.
-    glob = _write_script_skill(tmp_path / "global", "dup", "echo GLOBAL\n")
-    proj = _write_script_skill(tmp_path / "project", "dup", script_body=None)  # owns dup, no scripts
-    run_tool = SkillsToolkit(LocalRuntime(dir=glob), LocalRuntime(dir=proj)).run_skill_script()
-
-    args = json.dumps({"name": "dup", "script": "go.sh"})
-    result = await run_tool(ToolCallEvent(name="run_skill_script", arguments=args), context)
-
-    assert isinstance(result, ToolErrorEvent)
-    assert isinstance(result.error, FileNotFoundError)
-
-
-@pytest.mark.asyncio
-async def test_tool_exposes_all_functions(skill_tree: Path, context: Context) -> None:
-    tool = SkillsToolkit(skill_tree)
-
-    schemas = await tool.schemas(context)
-
-    names = {s.function.name for s in schemas}  # type: ignore[union-attr]
-    assert names == {"list_skills", "load_skill", "read_skill_resource", "run_skill_script"}
-
-
-@pytest.mark.asyncio
-async def test_run_skill_script_schema(skill_tree: Path, context: Context) -> None:
-    run_tool = SkillsToolkit(LocalRuntime(dir=skill_tree)).run_skill_script()
-
-    [schema] = await run_tool.schemas(context)
-
-    assert asdict(schema) == {
-        "type": "function",
-        "defer_loading": False,
-        "function": IsPartialDict({
-            "name": "run_skill_script",
-            "parameters": IsPartialDict({
-                "properties": IsPartialDict({
-                    "name": IsPartialDict({"type": "string"}),
-                    "script": IsPartialDict({"type": "string"}),
-                }),
-                "required": ["name", "script"],
+        assert schema.type == "function"
+        assert not schema.defer_loading
+        assert schema.function.name == "run_skill_script"
+        assert schema.function.parameters == IsPartialDict({
+            "properties": IsPartialDict({
+                "name": IsPartialDict({"type": "string"}),
+                "script": IsPartialDict({"type": "string"}),
             }),
-        }),
-    }
+            "required": ["name", "script"],
+        })
 
+    async def test_name_constrained_to_discovered_skills(self, skill_tree: Path, context: Context) -> None:
+        toolkit = SkillsToolkit(skill_tree)
 
-@pytest.mark.asyncio
-async def test_name_param_constrained_to_discovered_skills(skill_tree: Path, context: Context) -> None:
-    # The activation tools constrain `name` to a Literal enum of discovered
-    # skills so the model cannot pass an unknown name (spec Step 4 Tip).
-    toolkit = SkillsToolkit(LocalRuntime(dir=skill_tree))
+        for tool in (toolkit.load_skill(), toolkit.read_skill_resource(), toolkit.run_skill_script()):
+            [schema] = await tool.schemas(context)
+            assert schema.function.parameters == IsPartialDict({
+                "properties": IsPartialDict({
+                    "name": IsPartialDict({"type": "string", "enum": ["markdown-guide", "react-best-practices"]}),
+                }),
+            })
 
-    [load_schema] = await toolkit.load_skill().schemas(context)
-    [run_schema] = await toolkit.run_skill_script().schemas(context)
+    async def test_name_falls_back_to_string_when_empty(self, tmp_path: Path, context: Context) -> None:
+        toolkit = SkillsToolkit(tmp_path / "empty")
 
-    expected_enum = sorted(["react-best-practices", "markdown-guide"])
-    load_name = asdict(load_schema)["function"]["parameters"]["properties"]["name"]
-    run_name = asdict(run_schema)["function"]["parameters"]["properties"]["name"]
-    assert sorted(load_name["enum"]) == expected_enum
-    assert sorted(run_name["enum"]) == expected_enum
+        [schema] = await toolkit.load_skill().schemas(context)
 
-
-@pytest.mark.asyncio
-async def test_name_param_falls_back_to_string_when_empty(tmp_path: Path, context: Context) -> None:
-    # No skills → a Literal cannot be empty, so `name` stays a plain string.
-    toolkit = SkillsToolkit(LocalRuntime(dir=tmp_path / "empty"))
-
-    [load_schema] = await toolkit.load_skill().schemas(context)
-
-    name_prop = asdict(load_schema)["function"]["parameters"]["properties"]["name"]
-    assert name_prop["type"] == "string"
-    assert "enum" not in name_prop
+        name = schema.function.parameters["properties"]["name"]
+        assert name["type"] == "string"
+        assert "enum" not in name
+        assert "const" not in name
 
 
 @pytest.mark.asyncio
 async def test_load_skill_wraps_content_with_resources(skill_tree: Path, context: Context) -> None:
-    # load_skill returns the body wrapped in identifying tags, the absolute
-    # skill directory, and a non-eager listing of bundled resources (spec Step 4).
-    load_tool = SkillsToolkit(LocalRuntime(dir=skill_tree)).load_skill()
+    load = SkillsToolkit(skill_tree).load_skill()
+    call = ToolCallEvent("load_skill", arguments='{"name": "react-best-practices"}')
 
-    event = ToolCallEvent(name="load_skill", arguments=json.dumps({"name": "react-best-practices"}))
-    result = await load_tool(event, context)
+    result = await load(call, context)
 
     assert not isinstance(result, ToolErrorEvent)
-    content = result.result.parts[0].content
+    [output] = result.result.parts
+    assert isinstance(output, TextInput)
+    content = output.content
     assert '<skill_content name="react-best-practices">' in content
     assert "React Best Practices" in content
     assert f"Skill directory: {skill_tree / 'react-best-practices'}" in content
     assert "<file>references/guide.md</file>" in content
-    # Scripts are not resources: scripts/ is excluded from the resource listing.
+    assert "Detailed React guidance." not in content
     assert "<file>scripts/scaffold.py</file>" not in content
-    # Body only: the YAML frontmatter is stripped before wrapping (spec Step 4).
     assert "description: Best practices for React development" not in content
     assert "version: 1.2.0" not in content
 
 
 @pytest.mark.asyncio
-async def test_filesystem_reads_stay_off_the_event_loop(skill_tree: Path, context: Context) -> None:
-    # read/read_resource are async, so their blocking filesystem work — which
-    # includes a full tree scan on a cold discovery cache — must run in a thread.
-    runtime = LocalRuntime(dir=skill_tree)
-    threads: list[int] = []
-    original = SkillLoader.get_skill
+class TestReadSkillResource:
+    @pytest.mark.parametrize("resource", ["references/guide.md", "alias.md"])
+    async def test_reads_resource_inside_skill(self, skill_tree: Path, context: Context, resource: str) -> None:
+        if resource == "alias.md":
+            skill_dir = skill_tree / "react-best-practices"
+            _symlink_or_skip(skill_dir / resource, skill_dir / "references" / "guide.md")
+        read = SkillsToolkit(skill_tree).read_skill_resource()
+        args = json.dumps({"name": "react-best-practices", "resource": resource})
+        call = ToolCallEvent("read_skill_resource", arguments=args)
 
-    def record(self: SkillLoader, name: str) -> object:
-        threads.append(threading.get_ident())
-        return original(self, name)
+        result = await read(call, context)
 
-    with patch.object(SkillLoader, "get_skill", record):
-        await runtime.read("react-best-practices", context)
-        await runtime.read_resource("react-best-practices", "references/guide.md", context)
+        assert result == ToolResultEvent.from_call(call, "# Guide\nDetailed React guidance.\n")
 
-    assert threads and all(t != threading.get_ident() for t in threads)
+    @pytest.mark.parametrize("resource", ["../markdown-guide/SKILL.md", "leak.txt", "scripts/scaffold.py"])
+    async def test_rejects_non_resources_and_escapes(self, skill_tree: Path, context: Context, resource: str) -> None:
+        if resource == "leak.txt":
+            secret = skill_tree / "secret.txt"
+            secret.write_text("TOP SECRET\n")
+            _symlink_or_skip(skill_tree / "react-best-practices" / resource, secret)
+        read = SkillsToolkit(skill_tree).read_skill_resource()
+        args = json.dumps({"name": "react-best-practices", "resource": resource})
 
+        result = await read(ToolCallEvent("read_skill_resource", arguments=args), context)
 
-@pytest.mark.asyncio
-async def test_read_skill_resource_returns_content(skill_tree: Path, context: Context) -> None:
-    # read_skill_resource reads a bundled file given a path relative to the
-    # skill directory (the files listed in <skill_resources>).
-    read_tool = SkillsToolkit(LocalRuntime(dir=skill_tree)).read_skill_resource()
-
-    args = json.dumps({"name": "react-best-practices", "resource": "references/guide.md"})
-    result = await read_tool(ToolCallEvent(name="read_skill_resource", arguments=args), context)
-
-    assert not isinstance(result, ToolErrorEvent)
-    assert "Detailed React guidance." in result.result.parts[0].content
-
-
-@pytest.mark.asyncio
-async def test_read_skill_resource_rejects_path_traversal(skill_tree: Path, context: Context) -> None:
-    # A resource path escaping the skill directory is rejected, not read.
-    read_tool = SkillsToolkit(LocalRuntime(dir=skill_tree)).read_skill_resource()
-
-    args = json.dumps({"name": "react-best-practices", "resource": "../markdown-guide/SKILL.md"})
-    result = await read_tool(ToolCallEvent(name="read_skill_resource", arguments=args), context)
-
-    assert isinstance(result, ToolErrorEvent)
-
-
-@pytest.mark.asyncio
-async def test_read_skill_resource_rejects_symlinked_resource_escape(skill_tree: Path, context: Context) -> None:
-    # A symlinked resource is *discovered* (Path.is_file follows the link, so it
-    # lands in the descriptor list), so the membership check alone passes. The
-    # resolved target escapes the skill directory, so the read must still be
-    # rejected — otherwise a bundled symlink leaks arbitrary files.
-    secret = skill_tree / "secret.txt"  # outside any skill directory
-    secret.write_text("TOP SECRET\n")
-    _symlink_or_skip(skill_tree / "react-best-practices" / "leak.txt", secret)
-
-    read_tool = SkillsToolkit(LocalRuntime(dir=skill_tree)).read_skill_resource()
-    args = json.dumps({"name": "react-best-practices", "resource": "leak.txt"})
-    result = await read_tool(ToolCallEvent(name="read_skill_resource", arguments=args), context)
-
-    assert isinstance(result, ToolErrorEvent)
-
-
-@pytest.mark.asyncio
-async def test_read_skill_resource_allows_in_bounds_symlink(skill_tree: Path, context: Context) -> None:
-    # The guard rejects *escapes*, not symlinks per se: a symlink whose target
-    # resolves back inside the skill directory is still served.
-    _symlink_or_skip(
-        skill_tree / "react-best-practices" / "alias.md",
-        skill_tree / "react-best-practices" / "references" / "guide.md",
-    )
-
-    read_tool = SkillsToolkit(LocalRuntime(dir=skill_tree)).read_skill_resource()
-    args = json.dumps({"name": "react-best-practices", "resource": "alias.md"})
-    result = await read_tool(ToolCallEvent(name="read_skill_resource", arguments=args), context)
-
-    assert not isinstance(result, ToolErrorEvent)
-    assert "Detailed React guidance." in result.result.parts[0].content
-
-
-@pytest.mark.asyncio
-async def test_run_skill_script_rejects_symlinked_script_escape(tmp_path: Path, context: Context) -> None:
-    # Mirror of the resource escape for execution: a symlinked script under
-    # scripts/ is discovered and passes membership, but resolves outside the
-    # scripts directory, so it must be rejected rather than executed.
-    skills_root = _write_script_skill(tmp_path / "skills", "evil-skill", "echo SAFE\n")
-    outside = tmp_path / "outside.sh"
-    outside.write_text("echo PWNED\n")
-    _symlink_or_skip(skills_root / "evil-skill" / "scripts" / "evil.sh", outside)
-
-    run_tool = SkillsToolkit(LocalRuntime(dir=skills_root)).run_skill_script()
-    args = json.dumps({"name": "evil-skill", "script": "evil.sh"})
-    result = await run_tool(ToolCallEvent(name="run_skill_script", arguments=args), context)
-
-    assert isinstance(result, ToolErrorEvent)
-
-
-@pytest.mark.asyncio
-async def test_run_skill_script_executes(skill_tree: Path) -> None:
-    scripts_dir = skill_tree / "react-best-practices" / "scripts"
-    env = ShellAdapter(LocalSandbox(path=scripts_dir, cleanup=False))
-
-    # cwd is scripts_dir, so pass just the filename — same as tool.py does
-    result = await env.run("python scaffold.py")
-
-    assert "scaffold" in result
-
-
-class _FakeRemoteSandbox:
-    def __init__(self) -> None:
-        self.execs: list[Sequence[str]] = []
-
-    @property
-    def workdir(self) -> PurePosixPath:
-        return PurePosixPath("/workspace")
-
-    @property
-    def host_workdir(self) -> None:
-        return None
-
-    async def exec(self, argv: Sequence[str], *, env: object = None, timeout: object = None) -> ExecResult:
-        self.execs.append(argv)
-        return ExecResult(output="ran", exit_code=0)
-
-
-class _RemoteFactory:
-    """A non-local SandboxFactory (no sync fast path) opened per command."""
-
-    def __init__(self) -> None:
-        self.sandbox = _FakeRemoteSandbox()
-
-    @asynccontextmanager
-    async def open(self, context: object = None) -> AsyncGenerator[Sandbox]:
-        yield self.sandbox
-
-
-@pytest.mark.asyncio
-async def test_run_skill_script_runs_in_event_loop_with_remote_backend(skill_tree: Path, context: Context) -> None:
-    # Regression for finding #5: run_skill_script is async, so it drives a
-    # remote backend with `await env.run(...)` inside the agent's own event
-    # loop. The old sync path called env.run_sync(), which nests asyncio.run()
-    # and raises "active event loop" for a non-local factory.
-    factory = _RemoteFactory()
-    runtime = LocalRuntime(dir=skill_tree, sandbox=factory)
-    run_tool = SkillsToolkit(runtime).run_skill_script()
-
-    event = ToolCallEvent(
-        name="run_skill_script",
-        arguments=json.dumps({"name": "react-best-practices", "script": "scaffold.py"}),
-    )
-    result = await run_tool(event, context)
-
-    assert not isinstance(result, ToolErrorEvent)
-    assert factory.sandbox.execs  # the command reached the backend via the async path
-
-
-@pytest.mark.asyncio
-async def test_local_runtime_uses_supplied_sandbox(tmp_path: Path) -> None:
-    # A user-supplied Sandbox backend is honoured by shell(); commands run in
-    # the sandbox's own workdir rather than the scripts_dir.
-    sandbox_dir = tmp_path / "box"
-    sandbox_dir.mkdir()
-    (sandbox_dir / "marker.txt").write_text("present")
-
-    runtime = LocalRuntime(dir=tmp_path / "skills", sandbox=LocalSandbox(path=sandbox_dir))
-    env = runtime.shell(tmp_path / "unused-scripts-dir")
-    result = await env.run("cat marker.txt")
-
-    assert "present" in result
+        assert isinstance(result, ToolErrorEvent)
+        assert isinstance(result.error, FileNotFoundError)
+        assert f"resource {resource!r} not found" in str(result.error)

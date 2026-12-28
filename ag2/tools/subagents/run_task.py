@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from ag2._telemetry_consts import ATTR_DELEGATION_PATH
 from ag2.annotations import Context
 from ag2.events import Usage
 from ag2.exceptions import HumanInputError
@@ -80,6 +81,8 @@ async def run_task(
     registry.register(forwarder)
     dependencies = _inherited_dependencies(parent_context.dependencies, agent.dependencies.keys())
     dependencies[Forwarder] = forwarder
+    # A worker may export spans separately from its parent. Keep its ownership explicit.
+    dependencies[ATTR_DELEGATION_PATH] = forwarder.path
     try:
         reply = await agent.ask(
             prompt,

@@ -70,6 +70,8 @@ def background_agent_tool(
 
         return f"Background task started: {task_id}"
 
+    # The worker delivers directly to the model inbox, outside its caller's result.
+    delegate._supports_nested = False
     return delegate
 
 

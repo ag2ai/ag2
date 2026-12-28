@@ -11,14 +11,16 @@ pytest.importorskip("google.genai")
 pytest.importorskip("websockets")
 
 from google.genai import types as gtypes
+from websockets.exceptions import ConnectionClosedOK
 
 from ag2 import MemoryStream
-from ag2.events import ModelResponse, SynthesizedAudioEvent
+from ag2.events import ModelResponse, SynthesizedAudioEvent, ToolCallEvent, ToolErrorEvent, ToolResultEvent
 from ag2.live import LiveAgent, gemini
 from ag2.testing import Gate
 
 from ._gemini_server import Certificate, LiveServer
 from ._gemini_server import certificate as certificate
+from ._nested import finish, report
 
 
 class GatedTool:
@@ -91,6 +93,39 @@ class TestGeminiToolCalls:
             _tool_reply("traffic", "found traffic"),
             check_order=False,
         )
+
+    async def test_only_sends_outer_result(self, certificate: Certificate) -> None:
+        async with asyncio.timeout(5), LiveServer(certificate) as server:
+            agent = LiveAgent("assistant", config=gemini.RealTimeConfig("gemini-3.8-live", client=server.client()))
+            async with agent.run() as context:
+                outer = ToolCallEvent("lookup")
+                success = ToolCallEvent("fetch", outer_call_id=outer.id)
+                failure = ToolCallEvent("fetch", outer_call_id=outer.id)
+                await context.send(ToolResultEvent.from_call(success, "private"))
+                await context.send(ToolErrorEvent.from_call(failure, ValueError("private")))
+                await context.send(ToolResultEvent.from_call(outer, "public"))
+
+            assert await server.receive() == _tool_reply(outer.id, "public")
+            with pytest.raises(ConnectionClosedOK):
+                await server.receive()
+
+    @pytest.mark.parametrize("name", ["finish", "report"])
+    async def test_only_the_provider_requested_final_is_returned(self, certificate: Certificate, name: str) -> None:
+        call = gtypes.FunctionCall(id="outer", name=name, args={})
+        message = gtypes.LiveServerMessage(tool_call=gtypes.LiveServerToolCall(function_calls=[call]))
+        async with asyncio.timeout(5), LiveServer(certificate, message) as server:
+            config = gemini.RealTimeConfig("gemini-3.8-live", client=server.client())
+            async with LiveAgent("assistant", config=config, tools=[report, finish]).run():
+                reply = await server.receive()
+            assert reply == gtypes.LiveClientMessage(
+                tool_response=gtypes.LiveClientToolResponse(
+                    function_responses=[
+                        gtypes.FunctionResponse(id="outer", name=name, response={"result": "finished"})
+                    ],
+                )
+            )
+            with pytest.raises(ConnectionClosedOK):
+                await server.receive()
 
     async def test_session_exit_cancels_running_tool(self, certificate: Certificate) -> None:
         async with LiveServer(certificate, _tool_calls("weather")) as server:

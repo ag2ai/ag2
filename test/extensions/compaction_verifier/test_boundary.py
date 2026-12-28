@@ -4,10 +4,13 @@
 
 import pytest
 
-from ag2.annotations import Context
-from ag2.compact import TailWindowCompact
-from ag2.events import BaseEvent, ToolResultsEvent, Usage, UsageEvent
+from ag2 import Context
+from ag2.compact import CompactStrategy, CompactionSummary, SummarizeCompact, TailWindowCompact
+from ag2.events import BaseEvent, ModelMessage, ModelResponse, ToolResultsEvent, Usage, UsageEvent
 from ag2.extensions.compaction_verifier import (
+    Boundary,
+    CompactedContext,
+    ContextSize,
     IdentityCompact,
     compact_context,
     make_boundary,
@@ -15,134 +18,112 @@ from ag2.extensions.compaction_verifier import (
     select_cuts,
 )
 from ag2.knowledge import KnowledgeStore
+from ag2.testing import TestConfig, TrackingConfig
 
-from .conftest import record_answer, record_trajectory
+from ._helpers import TOKEN, action, fetch, login, record, record_trajectory
 
 
-class _DropEverything:
+class DropTrigger:
     async def compact(self, events: list[BaseEvent], context: Context, store: KnowledgeStore | None) -> list[BaseEvent]:
-        return []
+        return events[:-1]
 
 
-class _SpendsTokens:
-    async def compact(self, events: list[BaseEvent], context: Context, store: KnowledgeStore | None) -> list[BaseEvent]:
-        await context.send(UsageEvent(Usage(prompt_tokens=100, completion_tokens=20), kind="compaction"))
-        return list(events)
+@pytest.mark.parametrize(("every", "min_prefix"), [(0, 1), (1, 0), (-1, 1), (1, -1)])
+def test_select_cuts_rejects_non_positive_spacing(every: int, min_prefix: int) -> None:
+    with pytest.raises(ValueError, match="every and min_prefix must be at least 1"):
+        select_cuts([], every=every, min_prefix=min_prefix)
 
 
+@pytest.mark.asyncio
 class TestCuts:
-    @pytest.mark.asyncio
-    async def test_a_cut_follows_every_tool_results_event(self) -> None:
-        events = await record_trajectory(fetches=6)
+    @pytest.mark.parametrize("ollama_ids", [False, True])
+    async def test_cuts_follow_complete_rounds_and_skip_the_last(self, ollama_ids: bool) -> None:
+        events = await record_trajectory(fetches=6, ollama_ids=ollama_ids)
+        rounds = [i for i, event in enumerate(events, 1) if isinstance(event, ToolResultsEvent)]
 
-        cuts = resumable_cuts(events)
+        assert len(rounds) == 7
+        assert resumable_cuts(events) == rounds
+        assert select_cuts(events, every=2, min_prefix=3) == [rounds[2], rounds[4]]
+        for count in (3, 5):
+            cut = rounds[count - 1]
+            calls = [login("call_0" if ollama_ids else "rec-0")]
+            calls.extend(
+                fetch(item, "call_0" if ollama_ids else f"rec-{i}") for i, item in enumerate("abcd"[: count - 1], 1)
+            )
+            prefix = tuple(action(call) for call in calls)
+            boundary = make_boundary(events, cut, trajectory=3)
 
-        assert len(cuts) == 7
-        assert all(isinstance(events[c - 1], ToolResultsEvent) for c in cuts)
+            assert boundary == Boundary(
+                trajectory=3,
+                cut=cut,
+                context=tuple(events[:cut]),
+                prefix=prefix,
+                history=frozenset(a.signature for a in prefix),
+                history_tools=frozenset({"login", "fetch"}),
+            )
+            assert boundary.context[-1] is events[cut - 1]
 
-    @pytest.mark.asyncio
-    async def test_select_cuts_spaces_by_executed_actions_and_skips_the_end(self) -> None:
-        events = await record_trajectory(fetches=6)  # 7 actions
+    async def test_spacing_counts_executed_actions_not_rounds(self) -> None:
+        events = await record(TestConfig(login(), [fetch("a", "a"), fetch("b", "b")], fetch("c", "c"), "done"))
+        _, second, _ = resumable_cuts(events)
 
-        cuts = select_cuts(events, every=2, min_prefix=3)
+        assert select_cuts(events, min_prefix=3) == [second]
 
-        assert [len(make_boundary(events, c).prefix) for c in cuts] == [3, 5]
-
-    @pytest.mark.asyncio
-    async def test_ollama_ids_give_the_same_cuts_and_boundaries(self) -> None:
-        unique = await record_trajectory(fetches=6)
-        ollama = await record_trajectory(fetches=6, ollama_ids=True)
-
-        cuts = select_cuts(ollama, every=2, min_prefix=3)
-
-        assert cuts == select_cuts(unique, every=2, min_prefix=3) != []
-        for cut in cuts:
-            a, b = make_boundary(unique, cut), make_boundary(ollama, cut)
-            assert [(x.signature, x.blocked) for x in b.prefix] == [(x.signature, x.blocked) for x in a.prefix]
-            assert (b.history, b.history_tools) == (a.history, a.history_tools)
-
-    @pytest.mark.asyncio
     async def test_a_run_without_tool_calls_has_no_cut(self) -> None:
-        events = await record_answer()
+        events = await record(TestConfig("nothing to fetch"))
 
         assert resumable_cuts(events) == []
         assert select_cuts(events, every=1, min_prefix=1) == []
 
-    def test_select_cuts_rejects_non_positive_spacing(self) -> None:
-        with pytest.raises(ValueError):
-            select_cuts([], every=0)
+    @pytest.mark.parametrize("cut", [-1, 0, 1, 100])
+    async def test_invalid_cut_is_rejected(self, boundary: Boundary, cut: int) -> None:
+        with pytest.raises(ValueError, match=f"cut {cut} is not right after a ToolResultsEvent"):
+            make_boundary(boundary.context, cut)
 
 
-class TestMakeBoundary:
-    @pytest.mark.asyncio
-    async def test_prefix_and_history(self) -> None:
-        events = await record_trajectory(fetches=4)
-        cut = resumable_cuts(events)[2]
+def test_context_size_excludes_usage_telemetry() -> None:
+    events = [ModelResponse(ModelMessage("abcdefgh")), UsageEvent(Usage(prompt_tokens=100))]
 
-        boundary = make_boundary(events, cut, trajectory=3)
-
-        assert boundary.trajectory == 3
-        assert [a.name for a in boundary.prefix] == ["login", "fetch", "fetch"]
-        assert 'login({"user":"ada"})' in boundary.history
-        assert boundary.history_tools == {"login", "fetch"}
-        assert boundary.context[-1] is events[cut - 1]
-
-    @pytest.mark.asyncio
-    async def test_a_cut_that_is_not_after_tool_results_is_rejected(self) -> None:
-        events = await record_trajectory(fetches=2)
-
-        with pytest.raises(ValueError, match="ToolResultsEvent"):
-            make_boundary(events, 1)
+    assert ContextSize.of(events) == ContextSize(events=1, tokens=2)
 
 
+@pytest.mark.asyncio
 class TestCompactContext:
-    @pytest.mark.asyncio
-    async def test_tail_window_shrinks_the_context_and_keeps_the_trigger(self) -> None:
+    async def test_tail_window_keeps_only_the_last_complete_round(self) -> None:
         events = await record_trajectory(fetches=6)
         boundary = make_boundary(events, resumable_cuts(events)[5])
 
-        # one tool round is five conversational events; a window of five keeps the last round
         post = await compact_context(TailWindowCompact(target=5), boundary)
 
-        assert post.events[-1] == boundary.context[-1]
-        assert post.size.events < boundary.size.events
+        assert post == CompactedContext(events=boundary.context[-5:], usage=())
+        assert post.events[-1] is boundary.context[-1]
+        assert post.size.events == 5 < boundary.size.events
         assert post.size.tokens < boundary.size.tokens
 
-    @pytest.mark.asyncio
-    async def test_a_window_narrower_than_a_tool_round_keeps_everything(self) -> None:
-        # AG2 behaviour the verifier surfaces rather than hides: the window's start
-        # lands mid-round, snap() advances it past the end, and the strategy keeps
-        # the whole history.
-        events = await record_trajectory(fetches=6)
-        boundary = make_boundary(events, resumable_cuts(events)[5])
+    @pytest.mark.parametrize("strategy", [IdentityCompact(), TailWindowCompact(target=2)])
+    async def test_identity_and_a_window_too_small_for_one_round_keep_history(
+        self, boundary: Boundary, strategy: CompactStrategy
+    ) -> None:
+        assert await compact_context(strategy, boundary) == CompactedContext(boundary.context, ())
 
-        post = await compact_context(TailWindowCompact(target=2), boundary)
-
-        assert post.events == boundary.context
-
-    @pytest.mark.asyncio
-    async def test_identity_keeps_everything(self) -> None:
-        events = await record_trajectory(fetches=3)
-        boundary = make_boundary(events, resumable_cuts(events)[-1])
-
-        post = await compact_context(IdentityCompact(), boundary)
-
-        assert post.events == boundary.context
-        assert post.usage == ()
-
-    @pytest.mark.asyncio
-    async def test_a_strategy_that_drops_the_trigger_is_rejected(self) -> None:
-        events = await record_trajectory(fetches=2)
-        boundary = make_boundary(events, resumable_cuts(events)[-1])
-
+    async def test_a_strategy_that_drops_the_trigger_is_rejected(self, boundary: Boundary) -> None:
         with pytest.raises(ValueError, match="same trigger"):
-            await compact_context(_DropEverything(), boundary)
+            await compact_context(DropTrigger(), boundary)
 
-    @pytest.mark.asyncio
-    async def test_the_strategy_spend_is_collected(self) -> None:
-        events = await record_trajectory(fetches=2)
-        boundary = make_boundary(events, resumable_cuts(events)[-1])
+    async def test_summarization_spend_is_separate_from_the_compacted_history(self, boundary: Boundary) -> None:
+        usage = Usage(prompt_tokens=100, completion_tokens=20)
+        response = ModelResponse(ModelMessage("logged in"), usage=usage, provider="local", model="summary")
+        config = TrackingConfig(TestConfig(response))
 
-        post = await compact_context(_SpendsTokens(), boundary)
+        post = await compact_context(SummarizeCompact(target=5, config=config), boundary)
 
-        assert [u.usage.prompt_tokens for u in post.usage] == [100]
+        (call,) = config.calls
+        (prompt,) = call.input_texts
+        assert f"Tool: {TOKEN}" in prompt
+        assert "value of a" not in prompt
+        assert post == CompactedContext(
+            (CompactionSummary(summary="logged in", event_count=len(boundary.context) - 5), *boundary.context[-5:]),
+            (UsageEvent(usage, kind="compaction"),),
+        )
+        (spent,) = post.usage
+        assert (spent.provider, spent.model) == ("local", "summary")

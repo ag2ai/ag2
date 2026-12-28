@@ -61,7 +61,7 @@ class TestToolCalled:
 
         feedback = await _run(tool_called("get_weather"), trace=trace)
 
-        assert feedback[0].score is False
+        assert feedback == [Feedback(key="tool_called[get_weather]", score=False)]
 
     @pytest.mark.asyncio
     async def test_exactly_count_pass(self) -> None:
@@ -72,7 +72,7 @@ class TestToolCalled:
 
         feedback = await _run(tool_called("get_weather", exactly=2), trace=trace)
 
-        assert feedback[0].score is True
+        assert feedback == [Feedback(key="tool_called[get_weather]", score=True)]
 
     @pytest.mark.asyncio
     async def test_exactly_count_fail_on_too_many(self) -> None:
@@ -83,13 +83,13 @@ class TestToolCalled:
 
         feedback = await _run(tool_called("get_weather", exactly=1), trace=trace)
 
-        assert feedback[0].score is False
+        assert feedback == [Feedback(key="tool_called[get_weather]", score=False)]
 
     @pytest.mark.asyncio
     async def test_key_includes_tool_name(self) -> None:
         feedback = await _run(tool_called("get_weather"), trace=_trace())
 
-        assert feedback[0].key == "tool_called[get_weather]"
+        assert feedback == [Feedback(key="tool_called[get_weather]", score=False)]
 
     def test_distinct_factory_invocations_have_distinct_keys(self) -> None:
         """Two factory calls produce keys that won't collide in aggregates."""
@@ -99,8 +99,8 @@ class TestToolCalled:
         assert a.key != b.key
 
 
+@pytest.mark.asyncio
 class TestNoToolErrors:
-    @pytest.mark.asyncio
     async def test_passes_when_no_errors(self) -> None:
         trace = _trace(ToolCallEvent(name="ok", arguments="{}"))
 
@@ -108,7 +108,6 @@ class TestNoToolErrors:
 
         assert feedback == [Feedback(key="no_tool_errors", score=True)]
 
-    @pytest.mark.asyncio
     async def test_fails_when_a_tool_error_fired(self) -> None:
         call = ToolCallEvent(name="bad_tool", arguments="{}")
         err = ToolErrorEvent.from_call(call, RuntimeError("kaboom"))
@@ -116,11 +115,11 @@ class TestNoToolErrors:
 
         feedback = await _run(no_tool_errors(), trace=trace)
 
-        assert feedback[0].score is False
+        assert feedback == [Feedback(key="no_tool_errors", score=False)]
 
 
+@pytest.mark.asyncio
 class TestFinalAnswerMatches:
-    @pytest.mark.asyncio
     async def test_casefold_match_passes(self) -> None:
         feedback = await _run(
             final_answer_matches(field="city"),
@@ -128,9 +127,8 @@ class TestFinalAnswerMatches:
             reference_outputs={"city": "tokyo"},
         )
 
-        assert feedback[0].score is True
+        assert feedback == [Feedback(key="final_answer_matches", score=True)]
 
-    @pytest.mark.asyncio
     async def test_exact_match_distinguishes_case(self) -> None:
         feedback = await _run(
             final_answer_matches(field="city", matcher="exact"),
@@ -138,9 +136,8 @@ class TestFinalAnswerMatches:
             reference_outputs={"city": "tokyo"},
         )
 
-        assert feedback[0].score is False
+        assert feedback == [Feedback(key="final_answer_matches", score=False)]
 
-    @pytest.mark.asyncio
     async def test_contains_finds_expected_in_actual(self) -> None:
         feedback = await _run(
             final_answer_matches(field="city", matcher="contains"),
@@ -148,9 +145,8 @@ class TestFinalAnswerMatches:
             reference_outputs={"city": "Tokyo"},
         )
 
-        assert feedback[0].score is True
+        assert feedback == [Feedback(key="final_answer_matches", score=True)]
 
-    @pytest.mark.asyncio
     async def test_contains_fails_when_expected_absent(self) -> None:
         feedback = await _run(
             final_answer_matches(field="city", matcher="contains"),
@@ -158,9 +154,8 @@ class TestFinalAnswerMatches:
             reference_outputs={"city": "Tokyo"},
         )
 
-        assert feedback[0].score is False
+        assert feedback == [Feedback(key="final_answer_matches", score=False)]
 
-    @pytest.mark.asyncio
     async def test_uses_structured_field_when_outputs_has_one(self) -> None:
         """When the agent used response_schema=, outputs["content"] is the response dict."""
         feedback = await _run(
@@ -169,9 +164,8 @@ class TestFinalAnswerMatches:
             reference_outputs={"city": "Tokyo"},
         )
 
-        assert feedback[0].score is True
+        assert feedback == [Feedback(key="final_answer_matches", score=True)]
 
-    @pytest.mark.asyncio
     async def test_returns_false_when_reference_outputs_missing(self) -> None:
         feedback = await _run(
             final_answer_matches(field="city"),
@@ -179,9 +173,8 @@ class TestFinalAnswerMatches:
             reference_outputs=None,
         )
 
-        assert feedback[0].score is False
+        assert feedback == [Feedback(key="final_answer_matches", score=False)]
 
-    @pytest.mark.asyncio
     async def test_returns_false_when_field_missing_from_reference(self) -> None:
         feedback = await _run(
             final_answer_matches(field="city"),
@@ -189,36 +182,33 @@ class TestFinalAnswerMatches:
             reference_outputs={"temperature": "72F"},
         )
 
-        assert feedback[0].score is False
+        assert feedback == [Feedback(key="final_answer_matches", score=False)]
 
 
+@pytest.mark.asyncio
 class TestTokenBudget:
-    @pytest.mark.asyncio
     async def test_passes_when_under_budget(self) -> None:
         trace = _trace(UsageEvent(Usage(prompt_tokens=100, completion_tokens=50)))
 
         feedback = await _run(token_budget(1_000), trace=trace)
 
-        assert feedback[0].score is True
+        assert feedback == [Feedback(key="token_budget", score=True)]
 
-    @pytest.mark.asyncio
     async def test_fails_when_over_budget(self) -> None:
         trace = _trace(UsageEvent(Usage(prompt_tokens=1_500, completion_tokens=600)))
 
         feedback = await _run(token_budget(1_000), trace=trace)
 
-        assert feedback[0].score is False
+        assert feedback == [Feedback(key="token_budget", score=False)]
 
-    @pytest.mark.asyncio
     async def test_passes_at_exact_budget(self) -> None:
         trace = _trace(UsageEvent(Usage(prompt_tokens=600, completion_tokens=400)))
 
         feedback = await _run(token_budget(1_000), trace=trace)
 
-        assert feedback[0].score is True
+        assert feedback == [Feedback(key="token_budget", score=True)]
 
-    @pytest.mark.asyncio
     async def test_zero_tokens_passes(self) -> None:
         feedback = await _run(token_budget(100), trace=_trace())
 
-        assert feedback[0].score is True
+        assert feedback == [Feedback(key="token_budget", score=True)]

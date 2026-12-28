@@ -10,6 +10,7 @@ them straight into ``scorers=[...]``::
     from ag2.eval.scorers import (
         tool_called,
         no_tool_errors,
+        no_subagent_failures,
         final_answer_matches,
         token_budget,
     )
@@ -17,11 +18,12 @@ them straight into ``scorers=[...]``::
     scorers = [
         tool_called("get_weather"),
         no_tool_errors(),
+        no_subagent_failures(),
         final_answer_matches(field="city", matcher="contains"),
         token_budget(2_000),
     ]
 
-The four deterministic prebuilts above are a deliberately small starter
+The deterministic prebuilts above are a deliberately small starter
 catalog. ``agent_judge`` adds LLM grading: a *single-purpose* Agent-as-judge
 (one criterion → one ``Feedback`` key). Compose several for a multi-dimensional
 scorecard::
@@ -41,7 +43,7 @@ from .human_pairwise import export_pairwise_cases, human_labels, human_pairwise
 from .judge import Verdict, agent_judge
 from .pairwise_judge import PairwiseVerdict, pairwise_judge
 from .threshold import threshold
-from .tools import no_tool_errors, tool_called
+from .tools import no_subagent_failures, no_tool_errors, tool_called
 
 __all__ = (
     "ERROR_MODES",
@@ -54,6 +56,7 @@ __all__ = (
     "final_answer_matches",
     "human_labels",
     "human_pairwise",
+    "no_subagent_failures",
     "no_tool_errors",
     "pairwise_judge",
     "threshold",

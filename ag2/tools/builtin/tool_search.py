@@ -68,6 +68,12 @@ class ToolSearchTool(Tool):
     def tools(self) -> tuple[Tool, ...]:
         return tuple(self._tools.values())
 
+    def _bind_registration(self, declaration: Tool) -> None:
+        super()._bind_registration(declaration)
+        if isinstance(declaration, ToolSearchTool):
+            for name, member in self._tools.items():
+                member._bind_registration(declaration._tools[name])
+
     def _snapshot(self) -> "ToolSearchTool":
         """Copy the deferred members before resolving them for one turn."""
         return copy(self)

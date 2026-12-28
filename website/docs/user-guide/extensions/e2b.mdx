@@ -5,12 +5,15 @@ sidebarTitle: E2B Sandbox
 
 The `ag2.extensions.e2b` module runs AG2 shell and code tools in isolated [E2B](https://e2b.dev/){.external-link target="_blank"} cloud sandboxes. It implements AG2's native sandbox factory, so one environment keeps files across tool calls and cleans up deterministically.
 
+!!! warning "Deprecated import path"
+    These examples use `ag2.extensions.e2b`, which AG2 1.6.0 will remove. Once [ag2-extensions](https://github.com/ag2ai/ag2-extensions){.external-link target="_blank"} is on PyPI, install `ag2-extensions[e2b]` and import from `ag2_extensions.e2b` instead.
+
 ## Installation
 
 Install AG2, your model provider, and E2B's Python SDK:
 
 ```bash
-pip install "ag2[anthropic]" "e2b>=2.0.0,<3"
+pip install "ag2[anthropic]<1.6" "e2b>=2.0.0,<3"
 ```
 
 Create an API key in the [E2B dashboard](https://e2b.dev/dashboard){.external-link target="_blank"} and export it:

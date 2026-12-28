@@ -304,12 +304,17 @@ async def _serve_turn(
     # consumer may drop a value whose entity it has not seen. A client tool's
     # call is announced later, from its own event.
     signatures: dict[str, str] = {}
+    hidden_calls: set[str] = set()
 
     @stream.subscribe
     async def map_events_to_ag_ui(event: events.BaseEvent) -> None:
         nonlocal streaming_msg_id, reasoning_msg_id, message_sent
 
-        if isinstance(event, ChildEvent):
+        # AG-UI clients replay tool frames as ordinary conversation messages;
+        # there is no outer_call_id on the wire to distinguish observations.
+        if isinstance(event, ChildEvent) or events.is_nested_tool_event(event):
+            if isinstance(event, events.ToolCallEvent):
+                hidden_calls.add(event.id)
             return
 
         if reasoning_msg_id is not None and not isinstance(event, events.ModelReasoning):
@@ -447,7 +452,10 @@ async def _serve_turn(
             )
 
         elif isinstance(event, _TASK_LIFECYCLE):
-            await output.send(map_task_event_to_ag_ui(event))
+            invocation = map_task_event_to_ag_ui(event)
+            if isinstance(invocation, SubagentStartedEvent) and invocation.parent_tool_call_id in hidden_calls:
+                invocation.parent_tool_call_id = None
+            await output.send(invocation)
 
         elif isinstance(event, AGUIEvent):
             await output.send(event.event)

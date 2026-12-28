@@ -20,6 +20,7 @@ from ag2.ag_ui import NOT_PROVEN, PAYLOAD_REFUSED, TOOL_CALL_REASON, AGUIStream,
 from ag2.events import ApprovalChoice, ApprovalChoiceMessage, HumanMessage, ToolApprovalRequest, ToolCallEvent
 from ag2.middleware import ToolExecution, ToolResultType, approval_required
 from ag2.testing import TestConfig
+from ag2.tools.executor import nested_dispatch
 from test.ag_ui.harness import only, outcome_of, types_of
 from test.ag_ui.serving import answer, app_for, ask_once, post_run, resolved, run_body
 
@@ -61,6 +62,30 @@ async def test_the_interrupt_names_the_call_it_is_gating() -> None:
     })
     assert "delete_everything" in interrupt["message"]
     assert ran == []
+
+
+async def test_nested_approval_does_not_reference_an_unannounced_call() -> None:
+    agent = Agent("assistant", config=TestConfig(ToolCallEvent("report"), "done"))
+    calls: list[str] = []
+
+    @agent.tool(middleware=[approval_required()])
+    def lookup() -> str:
+        calls.append("lookup")
+        return "private-result"
+
+    @agent.tool
+    async def report(context: Context) -> str:
+        async with nested_dispatch(context, allowed=[lookup]) as dispatch:
+            await dispatch("lookup", {})
+        return "public"
+
+    app = app_for(AGUIStream(agent))
+    interrupt = await ask_once(app)
+    events = await post_run(app, run_body(thread_id="t1", run_id="r2", text=None, resume=answer(interrupt, "y")))
+    assert calls == ["lookup"]
+    assert interrupt["reason"] == TOOL_CALL_REASON
+    assert interrupt.get("toolCallId") is None
+    assert only(events, "TOOL_CALL_RESULT")["content"] == "public"
 
 
 class TestTheAnswerDecides:
