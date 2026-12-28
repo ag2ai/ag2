@@ -4,9 +4,12 @@
 
 import asyncio
 import contextlib
+import logging
 
 from ._mutation import KnowledgeMutationScope
 from .base import ChangeCallback, ChangeSubscription, _normalize
+
+logger = logging.getLogger(__name__)
 
 
 class _MemoryChangeSubscription:
@@ -122,4 +125,9 @@ class MemoryKnowledgeStore:
         for subscribed_path, callbacks in list(self._subscribers.items()):
             if changed_path == subscribed_path or changed_path.startswith(subscribed_path.rstrip("/") + "/"):
                 for callback in list(callbacks):
-                    await callback(changed_path)
+                    try:
+                        await callback(changed_path)
+                    except Exception:
+                        # One subscriber must not break the write/delete or
+                        # starve the other subscribers; log and continue.
+                        logger.exception("Knowledge change callback failed for %s", changed_path)
