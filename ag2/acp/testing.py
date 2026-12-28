@@ -25,6 +25,7 @@ from acp import schema
 
 from ag2.exceptions import missing_additional_dependency
 
+from .bridge import connect_client
 from .config import ACPConfig
 from .session import _model_values
 from .types import ContentBlock, SessionUpdate
@@ -443,7 +444,7 @@ def _duplex_connect(
         serving = asyncio.ensure_future(agent_conn.listen())
         # The same arguments the real transports pass: a harness that connected
         # differently would not be exercising AG2's wiring.
-        conn = acp.connect_to_agent(client, client_writer, client_reader, use_unstable_protocol=True)
+        conn = connect_client(client, client_writer, client_reader)
         try:
             yield conn, None
         finally:

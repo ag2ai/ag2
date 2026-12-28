@@ -22,7 +22,8 @@ import logging
 from collections.abc import Sequence
 from typing import Any, cast
 
-from acp import schema
+from acp import WIRE_VALIDATION_CONTEXT, schema
+from pydantic import ValidationError
 
 from ag2.events import (
     AudioInput,
@@ -161,14 +162,33 @@ def map_usage(usage: schema.Usage | None) -> Usage:
     """
     if usage is None:
         return Usage()
+    # An agent can report just the parts. Count at least those known tokens
+    # before summing calls, so cached input cannot exceed the combined input.
+    cached = (usage.cached_read_tokens or 0) + (usage.cached_write_tokens or 0)
+    prompt = max(usage.input_tokens or 0, cached) if cached else usage.input_tokens
+    thinking = usage.thought_tokens
+    completion = max(usage.output_tokens or 0, thinking) if thinking else usage.output_tokens
     return Usage(
-        prompt_tokens=usage.input_tokens,
-        completion_tokens=usage.output_tokens,
-        total_tokens=max(usage.total_tokens, (usage.input_tokens or 0) + (usage.output_tokens or 0)),
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=max(usage.total_tokens, (prompt or 0) + (completion or 0)),
         cache_read_input_tokens=usage.cached_read_tokens,
         cache_creation_input_tokens=usage.cached_write_tokens,
-        thinking_tokens=usage.thought_tokens,
+        thinking_tokens=thinking,
     )
+
+
+def map_legacy_usage(raw: object) -> Usage:
+    """SDK 1.2 discards older agents' optional prompt result.usage on deserialization."""
+    try:
+        usage = schema.Usage.model_validate(raw, context=WIRE_VALIDATION_CONTEXT)
+    except ValidationError:
+        return Usage()
+    if usage.input_tokens is None or usage.output_tokens is None:
+        return Usage()  # Both were required on the old response.
+    # AG2 counted the old input as uncached (ADR 0036).
+    prompt = usage.input_tokens + (usage.cached_read_tokens or 0) + (usage.cached_write_tokens or 0)
+    return map_usage(usage.model_copy(update={"input_tokens": prompt}))
 
 
 def map_session_update(update: SessionUpdate) -> BaseEvent | None:

@@ -283,15 +283,14 @@ async with agent.run("Add a healthcheck endpoint") as run:
 | available commands | `ACPAvailableCommands` |
 | question for the user | `ACPElicitation` (see [Questions the agent asks you](#questions-the-agent-asks-you-elicitation)) |
 
-AG2 collects `token_usage` updates only while the current session's prompt is
-in progress. `#!python reply.response.usage` shows the turn total, not idle work
-or the session's cumulative usage. Cached input is already part of the prompt count.
+`#!python reply.response.usage` sums `token_usage` updates for the current prompt
+and session. Cached tokens are already part of the input count. If an agent
+reports only a total for some calls, the input and output counts cover only
+what it reported. If only cache or reasoning counts are available, they give
+lower bounds for input or output. AG2 ignores cumulative session totals and idle work.
 
-Use `#!python (await reply.usage()).by_model` for the breakdown across turns.
-Each update contributes once, under the model the agent reported. Updates without
-a model count toward the total but not a model's subtotal. If an update reports
-only a total, the combined input and output counts are `#!python None`, not partial
-sums. `#!python (await reply.usage()).records` retains each update's reported counts.
+If there are no `token_usage` updates, AG2 uses the prompt response's `usage`
+field from older agents when available. Otherwise, usage is empty.
 
 ## Your tools inside the CLI agent
 

@@ -23,7 +23,6 @@ from ag2._telemetry_consts import (
     ATTR_USAGE_INPUT,
     ATTR_USAGE_KIND,
     ATTR_USAGE_LABEL,
-    ATTR_USAGE_MISSING_COUNTS_UNKNOWN,
     ATTR_USAGE_OUTPUT,
     ATTR_USAGE_TOTAL,
     OTEL_INSTRUMENTING_MODULE,
@@ -90,23 +89,26 @@ def _get_tracer(tracer_provider: TracerProvider | None = None) -> trace.Tracer:
     return provider.get_tracer(OTEL_INSTRUMENTING_MODULE, schema_url=OTEL_SCHEMA_URL)
 
 
-def _set_token_count(span: trace.Span, keys: tuple[str, ...], count: float | None, *, preserve_zero: bool) -> None:
-    if count is None or (not count and not preserve_zero):
-        return
+def _set_token_count(span: trace.Span, keys: tuple[str, ...], count: float) -> None:
+    tokens = int(count)
     for key in keys:
-        span.set_attribute(key, int(count))
+        span.set_attribute(key, tokens)
 
 
-def _set_usage_attributes(span: trace.Span, usage: Usage, *, preserve_zero: bool = False) -> None:
-    _set_token_count(span, (ATTR_USAGE_INPUT,), usage.prompt_tokens, preserve_zero=preserve_zero)
-    _set_token_count(span, (ATTR_USAGE_OUTPUT,), usage.completion_tokens, preserve_zero=preserve_zero)
-    _set_token_count(span, USAGE_CACHE_WRITE_KEYS, usage.cache_creation_input_tokens, preserve_zero=preserve_zero)
-    # Zero always means the provider reported the retention breakdown, unlike None.
-    _set_token_count(
-        span, USAGE_EXTENDED_CACHE_WRITE_KEYS, usage.cache_creation_extended_input_tokens, preserve_zero=True
-    )
-    _set_token_count(span, USAGE_CACHE_READ_KEYS, usage.cache_read_input_tokens, preserve_zero=preserve_zero)
-    _set_token_count(span, USAGE_REASONING_KEYS, usage.thinking_tokens, preserve_zero=preserve_zero)
+def _set_usage_attributes(span: trace.Span, usage: Usage) -> None:
+    if usage.prompt_tokens:
+        span.set_attribute(ATTR_USAGE_INPUT, int(usage.prompt_tokens))
+    if usage.completion_tokens:
+        span.set_attribute(ATTR_USAGE_OUTPUT, int(usage.completion_tokens))
+    if usage.cache_creation_input_tokens:
+        _set_token_count(span, USAGE_CACHE_WRITE_KEYS, usage.cache_creation_input_tokens)
+    # Zero means the provider reported the retention breakdown, unlike None.
+    if usage.cache_creation_extended_input_tokens is not None:
+        _set_token_count(span, USAGE_EXTENDED_CACHE_WRITE_KEYS, usage.cache_creation_extended_input_tokens)
+    if usage.cache_read_input_tokens:
+        _set_token_count(span, USAGE_CACHE_READ_KEYS, usage.cache_read_input_tokens)
+    if usage.thinking_tokens:
+        _set_token_count(span, USAGE_REASONING_KEYS, usage.thinking_tokens)
 
 
 # Default cap on the serialized tool result recorded on a tool span.
@@ -519,8 +521,6 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
             span.set_attribute(ATTR_SPAN_TYPE, SPAN_TYPE_USAGE)
             span.set_attribute(ATTR_USAGE_EVENT_ID, event.event_id)
             span.set_attribute(ATTR_USAGE_KIND, event.kind)
-            if event.missing_counts_unknown:
-                span.set_attribute(ATTR_USAGE_MISSING_COUNTS_UNKNOWN, True)
             if event.label:
                 span.set_attribute(ATTR_USAGE_LABEL, event.label)
             if event.model:
@@ -528,10 +528,9 @@ class _TelemetryMiddlewareInstance(BaseMiddleware):
             if event.provider:
                 span.set_attribute("gen_ai.provider.name", event.provider)
 
-            _set_usage_attributes(span, event.usage, preserve_zero=event.missing_counts_unknown)
-            _set_token_count(
-                span, (ATTR_USAGE_TOTAL,), event.usage.total_tokens, preserve_zero=event.missing_counts_unknown
-            )
+            _set_usage_attributes(span, event.usage)
+            if event.usage.total_tokens:
+                span.set_attribute(ATTR_USAGE_TOTAL, int(event.usage.total_tokens))
         finally:
             span.end()
 

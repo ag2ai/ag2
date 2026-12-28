@@ -8,9 +8,8 @@ The event log is the source of truth. Delegation preserves the original record,
 including its identity, kind, provider and model; it generates no usage rollup.
 """
 
-from collections import defaultdict
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, fields, replace
+from collections.abc import Awaitable, Callable, Iterable, Mapping
+from dataclasses import dataclass, field
 
 from .events import BaseEvent, Usage, UsageEvent
 
@@ -51,24 +50,6 @@ class UsageRecord:
     """Optional source label; archived subtask records use an agent name."""
 
 
-def _sum_usage(events: Sequence[UsageEvent]) -> Usage:
-    """Sum source records without presenting a partial breakdown as complete."""
-    if len(events) == 1:
-        return events[0].usage
-    total = sum((event.usage for event in events), Usage())
-    # Most providers omit counters they don't use. Some protocols explicitly
-    # distinguish an unknown count from a measured zero. Keep that distinction
-    # within each group, without changing ordinary Usage arithmetic.
-    unknown = {
-        f.name: None
-        for event in events
-        if event.missing_counts_unknown
-        for f in fields(Usage)
-        if getattr(event.usage, f.name) is None
-    }
-    return replace(total, **unknown) if unknown else total
-
-
 @dataclass(frozen=True, slots=True)
 class UsageReport:
     """Aggregated token usage for a run, broken down by stage."""
@@ -81,46 +62,50 @@ class UsageReport:
 
     @classmethod
     def from_events(cls, events: Iterable[BaseEvent]) -> "UsageReport":
-        sources: list[UsageEvent] = []
-        by_model: dict[str, list[UsageEvent]] = defaultdict(list)
-        by_provider: dict[str, list[UsageEvent]] = defaultdict(list)
-        by_kind: dict[str, list[UsageEvent]] = defaultdict(list)
+        records: list[UsageRecord] = []
         seen: set[str] = set()
         for event in events:
             usage_event = usage_event_from(event)
             if usage_event is None or usage_event.event_id in seen:
                 continue
             seen.add(usage_event.event_id)
-            # A measured zero is still a report when absence means unknown.
-            if not usage_event.usage and not (
-                usage_event.missing_counts_unknown and usage_event.usage.total_tokens == 0
-            ):
-                continue
-            sources.append(usage_event)
-            if usage_event.model is not None:
-                by_model[usage_event.model].append(usage_event)
-            if usage_event.provider is not None:
-                by_provider[usage_event.provider].append(usage_event)
-            by_kind[usage_event.kind].append(usage_event)
+            event = usage_event
+            record = _record_for(event)
+            if record is not None:
+                records.append(record)
+
+        by_model: dict[str, Usage] = {}
+        by_provider: dict[str, Usage] = {}
+        by_kind: dict[str, Usage] = {}
+        for record in records:
+            if record.model is not None:
+                by_model[record.model] = by_model.get(record.model, Usage()) + record.usage
+            if record.provider is not None:
+                by_provider[record.provider] = by_provider.get(record.provider, Usage()) + record.usage
+            by_kind[record.kind] = by_kind.get(record.kind, Usage()) + record.usage
 
         return cls(
-            total=_sum_usage(sources),
-            records=tuple(_record_for(source) for source in sources),
-            by_model={key: _sum_usage(group) for key, group in by_model.items()},
-            by_provider={key: _sum_usage(group) for key, group in by_provider.items()},
-            by_kind={key: _sum_usage(group) for key, group in by_kind.items()},
+            total=sum((record.usage for record in records), Usage()),
+            records=tuple(records),
+            by_model=by_model,
+            by_provider=by_provider,
+            by_kind=by_kind,
         )
 
 
-def _record_for(event: UsageEvent) -> UsageRecord:
-    return UsageRecord(
-        usage=event.usage,
-        kind=event.kind,
-        model=event.model,
-        provider=event.provider,
-        finish_reason=event.finish_reason,
-        label=event.label,
-    )
+def _record_for(event: BaseEvent) -> UsageRecord | None:
+    if isinstance(event, UsageEvent):
+        if not event.usage:
+            return None
+        return UsageRecord(
+            usage=event.usage,
+            kind=event.kind,
+            model=event.model,
+            provider=event.provider,
+            finish_reason=event.finish_reason,
+            label=event.label,
+        )
+    return None
 
 
 def usage_event_from(event: BaseEvent) -> UsageEvent | None:

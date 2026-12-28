@@ -20,7 +20,13 @@ from fast_depends.pydantic import PydanticSerializer
 from ag2.annotations import Context
 from ag2.config import ModelConfig
 from ag2.context import ConversationContext
-from ag2.events import BaseEvent, ModelRequest, is_conversational, render_for_prompt
+from ag2.events import (
+    BaseEvent,
+    ModelRequest,
+    UsageEvent,
+    is_conversational,
+    render_for_prompt,
+)
 from ag2.stream import MemoryStream
 
 from ._replay import snap
@@ -189,6 +195,13 @@ class SummarizeCompact:
         self.last_usage = asdict(response.usage) if response.usage else {}
         # The summarization call runs on a throwaway stream; surface its usage
         # onto the real agent stream so it isn't lost to monitoring.
-        for event in response._usage_events(kind="compaction"):
-            await context.send(event)
+        if response.usage:
+            await context.send(
+                UsageEvent(
+                    response.usage,
+                    kind="compaction",
+                    model=response.model,
+                    provider=response.provider,
+                )
+            )
         return response.content or ""

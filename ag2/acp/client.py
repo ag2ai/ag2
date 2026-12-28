@@ -32,11 +32,10 @@ from fast_depends.library.serializer import SerializerProto
 
 from ag2.context import ConversationContext
 from ag2.events import BaseEvent
-from ag2.events.types import ModelMessage, ModelResponse
+from ag2.events.types import ModelMessage, ModelResponse, Usage
 from ag2.response import ResponseProto
 from ag2.tools.final import FunctionToolSchema
 from ag2.tools.schemas import ToolSchema
-from ag2.usage import _sum_usage
 from ag2.utils import CONFIGURED_PROMPT_CONTEXT_KEY
 
 from .bridge import make_bridge
@@ -213,7 +212,7 @@ class ACPClient:
         blocks, new_count = new_prompt_blocks(messages, session.sent_count, session.prompt_capabilities)
 
         async def _run_turn() -> schema.PromptResponse:
-            state.usage_session_id = session_id
+            state.start_usage(session_id)
             try:
                 # ACP 0.11 dropped PromptRequest.message_id; extra kwargs would only
                 # end up in the request's `_meta`, so send none.
@@ -226,7 +225,6 @@ class ACPClient:
                 # with nothing to say; name the transport and fail the turn.
                 raise ACPTransportError(self.config._transport_label, e) from e
             finally:
-                # Close accounting at the prompt boundary, before notifying observers.
                 state.usage_session_id = None
 
         try:
@@ -268,7 +266,6 @@ class ACPClient:
 
         # The bridge closed every earlier message as its successor began; only the
         # last one is still open, and the turn being over is what closes it.
-        usage_sources = tuple(state.turn_usage)
         texts = state.turn_messages
         reply = ModelMessage(texts[-1]) if texts else None
         if reply is not None:
@@ -290,8 +287,7 @@ class ACPClient:
 
         return ModelResponse(
             message=reply,
-            usage=_sum_usage(usage_sources),
-            _usage_sources=usage_sources,
+            usage=state.turn_usage if response is not None else Usage(),
             files=state.turn_files,
             finish_reason=finish_reason,
             provider="acp",

@@ -19,7 +19,7 @@ from fast_depends.pydantic import PydanticSerializer
 
 from .annotations import Context
 from .config import ModelConfig
-from .events import BaseEvent, ModelRequest, ModelResponse, render_for_prompt
+from .events import BaseEvent, ModelRequest, UsageEvent, render_for_prompt
 from .knowledge import CONVERSATIONS_PREFIX, WORKING_MEMORY_PATH, KnowledgeStore
 from .stream import MemoryStream
 
@@ -202,11 +202,19 @@ class WorkingMemoryAggregate:
         return response.content or existing
 
 
-async def _emit_aggregation_usage(response: ModelResponse, context: Context) -> None:
+async def _emit_aggregation_usage(response: BaseEvent, context: Context) -> None:
     """Surface an aggregation LLM call's usage onto the real agent stream.
 
     The aggregation call runs on a throwaway stream, so without this its tokens
     would never reach the event log the usage report reads from.
     """
-    for event in response._usage_events(kind="aggregation"):
-        await context.send(event)
+    usage = getattr(response, "usage", None)
+    if usage:
+        await context.send(
+            UsageEvent(
+                usage,
+                kind="aggregation",
+                model=getattr(response, "model", None),
+                provider=getattr(response, "provider", None),
+            )
+        )

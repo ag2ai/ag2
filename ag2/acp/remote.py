@@ -22,10 +22,12 @@ for a WebSocket stack. A broken install surfaces on
 ``from ag2.acp import ACPRemoteConfig`` with that install hint.
 """
 
+import json
 from asyncio.subprocess import Process
 from collections.abc import AsyncGenerator, Mapping
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, ClassVar
 
 import acp
@@ -33,8 +35,10 @@ import httpx2
 import websockets
 from acp.core import ClientSideConnection
 from acp.http.client import AcpHttpStatusError, create_http_stream
+from acp.meta import AGENT_METHODS
 from acp.ws.client import create_websocket_stream
 
+from .bridge import ACPBridge, BridgeState, connect_client
 from .config import ACPConfig
 from .tool_gateway import GatewayAddress, MCPCapabilityError
 from .transport import ACPTransport, resolve_transport
@@ -148,6 +152,23 @@ class ACPRemoteConfig(ACPConfig):
         return GatewayAddress.parse(self.gateway_address)
 
 
+async def _observe_post(state: BridgeState, request: httpx2.Request) -> None:
+    if (
+        request.method == "POST"
+        and state.usage_session_id is not None
+        and json.loads(request.content).get("method") == AGENT_METHODS["session_prompt"]
+    ):
+        request.extensions["trace"] = partial(_prompt_trace, state)
+
+
+async def _prompt_trace(state: BridgeState, event: str, info: object) -> None:
+    # The session SSE stream can deliver idle work while POST waits for a
+    # connection. Start at the body write, not the POST acknowledgement:
+    # the prompt response itself can arrive over SSE before that ack.
+    if event.endswith(".send_request_body.started") and state.usage_session_id is not None:
+        state.start_usage(state.usage_session_id)
+
+
 @asynccontextmanager
 async def open_remote_connection(
     client: acp.Client,
@@ -170,16 +191,15 @@ async def open_remote_connection(
         headers: Extra headers to send, e.g. ``Authorization``.
     """
     sent_headers = dict(headers) if headers else None
-    stream: Transport = (
-        create_http_stream(url, headers=sent_headers)
-        if transport == "http"
-        else await create_websocket_stream(url, headers=sent_headers)
-    )
-    # `use_unstable_protocol` registers the `elicitation/*` client routes, as on
-    # the subprocess path; without it the SDK answers the agent's question with
-    # method-not-found before the bridge ever sees it.
-    conn = acp.connect_to_agent(client, stream, use_unstable_protocol=True)
-    try:
+    async with AsyncExitStack() as stack:
+        stream: Transport
+        if transport == "http":
+            http = await stack.enter_async_context(httpx2.AsyncClient(http2=True, timeout=None))
+            if isinstance(client, ACPBridge):
+                http.event_hooks["request"].append(partial(_observe_post, client.state))
+            stream = create_http_stream(url, client=http, headers=sent_headers)
+        else:
+            stream = await create_websocket_stream(url, headers=sent_headers)
+        conn = connect_client(client, stream)
+        stack.push_async_callback(conn.close)
         yield conn, None
-    finally:
-        await conn.close()

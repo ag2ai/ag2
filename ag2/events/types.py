@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import re
-from collections.abc import Iterator
 from copy import copy
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -148,9 +147,6 @@ class ModelResponse(ModelEvent):
     message: Union[ModelMessage, MultipartModelMessage, None] = Field(default=None, kw_only=False)  # noqa: UP007
     tool_calls: ToolCallsEvent = Field(default_factory=ToolCallsEvent)
     usage: Usage = Field(default_factory=Usage)
-    # One response can cover several model calls. Only the source events are
-    # persisted for accounting; this handoff is not part of replay history.
-    _usage_sources: "tuple[UsageEvent, ...]" = Field(default=(), compare=False, repr=False)
     response_force: bool = False
 
     files: list[BinaryResult] = Field(default_factory=list)
@@ -163,23 +159,6 @@ class ModelResponse(ModelEvent):
     """The provider's own identifier for this response. Absent when the provider
     supplied none — never synthesised, since a fabricated id is indistinguishable
     from a real one downstream."""
-
-    def _usage_events(self, *, kind: str = "model_call") -> Iterator["UsageEvent"]:
-        """Publish the sources or the ordinary one-call response, never both."""
-        if self._usage_sources:
-            for source in self._usage_sources:
-                if source.kind != kind:
-                    source = copy(source)
-                    source.kind = kind
-                yield source
-        elif self.usage:
-            yield UsageEvent(
-                self.usage,
-                kind=kind,
-                model=self.model,
-                provider=self.provider,
-                finish_reason=self.finish_reason if kind == "model_call" else None,
-            )
 
     @property
     def metadata(self) -> dict[str, Any]:
@@ -246,8 +225,6 @@ class UsageEvent(InertEvent):
 
     event_id: str = Field(default_factory=lambda: uuid4().hex, compare=False, repr=False)
     usage: Usage = Field(default_factory=Usage, kw_only=False)
-    missing_counts_unknown: bool = Field(default=False, compare=False, repr=False)
-    """An omitted count is unknown, not zero, even when another call reports it."""
     kind: str = Field(default="model_call")
     """Original stage: model_call, compaction, aggregation, or a client-specific kind.
 

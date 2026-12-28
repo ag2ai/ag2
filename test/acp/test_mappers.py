@@ -13,6 +13,7 @@ from dirty_equals import IsPartialDict
 from ag2.acp.events import ACPAvailableCommands, ACPModeChange, ACPPlan, ACPPlanEntry
 from ag2.acp.mappers import (
     content_blocks_to_files,
+    map_legacy_usage,
     map_session_update,
     map_usage,
 )
@@ -240,6 +241,11 @@ def test_map_usage_preserves_unreported_counts_and_explicit_zero() -> None:
     assert map_usage(schema.Usage(total_tokens=12)) == Usage(total_tokens=12)
     assert map_usage(schema.Usage(total_tokens=12, input_tokens=0)) == Usage(total_tokens=12, prompt_tokens=0)
     assert map_usage(schema.Usage(total_tokens=12, output_tokens=2)) == Usage(total_tokens=12, completion_tokens=2)
+
+
+@pytest.mark.parametrize("raw", [{"totalTokens": 12}, {"totalTokens": "invalid"}])
+def test_invalid_legacy_usage_is_ignored(raw: dict[str, object]) -> None:
+    assert map_legacy_usage(raw) == Usage()
 
 
 def test_map_usage_none() -> None:

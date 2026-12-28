@@ -17,7 +17,9 @@ pytest.importorskip("h2")
 
 import asyncio
 import contextlib
+import json
 from collections.abc import AsyncGenerator, Callable
+from functools import partial
 from typing import Any, Never
 
 import acp
@@ -26,8 +28,10 @@ from acp import schema
 from acp.core import AgentSideConnection
 from acp.http.asgi import create_asgi_app
 
-from ag2 import Agent
+from ag2 import Agent, MemoryStream
 from ag2.acp import ACPRemoteConfig
+from ag2.acp.events import ACPModeChange
+from ag2.events import Usage
 
 REPLY = "hi from the wire"
 
@@ -55,6 +59,9 @@ class _EchoAgent:
             session_id=session_id,
             update=schema.AgentMessageChunk(content=schema.TextContentBlock(type="text", text=REPLY)),
         )
+        await self.conn.session_update(
+            session_id=session_id, update=schema.SessionUpdateTokenUsage(usage=schema.Usage(total_tokens=8))
+        )
         return schema.PromptResponse(stop_reason="end_turn")
 
     async def _unsupported(self, *args: object, **kwargs: object) -> Never:
@@ -68,8 +75,31 @@ class _EchoAgent:
     cancel = notify_mcp = ext_method = ext_notification = _unsupported
 
 
+class _EarlyResponse:
+    """Keep the prompt POST open until the client sees idle work after the SSE response."""
+
+    def __init__(self) -> None:
+        self.received = asyncio.Event()
+
+    async def on_mode(self, event: ACPModeChange) -> None:
+        self.received.set()
+
+    async def send(self, method: str, send: Callable, message: dict[str, Any]) -> None:
+        if method == "POST":
+            await asyncio.wait_for(self.received.wait(), timeout=5)
+        await send(message)
+        if method == "GET" and b'"stopReason"' in message.get("body", b""):
+            for update in (
+                {"sessionUpdate": "token_usage", "usage": {"totalTokens": 100}},
+                {"sessionUpdate": "current_mode_update", "currentModeId": "idle"},
+            ):
+                params = {"sessionId": "remote-session-1", "update": update}
+                frame = json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": params})
+                await send({**message, "body": f"data: {frame}\n\n".encode()})
+
+
 @contextlib.asynccontextmanager
-async def _served_agent() -> AsyncGenerator[tuple[int, list[dict[str, str]]], None]:
+async def _served_agent(early: _EarlyResponse | None = None) -> AsyncGenerator[tuple[int, list[dict[str, str]]]]:
     """Serve ``_EchoAgent`` on a loopback port, recording every request's headers.
 
     The ASGI app handles both the HTTP and the WebSocket transport, so one server
@@ -81,6 +111,8 @@ async def _served_agent() -> AsyncGenerator[tuple[int, list[dict[str, str]]], No
     async def recording(scope: dict[str, Any], receive: Callable, send: Callable) -> None:
         if scope["type"] in ("http", "websocket"):
             requests.append({k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]})
+            if early and "acp-session-id" in requests[-1]:
+                send = partial(early.send, scope["method"], send)
         await app(scope, receive, send)
 
     config = uvicorn.Config(recording, host="127.0.0.1", port=0, log_level="warning")
@@ -110,6 +142,22 @@ async def test_a_turn_crosses_a_real_connection(scheme: str) -> None:
             await cfg.aclose()
 
     assert reply.body == REPLY
+    assert reply.response.usage == Usage(total_tokens=8)
+
+
+@pytest.mark.asyncio
+async def test_http_prompt_ends_at_sse_response_even_before_post_acknowledgement() -> None:
+    early = _EarlyResponse()
+    stream = MemoryStream()
+    stream.where(ACPModeChange).subscribe(early.on_mode)
+    async with (
+        _served_agent(early) as (port, _),
+        ACPRemoteConfig(url=f"http://127.0.0.1:{port}/acp", expose_tools=False) as cfg,
+    ):
+        reply = await Agent("acp", config=cfg).ask("hello", stream=stream)
+
+    assert early.received.is_set()
+    assert reply.response.usage == Usage(total_tokens=8)
 
 
 @pytest.mark.asyncio
