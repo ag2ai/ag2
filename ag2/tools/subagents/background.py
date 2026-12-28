@@ -10,10 +10,10 @@ from ag2.annotations import Context
 from ag2.exceptions import HumanInputError
 from ag2.middleware.base import ToolMiddleware
 from ag2.stream import MemoryStream, Stream
-from ag2.tools.final import FunctionTool, tool
+from ag2.tools.final import tool
 
 from .run_task import run_task
-from .subagent_tool import StreamFactory, StreamOrFactory, _resolve_stream_argument
+from .subagent_tool import StreamFactory, StreamOrFactory, SubagentTool, _resolve_stream_argument
 
 if TYPE_CHECKING:
     from ag2.agent import Agent
@@ -26,7 +26,7 @@ def background_agent_tool(
     name: str | None = None,
     stream: StreamOrFactory | None = None,
     middleware: Iterable[ToolMiddleware] = (),
-) -> FunctionTool:
+) -> SubagentTool:
     """Expose ``agent`` as a fire-and-forget background subagent tool.
 
     The returned tool starts the subagent and immediately returns a task id.
@@ -70,9 +70,12 @@ def background_agent_tool(
 
         return f"Background task started: {task_id}"
 
+    # Keep the target visible to capability discovery, like subagent_tool:
+    # a background worker is still a subagent a client can invoke.
+    background_tool = SubagentTool(agent, delegate)
     # The worker delivers directly to the model inbox, outside its caller's result.
-    delegate._supports_nested = False
-    return delegate
+    background_tool._supports_nested = False
+    return background_tool
 
 
 async def _run_and_deliver(
