@@ -7,10 +7,10 @@ Monty runs Python calculations in a local worker process without a cloud account
 
 ## Installation
 
-Install [ag2-extensions](/docs/user-guide/extensions/extensions) with the `monty` extra. This installs AG2, the Monty runtime and a version of the extension that supports host callbacks:
+Install [ag2-extensions](/docs/user-guide/extensions/extensions) with the `monty` extra for the Monty runtime:
 
 ```bash
-python -m pip install "ag2-extensions[monty] @ https://github.com/ag2ai/ag2-extensions/archive/4523a0e20334eac2f53f2674de483fa79a4dcf4d.zip"
+pip install "ag2-extensions[monty]"
 ```
 
 Import `MontyEnvironment` and `MontyMount` from `ag2_extensions.monty`. The bundled version lacks callback support. The old `ag2[monty]` extra was removed in 1.4.4.

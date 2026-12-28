@@ -19,18 +19,18 @@ Use the separate [ag2-extensions](https://github.com/ag2ai/ag2-extensions){.exte
 
 ## Installation
 
-Use Python 3.11 or later. Until the package is published on PyPI, install it from GitHub. The package requires `ag2>=1.4.4,<2`. If you already have a compatible AG2 installation, you can keep it.
+`ag2-extensions` requires Python 3.11 or later and `ag2>=1.4.4,<2`. If you already have a compatible AG2 installation, you can keep it.
 
 For TealTiger or Compaction Verifier, install the base package:
 
 ```bash
-python -m pip install "ag2-extensions @ https://github.com/ag2ai/ag2-extensions/archive/4523a0e20334eac2f53f2674de483fa79a4dcf4d.zip"
+pip install ag2-extensions
 ```
 
 For the other extensions, add the extra from the table. You can combine extras in one command. For example, to use both Monty and E2B:
 
 ```bash
-python -m pip install "ag2-extensions[monty,e2b] @ https://github.com/ag2ai/ag2-extensions/archive/4523a0e20334eac2f53f2674de483fa79a4dcf4d.zip"
+pip install "ag2-extensions[monty,e2b]"
 ```
 
 Model provider extras such as `ag2[openai]` still belong to AG2. See the [quick start](/docs/user-guide/quick-start) for provider setup.
