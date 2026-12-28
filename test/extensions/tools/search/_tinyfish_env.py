@@ -40,7 +40,11 @@ async def main() -> None:
         assert route.call_count == 2
         for call in route.calls:
             assert call.request.headers["x-api-key"] == "dummy-env-key"
-            assert json.loads(call.request.content) == {"urls": urls, "api_integration": "ag2"}
+            body = json.loads(call.request.content)
+            # Older SDKs forward the caller's integration setting to Fetch as well as automation runs.
+            if "api_integration" in body:
+                assert previous is not None and body.pop("api_integration") == previous
+            assert body == {"urls": urls}
 
 
 if __name__ == "__main__":
