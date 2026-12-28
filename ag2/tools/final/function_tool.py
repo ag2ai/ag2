@@ -8,7 +8,7 @@ from contextlib import AsyncExitStack, ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
-from types import FunctionType
+from types import MethodType
 from typing import Any, TypeAlias, get_origin, overload
 
 from fast_depends.core import CallModel
@@ -58,6 +58,26 @@ class FunctionToolSchema(ToolSchema):
     def from_dict(cls, data: dict[str, Any]) -> "FunctionToolSchema":
         func_data = data.get("function", {})
         return cls(function=FunctionDefinition(**func_data), defer_loading=data.get("defer_loading", False))
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _CallableKey:
+    """Compare raw declarations without invoking a callable's equality or hash."""
+
+    name: str
+    function: object
+    receiver: object | None = None
+
+    def __hash__(self) -> int:
+        return hash((self.name, id(self.function), id(self.receiver)))
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, _CallableKey)
+            and self.name == other.name
+            and self.function is other.function
+            and self.receiver is other.receiver
+        )
 
 
 class FunctionTool(Tool):
@@ -140,10 +160,11 @@ class FunctionTool(Tool):
     def ensure_tool(func: "Tool | Callable[..., Any]") -> "Tool":
         if not isinstance(func, Tool):
             wrapped = tool(func)
-            # Registering the same plain function directly and in a catalog
-            # creates two wrappers, but represents one declaration.
-            if isinstance(func, FunctionType):
-                wrapped._registration = func
+            # A fresh bound method object is created on each attribute access.
+            if isinstance(func, MethodType):
+                wrapped._registration = _CallableKey(wrapped.name, func.__func__, func.__self__)
+            else:
+                wrapped._registration = _CallableKey(wrapped.name, func)
             return wrapped
         cloned = deepcopy(func)
         cloned._bind_registration(func)

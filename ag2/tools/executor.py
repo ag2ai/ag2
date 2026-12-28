@@ -16,6 +16,7 @@ from fast_depends.library.serializer import SerializerProto
 from ag2.annotations import Context
 from ag2.context import _ToolScope
 from ag2.events import (
+    BuiltinToolCallEvent,
     ClientToolCallEvent,
     ClientToolHandoff,
     DataInput,
@@ -328,7 +329,7 @@ def _tool_not_found(known_tools: Iterable[str], scope: _ToolScope) -> Callable[.
         # Another live session on the stream may have a different catalog.
         if event.outer_call_id is not None or (context._tool_scope and context._tool_scope.hosts is not scope.hosts):
             return
-        if event.name not in known_tools:
+        if not isinstance(event, BuiltinToolCallEvent) and event.name not in known_tools:
             err = ToolNotFoundError(event.name)
             # Build via from_call so the event always carries a populated
             # ``result`` (the formatted error). Constructing it by hand is what
