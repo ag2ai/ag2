@@ -8,6 +8,7 @@ from contextlib import AsyncExitStack, ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
+from types import FunctionType
 from typing import Any, TypeAlias, get_origin, overload
 
 from fast_depends.core import CallModel
@@ -138,7 +139,12 @@ class FunctionTool(Tool):
     @staticmethod
     def ensure_tool(func: "Tool | Callable[..., Any]") -> "Tool":
         if not isinstance(func, Tool):
-            return tool(func)
+            wrapped = tool(func)
+            # Registering the same plain function directly and in a catalog
+            # creates two wrappers, but represents one declaration.
+            if isinstance(func, FunctionType):
+                wrapped._registration = func
+            return wrapped
         cloned = deepcopy(func)
         cloned._bind_registration(func)
         return cloned

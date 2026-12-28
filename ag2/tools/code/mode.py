@@ -6,7 +6,7 @@ import json
 import keyword
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, ExitStack
-from copy import deepcopy
+from copy import copy, deepcopy
 from functools import partial
 from typing import Any, Protocol
 from unicodedata import is_normalized
@@ -66,13 +66,30 @@ class CodeModeTool(Tool):
                 raise ValueError(f"Ambiguous Code Mode tool name {method!r}")
             self._functions[method] = function
 
-        lines = [
-            "Run Python. Call the methods below with await tools.method(keyword=value). "
-            "Print output or end with an expression. Available signatures:",
-            *(_describe(f.schema.function) for f in self._functions.values()),
-        ]
-        self._outer = tool(self._run, name=name, description="\n".join(lines), timeout=timeout, middleware=middleware)
-        self._outer._supports_nested = False
+        self._timeout = timeout
+        self._middleware = tuple(middleware)
+        self._outer = self._make_outer()
+
+    def _make_outer(self) -> FunctionTool:
+        lines = ["Run Python. Print output or end with an expression."]
+        if self._functions:
+            lines.append("Call these methods with await tools.method(keyword=value).")
+            lines.extend(_describe(f.schema.function) for f in self._functions.values())
+        outer = tool(
+            self._run, name=self.name, description="\n".join(lines), timeout=self._timeout, middleware=self._middleware
+        )
+        outer._supports_nested = False
+        return outer
+
+    def _for_turn(self, targets: dict[str, tuple[object, ...]]) -> "CodeModeTool":
+        functions = {name: f for name, f in self._functions.items() if f._registration_key in targets.get(name, ())}
+        if len(functions) == len(self._functions):
+            return self
+        # The description and the bound runner must use the same turn-local catalog.
+        snapshot = copy(self)
+        snapshot._functions = functions
+        snapshot._outer = snapshot._make_outer()
+        return snapshot
 
     def _bind_registration(self, declaration: Tool) -> None:
         super()._bind_registration(declaration)
@@ -94,15 +111,9 @@ class CodeModeTool(Tool):
         if scope is None:
             raise RuntimeError("CodeModeTool requires an active tool scope")
         # Program-only functions get a host handler but no direct stream subscription.
-        targets = dict(scope.targets)
         for name, function in self._functions.items():
-            if name in targets:
-                if function._registration_key not in targets[name]:
-                    raise ValueError(f"Ambiguous Code Mode tool name {name!r}")
-                continue
-            targets[name] = (function._registration_key,)
-            scope.hosts[name] = function._handler(middleware)
-        scope.targets = targets
+            if name not in scope.hosts:
+                scope.hosts[name] = function._handler(middleware)
         self._outer.register(stack, context, middleware=middleware)
 
     async def _run(self, code: str, context: Context) -> str:

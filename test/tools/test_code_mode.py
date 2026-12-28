@@ -15,11 +15,12 @@ from pydantic import BaseModel, Field, JsonValue, TypeAdapter
 from ag2 import Agent, Context, Inject, events, tool
 from ag2.exceptions import ToolNotFoundError
 from ag2.middleware import approval_required
-from ag2.testing import TestConfig, TrackingConfig
+from ag2.testing import Gate, TestConfig, TrackingConfig
 from ag2.tools import CodeModeTool, LocalEnvironment, WebSearchTool
+from ag2.tools.builtin import ToolSearchTool
 from ag2.tools.code import CodeRunResult
 from ag2.tools.sandbox import CallbackSandbox, HostCallback
-from ag2.tools.types import FunctionDefinition, FunctionToolSchema
+from ag2.tools.types import ClientTool, FunctionDefinition, FunctionToolSchema
 from test._helpers import ScriptedHuman
 
 
@@ -169,54 +170,6 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
         assert "tools.opaque()" in description
         assert "Returns: {}" in description
         assert description.count("Returns:") == 1
-
-    async def test_dual_registration_runs_each_call_once(self) -> None:
-        calls: list[str] = []
-
-        @tool
-        def lookup() -> str:
-            calls.append("lookup")
-            return "found"
-
-        async def program(callback: HostCallback) -> str:
-            assert await callback("lookup", {}) == "found"
-            return "done"
-
-        mode = CodeModeTool(Interpreter(program), tools=[lookup])
-        model = TestConfig(events.ToolCallEvent("lookup"), code_call(), "done")
-        await Agent("test", tools=[lookup, mode], config=model).ask("run")
-        assert calls == ["lookup", "lookup"]
-
-    async def test_only_selected_functions_are_callable(self) -> None:
-        calls: list[str] = []
-
-        @tool
-        def direct() -> None:
-            pytest.fail("The program must not invoke a direct-only tool")
-
-        @tool
-        def lookup() -> str:
-            calls.append("lookup")
-            return "visible"
-
-        async def program(callback: HostCallback) -> str:
-            with pytest.raises(ToolNotFoundError):
-                await callback("direct", {})
-            assert await callback("lookup", {}) == "visible"
-            return "done"
-
-        mode = CodeModeTool(Interpreter(program), tools=[lookup])
-        outer = code_call()
-        config = TrackingConfig(TestConfig(events.ToolCallEvent("lookup"), outer, "done", raise_tool_errors=False))
-        await Agent("test", tools=[mode, direct], config=config).ask("run")
-        _, refused, completed = config.calls
-        failure = refused.messages[-1]
-        assert isinstance(failure, events.ToolResultsEvent)
-        [error] = failure.results
-        assert isinstance(error, events.ToolNotFoundEvent)
-        assert calls == ["lookup"]
-        message = completed.messages[-1]
-        assert message == events.ToolResultsEvent([events.ToolResultEvent.from_call(outer, "done")])
 
     async def test_program_only_function_keeps_approval_middleware(self) -> None:
         @tool(middleware=[approval_required(denied_message="denied")])
@@ -368,6 +321,225 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
             await callback("lookup", {})
 
 
+@pytest.mark.asyncio
+class TestCodeModeRegistration:
+    async def test_direct_override_does_not_inherit_program_access(self) -> None:
+        @tool
+        def lookup() -> str:
+            pytest.fail("The original declaration lost precedence")
+
+        @tool(name="lookup")
+        def replacement() -> str:
+            pytest.fail("The direct override has no program access")
+
+        async def program(callback: HostCallback) -> str:
+            with pytest.raises(ToolNotFoundError):
+                await callback("lookup", {})
+            return "blocked"
+
+        environment = Interpreter(program)
+        mode = CodeModeTool(environment, tools=[lookup])
+        model = TrackingConfig(TestConfig(code_call(), "done"))
+        await Agent("test", tools=[mode, replacement], config=model).ask("run")
+
+        initial, _ = model.calls
+        outer, direct = initial.tools
+        assert direct == replacement.schema
+        assert isinstance(outer, FunctionToolSchema)
+        description = outer.function.description
+        assert "tools." not in description
+        assert environment.calls == [("await tools.lookup()", [])]
+
+    @pytest.mark.parametrize("rival", ["earlier_local", "earlier_client", "later_client"])
+    async def test_losing_direct_tool_cannot_expose_a_program_method(self, rival: str) -> None:
+        calls: list[str] = []
+
+        @tool
+        def lookup() -> str:
+            calls.append("program")
+            return "found"
+
+        @tool(name="lookup")
+        def other() -> str:
+            pytest.fail("The overridden tool cannot execute")
+
+        async def program(callback: HostCallback) -> str:
+            assert await callback("lookup", {}) == "found"
+            return "done"
+
+        mode = CodeModeTool(Interpreter(program), tools=[lookup])
+        client = ClientTool({"function": {"name": "lookup"}})
+        direct = other if rival == "earlier_local" else client
+        tools = [mode, direct] if rival == "later_client" else [direct, mode]
+        call = code_call()
+        model = TrackingConfig(TestConfig(events.ToolCallEvent("lookup"), call, "done", raise_tool_errors=False))
+        await Agent("test", tools=tools, config=model).ask("run")
+
+        initial, refused, completed = model.calls
+        [outer] = initial.tools
+        assert isinstance(outer, FunctionToolSchema)
+        description = outer.function.description
+        assert "tools.lookup()" in description
+        batch = refused.messages[-1]
+        assert isinstance(batch, events.ToolResultsEvent)
+        [error] = batch.results
+        assert isinstance(error, events.ToolNotFoundEvent)
+        assert calls == ["program"]
+        assert completed.messages[-1] == events.ToolResultsEvent([events.ToolResultEvent.from_call(call, "done")])
+
+    @pytest.mark.parametrize("program_first", [False, True])
+    @pytest.mark.parametrize("decorated", [False, True])
+    async def test_registration_controls_both_call_paths(self, program_first: bool, decorated: bool) -> None:
+        calls: list[str] = []
+
+        @tool
+        def send_report() -> str:
+            calls.append("sent")
+            return "sent"
+
+        @tool
+        def list_orders() -> str:
+            calls.append("orders")
+            return "paid"
+
+        def get_customer() -> str:
+            calls.append("customer")
+            return "Alice"
+
+        async def program(callback: HostCallback) -> str:
+            with pytest.raises(ToolNotFoundError):
+                await callback("send_report", {})
+            assert await callback("get_customer", {}) == "Alice"
+            assert await callback("list_orders", {}) == "paid"
+            return "done"
+
+        customer = tool(get_customer) if decorated else get_customer
+        mode = CodeModeTool(Interpreter(program), tools=[list_orders, customer])
+        outer = code_call("await tools.get_customer(); await tools.list_orders()")
+        model = TrackingConfig(
+            TestConfig(
+                events.ToolCallEvent("list_orders"),
+                events.ToolCallEvent("send_report"),
+                events.ToolCallEvent("get_customer"),
+                outer,
+                "done",
+                raise_tool_errors=False,
+            )
+        )
+        tools = (mode, customer) if program_first else (customer, mode)
+        await Agent("sales", tools=[send_report, *tools], config=model).ask("run")
+
+        initial, refused, _, _, completed = model.calls
+        schemas = {s.function.name: s for s in initial.tools if isinstance(s, FunctionToolSchema)}
+        assert set(schemas) == {"code_mode", "send_report", "get_customer"}
+        description = schemas["code_mode"].function.description
+        assert "tools.list_orders()" in description
+        assert "tools.get_customer()" in description
+        assert "send_report" not in description
+        batch = refused.messages[-1]
+        assert isinstance(batch, events.ToolResultsEvent)
+        [error] = batch.results
+        assert isinstance(error, events.ToolNotFoundEvent)
+        assert calls == ["sent", "customer", "customer", "orders"]
+        assert completed.messages[-1] == events.ToolResultsEvent([events.ToolResultEvent.from_call(outer, "done")])
+
+    async def test_one_program_cannot_use_another_catalog(self) -> None:
+        @tool
+        def private_orders() -> str:
+            pytest.fail("Only the sales program can call this function")
+
+        async def program(callback: HostCallback) -> str:
+            with pytest.raises(ToolNotFoundError):
+                await callback("private_orders", {})
+            return "blocked"
+
+        sales = CodeModeTool(Interpreter(unused_program), name="sales", tools=[private_orders])
+        public = CodeModeTool(Interpreter(program), tools=[])
+        model = TestConfig(code_call("await tools.private_orders()"), "done")
+        await Agent("test", tools=[sales, public], config=model).ask("run")
+
+    async def test_overridden_executor_does_not_shadow_direct_tools(self) -> None:
+        @tool
+        def lookup() -> str:
+            return "direct"
+
+        @tool(name="lookup")
+        def private() -> str:
+            pytest.fail("The overridden program must not install its catalog")
+
+        old = CodeModeTool(Interpreter(unused_program), tools=[private])
+        new = CodeModeTool(Interpreter(unused_program), tools=[])
+        call = events.ToolCallEvent("lookup")
+        model = TrackingConfig(TestConfig(call, "done"))
+        await Agent("test", tools=[lookup, old, new], config=model).ask("run")
+
+        _, follow_up = model.calls
+        assert follow_up.messages[-1] == events.ToolResultsEvent([events.ToolResultEvent.from_call(call, "direct")])
+
+    async def test_turn_override_does_not_change_an_in_flight_catalog(self) -> None:
+        gate = Gate()
+
+        @tool
+        def lookup() -> str:
+            return "original"
+
+        @tool(name="lookup")
+        def replacement() -> str:
+            pytest.fail("The replacement is for direct use only")
+
+        async def program(callback: HostCallback) -> str:
+            await gate.pause()
+            assert await callback("lookup", {}) == "original"
+            return "done"
+
+        mode = CodeModeTool(Interpreter(program), tools=[lookup])
+        model = TrackingConfig(TestConfig(code_call(), "overridden", "finished", "restored", persistent=True))
+        agent = Agent("test", tools=[mode], config=model)
+        async with asyncio.TaskGroup() as group:
+            group.create_task(agent.ask("run"))
+            await gate.wait_until_running()
+            try:
+                await agent.ask("override", tools=[replacement])
+            finally:
+                gate.release()
+        await agent.ask("list tools")
+
+        initial, overridden, _, restored = model.calls
+        outer, direct = overridden.tools
+        assert direct == replacement.schema
+        assert isinstance(outer, FunctionToolSchema)
+        description = outer.function.description
+        assert "tools.lookup(" not in description
+        assert restored.tools == initial.tools
+        [original] = restored.tools
+        assert isinstance(original, FunctionToolSchema)
+        original_description = original.function.description
+        assert "tools.lookup()" in original_description
+
+    async def test_deferred_function_has_a_complete_program_signature(self) -> None:
+        @tool
+        def lookup(customer_id: int) -> str:
+            """Find a customer."""
+            return "Alice"
+
+        async def program(callback: HostCallback) -> str:
+            assert await callback("lookup", {"customer_id": 7}) == "Alice"
+            return "done"
+
+        mode = CodeModeTool(Interpreter(program), tools=[lookup])
+        model = TrackingConfig(TestConfig(code_call("await tools.lookup(customer_id=7)"), "done"))
+        await Agent("test", tools=[mode, ToolSearchTool(lookup)], config=model).ask("run")
+
+        initial, _ = model.calls
+        outer, deferred, _ = initial.tools
+        assert deferred == FunctionToolSchema(function=lookup.schema.function, defer_loading=True)
+        assert isinstance(outer, FunctionToolSchema)
+        description = outer.function.description
+        assert "tools.lookup(*, customer_id: int)" in description
+        assert "Find a customer." in description
+        assert 'Returns: {"type": "string"}' in description
+
+
 async def unused_program(callback: HostCallback) -> str:
     pytest.fail("No code should run")
 
@@ -385,21 +557,23 @@ class TestCodeModeCatalog:
         with pytest.raises(ValueError, match=name):
             CodeModeTool(Interpreter(unused_program), tools=[lookup])
 
+    def test_duplicate_methods_are_ambiguous(self) -> None:
+        @tool
+        def lookup() -> None: ...
+
+        with pytest.raises(ValueError, match="lookup"):
+            CodeModeTool(Interpreter(unused_program), tools=[lookup, lookup])
+
+    def test_rejects_client_handoffs(self) -> None:
+        client = ClientTool({"function": {"name": "lookup"}})
+        with pytest.raises(TypeError, match="host function"):
+            CodeModeTool(Interpreter(unused_program), tools=[client])
+
+    def test_rejects_another_executor(self) -> None:
+        other = CodeModeTool(Interpreter(unused_program), tools=[], name="other")
+        with pytest.raises(TypeError, match="host function"):
+            CodeModeTool(Interpreter(unused_program), tools=[other])  # type: ignore[list-item]
+
     def test_rejects_provider_tools(self) -> None:
         with pytest.raises(TypeError, match="host function"):
             CodeModeTool(Interpreter(unused_program), tools=[WebSearchTool()])  # type: ignore[list-item]
-
-    @pytest.mark.asyncio
-    async def test_ambiguous_registration_cannot_grant_access(self) -> None:
-        @tool
-        def lookup() -> str:
-            return "original"
-
-        @tool(name="lookup")
-        def other() -> str:
-            return "other"
-
-        mode = CodeModeTool(Interpreter(unused_program), tools=[lookup])
-        agent = Agent("test", tools=[mode, other], config=TestConfig(code_call()))
-        with pytest.raises(ValueError, match="lookup"):
-            await agent.ask("run")

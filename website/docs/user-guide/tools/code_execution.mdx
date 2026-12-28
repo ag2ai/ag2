@@ -305,12 +305,12 @@ from ag2.tools import CodeModeTool
 from ag2_extensions.monty import MontyEnvironment
 
 @tool
-def lookup(email: str) -> dict[str, int]:
+def get_customer(email: str) -> dict[str, int]:
     """Look up a customer by email."""
     return {"id": 7}
 
 @tool
-async def orders(customer_id: int) -> list[dict[str, int | str]]:
+async def list_orders(customer_id: int) -> list[dict[str, int | str]]:
     """List a customer's paid orders in cents."""
     return [
         {"amount": 1200, "currency": "EUR"},
@@ -318,15 +318,21 @@ async def orders(customer_id: int) -> list[dict[str, int | str]]:
         {"amount": 800, "currency": "EUR"},
     ]
 
+@tool
+def send_report(total_cents: int) -> str:
+    """Send the total to the sales team."""
+    print(f"Sales report: {total_cents} EUR cents")
+    return "Sent"
+
 async def main() -> None:
-    code = """customer = await tools.lookup(email="alice@example.org")
-rows = await tools.orders(customer_id=customer["id"])
+    code = """customer = await tools.get_customer(email="alice@example.org")
+rows = await tools.list_orders(customer_id=customer["id"])
 sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
     call = ToolCallEvent("code_mode", arguments=json.dumps({"code": code}))
     config = TrackingConfig(TestConfig(call, "The total is 20 EUR."))
     async with MontyEnvironment() as env:
-        mode = CodeModeTool(env, tools=[lookup, orders])
-        agent = Agent("sales", tools=[mode], config=config)
+        mode = CodeModeTool(env, tools=[get_customer, list_orders])
+        agent = Agent("sales", tools=[send_report, get_customer, mode], config=config)
         await agent.ask("Total Alice's paid orders in EUR")
 
     initial, follow_up = config.calls
@@ -336,6 +342,16 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-The first request describes both functions, their keyword arguments and any known result schemas. Use `#!python await` for both sync and async functions. Give each function a unique Python identifier in NFKC form without a leading underscore. Passing a function to `#!python CodeModeTool` makes it available inside the program. To let the model also call it directly, add the same decorated function to the agent's `#!python tools` list.
+The two tool lists determine who can call each function. In this example the model can request a report directly, while the Python program can only read customer and order data.
+
+| Function | Where to register it | Direct model call | Python call |
+| --- | --- | --- | --- |
+| `#!python send_report` | `#!python Agent` | Yes | No |
+| `#!python list_orders` | `#!python CodeModeTool` | No | Yes |
+| `#!python get_customer` | Both lists, using the same function | Yes | Yes |
+
+The first request describes each Python method, its keyword arguments and any known result schema, even if the direct declaration is deferred. Use `#!python await` for both sync and async functions. Give each method a unique Python identifier in NFKC form without a leading underscore.
+
+AG2 resolves names for each turn. A later local declaration wins over an earlier one, and local declarations take priority over remote tools. If you replace `#!python get_customer` in `#!python agent.ask(tools=...)`, the program loses access to the original for that turn. To let Python use the replacement, include it in that program's catalog too. Programs already running keep their own catalogs.
 
 A callback returns one text or JSON-compatible data part. Multipart and media results raise an error. A failed host call raises a catchable error in Python. Its original exception stays on the host in a `#!python ToolErrorEvent` because it can contain injected values. Each program gets a fresh callback that expires when execution ends. Set `#!python timeout=` on `#!python CodeModeTool` for a deadline covering the program and its host calls. Cancellation cannot undo host operations that have already run.
