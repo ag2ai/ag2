@@ -1,0 +1,390 @@
+# Copyright (c) 2026, AG2ai, Inc., AG2ai open-source projects maintainers and core contributors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+import asyncio
+import json
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Annotated
+
+import pytest
+from pydantic import BaseModel, Field, JsonValue, TypeAdapter
+
+from ag2 import Agent, Context, Inject, events, tool
+from ag2.exceptions import ToolNotFoundError
+from ag2.middleware import approval_required
+from ag2.testing import TestConfig, TrackingConfig
+from ag2.tools import CodeModeTool, LocalEnvironment, WebSearchTool
+from ag2.tools.code import CodeRunResult
+from ag2.tools.sandbox import CallbackSandbox, HostCallback
+from ag2.tools.types import FunctionDefinition, FunctionToolSchema
+from test._helpers import ScriptedHuman
+
+
+class Interpreter:
+    """Drive the public callback contract with a scripted program, without executing model code."""
+
+    def __init__(self, program: Callable[[HostCallback], Awaitable[str]]) -> None:
+        self.program = program
+        self.open_calls: list[str | None] = []
+        self.closed = False
+        self.calls: list[tuple[str, Sequence[FunctionDefinition]]] = []
+
+    def __deepcopy__(self, memo: dict[int, object]) -> "Interpreter":
+        return self
+
+    @asynccontextmanager
+    async def open_interpreter(self, context: Context | None = None) -> AsyncGenerator[CallbackSandbox]:
+        assert context is not None
+        self.open_calls.append(context.tool_call_id)
+        try:
+            yield self
+        finally:
+            self.closed = True
+
+    async def run_code_with_callbacks(
+        self, code: str, *, functions: Sequence[FunctionDefinition], callback: HostCallback
+    ) -> CodeRunResult:
+        self.calls.append((code, functions))
+        return CodeRunResult(await self.program(callback), 0)
+
+
+@dataclass
+class Customer:
+    id: int
+
+
+class Order(BaseModel):
+    amount: int
+    currency: str
+    reference: str = ""
+
+
+def code_call(code: str = "await tools.lookup()") -> events.ToolCallEvent:
+    return events.ToolCallEvent("code_mode", arguments=json.dumps({"code": code}))
+
+
+@pytest.mark.asyncio
+class TestCodeModeTool:
+    @pytest.mark.parametrize("observe", [False, True], ids=["ask", "run"])
+    async def test_orders_stay_out_of_model_history(self, observe: bool) -> None:
+        connection = object()
+        calls: list[str] = []
+
+        @tool
+        def lookup(email: str, db: Annotated[object, Inject()]) -> Customer:
+            """Look up a customer."""
+            assert db is connection
+            calls.append(email)
+            return Customer(7)
+
+        @tool
+        async def orders(customer_id: int, limit: Annotated[int, Field(ge=1)] = 10) -> list[Order]:
+            calls.append(str(customer_id))
+            return [
+                Order(amount=1200, currency="EUR", reference="hidden-order"),
+                Order(amount=300, currency="USD"),
+                Order(amount=800, currency="EUR"),
+            ][:limit]
+
+        async def program(callback: HostCallback) -> str:
+            customer = await callback("lookup", {"email": "alice@example.org"})
+            assert customer == {"id": 7}
+            rows = await callback("orders", {"customer_id": customer["id"]})
+            assert isinstance(rows, list)
+            assert all(isinstance(row, dict) for row in rows)
+            parsed = TypeAdapter(list[Order]).validate_python(rows)
+            return str(sum(row.amount for row in parsed if row.currency == "EUR"))
+
+        code = """customer = await tools.lookup(email="alice@example.org")
+rows = await tools.orders(customer_id=customer["id"])
+sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
+        outer = code_call(code)
+        tracking = TrackingConfig(TestConfig(outer, "done", "continued"))
+        environment = Interpreter(program)
+        mode = CodeModeTool(environment, tools=[lookup, orders])
+        agent = Agent("sales", tools=[mode], config=tracking, dependencies={"db": connection})
+        seen: list[events.BaseEvent] = []
+
+        async def capture(event: events.BaseEvent) -> None:
+            seen.append(event)
+
+        if observe:
+            async with agent.run("Total in EUR") as run:
+                run.stream.subscribe(capture)
+                reply = await run.result()
+            children = [e for e in seen if isinstance(e, events.ToolCallEvent) and e.outer_call_id == outer.id]
+            assert [c.name for c in children] == ["lookup", "orders"]
+            results = [e for e in seen if isinstance(e, events.ToolResultEvent) and e.outer_call_id == outer.id]
+            assert [r.parent_id for r in results] == [c.id for c in children]
+            assert "hidden-order" in repr(results)
+        else:
+            reply = await agent.ask("Total in EUR")
+
+        assert environment.calls == [(code, [lookup.schema.function, orders.schema.function])]
+        assert environment.open_calls == [outer.id]
+        assert environment.closed
+        assert reply.body == "done"
+        assert calls == ["alice@example.org", "7"]
+        await reply.ask("Continue")
+        initial, follow_up, continued = tracking.calls
+        [schema] = initial.tools
+        assert isinstance(schema, FunctionToolSchema)
+        description = schema.function.description
+        assert "await tools.lookup(*, email: str)" in description
+        assert "Look up a customer." in description
+        assert "limit: int = 10" in description
+        assert '"minimum": 1' in description
+        assert '"id"' in description
+        assert "db" not in description
+        message = follow_up.messages[-1]
+        assert message == events.ToolResultsEvent([events.ToolResultEvent.from_call(outer, "2000")])
+        for request in (follow_up, continued):
+            assert "hidden-order" not in repr(request.messages)
+
+    async def test_an_explicit_empty_schema_is_distinct_from_an_unknown_result(self) -> None:
+        @tool(output_schema={})
+        def lookup() -> str:
+            return "visible"
+
+        @tool(output_schema=None)
+        def opaque() -> str:
+            return "hidden"
+
+        mode = CodeModeTool(Interpreter(unused_program), tools=[lookup, opaque])
+        tracking = TrackingConfig(TestConfig("done"))
+        await Agent("test", tools=[mode], config=tracking).ask("list tools")
+        [request] = tracking.calls
+        [schema] = request.tools
+        assert isinstance(schema, FunctionToolSchema)
+        description = schema.function.description
+        assert "await tools.lookup()" in description
+        assert "await tools.opaque()" in description
+        assert "Returns: {}" in description
+        assert description.count("Returns:") == 1
+
+    async def test_dual_registration_runs_each_call_once(self) -> None:
+        calls: list[str] = []
+
+        @tool
+        def lookup() -> str:
+            calls.append("lookup")
+            return "found"
+
+        async def program(callback: HostCallback) -> str:
+            assert await callback("lookup", {}) == "found"
+            return "done"
+
+        mode = CodeModeTool(Interpreter(program), tools=[lookup])
+        model = TestConfig(events.ToolCallEvent("lookup"), code_call(), "done")
+        await Agent("test", tools=[lookup, mode], config=model).ask("run")
+        assert calls == ["lookup", "lookup"]
+
+    async def test_only_selected_functions_are_callable(self) -> None:
+        calls: list[str] = []
+
+        @tool
+        def direct() -> None:
+            pytest.fail("The program must not invoke a direct-only tool")
+
+        @tool
+        def lookup() -> str:
+            calls.append("lookup")
+            return "visible"
+
+        async def program(callback: HostCallback) -> str:
+            with pytest.raises(ToolNotFoundError):
+                await callback("direct", {})
+            assert await callback("lookup", {}) == "visible"
+            return "done"
+
+        mode = CodeModeTool(Interpreter(program), tools=[lookup])
+        outer = code_call()
+        config = TrackingConfig(TestConfig(events.ToolCallEvent("lookup"), outer, "done", raise_tool_errors=False))
+        await Agent("test", tools=[mode, direct], config=config).ask("run")
+        _, refused, completed = config.calls
+        failure = refused.messages[-1]
+        assert isinstance(failure, events.ToolResultsEvent)
+        [error] = failure.results
+        assert isinstance(error, events.ToolNotFoundEvent)
+        assert calls == ["lookup"]
+        message = completed.messages[-1]
+        assert message == events.ToolResultsEvent([events.ToolResultEvent.from_call(outer, "done")])
+
+    async def test_program_only_function_keeps_approval_middleware(self) -> None:
+        @tool(middleware=[approval_required(denied_message="denied")])
+        def lookup() -> str:
+            pytest.fail("A refused call cannot execute")
+
+        async def program(callback: HostCallback) -> str:
+            assert await callback("lookup", {}) == "denied"
+            return "done"
+
+        human = ScriptedHuman("n")
+        mode = CodeModeTool(Interpreter(program), tools=[lookup])
+        await Agent("test", tools=[mode], config=TestConfig(code_call(), "done")).ask("run", hitl_hook=human)
+        assert human.questions == 1
+
+    @pytest.mark.parametrize(
+        ("result", "expected"),
+        [
+            (events.TextInput("text"), "text"),
+            (events.DataInput({"rows": [0, False, None]}), {"rows": [0, False, None]}),
+            (events.ToolResult(events.DataInput(0)), 0),
+        ],
+    )
+    async def test_returns_a_single_json_value(
+        self, result: events.Input | events.ToolResult, expected: JsonValue
+    ) -> None:
+        def lookup() -> object:
+            return result
+
+        async def program(callback: HostCallback) -> str:
+            assert await callback("lookup", {}) == expected
+            return "done"
+
+        mode = CodeModeTool(Interpreter(program), tools=[lookup])
+        await Agent("test", tools=[mode], config=TestConfig(code_call(), "done")).ask("run")
+
+    @pytest.mark.parametrize(
+        "result",
+        [events.ToolResult("one", "two"), events.ToolResult(events.ImageInput("https://example.org/photo.png"))],
+    )
+    async def test_rejects_multipart_and_media(self, result: events.ToolResult) -> None:
+        def lookup() -> events.ToolResult:
+            return result
+
+        async def program(callback: HostCallback) -> str:
+            with pytest.raises(TypeError, match="single text or data"):
+                await callback("lookup", {})
+            return "done"
+
+        mode = CodeModeTool(Interpreter(program), tools=[lookup])
+        await Agent("test", tools=[mode], config=TestConfig(code_call(), "done")).ask("run")
+
+    async def test_declared_tool_error_is_catchable(self) -> None:
+        @tool
+        def lookup() -> None:
+            raise ValueError("unknown customer")
+
+        async def program(callback: HostCallback) -> str:
+            with pytest.raises(ValueError, match="unknown customer"):
+                await callback("lookup", {})
+            return "recovered"
+
+        mode = CodeModeTool(Interpreter(program), tools=[lookup])
+        await Agent("test", tools=[mode], config=TestConfig(code_call(), "done")).ask("run")
+
+    async def test_non_finite_data_is_not_json(self) -> None:
+        def lookup() -> float:
+            return float("inf")
+
+        async def program(callback: HostCallback) -> str:
+            with pytest.raises(ValueError, match="JSON"):
+                await callback("lookup", {})
+            return "done"
+
+        mode = CodeModeTool(Interpreter(program), tools=[lookup])
+        await Agent("test", tools=[mode], config=TestConfig(code_call(), "done")).ask("run")
+
+    @pytest.mark.parametrize("final", [False, True])
+    async def test_callback_expires_and_session_closes(self, final: bool) -> None:
+        retained: list[HostCallback] = []
+
+        @tool
+        def lookup() -> events.ToolResult:
+            return events.ToolResult("finished", final=final)
+
+        async def program(callback: HostCallback) -> str:
+            retained.append(callback)
+            await callback("lookup", {})
+            assert not final
+            return "done"
+
+        environment = Interpreter(program)
+        mode = CodeModeTool(environment, tools=[lookup])
+        tracking = TrackingConfig(TestConfig(code_call(), "answered"))
+        reply = await Agent("test", tools=[mode], config=tracking).ask("run")
+        assert reply.body == ("finished" if final else "answered")
+        assert len(tracking.calls) == (1 if final else 2)
+        assert environment.closed
+        [callback] = retained
+        with pytest.raises(RuntimeError, match="closed"):
+            await callback("lookup", {})
+
+    async def test_failure_closes_the_interpreter(self) -> None:
+        async def program(callback: HostCallback) -> str:
+            raise ValueError("invalid code")
+
+        environment = Interpreter(program)
+        mode = CodeModeTool(environment, tools=[])
+        agent = Agent("test", tools=[mode], config=TestConfig(code_call("invalid")))
+        with pytest.raises(ValueError, match="invalid code"):
+            await agent.ask("run")
+        assert environment.closed
+
+    async def test_cancellation_expires_the_callback(self) -> None:
+        started = asyncio.Event()
+        retained: list[HostCallback] = []
+
+        async def lookup() -> None:
+            started.set()
+            await asyncio.Event().wait()
+
+        async def program(callback: HostCallback) -> str:
+            retained.append(callback)
+            await callback("lookup", {})
+            pytest.fail("Cancelled programs cannot continue")
+
+        environment = Interpreter(program)
+        mode = CodeModeTool(environment, tools=[lookup])
+        agent = Agent("test", tools=[mode], config=TestConfig(code_call()))
+        async with asyncio.timeout(5):
+            task = asyncio.create_task(agent.ask("run"))
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert environment.closed
+        [callback] = retained
+        with pytest.raises(RuntimeError, match="closed"):
+            await callback("lookup", {})
+
+
+async def unused_program(callback: HostCallback) -> str:
+    pytest.fail("No code should run")
+
+
+class TestCodeModeCatalog:
+    def test_command_only_environment_is_rejected(self) -> None:
+        with pytest.raises(TypeError, match="CallbackSandbox"):
+            CodeModeTool(LocalEnvironment(), tools=[])  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("name", ["class", "find-order", "_hidden", "code_mode"])
+    def test_invalid_method(self, name: str) -> None:
+        @tool(name=name)
+        def lookup() -> None: ...
+
+        with pytest.raises(ValueError, match=name):
+            CodeModeTool(Interpreter(unused_program), tools=[lookup])
+
+    def test_rejects_provider_tools(self) -> None:
+        with pytest.raises(TypeError, match="host function"):
+            CodeModeTool(Interpreter(unused_program), tools=[WebSearchTool()])  # type: ignore[list-item]
+
+    @pytest.mark.asyncio
+    async def test_ambiguous_registration_cannot_grant_access(self) -> None:
+        @tool
+        def lookup() -> str:
+            return "original"
+
+        @tool(name="lookup")
+        def other() -> str:
+            return "other"
+
+        mode = CodeModeTool(Interpreter(unused_program), tools=[lookup])
+        agent = Agent("test", tools=[mode, other], config=TestConfig(code_call()))
+        with pytest.raises(ValueError, match="lookup"):
+            await agent.ask("run")
