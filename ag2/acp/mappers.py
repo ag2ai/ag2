@@ -371,8 +371,20 @@ def _token_usage_update(event: UsageEvent) -> schema.SessionUpdateTokenUsage | N
             return None  # ACP requires a total. A single part isn't enough to infer one.
         total = prompt + completion
 
-    # ACP requires the two parts to sum to the total when both are present.
     total = max(total, (prompt or 0) + (completion or 0))
+    # A breakdown is optional, not evidence of additional spend. Reject only
+    # the inconsistent side when its parent (or the remaining total) is known.
+    read = _token_count(usage.cache_read_input_tokens)
+    write = _token_count(usage.cache_creation_input_tokens)
+    thinking = _token_count(usage.thinking_tokens)
+    if (read or 0) + (write or 0) > (prompt if prompt is not None else total - (completion or 0)):
+        read = write = None
+    if (thinking or 0) > (completion if completion is not None else total - (prompt or 0)):
+        thinking = None
+    if prompt is None and completion is None and (read or 0) + (write or 0) + (thinking or 0) > total:
+        read = write = thinking = None  # Neither breakdown can be trusted over the other.
+
+    # ACP requires the two parts to sum to the total when both are present.
     if prompt is not None and completion is not None and total > prompt + completion:
         prompt = completion = None
 
@@ -382,9 +394,9 @@ def _token_usage_update(event: UsageEvent) -> schema.SessionUpdateTokenUsage | N
             total_tokens=total,
             input_tokens=prompt,
             output_tokens=completion,
-            cached_read_tokens=_token_count(usage.cache_read_input_tokens),
-            cached_write_tokens=_token_count(usage.cache_creation_input_tokens),
-            thought_tokens=_token_count(usage.thinking_tokens),
+            cached_read_tokens=read,
+            cached_write_tokens=write,
+            thought_tokens=thinking,
         ),
     )
 

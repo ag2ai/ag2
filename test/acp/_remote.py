@@ -6,16 +6,24 @@
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from functools import partial
 from typing import cast
 
 import acp
 import uvicorn
 from acp.core import AgentSideConnection
 from acp.http.asgi import create_asgi_app
+from acp.http.protocol import SESSION_ID_HEADER
 from starlette.datastructures import Headers
-from starlette.types import Receive, Scope, Send
+from starlette.types import Message, Receive, Scope, Send
 
 from ag2.acp.testing import ACPTurn, FakeACPConnection
+from ag2.testing import Gate
+
+
+async def _after_ack(gate: Gate, send: Send, message: Message) -> None:
+    await gate.pause()
+    await send(message)
 
 
 class ScriptedServer:
@@ -25,6 +33,7 @@ class ScriptedServer:
         self.turns = turns
         self.connection: AgentSideConnection | None = None
         self.requests: list[Headers] = []
+        self.post_ack: Gate | None = None
         self.app = create_asgi_app(self._agent)
 
     def _agent(self, conn: AgentSideConnection) -> acp.Agent:
@@ -35,7 +44,12 @@ class ScriptedServer:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] in ("http", "websocket"):
-            self.requests.append(Headers(scope=scope))
+            headers = Headers(scope=scope)
+            self.requests.append(headers)
+            # Delay only the session POST acknowledgement, not its delivery to
+            # the SDK or the independent stream carrying the prompt response.
+            if self.post_ack is not None and scope.get("method") == "POST" and SESSION_ID_HEADER in headers:
+                send = partial(_after_ack, self.post_ack, send)
         await self.app(scope, receive, send)
 
 

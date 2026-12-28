@@ -19,6 +19,7 @@ from ag2.acp.sessions import SessionStore
 from ag2.acp.testing import RecordingClient, connect, duplex_acp_config, tool_call_text
 from ag2.acp.types import ContentBlock, McpServer, SessionUpdate
 from ag2.events import (
+    ChildEvent,
     ModelMessage,
     ModelMessageChunk,
     ModelRequest,
@@ -265,6 +266,17 @@ class TestTokenUsage:
                 model="answer", usage=schema.Usage(input_tokens=3, output_tokens=2, total_tokens=5)
             ),
         ]
+
+    async def test_two_observations_of_one_source_count_once(self) -> None:
+        source = UsageEvent(Usage(total_tokens=7), model="worker")
+        observation = ChildEvent(
+            inner=source, task_id="child", path=("child",), agent_name="worker", origin_event_id=source.event_id
+        )
+        server = ACPAgent(_agent(observation, observation, "done"))
+        async with duplex_acp_config(server.bind) as cfg:
+            reply = await Agent("caller", config=cfg).ask("go")
+
+        assert reply.response.usage == Usage(total_tokens=7)
 
     async def test_ag2_client_receives_each_model_call_including_delegation_once(self) -> None:
         worker = Agent("worker", config=TestConfig(ModelResponse(ModelMessage("ok"), usage=Usage(total_tokens=7))))

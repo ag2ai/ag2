@@ -208,6 +208,35 @@ class TestEventToSessionUpdate:
         assert event_to_session_update(UsageEvent(usage)) == schema.SessionUpdateTokenUsage(usage=expected)
 
     @pytest.mark.parametrize(
+        ("usage", "expected"),
+        [
+            (
+                Usage(
+                    prompt_tokens=3,
+                    completion_tokens=2,
+                    cache_read_input_tokens=2,
+                    cache_creation_input_tokens=2,
+                    thinking_tokens=1,
+                ),
+                schema.Usage(total_tokens=5, input_tokens=3, output_tokens=2, thought_tokens=1),
+            ),
+            (
+                Usage(prompt_tokens=3, completion_tokens=2, cache_read_input_tokens=1, thinking_tokens=5),
+                schema.Usage(total_tokens=5, input_tokens=3, output_tokens=2, cached_read_tokens=1),
+            ),
+            (
+                Usage(total_tokens=5, completion_tokens=2, cache_read_input_tokens=4),
+                schema.Usage(total_tokens=5, output_tokens=2),
+            ),
+            (Usage(total_tokens=5, cache_read_input_tokens=3, thinking_tokens=4), schema.Usage(total_tokens=5)),
+        ],
+    )
+    def test_inconsistent_breakdowns_cannot_inflate_the_receivers_total(
+        self, usage: Usage, expected: schema.Usage
+    ) -> None:
+        assert event_to_session_update(UsageEvent(usage)) == schema.SessionUpdateTokenUsage(usage=expected)
+
+    @pytest.mark.parametrize(
         "usage", [Usage(), Usage(prompt_tokens=3), Usage(total_tokens=1.5), Usage(total_tokens=-1)]
     )
     def test_no_token_update_without_a_reliable_total(self, usage: Usage) -> None:

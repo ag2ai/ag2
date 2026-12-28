@@ -22,7 +22,7 @@ import asyncio
 import logging
 import weakref
 from asyncio.subprocess import Process
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Coroutine, Iterable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -32,7 +32,7 @@ from fast_depends.library.serializer import SerializerProto
 
 from ag2.context import ConversationContext
 from ag2.events import BaseEvent
-from ag2.events.types import ModelMessage, ModelResponse, Usage
+from ag2.events.types import ModelMessage, ModelResponse
 from ag2.response import ResponseProto
 from ag2.tools.final import FunctionToolSchema
 from ag2.tools.schemas import ToolSchema
@@ -45,10 +45,13 @@ from .tool_gateway import GATEWAY_SERVER_NAME, ToolGateway, partition_tools
 from .transport import ACPTransportError
 
 if TYPE_CHECKING:
+    from acp.core import ClientSideConnection
+
     from ag2.hitl import ElicitationPolicy
 
-    from .bridge import BridgeState
+    from .bridge import ACPBridge, BridgeState
     from .config import ACPConfig
+    from .types import ContentBlock
 
 logger = logging.getLogger(__name__)
 
@@ -211,24 +214,8 @@ class ACPClient:
 
         blocks, new_count = new_prompt_blocks(messages, session.sent_count, session.prompt_capabilities)
 
-        async def _run_turn() -> schema.PromptResponse:
-            state.start_usage(session_id)
-            try:
-                # ACP 0.11 dropped PromptRequest.message_id; extra kwargs would only
-                # end up in the request's `_meta`, so send none.
-                return await conn.prompt(
-                    prompt=blocks or [text_block("")],
-                    session_id=session_id,
-                )
-            except self.config._transport_errors as e:
-                # A connection that dropped mid-turn must not read as an agent
-                # with nothing to say; name the transport and fail the turn.
-                raise ACPTransportError(self.config._transport_label, e) from e
-            finally:
-                state.usage_session_id = None
-
         try:
-            timed_out, response = await self._drive_turn(session, _run_turn, state)
+            timed_out, response = await self._drive_turn(session, self._prompt(conn, bridge, session_id, blocks), state)
         except ACPTransportError:
             # The connection is gone, so the session it carried is gone too:
             # drop it rather than leaving a started session with a dead
@@ -239,12 +226,8 @@ class ACPClient:
             await session.close()
             raise
 
-        # The turn is read out below without waiting on anything: since SDK 0.12.1
-        # `conn.prompt` itself does not return until every `session/update` handler
-        # this session has in flight has returned, so the response arriving means
-        # the tail has landed. A wedged handler therefore holds up the prompt, and
-        # is bounded by `turn_timeout` — the same ceiling as a wedged agent. Order
-        # among those handlers is AG2's own doing; see `dispatch`.
+        # The SDK drains in-flight updates before returning. A wedged handler
+        # can time out even after the bridge has seen the RPC response.
         if response is not None:
             session.sent_count = new_count
 
@@ -287,17 +270,26 @@ class ACPClient:
 
         return ModelResponse(
             message=reply,
-            usage=state.turn_usage if response is not None else Usage(),
+            usage=bridge.turn_usage,
             files=state.turn_files,
             finish_reason=finish_reason,
             provider="acp",
             model=model,
         )
 
+    async def _prompt(
+        self, conn: "ClientSideConnection", bridge: "ACPBridge", session_id: str, blocks: "list[ContentBlock]"
+    ) -> schema.PromptResponse:
+        with bridge.track_usage(session_id):
+            try:
+                return await conn.prompt(prompt=blocks or [text_block("")], session_id=session_id)
+            except self.config._transport_errors as e:
+                raise ACPTransportError(self.config._transport_label, e) from e
+
     async def _drive_turn(
         self,
         session: ACPSession,
-        run_turn: "Callable[[], Awaitable[schema.PromptResponse]]",
+        run_turn: Coroutine[Any, Any, schema.PromptResponse],
         state: "BridgeState",
     ) -> "tuple[bool, schema.PromptResponse | None]":
         """Run one prompt turn, stopping early on the deadline or a dead channel.
@@ -318,7 +310,7 @@ class ACPClient:
         # Prefer cooperative cancellation: signal session/cancel and let the
         # agent return the in-flight prompt with stop_reason="cancelled".
         # Cancelling the coroutine outright would corrupt the JSON-RPC stream.
-        task = asyncio.ensure_future(run_turn())
+        task = asyncio.create_task(run_turn)
         stopped = asyncio.ensure_future(state.channel_failed.wait())
         try:
             done, _ = await asyncio.wait(

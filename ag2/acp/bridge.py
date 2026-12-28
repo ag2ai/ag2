@@ -12,8 +12,10 @@ in a concrete :class:`ACPBridge` (an ``acp.Client``) — the object passed to
 import asyncio
 import os
 import signal
-from collections.abc import Awaitable
-from typing import TYPE_CHECKING, Any
+from collections.abc import Awaitable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any, overload
 
 import acp
 from acp import schema
@@ -31,6 +33,8 @@ from .permissions import resolve_permission_option_id
 from .types import SessionUpdate
 
 if TYPE_CHECKING:
+    from acp._transport import Transport
+
     from ag2.context import ConversationContext
 
     from .config import ACPConfig
@@ -162,10 +166,6 @@ class BridgeState:
         self._turn_messages: list[str] = []
         self._current_message_id: str | None = None
         self._turn_files: list[BinaryResult] = []
-        self.usage_session_id: str | None = None
-        self._token_usage = Usage()
-        self._prompt_id: int | str | None = None
-        self._usage_at_response: dict[int | str, Usage] = {}
         self._turn_worked = False
         # Set when a tool served over the gateway asked a human and could not
         # reach one. The gateway runs each ``tools/call`` on the HTTP server's
@@ -182,45 +182,9 @@ class BridgeState:
         self._turn_messages = []
         self._current_message_id = None
         self._turn_files = []
-        self._prompt_id = None
-        self._usage_at_response.clear()
         self._turn_worked = False
         self.channel_failure = None
         self.channel_failed.clear()
-
-    def start_usage(self, session_id: str) -> None:
-        self.usage_session_id = session_id
-        self._token_usage = Usage()
-
-    def record_usage(self, session_id: str, usage: schema.Usage) -> None:
-        if session_id == self.usage_session_id:
-            self._token_usage += map_usage(usage)
-
-    def observe_prompt(self, event: StreamEvent) -> Awaitable[None] | None:
-        """Capture usage at the wire response, before prompt() drains slow chunk handlers."""
-        message = event.message
-        request_id = message.get("id")
-        if self.usage_session_id is None or not isinstance(request_id, int | str) or isinstance(request_id, bool):
-            return None
-        if event.direction == StreamDirection.OUTGOING:
-            if message.get("method") == AGENT_METHODS["session_prompt"]:
-                self._prompt_id = request_id
-        elif "method" not in message and "result" in message:
-            # The SDK schedules async observers and notifications in wire order.
-            # A synchronous snapshot could miss updates buffered with the response.
-            return self._snapshot_usage(request_id)
-        return None
-
-    async def _snapshot_usage(self, request_id: int | str) -> None:
-        # HTTP can deliver the SSE response before the outgoing POST observer
-        # knows the request ID. Match it only once prompt() has returned.
-        self._usage_at_response.setdefault(request_id, self._token_usage)
-
-    @property
-    def turn_usage(self) -> Usage:
-        if self._prompt_id is None:  # In-process connections have no wire observer.
-            return self._token_usage
-        return self._usage_at_response.get(self._prompt_id, self._token_usage)
 
     def fail_channel(self, error: "HumanInputError") -> None:
         """Record that this turn's human-input channel failed, and stop the turn.
@@ -328,16 +292,73 @@ class BridgeState:
         return await resolve_elicitation_response(self.config.elicitation_policy, message, mode, self.context)
 
 
+class _PromptUsage:
+    """Counts for one prompt, including its response while the SDK drains chunk handlers."""
+
+    def __init__(self, session_id: str) -> None:
+        self.session_id = session_id
+        self.total = Usage()
+        self.request_id: int | str | None = None
+        self._responses: dict[int | str, Usage] = {}
+
+    async def snapshot(self, request_id: int | str) -> None:
+        # The SDK queues this coroutine after earlier notification handlers, even
+        # when it reads them in one batch. HTTP may acknowledge the POST (and
+        # expose its request ID) only *after* the SSE response has arrived.
+        self._responses.setdefault(request_id, self.total)
+
+    def result(self, *, completed: bool) -> Usage:
+        if self.request_id is not None and self.request_id in self._responses:
+            return self._responses[self.request_id]
+        # Direct, in-process connections have no observer. Never charge a
+        # partial turn on a hard stop without a matching response.
+        return self.total if completed else Usage()
+
+
 class ACPBridge(acp.Client):
     """Concrete ``acp.Client`` that routes ACP callbacks into a ``BridgeState``."""
 
     def __init__(self, state: BridgeState) -> None:
         self.state = state
+        self.turn_usage = Usage()
+        self._active: _PromptUsage | None = None
+        self._at_receipt: ContextVar[_PromptUsage | None] = ContextVar("acp_prompt_at_receipt")
+
+    @contextmanager
+    def track_usage(self, session_id: str) -> Generator[None]:
+        prompt = self._active = _PromptUsage(session_id)
+        completed = False
+        try:
+            yield
+            completed = True
+        finally:
+            self._active = None
+            self.turn_usage = prompt.result(completed=completed)
+
+    def observe_prompt(self, event: StreamEvent) -> Awaitable[None] | None:
+        message = event.message
+        if event.direction == StreamDirection.INCOMING and message.get("method") == CLIENT_METHODS["session_update"]:
+            # The SDK calls us synchronously before creating the notification task.
+            # That task inherits this context, even if a new prompt starts before
+            # it runs. Leave decoding and validation to the SDK's typed handler.
+            self._at_receipt.set(self._active)
+            return None
+        request_id = message.get("id")
+        if self._active is None or not isinstance(request_id, int | str) or isinstance(request_id, bool):
+            return None
+        if event.direction == StreamDirection.OUTGOING:
+            if message.get("method") == AGENT_METHODS["session_prompt"]:
+                self._active.request_id = request_id
+        elif "method" not in message and "result" in message:
+            return self._active.snapshot(request_id)
+        return None
 
     async def session_update(self, session_id: str, update: SessionUpdate, **kwargs: Any) -> None:
         if isinstance(update, schema.SessionUpdateTokenUsage):
-            # Account before any await, in wire order with the response observer.
-            self.state.record_usage(session_id, update.usage)
+            # Direct in-process calls have no receive loop or observer.
+            prompt = self._at_receipt.get(self._active)
+            if prompt is not None and prompt is self._active and session_id == prompt.session_id:
+                prompt.total += map_usage(update.usage)
             return
         # Serialized: the SDK spawns a task per notification, so without this the
         # handlers can interleave and chunks land out of order (see `dispatch`).
@@ -476,14 +497,26 @@ class ACPBridge(acp.Client):
         """Ignore unsupported extension notifications."""
 
 
-def connect_client(client: acp.Client, writer: Any, reader: asyncio.StreamReader | None = None) -> ClientSideConnection:
+@overload
+def connect_client(
+    client: acp.Client, writer: asyncio.StreamWriter, reader: asyncio.StreamReader
+) -> ClientSideConnection: ...
+
+
+@overload
+def connect_client(client: acp.Client, writer: "Transport") -> ClientSideConnection: ...
+
+
+def connect_client(
+    client: acp.Client, writer: "asyncio.StreamWriter | Transport", reader: asyncio.StreamReader | None = None
+) -> ClientSideConnection:
     """Keep prompt accounting and the unstable elicitation routes identical across transports."""
     return acp.connect_to_agent(
         client,
         writer,
         reader,
         use_unstable_protocol=True,
-        observers=[client.state.observe_prompt] if isinstance(client, ACPBridge) else [],
+        observers=[client.observe_prompt] if isinstance(client, ACPBridge) else [],
     )
 
 

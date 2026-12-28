@@ -15,19 +15,22 @@ this passes every notification through the SDK's real dispatch queue.
 """
 
 import asyncio
+from collections.abc import Callable
 from functools import partial
-from typing import Any
+from typing import Any, cast
 
 import acp
 import pytest
 from acp import schema
-from acp.connection import StreamDirection, StreamEvent
+from acp._transport import memory_transport_pair
+from acp.core import AgentSideConnection
 
-from ag2 import Agent
+from ag2 import Agent, MemoryStream
 from ag2.acp import ACPConfig
-from ag2.acp.bridge import make_bridge
+from ag2.acp.bridge import connect_client, make_bridge
 from ag2.acp.testing import FAKE_SESSION_ID, ACPTurn, FakeACPConnection, duplex_acp_config
 from ag2.events import ModelMessageChunk, Usage
+from ag2.testing import Gate
 
 # Enough that unserialized handlers cannot plausibly stay in order by luck, and
 # small enough to stay fast.
@@ -86,20 +89,42 @@ async def test_only_token_usage_updates_count(update_total: int | None, caplog: 
 
 
 @pytest.mark.asyncio
-async def test_usage_stops_at_response_even_when_the_sdk_reports_the_request_later() -> None:
-    # HTTP can deliver the SSE response before the POST acknowledgement.
-    bridge = make_bridge(ACPConfig())
-    bridge.state.start_usage(FAKE_SESSION_ID)
-    await bridge.session_update(FAKE_SESSION_ID, schema.SessionUpdateTokenUsage(usage=schema.Usage(total_tokens=8)))
-    response = StreamEvent(StreamDirection.INCOMING, {"id": 1, "result": {"stopReason": "end_turn"}})
-    snapshot = bridge.state.observe_prompt(response)
-    assert snapshot is not None
-    await snapshot
+class TestPromptUsageWindow:
+    async def test_idle_update_queued_before_prompt_is_not_charged(self) -> None:
+        bridge = make_bridge(ACPConfig())
+        client_stream, agent_stream = memory_transport_pair()
+        turn = ACPTurn(usage=schema.Usage(total_tokens=8))
+        factory = cast(Callable[[AgentSideConnection], acp.Agent], partial(FakeACPConnection, turns=iter([turn])))
+        async with (
+            AgentSideConnection(factory, agent_stream) as agent,
+            connect_client(bridge, client_stream) as client,
+        ):
+            await client.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await client.new_session(cwd="/tmp")
+            await agent.session_update(
+                session.session_id, schema.SessionUpdateTokenUsage(usage=schema.Usage(total_tokens=100))
+            )
+            # Give the SDK receiver one turn to queue the idle notification's handler.
+            await asyncio.sleep(0)
+            with bridge.track_usage(session.session_id):
+                await client.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(text="hello")])
 
-    await bridge.session_update(FAKE_SESSION_ID, schema.SessionUpdateTokenUsage(usage=schema.Usage(total_tokens=100)))
-    bridge.state.observe_prompt(StreamEvent(StreamDirection.OUTGOING, {"id": 1, "method": "session/prompt"}))
+        assert bridge.turn_usage == Usage(total_tokens=8)
 
-    assert bridge.state.turn_usage == Usage(total_tokens=8)
+    async def test_timeout_draining_chunks_preserves_the_received_response_usage(self) -> None:
+        stream = MemoryStream()
+        delivery = Gate()
+        stream.where(ModelMessageChunk).subscribe(delivery.pause)
+        turn = ACPTurn(updates=[_chunk("done")], usage=schema.Usage(total_tokens=8))
+        async with duplex_acp_config(
+            partial(FakeACPConnection, turns=iter([turn])), turn_timeout=0.3, cancel_timeout=0.1
+        ) as cfg:
+            reply = await Agent("acp", config=cfg).ask("hello", stream=stream)
+
+        assert delivery.cancelled
+        assert reply.response.finish_reason == "timeout"
+        assert reply.response.usage == Usage(total_tokens=8)
+        assert (await reply.usage()).total == Usage(total_tokens=8)
 
 
 async def _hang_after_partial_reply(conn: acp.Client) -> None:
@@ -135,7 +160,8 @@ async def test_every_streamed_chunk_reaches_the_reply_in_order() -> None:
         reply = await Agent("acp", config=cfg).ask("stream")
 
     [caps] = calls
-    assert caps is not None and caps.session is not None and caps.session.token_usage is not None
+    assert caps is not None
+    assert caps.session == schema.ClientSessionCapabilities(token_usage=schema.TokenUsageCapabilities())
     assert reply.body == EXPECTED
     assert reply.response.usage == Usage(total_tokens=42)
 
