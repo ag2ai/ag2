@@ -21,8 +21,11 @@ from typing import Any
 import acp
 import pytest
 from acp import schema
+from acp.connection import StreamDirection, StreamEvent
 
 from ag2 import Agent
+from ag2.acp import ACPConfig
+from ag2.acp.bridge import make_bridge
 from ag2.acp.testing import FAKE_SESSION_ID, ACPTurn, FakeACPConnection, duplex_acp_config
 from ag2.events import ModelMessageChunk, Usage
 
@@ -80,6 +83,23 @@ async def test_only_token_usage_updates_count(update_total: int | None, caplog: 
 
     assert reply.response.usage == Usage(total_tokens=update_total)
     assert not any("usage" in message.lower() for message in caplog.messages)
+
+
+@pytest.mark.asyncio
+async def test_usage_stops_at_response_even_when_the_sdk_reports_the_request_later() -> None:
+    # HTTP can deliver the SSE response before the POST acknowledgement.
+    bridge = make_bridge(ACPConfig())
+    bridge.state.start_usage(FAKE_SESSION_ID)
+    await bridge.session_update(FAKE_SESSION_ID, schema.SessionUpdateTokenUsage(usage=schema.Usage(total_tokens=8)))
+    response = StreamEvent(StreamDirection.INCOMING, {"id": 1, "result": {"stopReason": "end_turn"}})
+    snapshot = bridge.state.observe_prompt(response)
+    assert snapshot is not None
+    await snapshot
+
+    await bridge.session_update(FAKE_SESSION_ID, schema.SessionUpdateTokenUsage(usage=schema.Usage(total_tokens=100)))
+    bridge.state.observe_prompt(StreamEvent(StreamDirection.OUTGOING, {"id": 1, "method": "session/prompt"}))
+
+    assert bridge.state.turn_usage == Usage(total_tokens=8)
 
 
 async def _hang_after_partial_reply(conn: acp.Client) -> None:
