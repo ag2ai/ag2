@@ -287,3 +287,55 @@ For persistent container backends, a single `CodeEnvironment` instance reuses th
 | After `await env.aclose()` or process exit | no — sandbox is deleted |
 
 For most chat-style agents, instantiate one `CodeEnvironment` per agent (or per conversation) so state is scoped the way you'd expect. The first tool call pays the sandbox-creation round-trip; subsequent calls reuse it.
+
+## Call host functions from Python
+
+Use `#!python CodeModeTool` when one operation needs the result of another. The model writes a Python program and receives its output. AG2 runs each selected function on the host with the current dependencies, middleware and approval policy. Observers can follow the nested calls by their `outer_call_id`. Intermediate tool results stay out of subsequent model requests unless the program includes them in its output.
+
+The example uses a callback-capable build of `#!python MontyEnvironment` from [ag2-extensions](https://github.com/ag2ai/ag2-extensions). It requires call scope. Check that the environment implements `#!python CallbackSandbox.run_code_with_callbacks` on the session opened by `#!python open_interpreter(context)`. Ordinary code execution alone is insufficient.
+
+```python linenums="1"
+import asyncio
+import json
+
+from ag2 import Agent, tool
+from ag2.events import ToolCallEvent, ToolResultEvent, ToolResultsEvent
+from ag2.testing import TestConfig, TrackingConfig
+from ag2.tools import CodeModeTool
+from ag2_extensions.monty import MontyEnvironment
+
+@tool
+def lookup(email: str) -> dict[str, int]:
+    """Look up a customer by email."""
+    return {"id": 7}
+
+@tool
+async def orders(customer_id: int) -> list[dict[str, int | str]]:
+    """List a customer's paid orders in cents."""
+    return [
+        {"amount": 1200, "currency": "EUR"},
+        {"amount": 300, "currency": "USD"},
+        {"amount": 800, "currency": "EUR"},
+    ]
+
+async def main():
+    code = """customer = await tools.lookup(email="alice@example.org")
+rows = await tools.orders(customer_id=customer["id"])
+sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
+    call = ToolCallEvent("code_mode", arguments=json.dumps({"code": code}))
+    config = TrackingConfig(TestConfig(call, "The total is 20 EUR."))
+    async with MontyEnvironment() as env:
+        mode = CodeModeTool(env, tools=[lookup, orders])
+        agent = Agent("sales", tools=[mode], config=config)
+        await agent.ask("Total Alice's paid orders in EUR")
+
+    initial, follow_up = config.calls
+    assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, "2000")])
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+The first request describes both functions, their keyword arguments and any known result schemas. Use `#!python await` for both sync and async functions. Passing a function to `#!python CodeModeTool` makes it available inside the program. To let the model also call it directly, add the same decorated function to the agent's `tools` list.
+
+A callback returns one text or JSON-compatible data part. Multipart and media results raise an error. Each program gets a fresh callback that expires when execution ends. Set `#!python timeout=` on `#!python CodeModeTool` for a deadline covering the program and its host calls. Cancellation cannot undo host operations that have already run.
