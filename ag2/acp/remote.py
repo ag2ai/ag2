@@ -22,6 +22,7 @@ for a WebSocket stack. A broken install surfaces on
 ``from ag2.acp import ACPRemoteConfig`` with that install hint.
 """
 
+import asyncio
 import json
 from asyncio.subprocess import Process
 from collections.abc import AsyncGenerator, Mapping
@@ -166,7 +167,9 @@ async def _prompt_trace(state: BridgeState, event: str, info: object) -> None:
     # connection. Start at the body write, not the POST acknowledgement:
     # the prompt response itself can arrive over SSE before that ack.
     if event.endswith(".send_request_body.started") and state.usage_session_id is not None:
-        state.start_usage(state.usage_session_id)
+        # The SDK queues a task per notification. Queue the reset behind any
+        # already received idle updates, but ahead of updates for this POST.
+        asyncio.get_running_loop().call_soon(state.reset_usage)
 
 
 @asynccontextmanager

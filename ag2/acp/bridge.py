@@ -190,6 +190,9 @@ class BridgeState:
 
     def start_usage(self, session_id: str) -> None:
         self.usage_session_id = session_id
+        self.reset_usage()
+
+    def reset_usage(self) -> None:
         self._token_usage = Usage()
 
     def record_usage(self, session_id: str, usage: schema.Usage) -> None:
