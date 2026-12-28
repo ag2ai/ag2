@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 
 from ag2.annotations import Context
 
-from .builtin.tool_search import ToolSearchTool
+from .builtin.tool_search import ToolSearchTool, ToolSearchToolSchema
 from .code.mode import CodeModeTool
 from .final import FunctionToolSchema, Toolkit
 from .schemas import ToolSchema
@@ -69,7 +69,13 @@ async def resolve_tools(tools: Iterable[Tool], context: Context) -> ResolvedTool
     resolved = [pruned for tool in declared if (pruned := _prune(tool, keep, targets)) is not None]
 
     schemas = [schema for tool in resolved for schema in await tool.schemas(context)]
-    known_tools = {s.function.name if isinstance(s, FunctionToolSchema) else s.type for s in schemas}
+    # Tool search is a provider signal, not a local subscriber for an
+    # ordinary function call named "tool_search".
+    known_tools = {
+        s.function.name if isinstance(s, FunctionToolSchema) else s.type
+        for s in schemas
+        if not isinstance(s, ToolSearchToolSchema)
+    }
     return ResolvedTools(resolved, schemas, known_tools, targets)
 
 
@@ -139,7 +145,7 @@ def _select(leaves: list[_Leaf]) -> tuple[list[bool], dict[str, tuple[object, ..
         # direct registration, whichever path appeared first.
         if len(rivals) == 1 and (leaf.program_only or rivals[0].program_only):
             rival = rivals[0]
-            if leaf.tool._registration_key is rival.tool._registration_key:
+            if leaf.tool._registration_key == rival.tool._registration_key:
                 if leaf.program_only:
                     continue
                 kept.remove(rival)

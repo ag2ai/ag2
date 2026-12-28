@@ -321,9 +321,17 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
             await callback("lookup", {})
 
 
+@dataclass
+class Store:
+    def lookup(self) -> str:
+        return "found"
+
+
 @pytest.mark.asyncio
 class TestCodeModeRegistration:
     async def test_direct_override_does_not_inherit_program_access(self) -> None:
+        calls: list[str] = []
+
         @tool
         def lookup() -> str:
             pytest.fail("The original declaration lost precedence")
@@ -332,14 +340,21 @@ class TestCodeModeRegistration:
         def replacement() -> str:
             pytest.fail("The direct override has no program access")
 
+        @tool
+        def orders() -> str:
+            calls.append("orders")
+            return "paid"
+
         async def program(callback: HostCallback) -> str:
             with pytest.raises(ToolNotFoundError):
                 await callback("lookup", {})
-            return "blocked"
+            assert await callback("orders", {}) == "paid"
+            return "done"
 
         environment = Interpreter(program)
-        mode = CodeModeTool(environment, tools=[lookup])
-        model = TrackingConfig(TestConfig(code_call(), "done"))
+        mode = CodeModeTool(environment, tools=[lookup, orders])
+        code = "await tools.orders()"
+        model = TrackingConfig(TestConfig(code_call(code), "done"))
         await Agent("test", tools=[mode, replacement], config=model).ask("run")
 
         initial, _ = model.calls
@@ -347,8 +362,10 @@ class TestCodeModeRegistration:
         assert direct == replacement.schema
         assert isinstance(outer, FunctionToolSchema)
         description = outer.function.description
-        assert "tools." not in description
-        assert environment.calls == [("await tools.lookup()", [])]
+        assert "tools.lookup(" not in description
+        assert "tools.orders()" in description
+        assert environment.calls == [(code, [orders.schema.function])]
+        assert calls == ["orders"]
 
     @pytest.mark.parametrize("rival", ["earlier_local", "earlier_client", "later_client"])
     async def test_losing_direct_tool_cannot_expose_a_program_method(self, rival: str) -> None:
@@ -430,9 +447,10 @@ class TestCodeModeRegistration:
         await Agent("sales", tools=[send_report, *tools], config=model).ask("run")
 
         initial, refused, _, _, completed = model.calls
-        schemas = {s.function.name: s for s in initial.tools if isinstance(s, FunctionToolSchema)}
-        assert set(schemas) == {"code_mode", "send_report", "get_customer"}
-        description = schemas["code_mode"].function.description
+        functions = [s.function for s in initial.tools if isinstance(s, FunctionToolSchema)]
+        assert sorted(f.name for f in functions) == ["code_mode", "get_customer", "send_report"]
+        [outer_function] = [f for f in functions if f.name == "code_mode"]
+        description = outer_function.description
         assert "tools.list_orders()" in description
         assert "tools.get_customer()" in description
         assert "send_report" not in description
@@ -443,10 +461,35 @@ class TestCodeModeRegistration:
         assert calls == ["sent", "customer", "customer", "orders"]
         assert completed.messages[-1] == events.ToolResultsEvent([events.ToolResultEvent.from_call(outer, "done")])
 
-    async def test_one_program_cannot_use_another_catalog(self) -> None:
-        @tool
+    @pytest.mark.parametrize("program_first", [False, True])
+    async def test_bound_method_can_be_registered_both_ways(self, program_first: bool) -> None:
+        store = Store()
+
+        async def program(callback: HostCallback) -> str:
+            assert await callback("lookup", {}) == "found"
+            return "done"
+
+        mode = CodeModeTool(Interpreter(program), tools=[store.lookup])
+        tools = (mode, store.lookup) if program_first else (store.lookup, mode)
+        model = TestConfig(events.ToolCallEvent("lookup"), code_call(), "done")
+        await Agent("test", tools=tools, config=model).ask("run")
+
+    async def test_equal_instances_do_not_share_method_access(self) -> None:
+        first, second = Store(), Store()
+
+        async def program(callback: HostCallback) -> str:
+            with pytest.raises(ToolNotFoundError):
+                await callback("lookup", {})
+            return "blocked"
+
+        mode = CodeModeTool(Interpreter(program), tools=[first.lookup])
+        model = TestConfig(code_call(), "done")
+        await Agent("test", tools=[mode, second.lookup], config=model).ask("run")
+
+    @pytest.mark.parametrize("shared_function", [False, True])
+    async def test_one_program_cannot_use_another_catalog(self, shared_function: bool) -> None:
         def private_orders() -> str:
-            pytest.fail("Only the sales program can call this function")
+            pytest.fail("Only the sales program can call this method")
 
         async def program(callback: HostCallback) -> str:
             with pytest.raises(ToolNotFoundError):
@@ -454,7 +497,8 @@ class TestCodeModeRegistration:
             return "blocked"
 
         sales = CodeModeTool(Interpreter(unused_program), name="sales", tools=[private_orders])
-        public = CodeModeTool(Interpreter(program), tools=[])
+        private_orders.__name__ = "public_orders"
+        public = CodeModeTool(Interpreter(program), tools=[private_orders] if shared_function else [])
         model = TestConfig(code_call("await tools.private_orders()"), "done")
         await Agent("test", tools=[sales, public], config=model).ask("run")
 
@@ -509,12 +553,37 @@ class TestCodeModeRegistration:
         assert direct == replacement.schema
         assert isinstance(outer, FunctionToolSchema)
         description = outer.function.description
-        assert "tools.lookup(" not in description
+        assert "tools." not in description
         assert restored.tools == initial.tools
         [original] = restored.tools
         assert isinstance(original, FunctionToolSchema)
         original_description = original.function.description
         assert "tools.lookup()" in original_description
+
+    async def test_provider_search_does_not_authorize_a_direct_call(self) -> None:
+        @tool
+        def hidden() -> str:
+            return "deferred"
+
+        @tool
+        def tool_search() -> str:
+            pytest.fail("Only a program can call this method")
+
+        @tool(name="tool_search")
+        def direct() -> str:
+            pytest.fail("The program method replaced the direct declaration")
+
+        mode = CodeModeTool(Interpreter(unused_program), tools=[tool_search])
+        search = events.BuiltinToolCallEvent("tool_search")
+        call = events.ToolCallEvent("tool_search")
+        model = TrackingConfig(TestConfig(search, call, "done", raise_tool_errors=False))
+        agent = Agent("test", tools=[ToolSearchTool(hidden), direct, mode], config=model)
+        async with asyncio.timeout(5):
+            reply = await agent.ask("run")
+
+        history = reply.context.stream.history
+        error = events.ToolNotFoundEvent.from_call(call, ToolNotFoundError("tool_search"))
+        assert await history.where(events.ToolResultEvent).all() == [error]
 
     async def test_deferred_function_has_a_complete_program_signature(self) -> None:
         @tool
