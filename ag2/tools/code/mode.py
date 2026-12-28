@@ -9,6 +9,7 @@ from contextlib import AbstractAsyncContextManager, AsyncExitStack, ExitStack
 from copy import deepcopy
 from functools import partial
 from typing import Any, Protocol
+from unicodedata import is_normalized
 
 from pydantic import JsonValue
 from pydantic_core import from_json, to_json
@@ -54,14 +55,20 @@ class CodeModeTool(Tool):
             if not isinstance(function, FunctionTool) or not function._supports_nested:
                 raise TypeError("CodeModeTool requires host function tools")
             method = function.name
-            if not method.isidentifier() or keyword.iskeyword(method) or method.startswith("_"):
+            if (
+                not method.isidentifier()
+                or not is_normalized("NFKC", method)
+                or keyword.iskeyword(method)
+                or method.startswith("_")
+            ):
                 raise ValueError(f"Invalid Python tool method {method!r}")
             if method == name or method in self._functions:
                 raise ValueError(f"Ambiguous Code Mode tool name {method!r}")
             self._functions[method] = function
 
         lines = [
-            "Run Python. Await tools using keyword arguments. Print output or end with an expression.",
+            "Run Python. Call the methods below with await tools.method(keyword=value). "
+            "Print output or end with an expression. Available signatures:",
             *(_describe(f.schema.function) for f in self._functions.values()),
         ]
         self._outer = tool(self._run, name=name, description="\n".join(lines), timeout=timeout, middleware=middleware)
@@ -119,7 +126,9 @@ async def _call(
 ) -> JsonValue:
     event = await dispatch(name, arguments)
     if isinstance(event, ToolErrorEvent):
-        raise event.error
+        # Validation errors can include the entire input, including injected secrets.
+        # The original exception remains available on the host's ToolErrorEvent.
+        raise RuntimeError(f"Host tool {name!r} failed") from None
     match event.result.parts:
         case [TextInput(content=text)]:
             return text
@@ -128,8 +137,8 @@ async def _call(
             try:
                 encoded = to_json(data, by_alias=True, inf_nan_mode="constants")
                 value: JsonValue = from_json(encoded, allow_inf_nan=False)
-            except ValueError as exc:
-                raise ValueError(f"Tool {name!r} did not return JSON-compatible data") from exc
+            except ValueError:
+                raise ValueError(f"Tool {name!r} did not return JSON-compatible data") from None
             return value
         case _:
             raise TypeError(f"Code Mode requires a single text or data part from {name!r}")
@@ -141,7 +150,7 @@ def _describe(function: FunctionDefinition) -> str:
     args = []
     variadic = bool(params.get("additionalProperties"))
     for name, field in params.get("properties", {}).items():
-        if not name.isidentifier() or keyword.iskeyword(name):
+        if not name.isidentifier() or not is_normalized("NFKC", name) or keyword.iskeyword(name):
             variadic = True
             continue
         schema = field if isinstance(field, dict) else {}
@@ -153,7 +162,7 @@ def _describe(function: FunctionDefinition) -> str:
         args.insert(0, "*")
     if variadic:
         args.append("**kwargs")
-    signature = f"await tools.{function.name}({', '.join(args)})"
+    signature = f"tools.{function.name}({', '.join(args)})"
     lines = [signature, function.description, f"Arguments: {json.dumps(params)}"]
     if function.output_schema is not None:
         lines.append(f"Returns: {json.dumps(function.output_schema)}")

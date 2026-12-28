@@ -95,6 +95,7 @@ class TestCodeModeTool:
             rows = await callback("orders", {"customer_id": customer["id"]})
             assert isinstance(rows, list)
             assert all(isinstance(row, dict) for row in rows)
+            assert {"amount": 1200, "currency": "EUR", "reference": "hidden-order"} in rows
             parsed = TypeAdapter(list[Order]).validate_python(rows)
             return str(sum(row.amount for row in parsed if row.currency == "EUR"))
 
@@ -133,16 +134,20 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
         [schema] = initial.tools
         assert isinstance(schema, FunctionToolSchema)
         description = schema.function.description
-        assert "await tools.lookup(*, email: str)" in description
+        assert "await tools." in description
+        assert "tools.lookup(*, email: str)" in description
         assert "Look up a customer." in description
         assert "limit: int = 10" in description
         assert '"minimum": 1' in description
         assert '"id"' in description
         assert "db" not in description
-        message = follow_up.messages[-1]
-        assert message == events.ToolResultsEvent([events.ToolResultEvent.from_call(outer, "2000")])
+        expected = events.ToolResultEvent.from_call(outer, "2000")
         for request in (follow_up, continued):
-            assert "hidden-order" not in repr(request.messages)
+            assert [m for m in request.messages if isinstance(m, events.ToolCallEvent)] == [outer]
+            assert [m for m in request.messages if isinstance(m, events.ToolResultEvent)] == [expected]
+            assert [m for m in request.messages if isinstance(m, events.ToolResultsEvent)] == [
+                events.ToolResultsEvent([expected])
+            ]
 
     async def test_an_explicit_empty_schema_is_distinct_from_an_unknown_result(self) -> None:
         @tool(output_schema={})
@@ -160,8 +165,8 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
         [schema] = request.tools
         assert isinstance(schema, FunctionToolSchema)
         description = schema.function.description
-        assert "await tools.lookup()" in description
-        assert "await tools.opaque()" in description
+        assert "tools.lookup()" in description
+        assert "tools.opaque()" in description
         assert "Returns: {}" in description
         assert description.count("Returns:") == 1
 
@@ -264,18 +269,23 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
         mode = CodeModeTool(Interpreter(program), tools=[lookup])
         await Agent("test", tools=[mode], config=TestConfig(code_call(), "done")).ask("run")
 
-    async def test_declared_tool_error_is_catchable(self) -> None:
+    @pytest.mark.parametrize("arguments", [{}, {"customer_id": 1}], ids=["validation", "execution"])
+    async def test_host_failures_are_catchable_without_exposing_dependencies(
+        self, arguments: dict[str, JsonValue]
+    ) -> None:
         @tool
-        def lookup() -> None:
-            raise ValueError("unknown customer")
+        def lookup(customer_id: int, token: Annotated[str, Inject()]) -> None:
+            raise ValueError(f"Access denied for {token}")
 
         async def program(callback: HostCallback) -> str:
-            with pytest.raises(ValueError, match="unknown customer"):
-                await callback("lookup", {})
+            with pytest.raises(RuntimeError, match="lookup") as failure:
+                await callback("lookup", arguments)
+            assert "private-token" not in str(failure.value)
             return "recovered"
 
         mode = CodeModeTool(Interpreter(program), tools=[lookup])
-        await Agent("test", tools=[mode], config=TestConfig(code_call(), "done")).ask("run")
+        agent = Agent("test", tools=[mode], config=TestConfig(code_call(), "done"))
+        await agent.ask("run", dependencies={"token": "private-token"})
 
     async def test_non_finite_data_is_not_json(self) -> None:
         def lookup() -> float:
@@ -325,7 +335,8 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
             await agent.ask("run")
         assert environment.closed
 
-    async def test_cancellation_expires_the_callback(self) -> None:
+    @pytest.mark.parametrize("timeout", [None, 0.2], ids=["cancel", "timeout"])
+    async def test_interruption_expires_the_callback(self, timeout: float | None) -> None:
         started = asyncio.Event()
         retained: list[HostCallback] = []
 
@@ -339,14 +350,18 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
             pytest.fail("Cancelled programs cannot continue")
 
         environment = Interpreter(program)
-        mode = CodeModeTool(environment, tools=[lookup])
+        mode = CodeModeTool(environment, tools=[lookup], timeout=timeout)
         agent = Agent("test", tools=[mode], config=TestConfig(code_call()))
         async with asyncio.timeout(5):
             task = asyncio.create_task(agent.ask("run"))
             await started.wait()
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
+            if timeout is None:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                with pytest.raises(TimeoutError, match="code_mode"):
+                    await task
         assert environment.closed
         [callback] = retained
         with pytest.raises(RuntimeError, match="closed"):
@@ -362,7 +377,7 @@ class TestCodeModeCatalog:
         with pytest.raises(TypeError, match="CallbackSandbox"):
             CodeModeTool(LocalEnvironment(), tools=[])  # type: ignore[arg-type]
 
-    @pytest.mark.parametrize("name", ["class", "find-order", "_hidden", "code_mode"])
+    @pytest.mark.parametrize("name", ["class", "find-order", "_hidden", "code_mode", "\u212aelvin"])
     def test_invalid_method(self, name: str) -> None:
         @tool(name=name)
         def lookup() -> None: ...
