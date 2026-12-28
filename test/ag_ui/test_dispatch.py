@@ -477,7 +477,7 @@ class TestAFailingRun:
 
         assert kinds_of(events)[-1] is RunErrorEvent
         [record] = [r for r in caplog.records if r.name.startswith("ag2.ag_ui")]
-        assert record.exc_info is not None
+        assert record.exc_info
         assert (type(record.exc_info[1]), str(record.exc_info[1])) == (RuntimeError, "downstream is down")
 
     @pytest.mark.parametrize(
