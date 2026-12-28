@@ -10,20 +10,28 @@ AG2's: the SDK spawns a task per notification, so handlers that await — and th
 one does, it sends to the run's stream — would otherwise interleave and scramble
 the chunks (see :mod:`ag2.acp.dispatch`).
 
-This needs a real ACP connection: ``fake_acp_config`` calls the client's
-``session_update`` directly, so it never spawns the tasks that cause this.
-``duplex_acp_config`` gives the genuine connection without a subprocess.
+Use the scripted agent behind ``duplex_acp_config``: unlike ``fake_acp_config``,
+this passes every notification through the SDK's real dispatch queue.
 """
 
-from typing import Any
+import asyncio
+from collections.abc import Callable
+from functools import partial
+from pathlib import Path
+from typing import Any, cast
 
 import acp
 import pytest
 from acp import schema
+from acp._transport import memory_transport_pair
+from acp.core import AgentSideConnection
 
-from ag2 import Agent
-from ag2.acp.testing import duplex_acp_config
-from ag2.events import ModelMessageChunk
+from ag2 import Agent, MemoryStream
+from ag2.acp import ACPConfig
+from ag2.acp.bridge import connect_client, make_bridge
+from ag2.acp.testing import FAKE_SESSION_ID, ACPTurn, FakeACPConnection, duplex_acp_config
+from ag2.events import ModelMessageChunk, Usage
+from ag2.testing import Gate
 
 # Enough that unserialized handlers cannot plausibly stay in order by luck, and
 # small enough to stay fast.
@@ -34,48 +42,129 @@ CHUNKS = 200
 EXPECTED = "".join(str(i % 10) for i in range(CHUNKS))
 
 
-class ChunkingAgent:
-    """An ACP agent that streams ``CHUNKS`` message chunks, then ends the turn.
+def _chunk(text: str) -> schema.AgentMessageChunk:
+    return schema.AgentMessageChunk(content=schema.TextContentBlock(type="text", text=text))
 
-    The shape is the point: every ``session/update`` is written, then
-    ``session/prompt`` returns, with nothing in between that would let the client
-    catch up. That is what a real CLI agent does on a fast turn.
-    """
 
-    def __init__(self, conn: acp.Client) -> None:
-        self.conn = conn
+async def _other_session_usage(conn: acp.Client) -> None:
+    await conn.session_update(
+        session_id="other", update=schema.SessionUpdateTokenUsage(usage=schema.Usage(total_tokens=1000))
+    )
 
-    async def initialize(self, **kwargs: Any) -> schema.InitializeResponse:
-        return schema.InitializeResponse(
-            protocol_version=acp.PROTOCOL_VERSION,
-            agent_info=schema.Implementation(name="chunker", version="test"),
+
+def _chunking_agent(
+    conn: acp.Client, *, calls: list[schema.ClientCapabilities | None] | None = None
+) -> FakeACPConnection:
+    # No pause between the last chunk, the usage notification and the response.
+    turn = ACPTurn(
+        updates=[_chunk(digit) for digit in EXPECTED],
+        usage=schema.Usage(total_tokens=42),
+        on_prompt=partial(_other_session_usage, conn),
+    )
+    return FakeACPConnection(conn, iter([turn]), initialize_calls=calls)
+
+
+class LegacyResponse(schema.PromptResponse):
+    # Put usage on the wire even though SDK 1.2 no longer declares this field.
+    usage: schema.Usage
+
+
+class LegacyAgent(FakeACPConnection):
+    async def prompt(self, **kwargs: Any) -> schema.PromptResponse:
+        response = await super().prompt(**kwargs)
+        return LegacyResponse(
+            stop_reason=response.stop_reason, usage=schema.Usage(input_tokens=8, output_tokens=2, total_tokens=10)
         )
 
-    async def new_session(self, **kwargs: Any) -> schema.NewSessionResponse:
-        return schema.NewSessionResponse(session_id="chunk-session-1")
 
-    async def prompt(self, *, session_id: str, **kwargs: Any) -> schema.PromptResponse:
-        for i in range(CHUNKS):
-            await self.conn.session_update(
-                session_id=session_id,
-                update=schema.AgentMessageChunk(content=schema.TextContentBlock(type="text", text=str(i % 10))),
+@pytest.mark.asyncio
+@pytest.mark.parametrize("update_total", [None, 0, 7])
+async def test_only_token_usage_updates_count(update_total: int | None, caplog: pytest.LogCaptureFixture) -> None:
+    usage = schema.Usage(total_tokens=update_total) if update_total is not None else None
+    turn = ACPTurn(updates=[_chunk("done")], usage=usage)
+    async with duplex_acp_config(partial(LegacyAgent, turns=iter([turn]))) as cfg:
+        reply = await Agent("acp", config=cfg).ask("hello")
+
+    assert reply.response.usage == Usage(total_tokens=update_total)
+    assert not any("usage" in message.lower() for message in caplog.messages)
+
+
+@pytest.mark.asyncio
+class TestPromptUsageWindow:
+    async def test_idle_update_queued_before_prompt_is_not_charged(self, tmp_path: Path) -> None:
+        bridge = make_bridge(ACPConfig())
+        client_stream, agent_stream = memory_transport_pair()
+        turn = ACPTurn(usage=schema.Usage(total_tokens=8))
+        factory = cast(Callable[[AgentSideConnection], acp.Agent], partial(FakeACPConnection, turns=iter([turn])))
+        async with (
+            AgentSideConnection(factory, agent_stream) as agent,
+            connect_client(bridge, client_stream) as client,
+        ):
+            await client.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await client.new_session(cwd=str(tmp_path))
+            await agent.session_update(
+                session.session_id, schema.SessionUpdateTokenUsage(usage=schema.Usage(total_tokens=100))
             )
-        return schema.PromptResponse(stop_reason="end_turn")
+            # Give the SDK receiver one turn to queue the idle notification's handler.
+            await asyncio.sleep(0)
+            with bridge.track_usage(session.session_id):
+                await client.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(text="hello")])
+
+        assert bridge.turn_usage == Usage(total_tokens=8)
+
+    async def test_timeout_draining_chunks_preserves_the_received_response_usage(self) -> None:
+        stream = MemoryStream()
+        delivery = Gate()
+        stream.where(ModelMessageChunk).subscribe(delivery.pause)
+        turn = ACPTurn(updates=[_chunk("done")], usage=schema.Usage(total_tokens=8))
+        async with duplex_acp_config(
+            partial(FakeACPConnection, turns=iter([turn])), turn_timeout=0.3, cancel_timeout=0.1
+        ) as cfg:
+            reply = await Agent("acp", config=cfg).ask("hello", stream=stream)
+
+        assert delivery.cancelled
+        assert reply.response.finish_reason == "timeout"
+        assert reply.response.usage == Usage(total_tokens=8)
+        assert (await reply.usage()).total == Usage(total_tokens=8)
+
+
+async def _hang_after_partial_reply(conn: acp.Client) -> None:
+    await conn.session_update(
+        session_id=FAKE_SESSION_ID, update=schema.SessionUpdateTokenUsage(usage=schema.Usage(total_tokens=8))
+    )
+    await conn.session_update(session_id=FAKE_SESSION_ID, update=_chunk("partial"))
+    # ACPTurn(hang=True) honours cancellation. This agent ignores it.
+    await asyncio.Event().wait()
+
+
+def _unresponsive_agent(conn: acp.Client) -> FakeACPConnection:
+    turn = ACPTurn(on_prompt=partial(_hang_after_partial_reply, conn))
+    return FakeACPConnection(conn, iter([turn]))
+
+
+@pytest.mark.asyncio
+async def test_hard_stop_without_prompt_response_does_not_charge_partial_usage() -> None:
+    async with duplex_acp_config(_unresponsive_agent, turn_timeout=0.3, cancel_timeout=0.1) as cfg:
+        reply = await Agent("acp", config=cfg).ask("hello")
+
+    assert reply.body == "partial"
+    assert reply.response.finish_reason == "timeout"
+    assert reply.response.usage == Usage()
+    assert (await reply.usage()).records == ()
 
 
 @pytest.mark.asyncio
 async def test_every_streamed_chunk_reaches_the_reply_in_order() -> None:
     """Unguarded, this loses the tail (no settle) or scrambles it (no ordering)."""
-    cfg = duplex_acp_config(ChunkingAgent)
-
-    try:
+    calls: list[schema.ClientCapabilities | None] = []
+    async with duplex_acp_config(partial(_chunking_agent, calls=calls)) as cfg:
         reply = await Agent("acp", config=cfg).ask("stream")
-    finally:
-        await cfg.aclose()
 
-    # Compared whole rather than by length: a truncated tail and a reordered
-    # middle both fail, and the digits say which one happened.
+    [caps] = calls
+    assert caps is not None
+    assert caps.session == schema.ClientSessionCapabilities(token_usage=schema.TokenUsageCapabilities())
     assert reply.body == EXPECTED
+    assert reply.response.usage == Usage(total_tokens=42)
 
 
 @pytest.mark.asyncio
@@ -88,14 +177,9 @@ async def test_the_stream_and_the_reply_carry_the_same_chunks() -> None:
     and this is the test that fails — the stream shows the interleaving directly.
     """
     chunks: list[str] = []
-    cfg = duplex_acp_config(ChunkingAgent)
-
-    try:
-        async with Agent("acp", config=cfg).run("stream") as run:
-            run.stream.subscribe(lambda e: chunks.append(e.content) if isinstance(e, ModelMessageChunk) else None)
-            reply = await run.result()
-    finally:
-        await cfg.aclose()
+    async with duplex_acp_config(_chunking_agent) as cfg, Agent("acp", config=cfg).run("stream") as run:
+        run.stream.subscribe(lambda e: chunks.append(e.content) if isinstance(e, ModelMessageChunk) else None)
+        reply = await run.result()
 
     assert len(chunks) == CHUNKS
     assert "".join(chunks) == reply.body == EXPECTED
