@@ -53,7 +53,7 @@ Use [ag2-extensions](/docs/user-guide/extensions/extensions) for Monty, Tenki, E
 
 <Tabs>
   <Tab title="Monty">
-Monty runs a subset of Python in a local worker process. Install the [Monty extension](/docs/user-guide/extensions/monty#installation), then give the agent a `SandboxCodeTool`. This example uses a fixed tool call instead of an API key:
+Monty runs a subset of Python in a local worker process. Install it with `pip install "ag2-extension[monty]"`, then give the agent a `SandboxCodeTool`. This example uses a fixed tool call instead of an API key:
 
 ```python linenums="1"
 import asyncio
@@ -63,7 +63,7 @@ from ag2 import Agent
 from ag2.events import ToolCallEvent, ToolResultsEvent
 from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import SandboxCodeTool
-from ag2_extensions.monty import MontyEnvironment
+from ag2_extension.monty import MontyEnvironment
 
 async def main() -> None:
     args = {"code": "sum(n * n for n in range(1, 11))", "language": "python"}
@@ -292,7 +292,7 @@ For most chat-style agents, instantiate one `CodeEnvironment` per agent (or per 
 
 Use `#!python CodeModeTool` when one operation needs the result of another. The model writes a Python program and receives its output. AG2 runs each selected function on the host with the current dependencies, middleware and approval policy. Observers can follow the nested calls by their `#!python outer_call_id`. Intermediate tool results stay out of subsequent model requests unless the program includes them in its output.
 
-This example uses a callback-capable build of `#!python MontyEnvironment` from [ag2-extensions](https://github.com/ag2ai/ag2-extensions){.external-link target="_blank"}. `#!python TestConfig` supplies the program a model might write. Monty runs it against fictional sources. The program selects the first matching ID and reads that source in the same call.
+Install Monty with `pip install "ag2-extension[monty]"`. In this example, `#!python TestConfig` supplies the program a model might write. Monty runs it against fictional sources. The program selects the first matching ID and reads that source in the same call.
 
 ```python linenums="1"
 import asyncio
@@ -305,7 +305,7 @@ from ag2 import Agent, DataInput, tool
 from ag2.events import ToolCallEvent, ToolResultEvent, ToolResultsEvent
 from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import CodeModeTool
-from ag2_extensions.monty import MontyEnvironment
+from ag2_extension.monty import MontyEnvironment
 
 @tool(output_schema={"type": "array", "items": {"type": "integer"}})
 def search(query: Annotated[str, Field(examples=["moon garden"])]) -> DataInput:

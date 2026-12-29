@@ -14,7 +14,7 @@ import pytest
 from fast_depends import inject
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter, ValidationError
 
-from ag2 import Agent, Context, Inject, Toolkit, events, tool
+from ag2 import Agent, Context, Depends, Inject, Toolkit, events, tool
 from ag2.exceptions import ToolNotFoundError
 from ag2.middleware import BaseMiddleware, ToolExecution, ToolResultType, approval_required
 from ag2.testing import Gate, TestConfig, TrackingConfig
@@ -321,6 +321,51 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
                 events.ToolResultsEvent([result])
             ]
 
+    async def test_program_can_correct_a_public_dependency_argument(self) -> None:
+        def format_label(label: str) -> str:
+            if label == "error":
+                raise ValueError("private failure")
+            return label.upper()
+
+        @tool
+        def lookup(formatted: Annotated[str, Depends(format_label)]) -> str:
+            return formatted
+
+        async def program(callback: HostCallback) -> str:
+            with pytest.raises(ValueError, match="Field required") as failure:
+                await callback("lookup", {})
+            assert "label" in str(failure.value)
+            assert "input_value" not in str(failure.value)
+            with pytest.raises(RuntimeError, match="Host tool 'lookup' failed"):
+                await callback("lookup", {"label": "error"})
+            assert await callback("lookup", {"label": "fixed"}) == "FIXED"
+            return "done"
+
+        mode = CodeModeTool(Interpreter(program), tools=[lookup])
+        await Agent("test", tools=[mode], config=TestConfig(code_call(), "done")).ask("run")
+
+    async def test_retry_does_not_report_a_previous_input_error(self) -> None:
+        class Internal(BaseModel):
+            limit: int
+
+        async def retry(call_next: ToolExecution, event: events.ToolCallEvent, context: Context) -> ToolResultType:
+            outcome = await call_next(event, context)
+            assert isinstance(outcome, events.ToolErrorEvent)
+            return await call_next(events.ToolCallEvent("lookup", arguments='{"limit":2}'), context)
+
+        @tool(middleware=[retry])
+        def lookup(limit: int) -> str:
+            Internal.model_validate({})
+            return str(limit)
+
+        async def program(callback: HostCallback) -> str:
+            with pytest.raises(RuntimeError, match="Host tool 'lookup' failed"):
+                await callback("lookup", {})
+            return "done"
+
+        mode = CodeModeTool(Interpreter(program), tools=[lookup])
+        await Agent("test", tools=[mode], config=TestConfig(code_call(), "done")).ask("run")
+
     async def test_guest_error_is_an_ordinary_result(self) -> None:
         diagnostic = "line 2: NameError: name 'false' is not defined"
 
@@ -399,7 +444,10 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
         mode = CodeModeTool(Interpreter(program), tools=[lookup])
         await Agent("test", tools=[mode], config=TestConfig(code_call(), "done")).ask("run")
 
-    @pytest.mark.parametrize(("name", "arguments"), [("lookup", {}), ("read", {}), ("read", {"limit": "invalid"})])
+    @pytest.mark.parametrize(
+        ("name", "arguments"),
+        [("lookup", {}), ("read", {}), ("read", {"limit": "invalid"}), ("nested", {"limit": "invalid"})],
+    )
     async def test_dependency_and_return_validation_stay_private(
         self, name: str, arguments: dict[str, JsonValue]
     ) -> None:
@@ -407,9 +455,12 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
         def lookup() -> int:
             return "private-output"  # type: ignore[return-value]
 
-        @tool
         def read(token: Annotated[int, Inject(cast=True)], limit: int = 1) -> str:
             return str(token)
+
+        @tool
+        def nested(value: Annotated[str, Depends(read)]) -> str:
+            return value
 
         async def program(callback: HostCallback) -> str:
             with pytest.raises(RuntimeError) as failure:
@@ -417,7 +468,7 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
             assert str(failure.value) == f"Host tool {name!r} failed"
             return "handled"
 
-        mode = CodeModeTool(Interpreter(program), tools=[lookup, read])
+        mode = CodeModeTool(Interpreter(program), tools=[lookup, read, nested])
         agent = Agent("test", tools=[mode], config=TestConfig(code_call(), "done"))
         await agent.ask("run", dependencies={"token": "private-token"})
 

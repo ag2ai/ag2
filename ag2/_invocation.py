@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from .mcp.tools import MCPExecutionContext
 
 
-_InputValidator = Callable[[dict[str, Any]], dict[str, Any]]
+_InputValidator = Callable[[CallModel, dict[str, Any]], dict[str, Any]]
 
 
 class InvocationArgumentsError(ValueError):
@@ -84,9 +84,9 @@ def prepare_call(
             # raw variadic binding can expand into the final call after DI.
             raw_variadic.update(variadic.difference(source.alias_arguments))
         variadic_name = source.kwargs_name if protected else None
-        validate = validate_inputs if target is root else None
-        if source.serializer is not None and (variadic_name is not None or validate is not None):
-            target.serializer = _GuardArguments(source.serializer, variadic_name, protected, validate)
+        # A dependency may bind public arguments using its own serializer.
+        if source.serializer is not None and (variadic_name is not None or validate_inputs is not None):
+            target.serializer = _GuardArguments(source, variadic_name, protected, validate_inputs)
 
         target.dependency_provider = Provider()
         for key in chain(source.dependencies.values(), source.extra_dependencies):
@@ -146,18 +146,21 @@ class _GuardArguments(Serializer):
     """Validate arguments and check extra keywords before FastDepends merges them."""
 
     def __init__(
-        self, serializer: Serializer, variadic: str | None, protected: set[str], validate_inputs: _InputValidator | None
+        self, model: CallModel, variadic: str | None, protected: set[str], validate_inputs: _InputValidator | None
     ) -> None:
+        serializer = model.serializer
+        assert serializer is not None
+        self._model = model
         self.name = serializer.name
         self.options = serializer.options
         self.response_option = serializer.response_option
         self._serializer = serializer
         self._variadic = variadic
         self._protected = protected
-        self._validate = validate_inputs or serializer
+        self._validate = validate_inputs
 
     def __call__(self, call_kwargs: dict[str, Any]) -> dict[str, Any]:
-        normalized = self._validate(call_kwargs)
+        normalized = self._validate(self._model, call_kwargs) if self._validate else self._serializer(call_kwargs)
         if self._variadic is None:
             return normalized
         if self._variadic in normalized:

@@ -229,14 +229,23 @@ class FunctionTool(Tool):
 
     @cached_property
     def _callback_inputs(self) -> Serializer | None:
-        # Keep the original serializer for direct calls and return validation.
-        factory = self.model.serializer_cls
-        serializer = self.model.serializer
-        if type(factory) is not PydanticSerializer or serializer is None:
-            return None
-        return PydanticSerializer(
-            pydantic_config={**(factory.config or {}), "hide_input_in_errors": True},
-        )(name=serializer.name, options=list(serializer.options.values()), response_type=Parameter.empty)
+        return _callback_input_serializer(self.model)
+
+    def _validate_callback(
+        self, input_errors: dict[str, str], call_id: str, model: CallModel, arguments: dict[str, Any]
+    ) -> dict[str, Any]:
+        # Only the root is fixed. The live provider may override a dependency on each call.
+        inputs = self._callback_inputs if model is self.model else _callback_input_serializer(model)
+        if inputs is None:
+            assert model.serializer is not None
+            return model.serializer(arguments)
+        try:
+            return inputs(arguments)
+        except FastDependsValidationError as exc:
+            # An injected field failing validation is a host failure.
+            if all(field.source is None for field in exc.error_fields):
+                input_errors[call_id] = str(exc.original_error)
+            raise exc.original_error from None
 
     async def _execute(self, event: "ToolCallEvent", context: "Context") -> "ToolResultEvent":
         scope = context._tool_scope.invocation() if context._tool_scope else None
@@ -244,8 +253,10 @@ class FunctionTool(Tool):
         input_errors = context._tool_scope.input_errors if context._tool_scope and event.outer_call_id else None
         try:
             validate_inputs = None
-            if input_errors is not None and (inputs := self._callback_inputs) is not None:
-                validate_inputs = partial(_validate_callback, inputs, input_errors, event.id)
+            if input_errors is not None:
+                # Middleware may retry with new arguments under the same call ID.
+                input_errors.pop(event.id, None)
+                validate_inputs = partial(self._validate_callback, input_errors, event.id)
             result = await guarded_call(
                 self.model,
                 event.serialized_arguments,
@@ -272,16 +283,15 @@ class FunctionTool(Tool):
                 scope.close()
 
 
-def _validate_callback(
-    inputs: Serializer, input_errors: dict[str, str], call_id: str, arguments: dict[str, Any]
-) -> dict[str, Any]:
-    try:
-        return inputs(arguments)
-    except FastDependsValidationError as exc:
-        # An injected field failing validation is a host failure.
-        if all(field.source is None for field in exc.error_fields):
-            input_errors[call_id] = str(exc.original_error)
-        raise exc.original_error from None
+def _callback_input_serializer(model: CallModel) -> Serializer | None:
+    # Keep the original serializer for direct calls and return validation.
+    factory = model.serializer_cls
+    serializer = model.serializer
+    if type(factory) is not PydanticSerializer or serializer is None:
+        return None
+    return PydanticSerializer(
+        pydantic_config={**(factory.config or {}), "hide_input_in_errors": True},
+    )(name=serializer.name, options=list(serializer.options.values()), response_type=Parameter.empty)
 
 
 @overload
