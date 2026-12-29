@@ -21,9 +21,17 @@ Use `#!python FilesAPI` when you want to:
 - `#!python AnthropicConfig`
 - `#!python GeminiConfig`
 - `#!python XAIConfig`
+- `#!python MistralConfig`
+- `#!python ZAIConfig`
 
 !!! note
     Gemini does not support downloading file bytes via its Files API. `#!python FilesAPI.read()` raises `#!python NotImplementedError` for Gemini.
+
+!!! note "Provider-specific file purposes"
+
+    Mistral defaults to the `ocr` purpose, which is needed to reference uploaded files in agent messages. See [Mistral multimodal inputs](/docs/user-guide/multimodal/inputs#mistral).
+
+    Z.AI defaults to the `batch` purpose. Its listing operation queries only the `batch`, `fine-tune`, and `voice-clone-input` purposes. Files uploaded with the `retrieval` purpose require a `#!python knowledge_id` and are not included in `#!python FilesAPI.list()`.
 
 ## Create a Files API client
 
@@ -68,15 +76,14 @@ If `#!python data` is provided without `#!python filename`, `#!python upload()` 
 ## Read, list, and delete
 
 ```python linenums="1"
-# list all uploaded files for this provider/account
-all_files = await files.list()
+# List the files this provider can return.
+listed_files = await files.list()
 
-# download bytes for one file (not supported by Gemini)
-file_data = await files.read(all_files[0].file_id)
-print(file_data.name, len(file_data.data), file_data.media_type)
-
-# delete by file ID
-await files.delete(all_files[0].file_id)
+# Only read and delete the file uploaded above if it appears in the list.
+if any(file.file_id == uploaded.file_id for file in listed_files):
+    file_data = await files.read(uploaded.file_id)  # Not supported by Gemini
+    print(file_data.name, len(file_data.data), file_data.media_type)
+    await files.delete(uploaded.file_id)
 ```
 
 You can also call `#!python read()` from an `#!python UploadedFile`:
