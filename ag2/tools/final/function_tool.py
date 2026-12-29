@@ -181,17 +181,13 @@ class FunctionTool(Tool):
             stack, context, self.schema.function.name, self._handler(middleware), nested=self._supports_nested
         )
 
-    def _handler(
-        self, middleware: Iterable[BaseMiddleware], *, outermost: ToolMiddleware | None = None
-    ) -> Callable[[ToolCallEvent, Context], Awaitable[None]]:
+    def _handler(self, middleware: Iterable[BaseMiddleware]) -> Callable[[ToolCallEvent, Context], Awaitable[None]]:
         execution: ToolExecution = self
         for hook in reversed(self._middleware):
             execution = wrap_middleware(hook, execution)
         for mw in middleware:
             execution = wrap_middleware(mw.on_tool_execution, execution)
 
-        if outermost is not None:
-            execution = wrap_middleware(outermost, execution)
         return partial(self._publish, execution)
 
     async def _publish(self, execution: ToolExecution, event: ToolCallEvent, context: Context) -> None:

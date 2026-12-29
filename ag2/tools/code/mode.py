@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, ExitStack
 from copy import copy, deepcopy
 from functools import partial
+from traceback import walk_tb
 from typing import Any, Protocol
 from unicodedata import is_normalized
 
@@ -16,9 +17,7 @@ from pydantic_core import from_json, to_json
 
 from ag2.annotations import Context
 from ag2.events import DataInput, TextInput, ToolCallEvent, ToolErrorEvent, ToolResult, ToolResultEvent
-from ag2.exceptions import HumanInputError
-from ag2.middleware import BaseMiddleware, ToolExecution, ToolMiddleware, ToolResultType
-from ag2.tools._outcome import register_host
+from ag2.middleware import BaseMiddleware, ToolMiddleware
 from ag2.tools.executor import nested_dispatch
 from ag2.tools.final import FunctionDefinition, FunctionTool, FunctionToolSchema, tool
 from ag2.tools.sandbox import CallbackSandbox
@@ -64,12 +63,7 @@ class CodeModeTool(Tool):
             if not isinstance(function, FunctionTool) or not function._supports_nested:
                 raise TypeError("CodeModeTool requires host function tools")
             method = function.name
-            if (
-                not method.isidentifier()
-                or not is_normalized("NFKC", method)
-                or keyword.iskeyword(method)
-                or method.startswith("_")
-            ):
+            if not _identifier(method) or method.startswith("_"):
                 raise ValueError(f"Invalid Python tool method {method!r}")
             if method == name or method in self._functions:
                 raise ValueError(f"Ambiguous Code Mode tool name {method!r}")
@@ -127,8 +121,8 @@ class CodeModeTool(Tool):
         for name, function in self._functions.items():
             if name not in scope.hosts:
                 scope.hosts[name] = function._handler(middleware)
-        handler = self._outer._handler(middleware, outermost=_safe_errors)
-        register_host(stack, context, self.name, handler, nested=False)
+        scope.error_handlers[self.name] = _safe_error
+        self._outer.register(stack, context, middleware=middleware)
 
     async def _run(self, code: str, context: Context) -> str:
         definitions = [deepcopy(f.schema.function) for f in self._functions.values()]
@@ -148,22 +142,15 @@ class _ProgramError(RuntimeError):
     """A diagnostic safe to return to the program and the model."""
 
 
-async def _safe_errors(call_next: ToolExecution, event: ToolCallEvent, context: Context) -> ToolResultType:
-    # Run outside application middleware, before either history or the batch sees the result.
-    error: Exception = RuntimeError("Code Mode execution failed")
-    try:
-        outcome = await call_next(event, context)
-    except HumanInputError:
-        raise
-    except Exception:
-        pass
+def _safe_error(event: ToolCallEvent, cause: Exception) -> ToolErrorEvent:
+    # Construct a fresh exception so neither traceback nor chained causes enter history.
+    error: Exception
+    if isinstance(cause, _ProgramError):
+        error = RuntimeError(str(cause))
+    elif isinstance(cause, TimeoutError):
+        error = TimeoutError(f"Tool {event.name!r} timed out")
     else:
-        if not isinstance(outcome, ToolErrorEvent):
-            return outcome
-        if isinstance(outcome.error, _ProgramError):
-            error = RuntimeError(str(outcome.error))
-        elif isinstance(outcome.error, TimeoutError):
-            error = TimeoutError(f"Tool {event.name!r} timed out")
+        error = RuntimeError("Code Mode execution failed")
     return ToolErrorEvent(parent_id=event.id, name=event.name, error=error, result=ToolResult(str(error)))
 
 
@@ -172,7 +159,13 @@ def _failure(function: FunctionTool, error: Exception) -> str:
     # An unrelated model inside the host function can also fail validation.
     definition = function.schema.function
     model = getattr(function.model.serializer, "model", None)
-    if isinstance(error, ValidationError) and error.title == getattr(model, "__name__", None):
+    # Match the generated argument model by identity. The host can validate
+    # a different model with the same title and field names.
+    if (
+        isinstance(error, ValidationError)
+        and model is not None
+        and any(type(frame.f_locals.get("self")) is model for frame, _ in walk_tb(error.__traceback__))
+    ):
         properties = definition.parameters.get("properties", {})
         for detail in error.errors(include_input=False, include_context=False, include_url=False):
             location = detail["loc"]
@@ -226,13 +219,32 @@ async def _call(
             raise TypeError(f"Code Mode requires a single text or data part from {name!r}")
 
 
+def _identifier(name: str) -> bool:
+    return name.isidentifier() and is_normalized("NFKC", name) and not keyword.iskeyword(name)
+
+
 def _example(function: FunctionDefinition) -> str:
-    examples = {"str": '"example"', "int": "1", "float": "1.0", "bool": "True", "list": "[]", "dict": "{}"}
+    examples: dict[str, JsonValue] = {"str": "example", "int": 1, "float": 1.0, "bool": True, "list": [], "dict": {}}
+    fields = function.parameters.get("properties", {})
     arguments = []
-    for name, field in function.parameters.get("properties", {}).items():
-        if name.isidentifier() and is_normalized("NFKC", name) and not keyword.iskeyword(name):
-            kind = _python_type(field) if isinstance(field, dict) else "Any"
-            arguments.append(f"{name}={examples.get(kind, '...')}")
+    aliases = {}
+    for name in function.parameters.get("required", ()):
+        schema = fields.get(name)
+        if not isinstance(schema, dict):
+            schema = {}
+        value = examples.get(_python_type(schema))
+        if "const" in schema:
+            value = schema["const"]
+        elif schema.get("enum"):
+            value = schema["enum"][0]
+        elif "minimum" in schema:
+            value = schema["minimum"]
+        if _identifier(name):
+            arguments.append(f"{name}={value!r}")
+        else:
+            aliases[name] = value
+    if aliases:
+        arguments.append(f"**{aliases!r}")
     return f"await tools.{function.name}({', '.join(arguments)})"
 
 
@@ -242,7 +254,7 @@ def _describe(function: FunctionDefinition) -> str:
     args = []
     variadic = bool(params.get("additionalProperties"))
     for name, field in params.get("properties", {}).items():
-        if not name.isidentifier() or not is_normalized("NFKC", name) or keyword.iskeyword(name):
+        if not _identifier(name):
             variadic = True
             continue
         schema = field if isinstance(field, dict) else {}

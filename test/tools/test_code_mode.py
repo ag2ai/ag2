@@ -7,14 +7,14 @@ import json
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Annotated
+from typing import Annotated, Literal
 
 import pytest
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter
 
 from ag2 import Agent, Context, Inject, events, tool
 from ag2.exceptions import ToolNotFoundError
-from ag2.middleware import ToolExecution, ToolResultType, approval_required
+from ag2.middleware import BaseMiddleware, ToolExecution, ToolResultType, approval_required
 from ag2.testing import Gate, TestConfig, TrackingConfig
 from ag2.tools import CodeModeTool, LocalEnvironment, WebSearchTool
 from ag2.tools.builtin import ToolSearchTool
@@ -136,7 +136,7 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
         [schema] = initial.tools
         assert isinstance(schema, FunctionToolSchema)
         description = schema.function.description
-        assert 'await tools.lookup(email="example")' in description
+        assert "await tools.lookup(email='example')" in description
         assert "tools.lookup(*, email: str)" in description
         assert "Look up a customer." in description
         assert "limit: int = 10" in description
@@ -150,6 +150,23 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
             assert [m for m in request.messages if isinstance(m, events.ToolResultsEvent)] == [
                 events.ToolResultsEvent([expected])
             ]
+
+    async def test_example_uses_required_keywords_and_declared_choices(self) -> None:
+        @tool
+        def lookup(
+            key: Annotated[int, Field(alias="customer-id")], status: Literal["active", "new"], limit: int | None = None
+        ) -> str:
+            return status
+
+        mode = CodeModeTool(Interpreter(unused_program), tools=[lookup])
+        model = TrackingConfig(TestConfig("done"))
+        await Agent("test", tools=[mode], config=model).ask("list tools")
+
+        [request] = model.calls
+        [schema] = request.tools
+        assert isinstance(schema, FunctionToolSchema)
+        description = schema.function.description
+        assert """await tools.lookup(status='active', **{'customer-id': 1})""" in description
 
     async def test_an_explicit_empty_schema_is_distinct_from_an_unknown_result(self) -> None:
         @tool(output_schema={})
@@ -230,16 +247,22 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
             ({"limit": 30}, "Invalid arguments for 'lookup': limit (integer, maximum 20)"),
             ({"limit": "private-input"}, "Invalid arguments for 'lookup': limit (integer, maximum 20)"),
             ({"limit": 1}, "Host tool 'lookup' failed"),
+            ({"limit": 3}, "Host tool 'lookup' failed"),
         ],
     )
     @pytest.mark.parametrize("recover", [True, False], ids=["caught", "unhandled"])
     async def test_callback_error_in_model_requests(
         self, arguments: dict[str, JsonValue], expected: str, recover: bool
     ) -> None:
+        class Internal(BaseModel, title="lookup"):
+            limit: int
+
         @tool
         def lookup(limit: Annotated[int, Field(le=20)], token: Annotated[str, Inject()]) -> str:
             if limit == 1:
                 raise ValueError(f"Access denied for {token}")
+            if limit == 3:
+                Internal.model_validate({})
             return "found"
 
         async def program(callback: HostCallback) -> str:
@@ -286,7 +309,7 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
                     assert str(result.error) == expected
                     assert result.result == events.ToolResult(expected)
 
-    @pytest.mark.parametrize("source", ["guest", "backend", "middleware"])
+    @pytest.mark.parametrize("source", ["guest", "backend", "middleware", "agent", "observer"])
     async def test_only_guest_diagnostics_reach_the_model(self, source: str) -> None:
         diagnostic = "line 2: NameError: name 'false' is not defined"
 
@@ -300,21 +323,40 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
                 raise ValueError("private middleware config")
             return await call_next(event, context)
 
-        environment = Interpreter(program, exit_code=1)
+        class Check(BaseMiddleware):
+            async def on_tool_execution(
+                self, call_next: ToolExecution, event: events.ToolCallEvent, context: Context
+            ) -> ToolResultType:
+                if source == "agent":
+                    raise ValueError("private agent config")
+                return await call_next(event, context)
+
+        async def observe(event: events.ToolResultEvent) -> None:
+            if source == "observer":
+                raise ValueError("private observer config")
+
+        environment = Interpreter(program, exit_code=1 if source == "guest" else 0)
         mode = CodeModeTool(environment, tools=[], middleware=[check])
         call = code_call("x = 1\nfalse")
-        model = TrackingConfig(TestConfig(call, "done", raise_tool_errors=False))
-        await Agent("test", tools=[mode], config=model).ask("run")
+        model = TrackingConfig(TestConfig(call, "done", "continued", raise_tool_errors=False))
+        async with Agent("test", tools=[mode], config=model, middleware=[Check]).run("run") as run:
+            run.stream.where(events.ToolResultEvent).subscribe(observe)
+            reply = await run.result()
+        await reply.ask("continue")
 
-        _, follow_up = model.calls
-        batch = follow_up.messages[-1]
-        assert isinstance(batch, events.ToolResultsEvent)
-        [failure] = batch.results
-        assert isinstance(failure, events.ToolErrorEvent)
+        _, follow_up, continued = model.calls
         expected = f"Code Mode exited with code 1: {diagnostic}" if source == "guest" else "Code Mode execution failed"
-        assert failure.result == events.ToolResult(expected)
-        assert str(failure.error) == expected
-        if source != "middleware":
+        for request in (follow_up, continued):
+            [batch] = [m for m in request.messages if isinstance(m, events.ToolResultsEvent)]
+            [failure] = batch.results
+            assert isinstance(failure, events.ToolErrorEvent)
+            assert failure.result == events.ToolResult(expected)
+            assert str(failure.error) == expected
+            if source != "observer":
+                [single] = [m for m in request.messages if isinstance(m, events.ToolResultEvent)]
+                assert single == failure
+                assert single.result == events.ToolResult(expected)
+        if source not in ("middleware", "agent"):
             assert environment.closed
 
     async def test_non_finite_data_is_not_json(self) -> None:

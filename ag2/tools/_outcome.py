@@ -8,7 +8,8 @@ from copy import copy
 from functools import partial
 
 from ag2.annotations import Context
-from ag2.events import ClientToolCallEvent, ToolCallEvent, ToolResult
+from ag2.events import ClientToolCallEvent, ToolCallEvent, ToolErrorEvent, ToolResult
+from ag2.exceptions import HumanInputError
 from ag2.middleware import ToolExecution, ToolMiddleware, ToolResultType
 from ag2.stream import EventHandler
 
@@ -72,7 +73,18 @@ async def execute_and_publish(
     else:
         # Direct Bash middleware edits the call that history will replay.
         event = call
-    outcome = await execution(event, context)
+    handler = context._tool_scope.error_handlers.get(call.name) if context._tool_scope else None
+    try:
+        outcome = await execution(event, context)
+    except HumanInputError:
+        raise
+    except Exception as exc:
+        if handler is None:
+            raise
+        outcome = handler(call, exc)
+    else:
+        if handler and isinstance(outcome, ToolErrorEvent):
+            outcome = handler(call, outcome.error)
     if isinstance(outcome, ClientToolCallEvent):
         if call.outer_call_id is not None:
             raise TypeError("Nested calls cannot hand off to a client")
