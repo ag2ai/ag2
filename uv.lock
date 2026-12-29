@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.15' and sys_platform == 'linux'",
@@ -158,6 +158,7 @@ dev = [
     { name = "a2a-sdk", extra = ["sqlite"] },
     { name = "ag2", extra = ["a2a", "acp", "ag-ui", "anthropic", "dashscope", "ddgs", "elevenlabs", "gemini", "mcp", "mcp-ui", "metrics", "mistral", "ollama", "openai", "perplexity", "redis", "tavily", "tracing", "typesafe", "xai", "zai"] },
     { name = "boxd" },
+    { name = "clickhouse-loom" },
     { name = "codespell" },
     { name = "daytona" },
     { name = "dirty-equals" },
@@ -211,6 +212,7 @@ dev = [
 docs = [
     { name = "ag2", extra = ["a2a", "ag-ui", "anthropic", "dashscope", "ddgs", "gemini", "metrics", "mistral", "ollama", "openai", "perplexity", "redis", "tavily", "tracing", "xai"] },
     { name = "boxd" },
+    { name = "clickhouse-loom" },
     { name = "daytona" },
     { name = "docker" },
     { name = "e2b" },
@@ -250,6 +252,7 @@ optionals = [
     { name = "ag2", extra = ["a2a", "a2ui", "acp", "ag-ui", "anthropic", "bedrock", "dashscope", "ddgs", "elevenlabs", "gemini", "mcp", "mcp-ui", "metrics", "mistral", "ollama", "openai", "perplexity", "redis", "tavily", "tracing", "typesafe", "xai", "zai"] },
     { name = "agent-client-protocol", extra = ["http"] },
     { name = "boxd" },
+    { name = "clickhouse-loom" },
     { name = "daytona" },
     { name = "docker" },
     { name = "e2b" },
@@ -292,6 +295,7 @@ types = [
     { name = "a2a-sdk", extra = ["sqlite"] },
     { name = "ag2", extra = ["a2a", "acp", "ag-ui", "anthropic", "dashscope", "ddgs", "elevenlabs", "gemini", "mcp", "mcp-ui", "metrics", "mistral", "ollama", "openai", "perplexity", "redis", "typesafe", "xai", "zai"] },
     { name = "boxd" },
+    { name = "clickhouse-loom" },
     { name = "daytona" },
     { name = "dirty-equals" },
     { name = "docker" },
@@ -383,6 +387,7 @@ dev = [
     { name = "ag2", extras = ["tracing"] },
     { name = "ag2", extras = ["xai"] },
     { name = "boxd", specifier = ">=0.3.0,<1" },
+    { name = "clickhouse-loom", specifier = ">=1.4.2,<1.5" },
     { name = "codespell", specifier = "==2.4.3" },
     { name = "daytona", specifier = ">=0.171.0,<1" },
     { name = "dirty-equals", specifier = ">=0.11,<0.12" },
@@ -448,6 +453,7 @@ docs = [
     { name = "ag2", extras = ["tracing"] },
     { name = "ag2", extras = ["xai"] },
     { name = "boxd", specifier = ">=0.3.0,<1" },
+    { name = "clickhouse-loom", specifier = ">=1.4.2,<1.5" },
     { name = "daytona", specifier = ">=0.171.0,<1" },
     { name = "docker", specifier = ">=6.0.0,<8" },
     { name = "e2b", specifier = ">=2.0.0,<3" },
@@ -507,6 +513,7 @@ optionals = [
     { name = "ag2", extras = ["zai"] },
     { name = "agent-client-protocol", extras = ["http"] },
     { name = "boxd", specifier = ">=0.3.0,<1" },
+    { name = "clickhouse-loom", specifier = ">=1.4.2,<1.5" },
     { name = "daytona", specifier = ">=0.171.0,<1" },
     { name = "docker", specifier = ">=6.0.0,<8" },
     { name = "e2b", specifier = ">=2.0.0,<3" },
@@ -554,6 +561,7 @@ types = [
     { name = "ag2", extras = ["openai", "anthropic", "gemini", "mistral", "xai", "zai", "ollama", "dashscope", "typesafe", "elevenlabs", "a2a", "ag-ui", "acp"] },
     { name = "ag2", extras = ["redis", "metrics"] },
     { name = "boxd", specifier = ">=0.3.0,<1" },
+    { name = "clickhouse-loom", specifier = ">=1.4.2,<1.5" },
     { name = "daytona", specifier = ">=0.171.0,<1" },
     { name = "dirty-equals", specifier = ">=0.11,<0.12" },
     { name = "docker", specifier = ">=6.0.0,<8" },
@@ -1330,6 +1338,18 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/76/d4/81420972a676e8ffea40450d8c8c92943e7218a78fe9b64359836cc9876b/click-8.4.2.tar.gz", hash = "sha256:9a6cea6e60b17ebe0a44c5cc636d94f09bd66142c1cd7d8b4cd731c4917a15f6", size = 338000, upload-time = "2026-06-24T17:45:15.148Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/fb/e2/79c688af8b210d232694e31e59da9f6ec747bae31c3f5946e4e9b98860d5/click-8.4.2-py3-none-any.whl", hash = "sha256:e6f9f66136c816745b9d65817da91d61d957fb16e02e4dcd0552553c5a197b76", size = 119243, upload-time = "2026-06-24T17:45:13.73Z" },
+]
+
+[[package]]
+name = "clickhouse-loom"
+version = "1.4.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "httpx", extra = ["http2"] },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/03/58/65a43b9e157e82d65eb5b4338d96aaedd360ad1486150415dc1d99c792cc/clickhouse_loom-1.4.2.tar.gz", hash = "sha256:1a4af2ef7662e0b0822f861b0ba659043a3f8558292fe929343f701ae8cf07c2", size = 345947, upload-time = "2026-12-03T19:31:13.452Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/10/4c/31cecc37bf04d51f5c5834fef4ded993ff14c113b3437877491487dc4bfe/clickhouse_loom-1.4.2-py3-none-any.whl", hash = "sha256:463cc3ef3c7e23ac2d15112d36691f5d5e3222ed1dd6565b851181626f29e384", size = 357951, upload-time = "2026-12-03T19:31:11.748Z" },
 ]
 
 [[package]]
@@ -2654,6 +2674,11 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/9a/d5/b4d2c4d397b7c0222635cd069098f232fb5cba31f6749e77b339e263b52c/httpx-0.29.0.tar.gz", hash = "sha256:700928ee6c1f4213795e67c47eba8f8553639069fea89199f71d654e38edc593", size = 141642, upload-time = "2026-11-26T15:58:37.028Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/82/c6/dddba524648da23345e446e6413530474e19e44122dba752d34ae7c4ae57/httpx-0.29.0-py3-none-any.whl", hash = "sha256:6734dcf742ced6e8018e45d3f9f7728975b6b3e1085a24f3e2c056069d858bd1", size = 73532, upload-time = "2026-11-26T15:58:35.703Z" },
+]
+
+[package.optional-dependencies]
+http2 = [
+    { name = "h2" },
 ]
 
 [[package]]
@@ -4705,7 +4730,7 @@ name = "protobuf-py"
 version = "0.7.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "protobuf-py-ext", marker = "(platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (platform_machine == 'x86_64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (platform_machine == 'AMD64' and platform_python_implementation == 'CPython' and sys_platform == 'win32') or (platform_machine == 'ARM64' and platform_python_implementation == 'CPython' and sys_platform == 'win32')" },
+    { name = "protobuf-py-ext", marker = "platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and platform_python_implementation == 'CPython' and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and platform_python_implementation == 'CPython' and sys_platform == 'win32'" },
     { name = "protobuf-py-pure" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/f2/fd/905856e412bd77c9e64948547fdf4441e21871912b9df3d42a41b61d48e8/protobuf_py-0.7.0.tar.gz", hash = "sha256:2cec47c0462f8d0bfc1a1cbbe9cf766ec65ca95130700f0afeb962e9d7d3454f", size = 8396, upload-time = "2026-10-22T05:40:37.533Z" }

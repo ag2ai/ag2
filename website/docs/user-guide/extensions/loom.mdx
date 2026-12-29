@@ -1,0 +1,104 @@
+---
+title: ClickHouse Loom
+sidebarTitle: ClickHouse Loom
+---
+
+`LoomMemoryToolkit` gives an agent two tools over a self-hosted [ClickHouse Loom](https://github.com/ClickHouse/loom){.external-link target="_blank"} server: search shared memory, and save a memory for a later session. `LoomRecallPolicy` is an assembly policy that runs the same search for the latest user message and adds the matches to the prompt before each model call.
+
+Loom stores shared memory, document search, and a code index on one server. This extension calls the `clickhouse-loom` client (`memory.search` and `memory.set`). It does not start a server.
+
+!!! note
+    Install the client yourself. Extensions are not `pip install ag2[...]` extras.
+
+    ```bash
+    pip install "clickhouse-loom>=1.4.2,<1.5"
+    ```
+
+    Point the client at your server with `LOOM_BASE_URL` (the default is `http://localhost:7777`). A team server also needs `LOOM_API_KEY` or a `loom login` session. A single-user install on localhost needs neither.
+
+```python linenums="1"
+import asyncio
+
+from ag2 import Agent, Middleware
+from ag2.assembly import AssemblerMiddleware
+from ag2.config import AnthropicConfig
+from ag2.extensions.loom import LoomMemoryToolkit, LoomRecallPolicy
+from loom import Agent as LoomAgent
+
+
+async def main() -> None:
+    async with LoomAgent(org="acme", namespace="support") as loom_agent:
+        recall = LoomRecallPolicy(loom_agent, user_id="alice")
+        assistant = Agent(
+            "assistant",
+            config=AnthropicConfig(model="claude-sonnet-5"),
+            tools=[LoomMemoryToolkit(loom_agent, user_id="alice")],
+            middleware=[Middleware(AssemblerMiddleware, policies=[recall])],
+        )
+        reply = await assistant.ask("When is the deploy window?")
+        print(reply)
+
+
+asyncio.run(main())
+```
+
+## Tools
+
+| Tool | Description |
+| :--- | :--- |
+| `loom_search` | Search this namespace and return the strongest memories |
+| `loom_save` | Save one memory under a stable key |
+
+`loom_search` takes the query. `loom_save` takes `memory_key`, `value`, and an optional `files` list of repository-relative paths. Omit `files` and Loom detects paths from the text. Pass an empty list to clear stored paths.
+
+The application fixes whose memories are read and written:
+
+```python linenums="1"
+toolkit = LoomMemoryToolkit(
+    loom_agent,
+    user_id="alice",   # None reads and writes across users in the namespace
+    tags=["ops"],      # search keeps a memory that carries any of these tags
+    top_k=5,           # 1 to 500
+    honour_abstain=True,
+)
+```
+
+`honour_abstain=True` returns no hits when Loom abstains, and drops hits below Loom's floor. Set it to `False` to keep those hits and read the `abstain` flag yourself.
+
+`user_id`, `tags`, `top_k`, and `honour_abstain` on `toolkit.search()`, and `user_id` and `tags` on `toolkit.save()`, accept a `Variable` so a conversation can supply them when the tool runs.
+
+## Recall
+
+`LoomRecallPolicy` only reads. Put it before a trimming policy (`SlidingWindowPolicy`, `TokenBudgetPolicy`). Those policies can drop the user message the recall reads, and they trim events rather than the prompt, so `top_k` is what bounds the memory block.
+
+A framework inbox message (`origin="service"`) is not searched. The policy adds one prompt section, `## Relevant memories from Loom`, or nothing when the search keeps no memory.
+
+Use one policy per conversation, on a `loom.Agent`. A `SyncAgent` is refused, because the tools and the policy await the client.
+
+## Results
+
+`loom_search` returns a `LoomSearchResponse`:
+
+| Field | Description |
+| :--- | :--- |
+| `query` | The query the tool sent |
+| `abstain` | True when Loom's best hit was too weak to answer from |
+| `hits` | List of `LoomMemoryHit` (`memory_key`, `content`, `similarity`, `code_state`) |
+
+`similarity` is the cosine similarity of the row to the query, from 0 to 1. `code_state` is the server's comparison of linked code with the indexed head (`fresh`, `moved`, `changed`, `unresolved`, `missing`, or `unlinked`). It is empty when the memory names no indexed code.
+
+`loom_save` returns a `LoomSaveResponse`:
+
+| Field | Description |
+| :--- | :--- |
+| `memory_key` | The key that was written |
+| `version` | The stored revision, or None when the receipt has none |
+| `coalesced` | True when the client folded this write into a bulk set |
+| `noop` | True when the server stored nothing |
+| `conflict_verdict` | The server's write-time verdict, or empty when it sent none |
+
+A save returns when the server accepts the write. A following search can miss it until Loom finishes indexing that key.
+
+The client has to be one you open and close. `async with LoomAgent(...)` closes it, and `await loom_agent.close()` does the same.
+
+Maintainer: [@zlareb1](https://github.com/zlareb1){.external-link target="_blank"} (Mohammad Lareb Zafar).

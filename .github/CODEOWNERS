@@ -44,3 +44,8 @@
 /ag2/extensions/ @marklysze
 /test/extensions/ @marklysze
 /website/docs/user-guide/extensions/ @marklysze
+
+# ClickHouse Loom memory tools. Last match wins, so the area owner stays and the extension maintainer is added.
+/ag2/extensions/loom/ @marklysze @zlareb1
+/test/extensions/loom/ @marklysze @zlareb1
+/website/docs/user-guide/extensions/loom.mdx @marklysze @zlareb1
