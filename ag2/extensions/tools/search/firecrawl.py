@@ -78,7 +78,7 @@ def _as_list(value: Any) -> list[Any] | None:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.firecrawl.FirecrawlSearchResult once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.firecrawl.FirecrawlSearchResult once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -92,7 +92,7 @@ class FirecrawlSearchResult:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.firecrawl.FirecrawlNewsResult once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.firecrawl.FirecrawlNewsResult once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -107,7 +107,7 @@ class FirecrawlNewsResult:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.firecrawl.FirecrawlSearchResponse once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.firecrawl.FirecrawlSearchResponse once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -118,7 +118,7 @@ class FirecrawlSearchResponse:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.firecrawl.FirecrawlScrapeResult once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.firecrawl.FirecrawlScrapeResult once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -135,7 +135,7 @@ class FirecrawlScrapeResult:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.FirecrawlToolkit once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.FirecrawlToolkit once available.",
     category=None,
 )
 class FirecrawlToolkit(Toolkit):

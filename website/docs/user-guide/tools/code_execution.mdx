@@ -49,7 +49,7 @@ See the [Built-in Tools page](/docs/user-guide/tools/builtin_tools#code-executio
 
 Choose **Monty** for short Python calculations, **Docker** for a local container, or **E2B**, **Tenki**, **Daytona** or **boxd** for hosted execution. You can also implement your own backend.
 
-Use [ag2-extensions](/docs/user-guide/extensions/extensions) for Monty, Tenki, E2B and boxd. The Docker and Daytona examples use [deprecated imports](/docs/user-guide/extensions/extensions#migrate-existing-imports) until those backends are available in the standalone package.
+Use [ag2-extension](/docs/user-guide/extensions/extensions) for Monty, Tenki, E2B and boxd. The Docker and Daytona examples use [deprecated imports](/docs/user-guide/extensions/extensions#migrate-existing-imports) until those backends are available in the standalone package.
 
 <Tabs>
   <Tab title="Monty">
@@ -63,7 +63,7 @@ from ag2 import Agent
 from ag2.events import ToolCallEvent, ToolResultsEvent
 from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import SandboxCodeTool
-from ag2_extensions.monty import MontyEnvironment
+from ag2_extension.monty import MontyEnvironment
 
 async def main() -> None:
     args = {"code": "sum(n * n for n in range(1, 11))", "language": "python"}
@@ -90,7 +90,7 @@ Each snippet starts fresh by default. See the [Monty guide](/docs/user-guide/ext
 from ag2 import Agent
 from ag2.config import AnthropicConfig
 from ag2.tools import SandboxCodeTool
-from ag2_extensions.tenki import TenkiEnvironment
+from ag2_extension.tenki import TenkiEnvironment
 
 env = TenkiEnvironment()
 async with env:
@@ -115,7 +115,7 @@ async with env:
 from ag2 import Agent
 from ag2.config import AnthropicConfig
 from ag2.tools import SandboxCodeTool
-from ag2_extensions.e2b import E2BEnvironment
+from ag2_extension.e2b import E2BEnvironment
 
 env = E2BEnvironment()
 async with env:
@@ -166,7 +166,7 @@ print(await reply.content())
 from ag2 import Agent
 from ag2.config import AnthropicConfig
 from ag2.tools import SandboxCodeTool
-from ag2_extensions.boxd import BoxdEnvironment
+from ag2_extension.boxd import BoxdEnvironment
 
 env = BoxdEnvironment()
 async with env:

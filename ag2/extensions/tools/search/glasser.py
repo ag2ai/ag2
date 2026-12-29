@@ -50,7 +50,7 @@ def _content(value: Any, remaining: int | None) -> tuple[Any, int | None, bool]:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.GlasserResult once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.GlasserResult once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -166,7 +166,7 @@ class _GlasserClient:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.GlasserToolkit once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.GlasserToolkit once available.",
     category=None,
 )
 class GlasserToolkit(Toolkit):

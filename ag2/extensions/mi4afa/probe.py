@@ -12,7 +12,7 @@ __all__ = ("LogisticProbe",)
 _STD_EPSILON = 1e-6
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.mi4afa.LogisticProbe.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.mi4afa.LogisticProbe.", category=None)
 class LogisticProbe:
     """A linear probe over standardized activations.
 

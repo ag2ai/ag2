@@ -41,7 +41,7 @@ _NEWS_MAX_RESULTS = 10
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.serply.SerplyWebResult once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.serply.SerplyWebResult once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -53,7 +53,7 @@ class SerplyWebResult:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.serply.SerplyWebSearchResponse once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.serply.SerplyWebSearchResponse once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -63,7 +63,7 @@ class SerplyWebSearchResponse:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.serply.SerplyNewsResult once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.serply.SerplyNewsResult once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -75,7 +75,7 @@ class SerplyNewsResult:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.serply.SerplyNewsSearchResponse once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.serply.SerplyNewsSearchResponse once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -85,7 +85,7 @@ class SerplyNewsSearchResponse:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.serply.SerplyScholarResult once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.serply.SerplyScholarResult once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -98,7 +98,7 @@ class SerplyScholarResult:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.serply.SerplyScholarSearchResponse once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.serply.SerplyScholarSearchResponse once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -168,7 +168,7 @@ async def _get(
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.SerplySearchToolkit once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.SerplySearchToolkit once available.",
     category=None,
 )
 class SerplySearchToolkit(Toolkit):

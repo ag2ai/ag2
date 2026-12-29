@@ -20,7 +20,7 @@ from .mappers import build_response_message, parse_request_message
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.nlip.executor.NlipExecutor once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.executor.NlipExecutor once available.",
     category=None,
 )
 class NlipExecutor:

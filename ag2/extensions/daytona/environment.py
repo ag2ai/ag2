@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.daytona.DaytonaResources once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.daytona.DaytonaResources once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -46,7 +46,7 @@ class DaytonaResources:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.daytona.DaytonaEnvironment once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.daytona.DaytonaEnvironment once available.",
     category=None,
 )
 class DaytonaEnvironment:

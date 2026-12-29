@@ -47,7 +47,7 @@ _KIND_MODEL_RESPONSE = "model_response"
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.nlip.mappers.ParsedNlipRequest once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.mappers.ParsedNlipRequest once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -62,7 +62,7 @@ class ParsedNlipRequest:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.nlip.mappers.build_request_message once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.mappers.build_request_message once available.",
     category=None,
 )
 def build_request_message(
@@ -93,7 +93,7 @@ def build_request_message(
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.nlip.mappers.parse_request_message once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.mappers.parse_request_message once available.",
     category=None,
 )
 def parse_request_message(msg: NLIP_Message) -> ParsedNlipRequest:
@@ -127,7 +127,7 @@ def parse_request_message(msg: NLIP_Message) -> ParsedNlipRequest:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.nlip.mappers.build_response_message once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.mappers.build_response_message once available.",
     category=None,
 )
 def build_response_message(
@@ -158,7 +158,7 @@ def build_response_message(
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.nlip.mappers.ParsedNlipResponse once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.mappers.ParsedNlipResponse once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -172,7 +172,7 @@ class ParsedNlipResponse:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.nlip.mappers.parse_response_message once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.mappers.parse_response_message once available.",
     category=None,
 )
 def parse_response_message(msg: NLIP_Message) -> ParsedNlipResponse:
@@ -281,7 +281,7 @@ def payload_to_results(payload: Mapping[str, Any]) -> list[ToolResultEvent]:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.nlip.mappers.events_to_payload once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.mappers.events_to_payload once available.",
     category=None,
 )
 def events_to_payload(events: Sequence[BaseEvent]) -> dict[str, Any]:
@@ -301,7 +301,7 @@ def events_to_payload(events: Sequence[BaseEvent]) -> dict[str, Any]:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.nlip.mappers.payload_to_events once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.mappers.payload_to_events once available.",
     category=None,
 )
 def payload_to_events(payload: Mapping[str, Any]) -> list[BaseEvent]:

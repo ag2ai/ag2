@@ -65,7 +65,7 @@ pagination reuses a tool with new arguments.
 """
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.Burden.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.Burden.", category=None)
 @dataclass(frozen=True, slots=True)
 class Burden:
     """Burden of one rollout over its first ``k`` actions."""
@@ -78,7 +78,7 @@ class Burden:
     """The rollout ended before executing ``k`` actions."""
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.ArmBurden.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.ArmBurden.", category=None)
 @dataclass(frozen=True, slots=True)
 class ArmBurden:
     """Mean burden over the rollouts of one arm (PRE or POST) at one horizon."""
@@ -92,7 +92,7 @@ class ArmBurden:
     rollouts: int
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.BoundaryDelta.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.BoundaryDelta.", category=None)
 @dataclass(frozen=True, slots=True)
 class BoundaryDelta:
     """POST minus PRE at one boundary and one horizon ``k``."""
@@ -134,7 +134,7 @@ def _exact_mean(mean: float, rollouts: int) -> Fraction:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.history_signatures.", category=None
+    "AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.history_signatures.", category=None
 )
 def history_signatures(actions: Iterable[Action], key: SignatureKey = "call") -> frozenset[str]:
     """The signatures of ``actions`` — every call executed before a boundary.
@@ -146,7 +146,7 @@ def history_signatures(actions: Iterable[Action], key: SignatureKey = "call") ->
     return frozenset(_key(a, key) for a in actions)
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.burden.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.burden.", category=None)
 def burden(
     actions: Sequence[Action],
     history: Set[str],
@@ -172,7 +172,7 @@ def burden(
     return Burden(blocked=blocked, refetch=refetch, wasted=wasted, actions=len(window), stopped=len(window) < horizon)
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.arm_burden.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.arm_burden.", category=None)
 def arm_burden(
     rollouts: Sequence[Sequence[Action]],
     history: Set[str],
@@ -195,7 +195,7 @@ def arm_burden(
     )
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.score_boundary.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.score_boundary.", category=None)
 def score_boundary(
     pre: Sequence[Sequence[Action]],
     post: Sequence[Sequence[Action]],
