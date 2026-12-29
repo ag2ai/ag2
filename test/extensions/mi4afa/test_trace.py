@@ -138,7 +138,7 @@ def test_subagent_names_reads_only_unambiguous_delegations() -> None:
             lookup,
         ],
     )
-    assert subagent_names(planner) == {"task_coder": "coder", "ask_research": "researcher", "task_writer": "writer"}
+    assert subagent_names(planner) == {"task_coder": "coder", "ask_research": "researcher", "task_writer": "writer", "background_task_coder": "coder"}
     assert subagent_names(coder) == {}
 
 
