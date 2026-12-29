@@ -80,8 +80,7 @@ class CodeModeTool(Tool):
         else:
             description = "Run Python. Print output or end with an expression."
             if self._functions:
-                first = next(iter(self._functions.values())).schema.function
-                description += f"\nUse await and keyword arguments. Example syntax: {_example(first)}\n{catalog}"
+                description += f"\nCall these methods with await tools.method(keyword=value).\n{catalog}"
         outer = tool(
             self._run, name=self.name, description=description, timeout=self._timeout, middleware=self._middleware
         )
@@ -221,31 +220,6 @@ async def _call(
 
 def _identifier(name: str) -> bool:
     return name.isidentifier() and is_normalized("NFKC", name) and not keyword.iskeyword(name)
-
-
-def _example(function: FunctionDefinition) -> str:
-    examples: dict[str, JsonValue] = {"str": "example", "int": 1, "float": 1.0, "bool": True, "list": [], "dict": {}}
-    fields = function.parameters.get("properties", {})
-    arguments = []
-    aliases = {}
-    for name in function.parameters.get("required", ()):
-        schema = fields.get(name)
-        if not isinstance(schema, dict):
-            schema = {}
-        value = examples.get(_python_type(schema))
-        if "const" in schema:
-            value = schema["const"]
-        elif schema.get("enum"):
-            value = schema["enum"][0]
-        elif "minimum" in schema:
-            value = schema["minimum"]
-        if _identifier(name):
-            arguments.append(f"{name}={value!r}")
-        else:
-            aliases[name] = value
-    if aliases:
-        arguments.append(f"**{aliases!r}")
-    return f"await tools.{function.name}({', '.join(arguments)})"
 
 
 def _describe(function: FunctionDefinition) -> str:

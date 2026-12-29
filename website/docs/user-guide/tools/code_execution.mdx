@@ -297,6 +297,9 @@ This example uses a callback-capable build of `#!python MontyEnvironment` from [
 ```python linenums="1"
 import asyncio
 import json
+from typing import Annotated
+
+from pydantic import Field
 
 from ag2 import Agent, DataInput, tool
 from ag2.events import ToolCallEvent, ToolResultEvent, ToolResultsEvent
@@ -305,7 +308,7 @@ from ag2.tools import CodeModeTool
 from ag2_extensions.monty import MontyEnvironment
 
 @tool(output_schema={"type": "array", "items": {"type": "integer"}})
-def search(query: str) -> DataInput:
+def search(query: Annotated[str, Field(examples=["moon garden"])]) -> DataInput:
     """Return matching source IDs, best match first."""
     return DataInput([7, 9] if query == "moon garden" else [])
 
@@ -351,7 +354,9 @@ The two tool lists determine who can call each function. The program can search 
 
 The first request describes each Python method, its keyword arguments and any known result schema, even if the direct declaration is deferred. Here `#!python output_schema` describes the list inside `#!python DataInput`. The program receives that list directly. A callback can return one text or JSON-compatible data part. Multipart and media results raise an error.
 
-Use `#!python await` for both sync and async functions. Give each method a unique Python identifier in NFKC form without a leading underscore. The default description includes a Python example. To add application instructions, pass a description containing exactly one `{tools}`. AG2 replaces it with the current catalog and leaves other braces in Python or JSON examples intact. Application instructions are static, so keep turn-specific names in the catalog.
+Use `#!python await` for both sync and async functions. Give each method a unique Python identifier in NFKC form without a leading underscore. Supply argument examples with `#!python Field(examples=[...])` as shown in `#!python search`. The catalog includes these values in the argument schema.
+
+To include a complete Python example or application instructions, pass a description containing exactly one `{tools}`. AG2 replaces it with the current catalog and leaves other braces in Python or JSON examples intact. Application instructions are static, so keep turn-specific names in the catalog.
 
 AG2 resolves names for each turn. A later local declaration wins over an earlier one, and local declarations take priority over remote tools. Replacing `#!python search` in `#!python agent.ask(tools=...)` removes the original from the program's catalog and callbacks for that turn. To let Python use the replacement, include it in that program's catalog too. Programs already running keep their own catalogs.
 

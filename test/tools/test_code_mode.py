@@ -7,7 +7,7 @@ import json
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Annotated, Literal
+from typing import Annotated
 
 import pytest
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter
@@ -136,7 +136,8 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
         [schema] = initial.tools
         assert isinstance(schema, FunctionToolSchema)
         description = schema.function.description
-        assert "await tools.lookup(email='example')" in description
+        assert "await tools.method(keyword=value)" in description
+        assert "await tools.lookup(" not in description
         assert "tools.lookup(*, email: str)" in description
         assert "Look up a customer." in description
         assert "limit: int = 10" in description
@@ -151,22 +152,22 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
                 events.ToolResultsEvent([expected])
             ]
 
-    async def test_example_uses_required_keywords_and_declared_choices(self) -> None:
+    @pytest.mark.parametrize("description", [None, "Run Python.\n{tools}"])
+    async def test_catalog_preserves_field_examples_without_generating_calls(self, description: str | None) -> None:
         @tool
-        def lookup(
-            key: Annotated[int, Field(alias="customer-id")], status: Literal["active", "new"], limit: int | None = None
-        ) -> str:
-            return status
+        def lookup(query: Annotated[str, Field(examples=["moon garden", "sun garden"])]) -> str:
+            return query
 
-        mode = CodeModeTool(Interpreter(unused_program), tools=[lookup])
+        mode = CodeModeTool(Interpreter(unused_program), tools=[lookup], description=description)
         model = TrackingConfig(TestConfig("done"))
         await Agent("test", tools=[mode], config=model).ask("list tools")
 
         [request] = model.calls
         [schema] = request.tools
         assert isinstance(schema, FunctionToolSchema)
-        description = schema.function.description
-        assert """await tools.lookup(status='active', **{'customer-id': 1})""" in description
+        catalog = schema.function.description
+        assert '"examples": ["moon garden", "sun garden"]' in catalog
+        assert "await tools.lookup(" not in catalog
 
     async def test_an_explicit_empty_schema_is_distinct_from_an_unknown_result(self) -> None:
         @tool(output_schema={})
