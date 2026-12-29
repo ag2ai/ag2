@@ -20,7 +20,6 @@ import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from operator import itemgetter
 from uuid import uuid4
 
 from ag2.agent import Agent
@@ -88,31 +87,46 @@ class VariantRunResult:
     def leaderboard(self, key: str) -> list[LeaderboardRow]:
         """Variants ranked best-first by scorer ``key`` (pass-rate for boolean, mean for numeric).
 
-        Tied scores share a rank (competition ranking — ``1, 1, 1, 4``).
+        Ungraded variants rank below all graded variants. Tied scores within
+        each group share a rank (competition ranking — ``1, 1, 1, 4``).
         """
+
+        def rank_key(row: tuple[str, float, int]) -> tuple[bool, float]:
+            _, score, n = row
+            return n > 0, score
+
         scored = sorted(
             ((name, *self._metric(res, key)) for name, res in self.results.items()),
-            key=itemgetter(1),
+            key=rank_key,
             reverse=True,
         )
-        return [
-            LeaderboardRow(variant=name, score=score, n=n, rank=1 + sum(1 for _, other, _ in scored if other > score))
-            for name, score, n in scored
-        ]
+        rows: list[LeaderboardRow] = []
+        previous = None
+        rank = 0
+        for position, row in enumerate(scored, start=1):
+            current = rank_key(row)
+            if current != previous:
+                rank = position
+                previous = current
+            name, score, n = row
+            rows.append(LeaderboardRow(variant=name, score=score, n=n, rank=rank))
+        return rows
 
     def best(self, key: str) -> str | None:
-        """Top-ranked variant for ``key`` — or ``None`` when the top score is shared (no unique winner)."""
-        leaders = [row for row in self.leaderboard(key) if row.rank == 1]
+        """Top-ranked variant for ``key`` — or ``None`` if tied or ungraded."""
+        leaders = [row for row in self.leaderboard(key) if row.rank == 1 and row.n > 0]
         return leaders[0].variant if len(leaders) == 1 else None
 
     def summary(self, key: str) -> str:
-        """Printable ranked leaderboard for ``key``."""
+        """Printable ranked leaderboard for ``key``, with ungraded numeric scores shown as ``n/a``."""
         rows = self.leaderboard(key)
         is_rate = any(key in res.aggregates.pass_rate for res in self.results.values())
         width = max((len(row.variant) for row in rows), default=0)
         lines = [f"Variants (axis: {self.axis}) — ranked by {key}:"]
         for row in rows:
             value = f"{row.score * 100:5.1f}%" if is_rate else f"{row.score:.3f}"
+            if not is_rate and row.n == 0:
+                value = "n/a"
             lines.append(f"  {row.rank}. {row.variant:<{width}}  {value}  (n={row.n})")
         return "\n".join(lines)
 
