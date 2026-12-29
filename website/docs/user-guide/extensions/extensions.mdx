@@ -3,7 +3,10 @@ title: Install AG2 extensions
 sidebarTitle: Overview
 ---
 
-Use the separate [ag2-extensions](https://github.com/ag2ai/ag2-extensions){.external-link target="_blank"} package for the seven extensions below. Install only the dependencies you need and keep importing agents, tools and model providers from `ag2`.
+Install extensions from [ag2-extensions](https://github.com/ag2ai/ag2-extensions){.external-link target="_blank"} and import them from `ag2_extensions`. Keep importing agents, core tools and model providers from `ag2`.
+
+!!! warning "Bundled imports are deprecated"
+    AG2 1.6.0 will remove the entire `ag2.extensions` package. See [Migrate existing imports](#migrate-existing-imports) for which imports you can change now.
 
 ## Choose an extension
 
@@ -37,7 +40,7 @@ Model provider extras such as `ag2[openai]` still belong to AG2. See the [quick 
 
 ## Migrate existing imports
 
-AG2 1.6.0 will remove the bundled copies of the seven extensions above. After installing the standalone package, replace `ag2.extensions` with `ag2_extensions` **only for those modules**. For example:
+All modules under `ag2.extensions` are moving to `ag2_extensions`. For extensions [listed above](#choose-an-extension), install the standalone package with the required extras and replace `ag2.extensions` with `ag2_extensions`. For example:
 
 ```diff
  from ag2.tools import SandboxCodeTool
@@ -45,4 +48,4 @@ AG2 1.6.0 will remove the bundled copies of the seven extensions above. After in
 +from ag2_extensions.monty import MontyEnvironment
 ```
 
-Keep using `ag2.extensions` for integrations that still ship with AG2, including [Docker and Daytona](/docs/user-guide/tools/code_execution#client-side-code-execution), [NLIP](/docs/user-guide/extensions/nlipagent) and [search toolkits](/docs/user-guide/extensions/tools/search/exa). You can use both import paths in the same application.
+[Docker and Daytona](/docs/user-guide/tools/code_execution#client-side-code-execution), [NLIP](/docs/user-guide/extensions/nlipagent) and the [search toolkits](/docs/user-guide/extensions/tools/search/exa) are not yet in the standalone package. If you use them, keep their current imports on `ag2<1.6.0` until their replacements are available. Migrate those imports before upgrading to AG2 1.6.0.

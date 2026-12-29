@@ -358,7 +358,7 @@ print(await reply.content())
 With no arguments, commands run in a local subprocess. Execution is backed by the
 same machinery as [`SandboxShellTool`](/docs/user-guide/tools/local_shell), so the
 first argument picks the backend and the keyword arguments restrict what the model
-may run:
+may run. This example uses the [deprecated Docker import](/docs/user-guide/extensions/extensions#migrate-existing-imports):
 
 ```python linenums="1"
 from ag2.extensions.docker import DockerEnvironment

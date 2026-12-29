@@ -36,7 +36,7 @@ With no arguments, `SandboxShellTool` uses a `LocalEnvironment` with a temporary
 
 ## Choosing an Environment
 
-Install only the backend you use. [Tenki](/docs/user-guide/extensions/tenki#installation) and [E2B](/docs/user-guide/extensions/e2b#installation) come from [ag2-extensions](/docs/user-guide/extensions/extensions). Docker and Daytona still use `ag2.extensions`.
+Install only the backend you use. [Tenki](/docs/user-guide/extensions/tenki#installation) and [E2B](/docs/user-guide/extensions/e2b#installation) come from [ag2-extensions](/docs/user-guide/extensions/extensions). The Docker and Daytona examples use [deprecated imports](/docs/user-guide/extensions/extensions#migrate-existing-imports) until those backends are available in the standalone package.
 
 The first argument is the environment. Pass a `LocalEnvironment`, `DockerEnvironment`, `DaytonaEnvironment`, `TenkiEnvironment`, or `E2BEnvironment`:
 

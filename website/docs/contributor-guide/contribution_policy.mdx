@@ -37,8 +37,8 @@ Reliance on a third-party SDK is a strong signal that something belongs in Exten
 
 ## Where to contribute
 
-- For new Extensions and changes to the [standalone extensions](/docs/user-guide/extensions/extensions#choose-an-extension), use [ag2ai/ag2-extensions](https://github.com/ag2ai/ag2-extensions){.external-link target="_blank"}. Put the implementation under `ag2_extensions/` and tests under `tests/`.
-- For Core and integrations that still ship only in `ag2.extensions`, use [ag2ai/ag2](https://github.com/ag2ai/ag2){.external-link target="_blank"}. The documentation site also lives here. Link related pull requests when the implementation and guide are in different repositories.
+- For all Extensions, use [ag2ai/ag2-extensions](https://github.com/ag2ai/ag2-extensions){.external-link target="_blank"}. Put the implementation under `ag2_extensions/` and tests under `tests/`. The entire bundled `ag2.extensions` package is [deprecated](/docs/user-guide/extensions/extensions#migrate-existing-imports).
+- For Core and the documentation site, use [ag2ai/ag2](https://github.com/ag2ai/ag2){.external-link target="_blank"}. Link related pull requests when the implementation and guide are in different repositories.
 
 ## Contributing to Core
 
@@ -60,7 +60,6 @@ Extensions are held to the same quality bar as Core; the difference is that the 
 - Include **documentation** that lets a new user understand and use it — at minimum a module-level docstring summarising the Extension, docstrings on public classes and functions, and a page under the **Extensions** section of the docs. Following standards as noted in [Code Documentation example](#code-documentation-example).
 - Include **tests** covering the Extension's behaviour.
 - In `ag2-extensions`, declare optional SDKs as extras in [pyproject.toml](https://github.com/ag2ai/ag2-extensions/blob/main/pyproject.toml){.external-link target="_blank"}. Follow the [development instructions](https://github.com/ag2ai/ag2-extensions#development){.external-link target="_blank"} to test with the relevant extra installed.
-- For integrations still maintained under `ag2/extensions/`, declare SDKs as additional dependencies, not `ag2[...]` extras. Guard imports in the Extension's `__init__.py` with `try/except ImportError` and use `missing_additional_dependency` to show the SDK install command. Add the dependencies to AG2's `optionals` dependency group so CI runs the tests instead of skipping them.
 - Pass **code review by AG2** so we can confirm it is safe to ship alongside Core.
 - Have a **named maintainer** (you, your team, or a designated successor) who agrees to:
     - respond to issues and PRs,
@@ -68,7 +67,7 @@ Extensions are held to the same quality bar as Core; the difference is that the 
     - **let us know if you can no longer maintain it**, so we can find a new maintainer or move it to the archive.
 
 !!! note "Keep an eye on the dependency footprint"
-    AG2's `optionals` group is resolved as a single environment alongside every other optional dependency AG2 tests against. A package with heavy or loosely-bounded transitive dependencies can downgrade shared packages (`protobuf`, `httpx`, `pydantic`, provider SDKs) for *unrelated* tests, so prefer upper bounds and a slim dependency list. If your package pulls in large optional subsystems, consider moving them behind its own extras before adding it here.
+    Users can install several extensions together. Keep dependencies small and test compatible version ranges for shared packages such as `httpx` and `pydantic`.
 
 AG2 facilitates Extension PR reviews, but ongoing bug fixes and evolution are the maintainer's role.
 

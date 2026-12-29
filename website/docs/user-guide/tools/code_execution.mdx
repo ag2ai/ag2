@@ -49,7 +49,7 @@ See the [Built-in Tools page](/docs/user-guide/tools/builtin_tools#code-executio
 
 Choose **Monty** for short Python calculations, **Docker** for a local container, or **E2B**, **Tenki**, **Daytona** or **boxd** for hosted execution. You can also implement your own backend.
 
-Use [ag2-extensions](/docs/user-guide/extensions/extensions) for Monty, Tenki, E2B and boxd. Docker and Daytona still use `ag2.extensions`.
+Use [ag2-extensions](/docs/user-guide/extensions/extensions) for Monty, Tenki, E2B and boxd. The Docker and Daytona examples use [deprecated imports](/docs/user-guide/extensions/extensions#migrate-existing-imports) until those backends are available in the standalone package.
 
 <Tabs>
   <Tab title="Monty">
@@ -135,7 +135,7 @@ async with env:
 [Daytona](https://www.daytona.io/){.external-link target="_blank"} is a hosted sandbox service. Strongest isolation; pay per use.
 
 ```bash
-pip install "ag2[anthropic]" "daytona>=0.171.0,<1"
+pip install "ag2[anthropic]<1.6.0" "daytona>=0.171.0,<1"
 ```
 
 ```python linenums="1"
@@ -186,7 +186,7 @@ async with env:
 A local container managed via the Docker daemon. Free, cross-platform (Mac/Linux/Win via Docker Desktop), real container isolation.
 
 ```bash
-pip install "ag2[anthropic]" "docker>=6.0.0,<8"
+pip install "ag2[anthropic]<1.6.0" "docker>=6.0.0,<8"
 ```
 
 ```python linenums="1"
