@@ -24,7 +24,6 @@ from ag2.events import (
 )
 
 REAL_SIGNATURE = b"real-signature"
-SERIALIZER = PydanticSerializer()
 
 
 def _step(*calls: ToolCallEvent) -> list[BaseEvent]:
@@ -46,30 +45,30 @@ def _signatures(contents: list[types.Content]) -> dict[str, bytes | None]:
     }
 
 
-def test_current_turn_call_without_signature_gets_placeholder(caplog: pytest.LogCaptureFixture) -> None:
-    messages = [ModelRequest([TextInput("Find it.")]), *_step(_call("call-1"))]
+@pytest.mark.parametrize(
+    "call",
+    [_call("call-1"), ToolCallEvent(id="call-1", name="search", arguments="{}")],
+    ids=["gemini", "other-provider"],
+)
+def test_current_turn_call_without_signature_gets_placeholder(
+    call: ToolCallEvent, caplog: pytest.LogCaptureFixture
+) -> None:
+    messages = [ModelRequest([TextInput("Find it.")]), *_step(call)]
 
     with caplog.at_level(logging.WARNING, logger="ag2.config.gemini.mappers"):
-        contents = convert_messages(messages, SERIALIZER)
+        contents = convert_messages(messages, PydanticSerializer())
 
-    assert _signatures(contents) == {"call-1": SKIP_THOUGHT_SIGNATURE}
+    assert _signatures(contents) == {"call-1": b"skip_thought_signature_validator"}
     [record] = caplog.records
     assert "'search'" in record.getMessage()
     assert "call-1" in record.getMessage()
-
-
-def test_non_gemini_call_in_current_turn_gets_placeholder() -> None:
-    plain = ToolCallEvent(id="call-1", name="search", arguments="{}")
-    messages = [ModelRequest([TextInput("Find it.")]), *_step(plain)]
-
-    assert _signatures(convert_messages(messages, SERIALIZER)) == {"call-1": SKIP_THOUGHT_SIGNATURE}
 
 
 def test_existing_signature_is_kept(caplog: pytest.LogCaptureFixture) -> None:
     messages = [ModelRequest([TextInput("Find it.")]), *_step(_call("call-1", REAL_SIGNATURE))]
 
     with caplog.at_level(logging.WARNING, logger="ag2.config.gemini.mappers"):
-        contents = convert_messages(messages, SERIALIZER)
+        contents = convert_messages(messages, PydanticSerializer())
 
     assert _signatures(contents) == {"call-1": REAL_SIGNATURE}
     assert caplog.records == []
@@ -84,7 +83,7 @@ def test_older_turn_call_is_left_unsigned() -> None:
         *_step(_call("new-call", REAL_SIGNATURE)),
     ]
 
-    assert _signatures(convert_messages(messages, SERIALIZER)) == {
+    assert _signatures(convert_messages(messages, PydanticSerializer())) == {
         "old-call": None,
         "new-call": REAL_SIGNATURE,
     }
@@ -98,7 +97,7 @@ def test_each_current_turn_step_is_signed_on_its_first_call_only() -> None:
         *_step(_call("step3-a")),
     ]
 
-    assert _signatures(convert_messages(messages, SERIALIZER)) == {
+    assert _signatures(convert_messages(messages, PydanticSerializer())) == {
         "step1-a": SKIP_THOUGHT_SIGNATURE,
         "step1-b": None,
         "step2-a": REAL_SIGNATURE,

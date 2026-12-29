@@ -5,6 +5,7 @@
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Generator
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, contextmanager
+from copy import copy
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, overload
@@ -16,7 +17,17 @@ from ag2.types import ClassInfo, RequestOrigin, SendableMessage
 
 from .annotations import Context as AnnotatedContext
 from .context import ConversationContext, Stream, StreamId, SubId, _EventT, drop_background_task
-from .events import BaseEvent, Input, ModelRequest
+from .events import (
+    BaseEvent,
+    HumanInputRequest,
+    HumanMessage,
+    Input,
+    ModelRequest,
+    ToolApprovalRequest,
+    ToolCallEvent,
+    ToolResultEvent,
+    is_nested_tool_event,
+)
 from .events.conditions import Condition, TypeCondition
 from .events.delegation import delivery_of
 from .history import History, HistoryDecoder, MemoryStorage, Storage
@@ -313,6 +324,9 @@ class MemoryStream(ABCStream):
     async def send(self, event: BaseEvent, context: "ConversationContext") -> None:
         delivery = delivery_of(event)
         validate = delivery.validate if delivery is not None else None
+        # An authorized host call can be edited, but never rerouted or turned
+        # into a conversational event. Keep the sender's correlation intact.
+        nested = is_nested_tool_event(event)
         # interrupters should follow registration order
         for interrupter in tuple(self._interrupters.values()):
             if validate is not None:
@@ -320,9 +334,10 @@ class MemoryStream(ABCStream):
             if interrupter.condition and not interrupter.condition(event):
                 continue
 
-            if not (e := await interrupter(event, context)):
+            if not (e := await interrupter(copy(event) if nested else event, context)):
                 return
-
+            if nested and not _same_route(event, e):
+                raise ValueError("Cannot redirect a nested tool event")
             event = e
 
         # TODO: we need to publish under RWLock to prevent
@@ -333,7 +348,26 @@ class MemoryStream(ABCStream):
             if subscriber.condition and not subscriber.condition(event):
                 continue
 
-            await subscriber(event, context)
+            await subscriber(copy(event) if nested else event, context)
+
+
+def _same_route(original: BaseEvent, replacement: BaseEvent) -> bool:
+    if type(replacement) is not type(original) or getattr(replacement, "outer_call_id", None) != getattr(
+        original, "outer_call_id", None
+    ):
+        return False
+    if isinstance(original, HumanInputRequest) and isinstance(replacement, HumanInputRequest):
+        if original.id != replacement.id or original.task_id != replacement.task_id:
+            return False
+        if isinstance(original, ToolApprovalRequest) and isinstance(replacement, ToolApprovalRequest):
+            return original.tool_call_id == replacement.tool_call_id
+    if isinstance(original, HumanMessage) and isinstance(replacement, HumanMessage):
+        return original.parent_id == replacement.parent_id
+    if isinstance(original, ToolCallEvent) and isinstance(replacement, ToolCallEvent):
+        return (original.name, original.id) == (replacement.name, replacement.id)
+    if isinstance(original, ToolResultEvent) and isinstance(replacement, ToolResultEvent):
+        return (original.name, original.parent_id) == (replacement.name, replacement.parent_id)
+    return True
 
 
 class SubStream(ABCStream):

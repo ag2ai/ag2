@@ -3,11 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Drive an ACP agent that is already running somewhere else.
 
-:class:`ACPRemoteConfig` is an :class:`~.config.ACPConfig` pointed at a URL
-instead of a command, and :func:`open_remote_connection` is a third
-implementation of the connection hook the launch-based config already uses — it
-yields a connection and no process handle. Nothing above that hook learns that
-transports exist.
+:class:`ACPRemoteConfig` connects to a URL instead of launching a subprocess.
+The ACP SDK owns the HTTP or WebSocket transport and closes it with the connection.
 
 The workspace stays on the AG2 side. ACP's ``fs/*`` and terminal methods are
 requests *from* the agent *to* the client, and AG2 is the client, so what moves
@@ -26,7 +23,7 @@ from asyncio.subprocess import Process
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar
+from typing import ClassVar
 
 import acp
 import httpx2
@@ -35,12 +32,10 @@ from acp.core import ClientSideConnection
 from acp.http.client import AcpHttpStatusError, create_http_stream
 from acp.ws.client import create_websocket_stream
 
+from .bridge import connect_client
 from .config import ACPConfig
 from .tool_gateway import GatewayAddress, MCPCapabilityError
 from .transport import ACPTransport, resolve_transport
-
-if TYPE_CHECKING:
-    from acp._transport import Transport
 
 __all__ = ("ACPRemoteConfig", "open_remote_connection")
 
@@ -55,10 +50,6 @@ class ACPRemoteConfig(ACPConfig):
     constructor rather than left as arguments that would do nothing. Passing
     ``command=`` or ``env=`` here is a ``TypeError``, so a command and a URL can
     never disagree about how to reach the agent.
-
-    Its own fields are keyword-only. Nothing was ever constructed positionally
-    here — the class is new — so keyword-only costs nothing and means a field
-    added between two others cannot shift a call.
 
     Attributes:
         url: Where the agent speaks ACP, e.g. ``https://box.internal/acp`` or
@@ -86,10 +77,7 @@ class ACPRemoteConfig(ACPConfig):
             on a network only the agent can reach.
     """
 
-    # Inherited, then withdrawn from the constructor: ``init=False`` is what
-    # makes ``ACPRemoteConfig(url=..., command=[...])`` a TypeError instead of an
-    # argument that quietly launches nothing. They keep their empty defaults, so
-    # the inherited code that reads them — ``_agent_label`` — still works.
+    # A remote connection has no subprocess to configure.
     command: list[str] = field(init=False, repr=False, default_factory=list)
     env: dict[str, str] | None = field(init=False, repr=False, default=None)
 
@@ -117,7 +105,7 @@ class ACPRemoteConfig(ACPConfig):
             GatewayAddress.parse(self.gateway_address)
 
     @property
-    def _transport_label(self) -> str:
+    def _transport_label(self) -> ACPTransport:
         return resolve_transport(self.url, self.transport)
 
     @property
@@ -127,12 +115,7 @@ class ACPRemoteConfig(ACPConfig):
     def _connect_transport(
         self, client: acp.Client
     ) -> AbstractAsyncContextManager[tuple[ClientSideConnection, Process | None]]:
-        return open_remote_connection(
-            client,
-            url=self.url,
-            transport=resolve_transport(self.url, self.transport),
-            headers=self.headers,
-        )
+        return open_remote_connection(client, url=self.url, transport=self._transport_label, headers=self.headers)
 
     def _gateway_address(self) -> GatewayAddress:
         if self.gateway_address is None:
@@ -155,13 +138,11 @@ async def open_remote_connection(
     url: str,
     transport: ACPTransport,
     headers: Mapping[str, str] | None = None,
-) -> AsyncGenerator[tuple[ClientSideConnection, Process | None]]:
+) -> AsyncGenerator[tuple[ClientSideConnection, None]]:
     """Open an ACP connection to a remote agent; yield it with no process handle.
 
-    The third implementation of the connection hook, alongside the subprocess
-    spawn and the in-process test double. Closing it closes the transport —
-    there is nothing to kill, and nothing to reconnect: a dropped connection
-    fails the turn and the session.
+    Closing the connection closes the SDK transport. A dropped connection
+    fails the turn and the session; AG2 does not reconnect or replay requests.
 
     Args:
         client: The AG2-side ACP client the connection is bound to.
@@ -170,16 +151,10 @@ async def open_remote_connection(
         headers: Extra headers to send, e.g. ``Authorization``.
     """
     sent_headers = dict(headers) if headers else None
-    stream: Transport = (
-        create_http_stream(url, headers=sent_headers)
-        if transport == "http"
-        else await create_websocket_stream(url, headers=sent_headers)
-    )
-    # `use_unstable_protocol` registers the `elicitation/*` client routes, as on
-    # the subprocess path; without it the SDK answers the agent's question with
-    # method-not-found before the bridge ever sees it.
-    conn = acp.connect_to_agent(client, stream, use_unstable_protocol=True)
-    try:
+    if transport == "http":
+        stream = create_http_stream(url, headers=sent_headers)
+    else:
+        stream = await create_websocket_stream(url, headers=sent_headers)
+
+    async with connect_client(client, stream) as conn:
         yield conn, None
-    finally:
-        await conn.close()

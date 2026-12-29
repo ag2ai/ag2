@@ -256,13 +256,10 @@ def fetch_secure_data(
 
 ## Variables Over a Protocol Connection
 
-When an agent is served over — or delegates through — A2A, NLIP, A2UI or AG-UI, the
-conversation's variables are synced with the peer on every message. An inbound payload
-is merged into the turn's variables before the agent runs, and the turn's variables are
-sent back to the peer with the reply.
-
-That makes variables a channel, not just local state: the peer reads what you put there,
-and writes what the turn sees.
+A2A, NLIP, A2UI and AG-UI can carry conversation variables alongside messages. The
+transport determines when it carries variables. For example, A2A syncs variables on
+ordinary requests and completed replies, not on human-input prompts or answers.
+A peer can read exported variables and write the variables that it is allowed to update.
 
 !!! warning "Reserved namespaces are never authored by a peer"
 
@@ -273,6 +270,12 @@ and writes what the turn sees.
     gated tool by sending one, and a peer is not shown yours. Do not use those prefixes
     for your own variables; they will not survive the wire.
 
-Everything else round-trips. Treat a variable as readable by the peer and writable by it:
-keep secrets in [dependencies](/docs/user-guide/context/inject) instead, which are never synced, and do not let
-a variable a peer can set decide something the peer should not control.
+In A2A and NLIP agent turns, `#!python Scope.LOCAL` bindings stay in the branch that owns
+them. The peer cannot read or replace them through variable sync. A `#!python Scope.SHARED`
+value can be sent to a peer, but an incoming update cannot replace a binding declared
+shared on the receiving side. A2UI server actions also reject incoming updates to
+locally declared `#!python Scope.LOCAL` and `#!python Scope.SHARED` bindings.
+
+Treat ordinary variables as readable and writable by the peer. Keep secrets and
+authorization settings in [dependencies](/docs/user-guide/context/inject), which are
+never synced.

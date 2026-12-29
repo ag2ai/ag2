@@ -6,13 +6,13 @@ import math
 from dataclasses import dataclass
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from ag2 import Agent, PromptedSchema, ResponseSchema, response_schema
 from ag2.testing import TestConfig, TrackingConfig
 
 
-@pytest.mark.asyncio()
+@pytest.mark.asyncio
 class TestAgentLevelResponseSchema:
     async def test_type_response_schema(self) -> None:
         agent = Agent("test", config=TestConfig('{"data": 42}'), response_schema=int)
@@ -45,9 +45,7 @@ class TestAgentLevelResponseSchema:
         reply = await agent.ask("Hi!")
         result = await reply.content()
 
-        assert isinstance(result, User)
-        assert result.name == "Alice"
-        assert result.age == 30
+        assert result == User(name="Alice", age=30)
 
     async def test_response_schema_object(self) -> None:
         schema = ResponseSchema(int, name="MyInt")
@@ -124,7 +122,7 @@ class TestAgentLevelResponseSchema:
 
         reply = await agent.ask("Hi!")
 
-        with pytest.raises(Exception):
+        with pytest.raises(ValidationError, match="not a number"):
             await reply.content()
 
     async def test_retry_succeeds_on_second_attempt(self) -> None:
@@ -136,10 +134,10 @@ class TestAgentLevelResponseSchema:
         result = await reply.content(retries=1)
         assert result == 42
 
-        # 1 initial ask + 1 retry
-        assert tracking.mock.call_count == 2
-        retry_msg = tracking.mock.call_args_list[1][0][0]
-        assert "not a number" in retry_msg.parts[0].content
+        _, retry = tracking.calls
+        _, correction = retry.input_texts
+        assert "not a number" in correction
+        assert "integer" in correction
 
     async def test_retry_with_prompted_schema_omits_null_schema(self) -> None:
         tracking = TrackingConfig(TestConfig("not a number", '{"data": 42}'))
@@ -150,8 +148,10 @@ class TestAgentLevelResponseSchema:
         result = await reply.content(retries=1)
         assert result == 42
 
-        retry_msg = tracking.mock.call_args_list[1][0][0]
-        assert "null" not in retry_msg.parts[0].content
+        _, retry = tracking.calls
+        _, correction = retry.input_texts
+        assert "not a number" in correction
+        assert "null" not in correction
 
     async def test_retry_exhausted_raises(self) -> None:
         tracking = TrackingConfig(TestConfig("bad", "still bad"))
@@ -159,11 +159,10 @@ class TestAgentLevelResponseSchema:
 
         reply = await agent.ask("Hi!")
 
-        with pytest.raises(Exception):
+        with pytest.raises(ValidationError, match="still bad"):
             await reply.content(retries=1)
 
-        # 1 initial ask + 1 retry (both fail)
-        assert tracking.mock.call_count == 2
+        assert len(tracking.calls) == 2
 
     async def test_retries_keeps_retrying(self) -> None:
         tracking = TrackingConfig(TestConfig("bad", "bad", "bad", '{"data": 7}'))
@@ -173,11 +172,10 @@ class TestAgentLevelResponseSchema:
         result = await reply.content(retries=math.inf)
 
         assert result == 7
-        # 1 initial ask + 3 retries
-        assert tracking.mock.call_count == 4
+        assert len(tracking.calls) == 4
 
 
-@pytest.mark.asyncio()
+@pytest.mark.asyncio
 class TestAskLevelResponseSchema:
     async def test_ask_type_override(self) -> None:
         agent = Agent("test", config=TestConfig('{"data": 42}'))

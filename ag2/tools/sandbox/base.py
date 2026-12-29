@@ -3,9 +3,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, TypeAlias, runtime_checkable
+
+from pydantic import JsonValue
+
+from ag2.tools.code.environment.base import CodeLanguage, CodeRunResult
+
+if TYPE_CHECKING:
+    from ag2.tools.types import FunctionDefinition
+
+HostCallback: TypeAlias = Callable[[str, dict[str, JsonValue]], Awaitable[JsonValue]]
 
 
 @dataclass(slots=True)
@@ -23,50 +33,39 @@ class ExecResult:
 
 
 @runtime_checkable
-class Sandbox(Protocol):
-    """Low-level execution backend.
+class SandboxLifecycle(Protocol):
+    """Acquire resources on entry or first use, and release them on exit."""
 
-    A ``Sandbox`` runs an ``argv`` list inside a working directory and
-    returns combined output with an exit code. It is the shared primitive
-    on top of which the higher-level adapters are built:
-
-    - :class:`~ag2.tools.sandbox.adapter.ShellAdapter` —
-      one ``run(command)`` per shell command, applied filters, sync facade.
-    - :class:`~ag2.tools.sandbox.adapter.CodeAdapter` —
-      one ``run(code, language)`` per code snippet, language matrix.
-
-    Implementations target local subprocesses, Docker containers, Daytona
-    sandboxes, SSH, or anything else. Adding a new backend = one new
-    ``Sandbox`` class. Both shell and code semantics come for free via the
-    adapters.
-
-    Sandbox is async-only. Construction is cheap; backend resources are
-    acquired on ``__aenter__`` (or first call when ``__aenter__`` is a
-    no-op, as for :class:`LocalSandbox`) and released on ``__aexit__``.
-    """
-
-    @property
-    def workdir(self) -> PurePosixPath:
-        """Working directory in which ``argv`` is executed, as seen *inside*
-        the sandbox.
-
-        POSIX even on a Windows host so the same path is meaningful across
-        backends.
-        """
-        ...
-
-    @property
-    def host_workdir(self) -> Path | None:
-        """Host-side view of :attr:`workdir`, when one exists.
-
-        Returns ``None`` for backends whose workdir is not visible on the
-        host filesystem (e.g. remote Daytona sandboxes).
-        """
-        ...
-
-    async def __aenter__(self) -> "Sandbox": ...
+    async def __aenter__(self) -> "SandboxLifecycle": ...
 
     async def __aexit__(self, *exc: object) -> None: ...
+
+    async def aclose(self) -> None:
+        """Release backend resources. Safe to call multiple times."""
+        ...
+
+
+@runtime_checkable
+class CodeSandbox(Protocol):
+    """Execute source directly, without requiring commands or a filesystem."""
+
+    async def run_code(self, code: str, language: CodeLanguage, *, timeout: float | None = None) -> CodeRunResult: ...
+
+
+@runtime_checkable
+class CallbackSandbox(Protocol):
+    """Run a program with access to the supplied host functions for this call only."""
+
+    async def run_code_with_callbacks(
+        self, code: str, *, functions: Sequence["FunctionDefinition"], callback: HostCallback
+    ) -> CodeRunResult:
+        """Await callback(name, keyword_arguments) on the host for each function call."""
+        ...
+
+
+@runtime_checkable
+class CommandSandbox(Protocol):
+    """Execute a command and collect its combined output."""
 
     async def exec(
         self,
@@ -91,6 +90,19 @@ class Sandbox(Protocol):
         """
         ...
 
+
+@runtime_checkable
+class FileSandbox(Protocol):
+    """Manage files relative to the sandbox-side working directory.
+
+    A matching backend may still reject writes with :class:`NotImplementedError`.
+    The working directory need not be available until the first upload.
+    """
+
+    @property
+    def workdir(self) -> PurePosixPath: ...
+
+    @abstractmethod
     async def put_file(self, path: PurePosixPath, content: bytes) -> None:
         """Write ``content`` to ``path`` inside the sandbox.
 
@@ -100,7 +112,7 @@ class Sandbox(Protocol):
         Optional capability. Backends without filesystem write support
         raise :class:`NotImplementedError`.
         """
-        ...
+        raise NotImplementedError
 
     async def remove_file(self, path: PurePosixPath) -> None:
         """Delete ``path`` inside the sandbox. Best-effort; never raises if
@@ -112,12 +124,17 @@ class Sandbox(Protocol):
         """
         ...
 
-    async def aclose(self) -> None:
-        """Release backend resources.
 
-        Equivalent to ``__aexit__``. Safe to call multiple times.
-        """
+@runtime_checkable
+class Sandbox(SandboxLifecycle, CommandSandbox, FileSandbox, Protocol):
+    """Original command and file backend contract, including host path visibility."""
+
+    @property
+    def host_workdir(self) -> Path | None:
+        """Host-side view of the working directory, or None for remote backends."""
         ...
+
+    async def __aenter__(self) -> "Sandbox": ...
 
 
 class SandboxBase(ABC):

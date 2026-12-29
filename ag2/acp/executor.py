@@ -32,6 +32,7 @@ from ag2.events import (
 )
 from ag2.exceptions import HumanInputError
 from ag2.history import CANCELLED_TOOL_RESULT, close_unanswered_tool_calls
+from ag2.usage import usage_event_from
 from ag2.utils import AGENT_CONTEXT_DEPENDENCY_KEY
 
 from .mappers import event_to_session_update, prompt_to_inputs, text_block
@@ -143,6 +144,7 @@ class AgentExecutor:
         client: acp.Client,
         blocks: "Sequence[ContentBlock]",
         meta: dict[str, Any] | None = None,
+        send_token_usage: bool = False,
     ) -> str:
         """Run one prompt to completion and return its ACP stop reason.
 
@@ -151,7 +153,9 @@ class AgentExecutor:
         already streamed stay in the session's history either way.
         """
         stream = store.stream(session)
-        delivered, subscription = self._forward_updates(stream, client=client, session_id=session.session_id)
+        delivered, subscription = self._forward_updates(
+            stream, client=client, session_id=session.session_id, send_token_usage=send_token_usage
+        )
 
         inputs = prompt_to_inputs(blocks)
         if not inputs:
@@ -171,7 +175,7 @@ class AgentExecutor:
         return STOP_END_TURN
 
     def _forward_updates(
-        self, stream: "MemoryStream", *, client: acp.Client, session_id: str
+        self, stream: "MemoryStream", *, client: acp.Client, session_id: str, send_token_usage: bool
     ) -> "tuple[list[str], SubId]":
         """Project this turn's AG2 events onto ``session/update`` notifications.
 
@@ -186,6 +190,7 @@ class AgentExecutor:
         stream_thoughts = self._stream_thoughts
         current: list[str] = []
         final_call: list[str] = []
+        seen_usage: set[str] = set()
 
         # ``subscribe`` returns the id this binding is released by, so the name
         # holds a ``SubId`` rather than the function.
@@ -199,6 +204,13 @@ class AgentExecutor:
                 final_call[:] = current
                 current.clear()
                 return
+
+            # A delegated call can be observed more than once. Its source ID is stable (ADR 0032).
+            if (usage := usage_event_from(event)) is not None:
+                if not send_token_usage or usage.event_id in seen_usage:
+                    return
+                seen_usage.add(usage.event_id)
+                event = usage
 
             update = event_to_session_update(event, stream_thoughts=stream_thoughts)
             if update is None:

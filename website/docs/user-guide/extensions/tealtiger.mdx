@@ -5,13 +5,15 @@ sidebarTitle: TealTiger
 
 The `ag2.extensions.tealtiger` module adds deterministic governance guardrails to AG2 agents. `TealTigerMiddleware` enforces tool allowlists and blocklists, validates tool arguments, detects PII and secrets in tool arguments and in tool results, blocks prompt injection attempts, tracks per-session cost, provides per-agent kill switches, and produces structured TEEC audit receipts — with no LLM in the governance path.
 
+!!! warning "Deprecated import path"
+    These examples use `ag2.extensions.tealtiger`, which AG2 1.6.0 will remove. Once [ag2-extensions](https://github.com/ag2ai/ag2-extensions){.external-link target="_blank"} is on PyPI, install it without extras and import from `ag2_extensions.tealtiger` instead.
+
 ## Installation
 
-!!! note
-    The extension ships with AG2. No additional Python package and no API key are required — all governance evaluation runs inline on the standard library.
+The bundled version needs no additional Python package or API key.
 
 ```bash
-pip install ag2
+pip install "ag2<1.6"
 ```
 
 Import directly:

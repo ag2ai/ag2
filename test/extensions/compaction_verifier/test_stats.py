@@ -10,6 +10,7 @@ from fractions import Fraction
 import pytest
 
 from ag2.extensions.compaction_verifier import (
+    Interval,
     PermutationTestTooLargeError,
     bootstrap_mean,
     exact_permutation_test,
@@ -19,12 +20,12 @@ from ag2.extensions.compaction_verifier.stats import median
 
 
 class TestMedian:
-    def test_odd_and_even_samples(self) -> None:
-        assert median([3.0, 1.0, 2.0]) == 2.0
-        assert median([4.0, 1.0, 3.0, 2.0]) == 2.5
+    @pytest.mark.parametrize(("values", "expected"), [([3.0, 1.0, 2.0], 2.0), ([4.0, 1.0, 3.0, 2.0], 2.5)])
+    def test_odd_and_even_samples(self, values: list[float], expected: float) -> None:
+        assert median(values) == expected
 
     def test_empty_sample_is_rejected(self) -> None:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="median of an empty sample"):
             median([])
 
 
@@ -42,44 +43,38 @@ class TestBootstrapMean:
         assert est.low <= est.mean <= est.high
         assert est.n == 6
 
-    def test_a_constant_sample_has_a_degenerate_interval(self) -> None:
-        est = bootstrap_mean([0.5] * 8)
+    @pytest.mark.parametrize("value", [-0.5, 0.0, 0.5])
+    def test_a_constant_sample_has_a_degenerate_interval(self, value: float) -> None:
+        est = bootstrap_mean([value] * 8)
 
-        assert (est.mean, est.low, est.high) == (0.5, 0.5, 0.5)
-        assert est.excludes_zero
+        assert est == Interval(mean=value, low=value, high=value, n=8)
+        assert est.excludes_zero is (value != 0)
 
     def test_empty_sample_is_rejected(self) -> None:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="cannot bootstrap an empty sample"):
             bootstrap_mean([])
 
 
 class TestExactTests:
-    def test_sign_test_all_positive(self) -> None:
-        # 5 of 5 positive: two-sided p = 2 * (1/32)
-        assert exact_sign_test([0.2, 0.4, 0.2, 1.0, 0.6]) == pytest.approx(0.0625)
+    @pytest.mark.parametrize(
+        ("diffs", "expected"),
+        [([0.2, 0.4, 0.2, 1.0, 0.6], 2 / 32), ([0.0, 0.0, 0.2], 1.0), ([0.0, 0.0], 1.0)],
+    )
+    def test_two_sided_sign_test_drops_zeros(self, diffs: list[float], expected: float) -> None:
+        assert exact_sign_test(diffs) == expected
 
-    def test_sign_test_drops_zeros(self) -> None:
-        assert exact_sign_test([0.0, 0.0, 0.2]) == 1.0
-        assert exact_sign_test([0.0, 0.0]) == 1.0
+    @pytest.mark.parametrize(
+        ("diffs", "expected"),
+        [([1 / 3] * 3, 2 / 8), ([0.2] * 4, 2 / 16), ([0.5, -0.5], 1.0), ([0.0, 0.0], 1.0), ([], 1.0)],
+    )
+    def test_exact_sign_flips(self, diffs: list[float], expected: float) -> None:
+        assert exact_permutation_test(diffs) == expected
 
-    def test_permutation_test_is_exact(self) -> None:
-        # three equal positive differences: 2 of the 8 sign patterns reach |sum| = 3
-        assert exact_permutation_test([1 / 3, 1 / 3, 1 / 3]) == pytest.approx(0.25)
-
-    def test_permutation_test_on_a_finer_grid(self) -> None:
-        assert exact_permutation_test([0.2, 0.2, 0.2, 0.2]) == pytest.approx(2 / 16)
-
-    def test_permutation_test_symmetric_null(self) -> None:
-        assert exact_permutation_test([0.5, -0.5]) == 1.0
-        assert exact_permutation_test([0.0, 0.0]) == 1.0
-        assert exact_permutation_test([]) == 1.0
-
-    def test_permutation_test_rejects_values_off_any_count_grid(self) -> None:
+    # sqrt(0.5) is within 1e-12 of a fraction on the grid, but not within rounding of one.
+    @pytest.mark.parametrize("value", [0.123456789, math.sqrt(0.5)])
+    def test_permutation_test_rejects_values_off_any_count_grid(self, value: float) -> None:
         with pytest.raises(ValueError, match="difference of means"):
-            exact_permutation_test([0.123456789])
-        # within 1e-12 of a fraction with a denominator under a million, but not within rounding of one
-        with pytest.raises(ValueError, match="difference of means"):
-            exact_permutation_test([math.sqrt(0.5)])
+            exact_permutation_test([value])
 
 
 def _brute_force_p(exact: list[Fraction]) -> float:
@@ -90,9 +85,9 @@ def _brute_force_p(exact: list[Fraction]) -> float:
     hits = sum(
         1
         for signs in itertools.product((1, -1), repeat=len(ints))
-        if abs(sum(s * v for s, v in zip(signs, ints))) >= observed
+        if abs(sum(s * v for s, v in zip(signs, ints, strict=True))) >= observed
     )
-    return hits / 2 ** len(ints)
+    return hits / (1 << len(ints))
 
 
 def _boundary_delta(rnd: random.Random, n_pre: int, n_post: int, horizon: int = 5) -> tuple[float, Fraction]:

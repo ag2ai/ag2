@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from fast_depends.use import SerializerCls
+from fast_depends.pydantic import PydanticSerializer
 from xai_sdk.chat import tool_result, user
 
 from ag2 import TextInput
@@ -16,9 +16,7 @@ from test.config._helpers import status_model_inputs
 async def test_status_follows_the_tool_result_in_xai(persist: bool) -> None:
     messages = await status_model_inputs(TextInput("saved"), persist=persist)
 
-    # Without the native assistant turn item xai replays no assistant message;
-    # only the status placement relative to the tool result is asserted.
-    assert convert_messages([], list(messages), SerializerCls) == [
+    assert convert_messages([], messages, PydanticSerializer()) == [
         user("start"),
         *([user("saved")] if persist else []),
         tool_result("tool output", tool_call_id="call-1"),

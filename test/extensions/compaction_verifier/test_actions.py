@@ -14,53 +14,53 @@ from ag2.events import (
     ToolResultEvent,
     ToolResultsEvent,
 )
-from ag2.extensions.compaction_verifier import actions_from_events, call_signature
-from ag2.extensions.compaction_verifier.actions import actions_with_positions
+from ag2.exceptions import ToolNotFoundError
+from ag2.extensions.compaction_verifier import Action, actions_from_events, call_signature, make_boundary, select_cuts
 
-from .conftest import record_trajectory
+from ._helpers import action, fetch, login, record_trajectory
 
 
-class TestCallSignature:
-    def test_key_order_and_whitespace_do_not_matter(self) -> None:
-        assert call_signature("f", '{"b": 2, "a": 1}') == call_signature("f", '{"a":1,"b":2}')
-
-    def test_values_are_kept_verbatim(self) -> None:
-        assert call_signature("f", '{"a": 1}') != call_signature("f", '{"a": "1"}')
-        assert call_signature("f", '{"a": 1}') == 'f({"a":1})'
-
-    def test_empty_arguments_are_an_empty_object(self) -> None:
-        assert call_signature("ping", "") == call_signature("ping", "{}") == "ping({})"
-
-    def test_malformed_json_keeps_the_stripped_raw_text(self) -> None:
-        assert call_signature("f", ' {"a": ') == 'f({"a":)'
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ('{"b": 2, "a": 1}', 'f({"a":1,"b":2})'),
+        ('{"a":1,"b":2}', 'f({"a":1,"b":2})'),
+        ('{"a": 1}', 'f({"a":1})'),
+        ('{"a": "1"}', 'f({"a":"1"})'),
+        ('{"nested": {"z": "é", "a": 1}}', 'f({"nested":{"a":1,"z":"é"}})'),
+        ("", "f({})"),
+        ("{}", "f({})"),
+        (' {"a": ', 'f({"a":)'),
+    ],
+)
+def test_call_signature_canonicalizes_json_and_strips_malformed_text(arguments: str, expected: str) -> None:
+    assert call_signature("f", arguments) == expected
 
 
 class TestActionsFromEvents:
-    def test_success_and_failure(self) -> None:
+    def test_out_of_order_results_are_paired_in_call_order(self) -> None:
         ok = ToolCallEvent("get", arguments='{"k": "x"}', id="1")
         bad = ToolCallEvent("get", arguments='{"k": "y"}', id="2")
         events = [
             ModelResponse(tool_calls=ToolCallsEvent([ok, bad])),
             ToolResultsEvent([
-                ToolResultEvent.from_call(ok, "value"),
                 ToolErrorEvent.from_call(bad, KeyError("y")),
+                ToolResultEvent.from_call(ok, "KeyError: not an actual failure"),
             ]),
         ]
 
-        actions = actions_from_events(events)
-
-        assert [(a.call_id, a.blocked, a.error_type) for a in actions] == [
-            ("1", False, None),
-            ("2", True, "KeyError"),
+        assert actions_from_events(events) == [
+            Action("1", "get", '{"k": "x"}', 'get({"k":"x"})', False),
+            Action("2", "get", '{"k": "y"}', 'get({"k":"y"})', True, "KeyError"),
         ]
 
     def test_unknown_tool_is_blocked(self) -> None:
         call = ToolCallEvent("nope", id="1")
-        events = [ToolCallsEvent([call]), ToolResultsEvent([ToolNotFoundEvent.from_call(call, ValueError("nope"))])]
+        result = ToolNotFoundEvent.from_call(call, ToolNotFoundError("nope"))
 
-        (action,) = actions_from_events(events)
-
-        assert action.blocked
+        assert actions_from_events([ToolCallsEvent([call]), ToolResultsEvent([result])]) == [
+            action(call, "ToolNotFoundError")
+        ]
 
     def test_a_call_without_a_result_is_not_an_action(self) -> None:
         call = ToolCallEvent("get", id="1")
@@ -68,33 +68,28 @@ class TestActionsFromEvents:
         assert actions_from_events([ModelResponse(tool_calls=ToolCallsEvent([call]))]) == []
 
     def test_containers_and_individual_events_count_once(self) -> None:
-        call = ToolCallEvent("get", id="1")
+        call = ToolCallEvent("get", id="1", arguments='{"k": "a"}')
         result = ToolResultEvent.from_call(call, "v")
         events = [
             ModelResponse(tool_calls=ToolCallsEvent([call])),
             ToolCallsEvent([call]),
-            call,
+            ToolCallEvent("get", id="1", arguments='{"k":"a"}'),
             result,
             ToolResultsEvent([result]),
         ]
 
-        assert len(actions_from_events(events)) == 1
+        assert actions_from_events(events) == [action(call)]
 
-    def test_an_id_reused_by_a_later_response_is_a_new_call(self) -> None:
-        # AG2's Ollama client names the first call of every response call_0
-        events: list[BaseEvent] = []
-        for i in range(7):
-            call = ToolCallEvent("fetch", arguments=f'{{"i": {i}}}', id="call_0")
-            result = ToolResultEvent.from_call(call, "ok")
-            events += [ModelResponse(tool_calls=ToolCallsEvent([call])), ToolCallsEvent([call]), call]
-            events += [result, ToolResultsEvent([result])]
+    def test_an_identical_call_after_a_result_counts_again(self) -> None:
+        call = ToolCallEvent("fetch", arguments='{"i": 1}', id="call_0")
+        response = ModelResponse(tool_calls=ToolCallsEvent([call]))
+        result = ToolResultsEvent([ToolResultEvent.from_call(call, "ok")])
 
-        actions = actions_from_events(events)
-
-        assert [a.signature for a in actions] == [f'fetch({{"i":{i}}})' for i in range(7)]
+        assert actions_from_events([response, result, response, result]) == [action(call), action(call)]
 
     def test_parallel_calls_numbered_per_response(self) -> None:
         events: list[BaseEvent] = []
+        expected: list[Action] = []
         for turn in range(2):
             a = ToolCallEvent("get", arguments=f'{{"k": "a{turn}"}}', id="call_0")
             b = ToolCallEvent("get", arguments=f'{{"k": "b{turn}"}}', id="call_1")
@@ -102,17 +97,11 @@ class TestActionsFromEvents:
                 ModelResponse(tool_calls=ToolCallsEvent([a, b])),
                 ToolResultsEvent([ToolResultEvent.from_call(a, "v"), ToolErrorEvent.from_call(b, KeyError("b"))]),
             ]
+            expected.extend([action(a), action(b, "KeyError")])
 
-        actions = actions_from_events(events)
+        assert actions_from_events(events) == expected
 
-        assert [(a.signature, a.blocked) for a in actions] == [
-            ('get({"k":"a0"})', False),
-            ('get({"k":"b0"})', True),
-            ('get({"k":"a1"})', False),
-            ('get({"k":"b1"})', True),
-        ]
-
-    def test_positions_are_the_answering_events(self) -> None:
+    def test_cuts_count_calls_at_their_answering_event(self) -> None:
         a, b = ToolCallEvent("f", id="call_0"), ToolCallEvent("g", id="call_0")
         events = [
             ModelResponse(tool_calls=ToolCallsEvent([a])),
@@ -121,35 +110,29 @@ class TestActionsFromEvents:
             ToolResultsEvent([ToolResultEvent.from_call(b, "2")]),
         ]
 
-        assert [(x.name, at) for x, at in actions_with_positions(events)] == [("f", 1), ("g", 3)]
+        assert select_cuts(events, every=1, min_prefix=1) == [2]
+        assert make_boundary(events, 2).prefix == (action(a),)
+        assert make_boundary(events, 4).prefix == (action(a), action(b))
 
     def test_two_calls_sharing_an_id_in_one_response_cannot_be_paired(self) -> None:
         a, b = ToolCallEvent("f", id="x"), ToolCallEvent("g", id="x")
 
-        with pytest.raises(ValueError, match="several calls with one id"):
+        with pytest.raises(ValueError, match="ModelResponse at 0 holds several calls with one id"):
             actions_from_events([ModelResponse(tool_calls=ToolCallsEvent([a, b]))])
 
     def test_an_id_reused_before_its_call_is_answered_cannot_be_paired(self) -> None:
         a, b = ToolCallEvent("f", id="x"), ToolCallEvent("g", id="x")
 
-        with pytest.raises(ValueError, match="still awaiting its result"):
+        with pytest.raises(ValueError, match="call id 'x' at 1 .*still awaiting its result"):
             actions_from_events([ToolCallsEvent([a]), ToolCallsEvent([b])])
 
     @pytest.mark.asyncio
-    async def test_a_recorded_history_reads_the_same_with_ollama_ids(self) -> None:
-        unique = actions_from_events(await record_trajectory(fetches=6))
-        ollama = actions_from_events(await record_trajectory(fetches=6, ollama_ids=True))
+    @pytest.mark.parametrize("ollama_ids", [False, True])
+    async def test_reads_real_rounds_in_order_even_if_call_ids_restart(self, ollama_ids: bool) -> None:
+        events = await record_trajectory(fetches=6, ollama_ids=ollama_ids)
+        ids = ["call_0"] * 7 if ollama_ids else [f"rec-{i}" for i in range(7)]
 
-        assert len(ollama) == 7
-        assert {a.call_id for a in ollama} == {"call_0"}
-        assert [(a.signature, a.blocked) for a in ollama] == [(a.signature, a.blocked) for a in unique]
-
-    @pytest.mark.asyncio
-    async def test_reads_a_recorded_agent_history_in_call_order(self) -> None:
-        events = await record_trajectory(fetches=3)
-
-        actions = actions_from_events(events)
-
-        assert [a.name for a in actions] == ["login", "fetch", "fetch", "fetch"]
-        assert not any(a.blocked for a in actions)
-        assert actions[1].signature == 'fetch({"item":"a","token":"tok-7f3a"})'
+        assert actions_from_events(events) == [
+            action(login(ids[0])),
+            *(action(fetch(item, call_id)) for item, call_id in zip("abcdef", ids[1:], strict=True)),
+        ]

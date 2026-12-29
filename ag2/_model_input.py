@@ -2,13 +2,23 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Project status into detached provider-neutral request views."""
+"""Project events into provider-neutral model inputs."""
 
 from collections.abc import Iterable
 from copy import deepcopy
 from typing import Literal
 
-from ag2.events import BaseEvent, Field, Input, ModelRequest, StatusObservation
+from ag2.events import (
+    BaseEvent,
+    ClientToolHandoff,
+    Field,
+    Input,
+    ModelReasoning,
+    ModelRequest,
+    ProviderReplay,
+    StatusObservation,
+    is_conversational,
+)
 
 
 class _StatusRequest(ModelRequest):
@@ -35,4 +45,10 @@ def observation_request(event: StatusObservation) -> ModelRequest:
 
 
 def model_inputs(events: Iterable[BaseEvent]) -> list[BaseEvent]:
-    return [observation_request(event) if isinstance(event, StatusObservation) else event for event in events]
+    # The original model response already carries the calls; the handoff is only for dispatch.
+    return [
+        observation_request(event) if isinstance(event, StatusObservation) else event
+        for event in events
+        if not isinstance(event, ClientToolHandoff)
+        and (is_conversational(event) or isinstance(event, (ModelReasoning, ProviderReplay, StatusObservation)))
+    ]

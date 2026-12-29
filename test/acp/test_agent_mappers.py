@@ -15,6 +15,7 @@ from ag2.acp.mappers import (
     prompt_to_inputs,
     tool_result_text,
 )
+from ag2.acp.testing import tool_call_text
 from ag2.compact import CompactionSummary
 from ag2.events import (
     BinaryInput,
@@ -31,10 +32,30 @@ from ag2.events import (
     ToolErrorEvent,
     ToolResultEvent,
     ToolResultsEvent,
+    Usage,
     UsageEvent,
 )
 from ag2.events.tool_events import ToolResult
 from ag2.events.types import HumanMessage, ModelMessage
+from ag2.types import SendableMessage
+
+
+def test_nested_operations_are_not_conversation_updates_or_load_messages() -> None:
+    outer = ToolCallEvent("report")
+    child = ToolCallEvent("lookup", arguments='{"key":"private-key"}', outer_call_id=outer.id)
+    internal = [
+        child,
+        ToolResultEvent.from_call(child, "private-result"),
+        ToolErrorEvent.from_call(child, ValueError("private-error")),
+        HumanInputRequest("private-question", outer_call_id=outer.id),
+        HumanMessage("private-answer", outer_call_id=outer.id),
+    ]
+    assert all(event_to_session_update(event) is None for event in internal)
+    public = ToolResultEvent.from_call(outer, "public")
+    assert history_to_session_updates([outer, *internal, public], session_id="s") == [
+        event_to_session_update(outer),
+        event_to_session_update(public),
+    ]
 
 
 class TestPromptToInputs:
@@ -131,7 +152,7 @@ class TestEventToSessionUpdate:
 
         assert isinstance(update, schema.ToolCallProgress)
         assert update.status == "completed"
-        assert update.content[0].content.text == "3"
+        assert tool_call_text(update) == "3"
 
     def test_a_tool_error_is_reported_failed(self) -> None:
         event = ToolErrorEvent(parent_id="c1", name="add", result=ToolResult("x"), error=ValueError("kaboom"))
@@ -140,13 +161,86 @@ class TestEventToSessionUpdate:
 
         assert isinstance(update, schema.ToolCallProgress)
         assert update.status == "failed"
-        assert "kaboom" in update.content[0].content.text
+        assert "kaboom" in tool_call_text(update)
 
     def test_a_tool_error_is_not_mistaken_for_a_success(self) -> None:
         """``ToolErrorEvent`` subclasses ``ToolResultEvent`` — order matters."""
         event = ToolErrorEvent(parent_id="c1", name="add", result=ToolResult("x"), error=ValueError("kaboom"))
 
-        assert event_to_session_update(event).status == "failed"
+        update = event_to_session_update(event)
+        assert isinstance(update, schema.ToolCallProgress)
+        assert update.status == "failed"
+
+    def test_token_usage_breakdowns_are_not_added_to_the_total(self) -> None:
+        usage = Usage(
+            prompt_tokens=12.0,
+            completion_tokens=5.0,
+            total_tokens=17.0,
+            cache_read_input_tokens=6,
+            cache_creation_input_tokens=2,
+            thinking_tokens=3,
+        )
+        assert event_to_session_update(UsageEvent(usage, model="worker")) == schema.SessionUpdateTokenUsage(
+            model="worker",
+            usage=schema.Usage(
+                input_tokens=12,
+                output_tokens=5,
+                total_tokens=17,
+                cached_read_tokens=6,
+                cached_write_tokens=2,
+                thought_tokens=3,
+            ),
+        )
+
+    @pytest.mark.parametrize(
+        ("usage", "expected"),
+        [
+            (Usage(total_tokens=0), schema.Usage(total_tokens=0)),
+            (Usage(prompt_tokens=0, total_tokens=4), schema.Usage(input_tokens=0, total_tokens=4)),
+            (Usage(prompt_tokens=3, completion_tokens=2, total_tokens=7), schema.Usage(total_tokens=7)),
+            (
+                Usage(prompt_tokens=3, completion_tokens=2, total_tokens=1),
+                schema.Usage(input_tokens=3, output_tokens=2, total_tokens=5),
+            ),
+        ],
+    )
+    def test_token_usage_respects_the_required_total(self, usage: Usage, expected: schema.Usage) -> None:
+        assert event_to_session_update(UsageEvent(usage)) == schema.SessionUpdateTokenUsage(usage=expected)
+
+    @pytest.mark.parametrize(
+        ("usage", "expected"),
+        [
+            (
+                Usage(
+                    prompt_tokens=3,
+                    completion_tokens=2,
+                    cache_read_input_tokens=2,
+                    cache_creation_input_tokens=2,
+                    thinking_tokens=1,
+                ),
+                schema.Usage(total_tokens=5, input_tokens=3, output_tokens=2, thought_tokens=1),
+            ),
+            (
+                Usage(prompt_tokens=3, completion_tokens=2, cache_read_input_tokens=1, thinking_tokens=5),
+                schema.Usage(total_tokens=5, input_tokens=3, output_tokens=2, cached_read_tokens=1),
+            ),
+            (
+                Usage(total_tokens=5, completion_tokens=2, cache_read_input_tokens=4),
+                schema.Usage(total_tokens=5, output_tokens=2),
+            ),
+            (Usage(total_tokens=5, cache_read_input_tokens=3, thinking_tokens=4), schema.Usage(total_tokens=5)),
+        ],
+    )
+    def test_inconsistent_breakdowns_cannot_inflate_the_receivers_total(
+        self, usage: Usage, expected: schema.Usage
+    ) -> None:
+        assert event_to_session_update(UsageEvent(usage)) == schema.SessionUpdateTokenUsage(usage=expected)
+
+    @pytest.mark.parametrize(
+        "usage", [Usage(), Usage(prompt_tokens=3), Usage(total_tokens=1.5), Usage(total_tokens=-1)]
+    )
+    def test_no_token_update_without_a_reliable_total(self, usage: Usage) -> None:
+        assert event_to_session_update(UsageEvent(usage)) is None
 
     def test_the_final_response_is_not_projected(self) -> None:
         """Its text already went out as chunks; re-sending would duplicate the reply."""
@@ -167,9 +261,14 @@ class TestHistoryToSessionUpdates:
     def test_user_text_parts_become_user_chunks_sharing_a_message_id(self) -> None:
         updates = history_to_session_updates([ModelRequest([TextInput("hi"), TextInput("there")])], session_id="s")
 
-        assert [type(u) for u in updates] == [schema.UserMessageChunk, schema.UserMessageChunk]
-        assert [u.content.text for u in updates] == ["hi", "there"]
-        assert {u.message_id for u in updates} == {"s:u1"}
+        assert updates == [
+            schema.UserMessageChunk(
+                session_update="user_message_chunk",
+                content=schema.TextContentBlock(type="text", text=text),
+                message_id="s:u1",
+            )
+            for text in ("hi", "there")
+        ]
 
     def test_agent_text_comes_from_the_response_not_from_chunks(self) -> None:
         """Chunks are transient and never stored; the response carries the whole message."""
@@ -199,22 +298,27 @@ class TestHistoryToSessionUpdates:
 
         updates = history_to_session_updates(events, session_id="s")
 
-        assert [type(u) for u in updates] == [schema.ToolCallStart, schema.ToolCallProgress]
-        assert updates[1].status == "completed"
+        start, progress = updates
+        assert isinstance(start, schema.ToolCallStart)
+        assert isinstance(progress, schema.ToolCallProgress)
+        assert progress.status == "completed"
 
     def test_a_wrapped_result_alone_settles_the_call(self) -> None:
         """A repaired batch carries its results only inside the wrapper."""
         updates = history_to_session_updates([_call(), ToolResultsEvent([_result()])], session_id="s")
 
-        assert [type(u) for u in updates] == [schema.ToolCallStart, schema.ToolCallProgress]
+        start, progress = updates
+        assert isinstance(start, schema.ToolCallStart)
+        assert isinstance(progress, schema.ToolCallProgress)
 
     def test_an_error_result_is_failed(self) -> None:
         error = ToolErrorEvent(parent_id="c1", name="add", result=ToolResult("x"), error=ValueError("kaboom"))
 
         _, update = history_to_session_updates([_call(), error], session_id="s")
 
+        assert isinstance(update, schema.ToolCallProgress)
         assert update.status == "failed"
-        assert "kaboom" in update.content[0].content.text
+        assert "kaboom" in tool_call_text(update)
 
     def test_a_result_for_a_call_never_started_is_dropped(self) -> None:
         assert history_to_session_updates([_result()], session_id="s") == []
@@ -225,8 +329,11 @@ class TestHistoryToSessionUpdates:
 
         updates = history_to_session_updates([request, answer], session_id="s")
 
-        assert [type(u) for u in updates] == [schema.AgentMessageChunk, schema.UserMessageChunk]
-        assert [u.content.text for u in updates] == ["which one?", "the second"]
+        question, reply = updates
+        assert isinstance(question, schema.AgentMessageChunk)
+        assert isinstance(reply, schema.UserMessageChunk)
+        assert question.content == schema.TextContentBlock(type="text", text="which one?")
+        assert reply.content == schema.TextContentBlock(type="text", text="the second")
 
     def test_telemetry_and_compaction_are_not_replayed(self) -> None:
         events = [UsageEvent(), CompactionSummary(summary="earlier talk", event_count=9)]
@@ -291,7 +398,7 @@ class TestToolResultText:
             ([1, 2], "[1, 2]"),
         ],
     )
-    def test_non_string_results_render_as_text(self, value: object, expected: str) -> None:
+    def test_non_string_results_render_as_text(self, value: SendableMessage, expected: str) -> None:
         assert tool_result_text(ToolResult(value)) == expected
 
     def test_binary_parts_get_a_placeholder_not_the_bytes(self) -> None:

@@ -137,6 +137,7 @@ class PromptObserverMixin:
         description: str | None = None,
         schema: FunctionParameters | None = None,
         sync_to_thread: bool = True,
+        validate_output: bool = False,
         timeout: float | None = None,
         middleware: Iterable[ToolMiddleware] = (),
     ) -> FunctionTool: ...
@@ -150,6 +151,7 @@ class PromptObserverMixin:
         description: str | None = None,
         schema: FunctionParameters | None = None,
         sync_to_thread: bool = True,
+        validate_output: bool = False,
         timeout: float | None = None,
         middleware: Iterable[ToolMiddleware] = (),
     ) -> Callable[[Callable[..., Any]], FunctionTool]: ...
@@ -162,6 +164,7 @@ class PromptObserverMixin:
         description: str | None = None,
         schema: FunctionParameters | None = None,
         sync_to_thread: bool = True,
+        validate_output: bool = False,
         timeout: float | None = None,
         middleware: Iterable[ToolMiddleware] = (),
     ) -> FunctionTool | Callable[[Callable[..., Any]], FunctionTool]:
@@ -172,6 +175,7 @@ class PromptObserverMixin:
                 description=description,
                 schema=schema,
                 sync_to_thread=sync_to_thread,
+                validate_output=validate_output,
                 timeout=timeout,
                 middleware=middleware,
             )

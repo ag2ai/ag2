@@ -30,8 +30,9 @@ from a2a.types import (
 from a2a.utils.errors import A2AError, UnsupportedOperationError
 from fast_depends.library.serializer import SerializerProto
 
+from ag2._peer_variables import apply_peer_variables, export_peer_variables
 from ag2.config.client import LLMClient
-from ag2.context import ConversationContext, strip_reserved_variables
+from ag2.context import ConversationContext
 from ag2.events import (
     BaseEvent,
     Input,
@@ -685,7 +686,7 @@ class A2AClient(LLMClient):
                     self._task_id = msg.task_id
                 if msg.message_id and msg.message_id in state.seen_message_ids:
                     continue
-                self._merge_context_update(context, extract_context_update(msg))
+                apply_peer_variables(context.variables, extract_context_update(msg), source="an A2A peer response")
                 text_chunk, calls = await self._handle_artifact_parts(msg.parts, context)
                 state.add_parts(text_chunk, calls)
                 if msg.message_id:
@@ -739,7 +740,7 @@ class A2AClient(LLMClient):
         """
         if msg.message_id and msg.message_id in state.seen_message_ids:
             return
-        self._merge_context_update(context, extract_context_update(msg))
+        apply_peer_variables(context.variables, extract_context_update(msg), source="an A2A peer response")
         parts: Iterable[Part] = msg.parts
         if (reply := state.text()) and _joined_text(msg.parts) == reply:
             parts = [part for part in msg.parts if not part.text]
@@ -852,12 +853,6 @@ class A2AClient(LLMClient):
             kwargs["tenant"] = tenant
         return kwargs
 
-    @staticmethod
-    def _merge_context_update(context: ConversationContext, payload: Mapping[str, Any]) -> None:
-        if not payload:
-            return
-        context.variables.update(strip_reserved_variables(payload, source="an A2A peer response"))
-
 
 def _ensure_stream_response(event: StreamResponse | Task | Message) -> StreamResponse:
     if isinstance(event, StreamResponse):
@@ -907,7 +902,6 @@ def _read_extra_parts(context: ConversationContext) -> list[Part]:
 def _outgoing_variables(context: ConversationContext) -> dict[str, Any] | None:
     """The variables sync this request carries, or ``None`` when nothing is left to send.
 
-    The peer has no business reading this side's control-plane state — including
-    the context ids, which ride their own protocol field — so reserved keys stay home.
+    Branch-local variables and control-plane state stay on this side of the connection.
     """
-    return strip_reserved_variables(context.variables, source="an outgoing A2A request", warn=False) or None
+    return export_peer_variables(context.variables) or None

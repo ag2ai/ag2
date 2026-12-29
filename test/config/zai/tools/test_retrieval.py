@@ -6,28 +6,19 @@ import pytest
 
 from ag2 import Context
 from ag2.config.zai.mappers import tool_to_api
-from ag2.tools.builtin.retrieval import RetrievalTool
+from ag2.tools.builtin import RetrievalTool
 
 
 @pytest.mark.asyncio
-async def test_defaults(context: Context) -> None:
-    tool = RetrievalTool("kb_123")
+@pytest.mark.parametrize(
+    "template", [None, "Use {{ knowledge }} to answer {{ question }}."], ids=["default", "template"]
+)
+async def test_retrieval(context: Context, template: str | None) -> None:
+    tool = RetrievalTool("kb_123", prompt_template=template)
 
     [schema] = await tool.schemas(context)
 
-    assert tool_to_api(schema) == {"type": "retrieval", "retrieval": {"knowledge_id": "kb_123"}}
-
-
-@pytest.mark.asyncio
-async def test_with_prompt_template(context: Context) -> None:
-    tool = RetrievalTool("kb_123", prompt_template="Use {{ knowledge }} to answer {{ question }}.")
-
-    [schema] = await tool.schemas(context)
-
-    assert tool_to_api(schema) == {
-        "type": "retrieval",
-        "retrieval": {
-            "knowledge_id": "kb_123",
-            "prompt_template": "Use {{ knowledge }} to answer {{ question }}.",
-        },
-    }
+    expected = {"knowledge_id": "kb_123"}
+    if template is not None:
+        expected["prompt_template"] = template
+    assert tool_to_api(schema) == {"type": "retrieval", "retrieval": expected}

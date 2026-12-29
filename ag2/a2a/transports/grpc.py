@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 import grpc
+from a2a.plugins import PluginManager
 from a2a.server.agent_execution import AgentExecutor
 from a2a.server.cluster import TaskEventStream, VersionedTaskStore
 from a2a.server.request_handlers.grpc_handler import GrpcHandler
@@ -91,6 +92,7 @@ def build_grpc_server(
     push_sender: PushNotificationSender | None = None,
     push_url_validator: Callable[[str], Awaitable[bool]] | None = None,
     validate_input_modes: bool = False,
+    plugins: PluginManager | None = None,
     options: Sequence[tuple[str, Any]] = (),
     server_credentials: grpc.ServerCredentials | None = None,
 ) -> grpc.aio.Server:
@@ -119,6 +121,7 @@ def build_grpc_server(
         push_sender=push_sender,
         push_url_validator=push_url_validator,
         validate_input_modes=validate_input_modes,
+        plugins=plugins,
     )
     server = grpc.aio.server(options=list(options) if options else None)
     a2a_pb2_grpc.add_A2AServiceServicer_to_server(GrpcHandler(handler), server)  # type: ignore[no-untyped-call]

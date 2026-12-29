@@ -4,6 +4,7 @@
 
 import httpx
 import pytest
+from dirty_equals import IsPartialDict
 from mcp.server.transport_security import TransportSecuritySettings
 
 from ag2.mcp import MCPServer, TransportConfig
@@ -19,21 +20,20 @@ _BEARER = {"Authorization": "Bearer good-token"}
 class _StaticVerifier:
     """Bring-your-own TokenVerifier accepting one token with fixed scopes."""
 
-    def __init__(self, token: str, scopes: list[str]) -> None:
-        self._token = token
-        self._scopes = scopes
+    def __init__(self, resource: str | None = None) -> None:
+        self._resource = resource
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        if token != self._token:
+        if token != "good-token":
             return None
-        return AccessToken(token=token, client_id="demo-client", scopes=self._scopes)
+        return AccessToken(token=token, client_id="demo-client", scopes=["mcp.read"], resource=self._resource)
 
 
-def _security(*, required_scopes: list[str] | None = None) -> Requirement:
+def _security(*, required_scopes: list[str] | None = None, token_resource: str | None = None) -> Requirement:
     return require(
         oauth2_scheme(url="https://auth.example.com"),
         resource_url="http://test/mcp",
-        verifier=_StaticVerifier("good-token", ["mcp.read"]),
+        verifier=_StaticVerifier(token_resource),
         required_scopes=required_scopes or [],
         resource_name="AG2 demo",
     )
@@ -72,7 +72,7 @@ class TestSecurityBuilders:
             oauth2_scheme(url="https://auth1.example.com"),
             oauth2_scheme(url="https://auth2.example.com"),
             resource_url="http://test/mcp",
-            verifier=_StaticVerifier("t", []),
+            verifier=_StaticVerifier(),
         )
 
         assert [str(u) for u in sec.to_metadata().authorization_servers] == [
@@ -85,22 +85,10 @@ class TestSecurityBuilders:
             MCPServer(greeter(), path="/other", security=_security())
 
     def test_the_resource_indicator_check_is_off_unless_asked_for(self) -> None:
-        """The promise to deployments in the field, asserted on the defaults themselves.
+        direct = Requirement(schemes=(), verifier=_StaticVerifier(), resource_url="http://test/mcp")
 
-        ``TestResourceIndicator.test_off_by_default_a_token_for_another_service_still_works``
-        passes the value explicitly, so it observes the behaviour of the switch
-        and not where the switch rests. Both defaults are load-bearing: one for
-        callers who build through :func:`require`, one for the dataclass.
-        """
+        assert direct.validate_token_resource is False
         assert _security().validate_token_resource is False
-        assert (
-            Requirement(
-                schemes=(),
-                verifier=_StaticVerifier("t", []),
-                resource_url="http://test/mcp",
-            ).validate_token_resource
-            is False
-        )
 
     def test_oauth2_scheme_rejects_schemeless_url(self) -> None:
         # An OIDC issuer string (e.g. Stytch's) is not a usable AS URL — fail
@@ -138,7 +126,7 @@ class TestEnforcement:
 
     async def test_insufficient_scope_is_403(self) -> None:
         async with _client(_app(required_scopes=["mcp.admin"])) as client:  # verifier only grants mcp.read
-            resp = await client.post("/mcp", headers={"Authorization": "Bearer good-token"}, json=_INIT)
+            resp = await client.post("/mcp", headers=_BEARER, json=_INIT)
 
         assert resp.status_code == 403
 
@@ -146,37 +134,11 @@ class TestEnforcement:
         app = _app(required_scopes=["mcp.read"], json_response=True)
 
         async with serve(app) as client:
-            resp = await client.post("/mcp", headers={**JSON_HEADERS, "Authorization": "Bearer good-token"}, json=_INIT)
+            resp = await client.post("/mcp", headers={**JSON_HEADERS, **_BEARER}, json=_INIT)
 
         # Auth passed (not 401/403) and the MCP layer handled the initialize handshake.
         assert resp.status_code == 200
-        assert resp.json()["result"]["serverInfo"]["name"] == "greeter"
-
-
-class _ResourceVerifier:
-    """A verifier whose one token carries ``resource`` — or deliberately does not."""
-
-    def __init__(self, resource: str | None) -> None:
-        self._resource = resource
-
-    async def verify_token(self, token: str) -> AccessToken | None:
-        if token != "good-token":
-            return None
-        return AccessToken(token=token, client_id="demo-client", scopes=["mcp.read"], resource=self._resource)
-
-
-def _resource_app(*, token_resource: str | None, validate: bool) -> MCPServer:
-    return MCPServer(
-        greeter(),
-        json_response=True,
-        security=require(
-            oauth2_scheme(url="https://auth.example.com"),
-            resource_url="http://test/mcp",
-            verifier=_ResourceVerifier(token_resource),
-            required_scopes=["mcp.read"],
-            validate_token_resource=validate,
-        ),
-    )
+        assert resp.json()["result"] == IsPartialDict({"serverInfo": IsPartialDict({"name": "greeter"})})
 
 
 @pytest.mark.asyncio
@@ -194,20 +156,27 @@ class TestResourceIndicator:
     async def test_with_the_check_on_only_a_token_naming_this_server_is_admitted(
         self, token_resource: str | None, expected: int
     ) -> None:
-        async with serve(_resource_app(token_resource=token_resource, validate=True)) as client:
+        security = require(
+            oauth2_scheme(url="https://auth.example.com"),
+            resource_url="http://test/mcp",
+            verifier=_StaticVerifier(token_resource),
+            required_scopes=["mcp.read"],
+            validate_token_resource=True,
+        )
+
+        async with serve(MCPServer(greeter(), security=security, json_response=True)) as client:
             resp = await client.post("/mcp", headers={**JSON_HEADERS, **_BEARER}, json=_INIT)
 
         assert resp.status_code == expected
 
-    async def test_off_by_default_a_token_for_another_service_still_works(self) -> None:
-        """The promise to deployments already in the field, whose verifiers set no resource."""
-        async with serve(_resource_app(token_resource="https://other.example.com/mcp", validate=False)) as client:
-            named_elsewhere = await client.post("/mcp", headers={**JSON_HEADERS, **_BEARER}, json=_INIT)
-        async with serve(_resource_app(token_resource=None, validate=False)) as client:
-            unnamed = await client.post("/mcp", headers={**JSON_HEADERS, **_BEARER}, json=_INIT)
+    @pytest.mark.parametrize("token_resource", ["https://other.example.com/mcp", None])
+    async def test_by_default_the_resource_indicator_is_not_checked(self, token_resource: str | None) -> None:
+        security = _security(required_scopes=["mcp.read"], token_resource=token_resource)
 
-        assert named_elsewhere.status_code == 200
-        assert unnamed.status_code == 200
+        async with serve(MCPServer(greeter(), security=security, json_response=True)) as client:
+            resp = await client.post("/mcp", headers={**JSON_HEADERS, **_BEARER}, json=_INIT)
+
+        assert resp.status_code == 200
 
 
 @pytest.mark.asyncio

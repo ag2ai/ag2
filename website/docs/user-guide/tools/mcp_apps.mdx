@@ -468,7 +468,7 @@ async def describe_item(item_id: str, ctx: MCPRequestContext) -> Item:
 
 A client that advertised the identifier but not the `text/html;profile=mcp-app` MIME type counts as unable to render — advertising the extension alone says nothing about being able to display the one format a document arrives in.
 
-A server holding at least one app also advertises the extension itself, with empty settings. Be clear-eyed about what that is worth: the specification defines only the client direction and says nothing about servers advertising at all, and a handshake-era client never receives a server's `extensions` — that field exists only in the 2026-07-28 wire schema. It is visible in discovery and inert otherwise.
+A server holding an app also advertises the extension, with empty settings unless you supply your own. Modern clients see it in `server/discover`. The Python MCP SDK includes it in `initialize` responses starting with 2.4. Only the client's advertisement determines whether it receives the UI binding.
 
 ## Common mistakes
 
@@ -503,7 +503,7 @@ MCPApp("ui://shop/card", render_card)                   # a sync or async callab
 
 There is an overload per form, so an IDE shows you which one you are using.
 
-**A path-like value is reread on every resource read.** Rebuild the bundle and the next read serves it; there is no cache to invalidate and no server to restart. A file that has gone missing fails that read with a message naming the path, rather than at construction — the document is only promised at read time.
+**A path-like value is reread on every resource read.** Rebuild the bundle and the next read serves it; there is no cache to invalidate and no server to restart. A missing file or invalid UTF-8 fails the read, not construction. The client sees the reason, not the local path or file contents.
 
 ```python linenums="1"
 from pathlib import Path
@@ -512,6 +512,8 @@ from ag2.mcp import MCPApp
 
 shop = MCPApp("ui://shop/card", Path(__file__).parent / "dist" / "card.html", inject_runtime=False)
 ```
+
+If a content provider raises an unexpected exception, the client receives `Internal server error`. To send a diagnostic, raise `mcp.shared.exceptions.MCPError` with a message and data safe for the client to see.
 
 ### Request-scoped bodies and metadata
 

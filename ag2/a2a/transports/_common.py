@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from typing import TypeAlias
 
 import httpx
+from a2a.plugins import PluginManager
 from a2a.server.agent_execution import AgentExecutor
 from a2a.server.cluster import TaskEventStream, VersionedTaskStore
 from a2a.server.context import ServerCallContext
@@ -170,6 +171,7 @@ def build_default_handler(
     push_sender: PushNotificationSender | None,
     push_url_validator: Callable[[str], Awaitable[bool]] | None = None,
     validate_input_modes: bool = False,
+    plugins: PluginManager | None = None,
 ) -> DefaultRequestHandlerV2:
     """Build the SDK request handler shared by all transports."""
     if push_config_store is not None and push_sender is None:
@@ -187,4 +189,5 @@ def build_default_handler(
         push_sender=push_sender,
         push_url_validator=push_url_validator,
         validate_input_modes=validate_input_modes,
+        plugins=plugins,
     )

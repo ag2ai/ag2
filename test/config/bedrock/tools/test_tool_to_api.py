@@ -2,14 +2,18 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
+
+from ag2 import Context, tool
 from ag2.config.bedrock.mappers import tool_to_api
-from test.config._helpers import make_parameterless_tool, make_tool
+from test.config._helpers import ask_human, echo, search_docs
 
 
-def test_tool_to_api() -> None:
-    api_tool = tool_to_api(make_tool().schema)
+@pytest.mark.asyncio
+async def test_function_parameters(context: Context) -> None:
+    [schema] = await tool(search_docs).schemas(context)
 
-    assert api_tool == {
+    assert tool_to_api(schema) == {
         "toolSpec": {
             "name": "search_docs",
             "description": "Search documentation by query.",
@@ -17,8 +21,8 @@ def test_tool_to_api() -> None:
                 "json": {
                     "type": "object",
                     "properties": {
-                        "query": {"type": "string"},
-                        "limit": {"type": "integer", "minimum": 1},
+                        "query": {"title": "Query", "type": "string"},
+                        "limit": {"title": "Limit", "type": "integer", "minimum": 1, "default": 5},
                     },
                     "required": ["query"],
                 },
@@ -27,18 +31,24 @@ def test_tool_to_api() -> None:
     }
 
 
-def test_tool_to_api_parameterless() -> None:
-    api_tool = tool_to_api(make_parameterless_tool().schema)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parameters", [None, {"type": "null"}], ids=["generated", "explicit-null"])
+async def test_parameterless_tool(context: Context, parameters: dict[str, str] | None) -> None:
+    [schema] = await tool(ask_human, schema=parameters).schemas(context)
 
-    assert api_tool == {
+    assert tool_to_api(schema) == {
         "toolSpec": {
             "name": "ask_human",
             "description": "Ask the human for input.",
-            "inputSchema": {
-                "json": {
-                    "type": "object",
-                    "properties": {},
-                },
-            },
+            "inputSchema": {"json": {"type": "object", "properties": {}}},
         },
+    }
+
+
+@pytest.mark.asyncio
+async def test_empty_description_is_omitted(context: Context) -> None:
+    [schema] = await tool(echo).schemas(context)
+
+    assert tool_to_api(schema) == {
+        "toolSpec": {"name": "echo", "inputSchema": {"json": {"type": "object", "properties": {}}}},
     }

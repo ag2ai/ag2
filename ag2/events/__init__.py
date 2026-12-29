@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from .alert import HaltEvent, ObserverAlert, Severity
-from .base import BaseEvent, Field, ProviderReplay, is_conversational
+from .base import BaseEvent, Field, ProviderReplay, is_conversational, is_nested_tool_event
 from .conditions import Condition
 from .delegation import ChildEvent, DeliveryFailed, DownEvent, InertEvent, TransientChildEvent, TransientDownEvent
 from .input_events import (
@@ -24,6 +24,7 @@ from .input_events import (
     VideoInput,
 )
 from .lifecycle import (
+    AggregationCheckpoint,
     AggregationCompleted,
     AggregationFailed,
     AggregationStarted,
@@ -60,6 +61,7 @@ from .types import (
     ApprovalChoice,
     ApprovalChoiceMessage,
     BinaryResult,
+    ClientToolHandoff,
     HumanInputRequest,
     HumanMessage,
     ModelMessage,
@@ -82,6 +84,7 @@ from .voice import (
 )
 
 __all__ = (
+    "AggregationCheckpoint",
     "AggregationCompleted",
     "AggregationFailed",
     "AggregationStarted",
@@ -99,6 +102,7 @@ __all__ = (
     "BuiltinToolResultEvent",
     "ChildEvent",
     "ClientToolCallEvent",
+    "ClientToolHandoff",
     "CompactionCompleted",
     "CompactionFailed",
     "CompactionStarted",
@@ -158,5 +162,6 @@ __all__ = (
     "VideoInput",
     "estimated_tokens",
     "is_conversational",
+    "is_nested_tool_event",
     "render_for_prompt",
 )

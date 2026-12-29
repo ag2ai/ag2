@@ -115,26 +115,44 @@ class TestGeminiInputTranscription:
 
         assert transcripts == [TranscriptionCompletedEvent("What is the weather")]
 
-    async def test_gemini_3_transcription_is_complete_as_it_arrives(self, certificate: Certificate) -> None:
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "gemini-3.8-live",
+            "gemini-3.8-live-extended-thinking",
+            "gemini-4-live",
+            "gemini-live-1",
+            "models/gemini-4-live",
+        ],
+    )
+    async def test_transcriptions_complete_as_they_arrive_before_the_reply(
+        self, certificate: Certificate, model: str
+    ) -> None:
         stream = MemoryStream(persist_all=True)
         context = ConversationContext(stream=stream)
         async with (
             LiveServer(
                 certificate,
+                heard("Hello."),
                 heard("What is the weather today?"),
                 said("Sunny."),
                 gtypes.LiveServerContent(turn_complete=True),
             ) as server,
             asyncio.timeout(5),
             stream.get(ModelResponse) as turn_done,
-            _gemini_session(server, context, "gemini-3.8-live", transcribe=True),
+            _gemini_session(server, context, model, transcribe=True),
         ):
             await turn_done
 
-        transcription = await stream.history.where(TranscriptionChunkEvent | TranscriptionCompletedEvent).all()
-        assert transcription == [
+        events = await stream.history.where(
+            TranscriptionChunkEvent | TranscriptionCompletedEvent | ModelMessageChunk
+        ).all()
+        assert events == [
+            TranscriptionChunkEvent("Hello."),
+            TranscriptionCompletedEvent("Hello."),
             TranscriptionChunkEvent("What is the weather today?"),
             TranscriptionCompletedEvent("What is the weather today?"),
+            ModelMessageChunk("Sunny."),
         ]
 
     async def test_gemini_3_model_resource_name_is_complete_as_it_arrives(self, certificate: Certificate) -> None:
@@ -151,35 +169,54 @@ class TestGeminiInputTranscription:
             TranscriptionCompletedEvent("the weather today?"),
         ]
 
-    async def test_gemini_3_5_translate_transcription_is_complete_as_it_arrives(self, certificate: Certificate) -> None:
-        first = "What is the weather like in Paris today?"
-        second = "Thanks. And what about tomorrow?"
+    @pytest.mark.parametrize("model", ["gemini-2.0-flash-live-001", "gemini-live-2.5-flash-native-audio"])
+    async def test_gemini_2_live_name_fragments_are_joined(self, certificate: Certificate, model: str) -> None:
+        transcripts = await _completed_transcripts(
+            certificate,
+            heard("What is"),
+            heard(""),
+            heard(" the weather today?"),
+            gtypes.LiveServerContent(turn_complete=True),
+            model=model,
+        )
+
+        assert transcripts == [TranscriptionCompletedEvent("What is the weather today?")]
+
+    @pytest.mark.parametrize("model", ["gemini-3.5-live-translate-preview", "gemini-4-live-translate"])
+    async def test_translate_joins_fragments_until_an_empty_input_transcription(
+        self, certificate: Certificate, model: str
+    ) -> None:
+        # Live Translate sends empty input transcriptions during silence, without a turn boundary.
+        silence = gtypes.LiveServerContent(input_transcription=gtypes.Transcription(language_code="en"))
         stream = MemoryStream(persist_all=True)
         context = ConversationContext(stream=stream)
         async with (
-            LiveServer(certificate) as server,
+            LiveServer(
+                certificate,
+                heard("What is the"),
+                said(""),
+                heard(" weather like in Paris"),
+                heard(" today?"),
+                silence,
+                silence,
+                heard(" Please tell me the capital of Italy."),
+                silence,
+                said("Italia."),
+            ) as server,
             asyncio.timeout(5),
-            _gemini_session(server, context, "gemini-3.5-live-translate-preview", transcribe=True),
+            stream.get(ModelMessageChunk) as processed,
+            _gemini_session(server, context, model, transcribe=True),
         ):
-            for text in (first, second):
-                # The API sends an empty transcription after each utterance.
-                # Wait for completion before sending it.
-                async with stream.get(TranscriptionCompletedEvent) as completed:
-                    await server.send(heard(text))
-                    await completed
-                await server.send(gtypes.LiveServerContent(input_transcription=gtypes.Transcription()))
-
-            # The next output chunk confirms the last empty transcription was processed.
-            async with stream.get(ModelMessageChunk) as processed:
-                await server.send(said("Translated speech."))
-                await processed
+            await processed
 
         transcription = await stream.history.where(TranscriptionChunkEvent | TranscriptionCompletedEvent).all()
         assert transcription == [
-            TranscriptionChunkEvent(first),
-            TranscriptionCompletedEvent(first),
-            TranscriptionChunkEvent(second),
-            TranscriptionCompletedEvent(second),
+            TranscriptionChunkEvent("What is the"),
+            TranscriptionChunkEvent(" weather like in Paris"),
+            TranscriptionChunkEvent(" today?"),
+            TranscriptionCompletedEvent("What is the weather like in Paris today?"),
+            TranscriptionChunkEvent(" Please tell me the capital of Italy."),
+            TranscriptionCompletedEvent("Please tell me the capital of Italy."),
         ]
 
 

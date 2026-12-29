@@ -2,138 +2,90 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from unittest.mock import MagicMock
+import logging
 
 import pytest
 
 from ag2 import Agent, Context
-from ag2.events import BaseEvent, ModelMessage, ModelRequest, ModelResponse, TextInput
-from ag2.middleware import AgentTurn, BaseMiddleware, Middleware
+from ag2.events import BaseEvent, ModelMessage, ModelRequest, ModelResponse, TextInput, ToolCallEvent
+from ag2.middleware import AgentTurn, BaseMiddleware, LoggingMiddleware, Middleware
 from ag2.testing import TestConfig, TrackingConfig
+from test._helpers import lookup
 
 
-class MockMiddleware(BaseMiddleware):
-    def __init__(
-        self,
-        event: BaseEvent,
-        ctx: Context,
-        mock: MagicMock,
-        position: int = 0,
-    ) -> None:
-        super().__init__(event, ctx)
-        mock.create(event)
+class TagTurn(BaseMiddleware):
+    def __init__(self, event: BaseEvent, context: Context, tag: str) -> None:
+        super().__init__(event, context)
+        self.tag = tag
 
-        self.mock = mock
-        self.position = position
-
-    async def on_turn(
-        self,
-        call_next: AgentTurn,
-        event: BaseEvent,
-        ctx: Context,
-    ) -> ModelResponse:
-        self.mock.enter(self.position)
-        response = await call_next(event, ctx)
-        self.mock.exit(self.position)
-        return response
+    async def on_turn(self, call_next: AgentTurn, event: BaseEvent, context: Context) -> ModelResponse:
+        assert isinstance(event, ModelRequest)
+        request = ModelRequest([*event.parts, TextInput(self.tag)])
+        response = await call_next(request, context)
+        assert response.content is not None
+        return ModelResponse(ModelMessage(response.content + self.tag))
 
 
-@pytest.mark.asyncio()
+@pytest.mark.asyncio
 class TestAgentTurnMiddleware:
-    @pytest.mark.asyncio()
-    async def test_creation(self, mock: MagicMock) -> None:
-        agent = Agent(
-            "",
-            config=TestConfig("result"),
-            middleware=[Middleware(MockMiddleware, mock=mock)],
-        )
+    async def test_factory_receives_each_turn_request_once(self) -> None:
+        created: list[BaseEvent] = []
 
-        await agent.ask("Hi!")
+        def factory(event: BaseEvent, context: Context) -> BaseMiddleware:
+            created.append(event)
+            return BaseMiddleware(event, context)
 
-        mock.create.assert_called_once_with(ModelRequest([TextInput("Hi!")]))
+        agent = Agent("test", config=TestConfig("one", "two"), middleware=[factory])
+        reply = await agent.ask("first")
+        await reply.ask("second")
 
-    async def test_chaining(self, mock: MagicMock) -> None:
-        agent = Agent(
-            "",
-            config=TestConfig("result"),
-            middleware=[Middleware(MockMiddleware, mock=mock, position=i) for i in range(1, 4)],
-        )
+        assert created == [ModelRequest([TextInput("first")]), ModelRequest([TextInput("second")])]
 
-        await agent.ask("Hi!")
+    async def test_request_and_response_traverse_the_chain_in_opposite_orders(self) -> None:
+        config = TrackingConfig(TestConfig("reply"))
+        agent = Agent("test", config=config, middleware=[Middleware(TagTurn, tag=tag) for tag in "abc"])
+        reply = await agent.ask("question")
 
-        assert [c[0][0] for c in mock.enter.call_args_list] == [1, 2, 3]
-        assert [c[0][0] for c in mock.exit.call_args_list] == [3, 2, 1]
+        [call] = config.calls
+        assert call.input_texts == ("question", "a", "b", "c")
+        assert reply.body == "replycba"
 
-    async def test_incoming_message_mutation(self) -> None:
-        tracking_config = TrackingConfig(TestConfig("2"))
+    @pytest.mark.parametrize(
+        ("existing", "insert", "expected"),
+        [("", True, "1"), ("", False, "1"), ("2", True, "12"), ("2", False, "21")],
+    )
+    async def test_insert_is_outer_and_add_is_inner(self, existing: str, insert: bool, expected: str) -> None:
+        config = TrackingConfig(TestConfig("reply"))
+        agent = Agent("test", config=config, middleware=[Middleware(TagTurn, tag=tag) for tag in existing])
+        register = agent.insert_middleware if insert else agent.add_middleware
+        register(Middleware(TagTurn, tag="1"))
+        reply = await agent.ask("question")
 
-        class MutatingMiddleware(BaseMiddleware):
-            async def on_turn(
-                self,
-                call_next: AgentTurn,
-                event: BaseEvent,
-                ctx: Context,
-            ) -> ModelResponse:
-                if isinstance(event, ModelRequest) and isinstance(event.parts[0], TextInput):
-                    event = ModelRequest([TextInput(event.parts[0].content * 2)])
-                result = await call_next(event, ctx)
-                return ModelResponse(ModelMessage(result.content * 2))
-
-        agent = Agent(
-            "",
-            config=tracking_config,
-            middleware=[MutatingMiddleware, MutatingMiddleware, MutatingMiddleware],
-        )
-
-        result = await agent.ask("1")
-
-        tracking_config.mock.assert_called_once_with(ModelRequest([TextInput("1" * (2**3))]))
-        assert result.body == "2" * (2**3)
+        [call] = config.calls
+        assert call.input_texts == ("question", *expected)
+        assert reply.body == "reply" + expected[::-1]
 
 
-@pytest.mark.asyncio()
-class TestInsertMiddleware:
-    async def test_is_called(self, mock: MagicMock) -> None:
-        agent = Agent("", config=TestConfig("result"))
-        agent.insert_middleware(Middleware(MockMiddleware, mock=mock))
+@pytest.mark.asyncio
+async def test_logging_brackets_the_model_and_tool_calls_in_a_turn(caplog: pytest.LogCaptureFixture) -> None:
+    logger = logging.getLogger("test.turn")
+    agent = Agent(
+        "test",
+        config=TestConfig(ToolCallEvent("lookup"), "done"),
+        tools=[lookup],
+        middleware=[LoggingMiddleware(logger)],
+    )
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        reply = await agent.ask("Go")
 
-        await agent.ask("Hi!")
-
-        mock.enter.assert_called_once_with(0)
-
-    async def test_inserted_is_outer(self, mock: MagicMock) -> None:
-        agent = Agent(
-            "",
-            config=TestConfig("result"),
-            middleware=[Middleware(MockMiddleware, mock=mock, position=2)],
-        )
-        agent.insert_middleware(Middleware(MockMiddleware, mock=mock, position=1))
-
-        await agent.ask("Hi!")
-
-        assert [c[0][0] for c in mock.enter.call_args_list] == [1, 2]
-        assert [c[0][0] for c in mock.exit.call_args_list] == [2, 1]
-
-
-@pytest.mark.asyncio()
-class TestAddMiddleware:
-    async def test_is_called(self, mock: MagicMock) -> None:
-        agent = Agent("", config=TestConfig("result"))
-        agent.add_middleware(Middleware(MockMiddleware, mock=mock))
-
-        await agent.ask("Hi!")
-
-        mock.enter.assert_called_once_with(0)
-
-    async def test_added_is_inner(self, mock: MagicMock) -> None:
-        agent = Agent(
-            "",
-            config=TestConfig("result"),
-            middleware=[Middleware(MockMiddleware, mock=mock, position=1)],
-        )
-        agent.add_middleware(Middleware(MockMiddleware, mock=mock, position=2))
-
-        await agent.ask("Hi!")
-
-        assert [c[0][0] for c in mock.enter.call_args_list] == [1, 2]
-        assert [c[0][0] for c in mock.exit.call_args_list] == [2, 1]
+    assert reply.body == "done"
+    assert [message.partition(":")[0] for name, _, message in caplog.record_tuples if name == logger.name] == [
+        "Agent turn started",
+        "LLM call",
+        "LLM response",
+        "Tool execute",
+        "Tool result",
+        "LLM call",
+        "LLM response",
+        "Agent turn finished",
+    ]

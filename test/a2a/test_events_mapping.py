@@ -303,7 +303,9 @@ def test_chunk_artifact_roundtrip() -> None:
         last_chunk=True,
     )
 
-    reparsed = parse_stream_response(StreamResponse(artifact_update=a2a_event_to_sdk(original)))
+    update = a2a_event_to_sdk(original)
+    assert isinstance(update, TaskArtifactUpdateEvent)
+    reparsed = parse_stream_response(StreamResponse(artifact_update=update))
 
     assert reparsed == original
 

@@ -20,6 +20,8 @@ from ag2.acp.sessions import (
 from ag2.context import StreamId
 from ag2.events import BaseEvent, ModelMessage
 from ag2.history import MemoryStorage
+from ag2.testing import Gate
+from test.acp._helpers import hold_turn, start_busy_turn
 
 
 class _SizedStorage(MemoryStorage):
@@ -89,7 +91,7 @@ class TestHistoryIsolation:
 
         await store.stream(first).history.replace([ModelMessage("only for first")])
 
-        assert [e.content for e in await store.stream(first).history.get_events()] == ["only for first"]
+        assert list(await store.stream(first).history.get_events()) == [ModelMessage("only for first")]
         assert list(await store.stream(second).history.get_events()) == []
 
     async def test_history_accumulates_across_turns_of_one_session(self) -> None:
@@ -100,7 +102,7 @@ class TestHistoryIsolation:
         # A *fresh* stream object per turn still reads the session's history back.
         later = store.stream(session)
 
-        assert [e.content for e in await later.history.get_events()] == ["turn one"]
+        assert list(await later.history.get_events()) == [ModelMessage("turn one")]
 
     async def test_a_session_keeps_one_stream_for_its_lifetime(self) -> None:
         """A stream carries an inbox and background tasks, not just history.
@@ -134,7 +136,7 @@ class TestSuppliedStorage:
 
         await store.stream(session).history.replace([ModelMessage("kept")])
 
-        assert [e.content for e in await storage.get_history(session.stream_id)] == ["kept"]
+        assert list(await storage.get_history(session.stream_id)) == [ModelMessage("kept")]
 
     async def test_an_empty_backend_flows_through_from_config(self) -> None:
         storage = _SizedStorage()
@@ -143,7 +145,7 @@ class TestSuppliedStorage:
 
         await store.stream(session).history.replace([ModelMessage("kept")])
 
-        assert [e.content for e in await storage.get_history(session.stream_id)] == ["kept"]
+        assert list(await storage.get_history(session.stream_id)) == [ModelMessage("kept")]
 
 
 @pytest.mark.asyncio
@@ -151,15 +153,21 @@ class TestQueueing:
     async def test_concurrent_prompts_on_one_session_run_one_at_a_time(self) -> None:
         store = SessionStore()
         session = await store.create()
+        gate = Gate()
         order: list[str] = []
 
         async def prompt(label: str) -> None:
             async with session.turn():
                 order.append(f"start {label}")
-                await asyncio.sleep(0.01)
+                await gate.pause()
                 order.append(f"end {label}")
 
-        await asyncio.gather(prompt("a"), prompt("b"))
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(prompt("a"))
+            tasks.create_task(prompt("b"))
+            await gate.wait_until_running()
+            assert session.queued == 1
+            gate.release()
 
         # Interleaving would give "start a", "start b", "end a", "end b".
         assert order in (
@@ -170,44 +178,34 @@ class TestQueueing:
     async def test_the_running_turn_does_not_count_against_the_queue(self) -> None:
         store = SessionStore.from_config(SessionConfig(max_queued=1))
         session = await store.create()
-        release = asyncio.Event()
-
-        async def blocked() -> None:
-            async with session.turn():
-                await release.wait()
-
-        running = asyncio.create_task(blocked())
-        await asyncio.sleep(0)  # let it take the lock
+        gate = Gate()
+        running = asyncio.create_task(hold_turn(session, gate))
+        await gate.wait_until_running()
 
         assert session.queued == 0  # the holder is running, not queued
 
-        queued = asyncio.create_task(blocked())
+        queued = asyncio.create_task(hold_turn(session, gate))
         await asyncio.sleep(0)
 
         assert session.queued == 1
 
-        release.set()
+        gate.release()
         await asyncio.gather(running, queued)
 
     async def test_queue_overflow_is_rejected(self) -> None:
         store = SessionStore.from_config(SessionConfig(max_queued=2))
         session = await store.create()
-        release = asyncio.Event()
-
-        async def blocked() -> None:
-            async with session.turn():
-                await release.wait()
-
-        running = asyncio.create_task(blocked())
-        await asyncio.sleep(0)  # let it take the lock
-        waiters = [asyncio.create_task(blocked()) for _ in range(2)]
+        gate = Gate()
+        running = asyncio.create_task(hold_turn(session, gate))
+        await gate.wait_until_running()
+        waiters = [asyncio.create_task(hold_turn(session, gate)) for _ in range(2)]
         await asyncio.sleep(0)  # let both queue behind it
 
         with pytest.raises(SessionBusyError):
             async with session.turn():
                 pass  # pragma: no cover - the guard fires before the body
 
-        release.set()
+        gate.release()
         await asyncio.gather(running, *waiters)
 
     async def test_queue_drains_and_the_session_is_reusable(self) -> None:
@@ -227,69 +225,42 @@ class TestCancellation:
     async def test_cancel_stops_the_running_turn(self) -> None:
         store = SessionStore()
         session = await store.create()
-        started = asyncio.Event()
-
-        async def never_finishes() -> None:
-            async with session.turn():
-                started.set()
-                await asyncio.Event().wait()
-
-        session.turn_task = asyncio.create_task(never_finishes())
-        await started.wait()
+        task = await start_busy_turn(session)
 
         await session.cancel()
 
         with pytest.raises(asyncio.CancelledError):
-            await session.turn_task
+            await task
 
     async def test_cancel_also_drops_prompts_queued_behind(self) -> None:
         store = SessionStore()
         session = await store.create()
-        started = asyncio.Event()
-        reached_agent = False
-
-        async def running() -> None:
-            async with session.turn():
-                started.set()
-                await asyncio.Event().wait()
-
-        async def queued() -> None:
-            nonlocal reached_agent
-            async with session.turn():
-                reached_agent = True
-
-        session.turn_task = asyncio.create_task(running())
-        await started.wait()
-        waiter = asyncio.create_task(queued())
+        running = await start_busy_turn(session)
+        queued = Gate()
+        waiter = asyncio.create_task(hold_turn(session, queued))
         await asyncio.sleep(0)
 
         await session.cancel()
 
         with pytest.raises(asyncio.CancelledError):
-            await session.turn_task
+            await running
         with pytest.raises(asyncio.CancelledError):
-            await waiter
-        assert reached_agent is False
+            await asyncio.wait_for(waiter, timeout=1)
+        assert not queued.entered
 
     async def test_cancel_leaves_other_sessions_untouched(self) -> None:
         store = SessionStore()
         cancelled = await store.create()
         other = await store.create()
-        finished = False
-
-        async def work() -> None:
-            nonlocal finished
-            async with other.turn():
-                await asyncio.sleep(0.01)
-                finished = True
-
-        task = asyncio.create_task(work())
-        await asyncio.sleep(0)
+        gate = Gate()
+        task = asyncio.create_task(hold_turn(other, gate))
+        await gate.wait_until_running()
 
         await cancelled.cancel()
+        gate.release()
         await task
 
-        assert finished is True
+        assert not gate.cancelled
 
     async def test_events_already_emitted_survive_a_cancel(self) -> None:
         store = SessionStore()
@@ -298,7 +269,7 @@ class TestCancellation:
 
         await session.cancel()
 
-        assert [e.content for e in await store.stream(session).history.get_events()] == ["already streamed"]
+        assert list(await store.stream(session).history.get_events()) == [ModelMessage("already streamed")]
 
 
 @pytest.mark.asyncio
@@ -383,7 +354,7 @@ class TestRetention:
         await store.aclose()
 
         assert len(store) == 0
-        assert [e.content for e in await store.stream(session).history.get_events()] == ["kept"]
+        assert list(await store.stream(session).history.get_events()) == [ModelMessage("kept")]
 
     async def test_retained_history_survives_lru_eviction(self) -> None:
         store = SessionStore(max_sessions=1, retain_history=True)
@@ -394,7 +365,7 @@ class TestRetention:
 
         with pytest.raises(UnknownSessionError):
             await store.get(first.session_id)
-        assert [e.content for e in await store.stream(first).history.get_events()] == ["kept"]
+        assert list(await store.stream(first).history.get_events()) == [ModelMessage("kept")]
 
     async def test_retained_history_survives_ttl_expiry(self) -> None:
         now = 0.0
@@ -406,7 +377,7 @@ class TestRetention:
         with pytest.raises(UnknownSessionError):
             await store.get(session.session_id)
 
-        assert [e.content for e in await store.stream(session).history.get_events()] == ["kept"]
+        assert list(await store.stream(session).history.get_events()) == [ModelMessage("kept")]
 
     async def test_close_always_drops_history_even_when_retained(self) -> None:
         """Retention is for sessions that were let go; a close means the conversation is over."""
@@ -476,21 +447,12 @@ class TestAdopt:
         second_store = SessionStore(storage=storage)
         adopted, _ = await second_store.get_or_adopt(original.stream_id)
 
-        assert [e.content for e in await second_store.stream(adopted).history.get_events()] == ["from before"]
+        assert list(await second_store.stream(adopted).history.get_events()) == [ModelMessage("from before")]
 
     async def test_adopt_respects_the_cap(self) -> None:
         store = SessionStore(max_sessions=1)
         busy = await store.create()
-        started = asyncio.Event()
-
-        async def hold() -> None:
-            async with busy.turn():
-                started.set()
-                await asyncio.Event().wait()
-
-        task = asyncio.create_task(hold())
-        busy.turn_task = task
-        await started.wait()
+        task = await start_busy_turn(busy)
 
         with pytest.raises(SessionLimitError):
             await store.get_or_adopt(uuid4())
@@ -523,7 +485,7 @@ class TestAdopt:
 
         with pytest.raises(UnknownSessionError):
             await store.get(session.session_id)
-        assert [e.content for e in await store.stream(session).history.get_events()] == ["not ours to delete"]
+        assert list(await store.stream(session).history.get_events()) == [ModelMessage("not ours to delete")]
         await store.forget("never-issued")  # nothing to undo is not an error
 
 
@@ -548,16 +510,7 @@ class TestClose:
         """
         store = SessionStore()
         session = await store.create()
-        started = asyncio.Event()
-
-        async def running() -> None:
-            async with session.turn():
-                started.set()
-                await asyncio.Event().wait()
-
-        task = asyncio.create_task(running())
-        session.turn_task = task
-        await started.wait()
+        task = await start_busy_turn(session)
 
         await store.close(session.session_id)
 
@@ -596,25 +549,11 @@ def test_invalid_bounds_are_rejected() -> None:
 class TestEvictionSparesLiveWork:
     """An eviction policy is a memory bound, not a licence to kill running turns."""
 
-    @staticmethod
-    async def _busy(session: object) -> "asyncio.Task[None]":
-        started = asyncio.Event()
-
-        async def hold() -> None:
-            async with session.turn():  # type: ignore[attr-defined]
-                started.set()
-                await asyncio.Event().wait()
-
-        task = asyncio.create_task(hold())
-        session.turn_task = task  # type: ignore[attr-defined]
-        await started.wait()
-        return task
-
     async def test_pressure_on_the_cap_does_not_cancel_a_running_turn(self) -> None:
         """Admission fails instead — see :class:`TestTheCapIsAHardBound`."""
         store = SessionStore(max_sessions=1)
         busy = await store.create()
-        task = await self._busy(busy)
+        task = await start_busy_turn(busy)
 
         with pytest.raises(SessionLimitError):
             await store.create()
@@ -627,13 +566,13 @@ class TestEvictionSparesLiveWork:
         store = SessionStore(max_sessions=1)
         busy = await store.create()
         await store.stream(busy).history.replace([ModelMessage("mid-turn work")])
-        task = await self._busy(busy)
+        task = await start_busy_turn(busy)
 
         with pytest.raises(SessionLimitError):
             await store.create()
         await asyncio.sleep(0.01)
 
-        assert [e.content for e in await store.stream(busy).history.get_events()] == ["mid-turn work"]
+        assert list(await store.stream(busy).history.get_events()) == [ModelMessage("mid-turn work")]
         task.cancel()
 
     async def test_an_idle_session_is_still_evicted(self) -> None:
@@ -649,7 +588,7 @@ class TestEvictionSparesLiveWork:
         store = SessionStore(max_sessions=2)
         busy = await store.create()
         idle = await store.create()
-        task = await self._busy(busy)
+        task = await start_busy_turn(busy)
 
         await store.create()
 
@@ -662,7 +601,7 @@ class TestEvictionSparesLiveWork:
         now = 0.0
         store = SessionStore(ttl=10.0, clock=lambda: now)
         busy = await store.create()
-        task = await self._busy(busy)
+        task = await start_busy_turn(busy)
 
         now = 11.0
         await store.create()  # any access runs the expiry sweep
@@ -715,7 +654,7 @@ class TestTtlMeasuresIdleTime:
             now = 25.0  # the turn itself outlives the TTL
 
         assert await store.get(session.session_id) is session
-        assert [e.content for e in await store.stream(session).history.get_events()] == ["slow work"]
+        assert list(await store.stream(session).history.get_events()) == [ModelMessage("slow work")]
 
     async def test_the_clock_restarts_when_a_turn_finishes(self) -> None:
         now = 0.0
@@ -737,24 +676,9 @@ class TestTtlMeasuresIdleTime:
 class TestTheCapIsAHardBound:
     """A cap that stretches while turns are in flight is not a cap at all."""
 
-    @staticmethod
-    async def _busy(store: SessionStore) -> "tuple[object, asyncio.Task[None]]":
-        session = await store.create()
-        started = asyncio.Event()
-
-        async def hold() -> None:
-            async with session.turn():  # type: ignore[attr-defined]
-                started.set()
-                await asyncio.Event().wait()
-
-        task = asyncio.create_task(hold())
-        session.turn_task = task  # type: ignore[attr-defined]
-        await started.wait()
-        return session, task
-
     async def test_admission_is_refused_when_nothing_can_be_evicted(self) -> None:
         store = SessionStore(max_sessions=1)
-        _busy, task = await self._busy(store)
+        task = await start_busy_turn(await store.create())
 
         with pytest.raises(SessionLimitError):
             await store.create()
@@ -766,8 +690,7 @@ class TestTheCapIsAHardBound:
         store = SessionStore(max_sessions=2)
         tasks = []
         for _ in range(2):
-            _session, task = await self._busy(store)
-            tasks.append(task)
+            tasks.append(await start_busy_turn(await store.create()))
 
         for _ in range(5):
             with pytest.raises(SessionLimitError):
@@ -779,7 +702,7 @@ class TestTheCapIsAHardBound:
 
     async def test_a_slot_frees_up_once_a_turn_finishes(self) -> None:
         store = SessionStore(max_sessions=1)
-        _session, task = await self._busy(store)
+        task = await start_busy_turn(await store.create())
 
         with pytest.raises(SessionLimitError):
             await store.create()

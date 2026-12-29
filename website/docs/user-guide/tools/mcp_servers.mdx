@@ -5,16 +5,18 @@ sidebarTitle: MCP
 
 # MCP Servers
 
-[MCP (Model Context Protocol)](https://modelcontextprotocol.io/){.external-link target="_blank"} is a protocol introduced by Anthropic that aims to standardize how tools and prompts are exposed to LLMs.
-It can be thought of as a superset of regular [Tools](/docs/user-guide/tools/tools), created to solve two problems:
-
-1. Each LLM provider had its own tool schema and types, making tools non-portable across providers.
-2. There was no standard way to give an LLM a scoped, context-optimized surface to invoke APIs, RPCs, and similar remote capabilities.
+Connect an agent to a [Model Context Protocol (MCP)](https://modelcontextprotocol.io/){.external-link target="_blank"} server to use its [tools](/docs/user-guide/tools/tools). AG2 can connect directly or let a supported model provider connect on your behalf.
 
 !!! note "Consuming, not serving"
     This page is about wiring an existing MCP server into an agent. For the inverse — exposing an AG2 `Agent` **as** an MCP server other clients connect to — see [Serving an Agent as an MCP Server](/docs/user-guide/tools/serving_mcp).
 
 ## Quick start
+
+Install the MCP extra and replace the example URL with your server's endpoint.
+
+```bash
+pip install "ag2[mcp]"
+```
 
 ```python linenums="1"
 from ag2 import Agent
@@ -172,39 +174,59 @@ toolkit = MCPToolkit(
 
 ### Declare what a server may ask you for
 
-A tool call can come back asking for input instead of returning a result. `answering=` is the one place you declare which of your own resources a server may use, and **everything in it is off by default**:
+By default, `#!python MCPToolkit` does not let a server ask the user for input. Set `#!python MCPAnswerPolicy(elicitation="ask")` and register a [human-input hook](/docs/user-guide/context/human_in_the_loop#hitl-registration) to handle [MCP forms](/docs/user-guide/tools/mcp_servers#answer-an-mcp-form).
+
+This terminal example supports text fields and requests for approval without fields. It imports `#!python ElicitResult` directly from the MCP SDK installed with `ag2[mcp]`.
 
 ```python linenums="1"
+from mcp.types import ElicitResult
+
 from ag2 import Agent
-from ag2.config import AnthropicConfig
-from ag2.tools import MCPAnswerPolicy, MCPServerConfig, MCPToolkit
+from ag2.events import HumanInputRequest
+from ag2.tools import MCPAnswerPolicy, MCPElicitationRequest, MCPServerConfig, MCPToolkit
+
+def ask_user(event: HumanInputRequest) -> str | ElicitResult:
+    if not isinstance(event, MCPElicitationRequest):
+        return input(event.content)
+
+    print(f"{event.server} asks: {event.content}")
+    fields = event.params.requested_schema["properties"]
+    if any(field.get("type") != "string" for field in fields.values()):
+        return ElicitResult(action="decline")
+
+    while True:
+        choice = input("[1] Review form  [2] Decline  [Enter] Cancel: ")
+        if choice == "2":
+            return ElicitResult(action="decline")
+        if choice != "1":
+            return ElicitResult(action="cancel")
+        data = {name: input(f"{name}: ") for name in fields}
+        if input(f"Submit {data!r} to {event.server}? [y/N] ").lower() == "y":
+            return ElicitResult(action="accept", content=data)
 
 agent = Agent(
     name="researcher",
-    config=AnthropicConfig(model="claude-haiku-4-5-20251001"),
-    hitl_hook=lambda event: input(event.content),  # where a server's question goes
+    hitl_hook=ask_user,
     tools=[
         MCPToolkit(
             MCPServerConfig(
                 server_url="https://my-mcp-url.example.com",
-                protocol_mode="auto",       # needed for a modern-era server; see below
+                server_label="Research library",
+                protocol_mode="auto",
             ),
-            answering=MCPAnswerPolicy(
-                elicitation="ask",          # route questions to this agent's human
-                max_rounds=10,              # how often it may come back for more
-            ),
+            answering=MCPAnswerPolicy(elicitation="ask"),
         )
     ],
 )
 ```
 
-`MCPToolkit` answers what you have enabled and retries the call — the whole loop happens inside the one operation, so nothing is held between calls: the pause is on the remote server and your end is simply waiting.
+On a modern connection, `#!python MCPToolkit` retries the tool call with the response. On a handshake connection, it answers within the original call.
 
 Keep deprecated MCP sampling and roots disabled in new integrations. Configure
 the server's own LLM provider, and pass filesystem scope through its tool
 arguments, resource URIs or configuration instead.
 
-With no human-input hook configured, a question surfaces the usual "human input was requested but not provided" failure rather than a silent decline: an absent channel is not a refusal, and reporting it as one would hand the server a decline you never made.
+If no hook or other input channel can answer, AG2 raises `#!python HumanInputNotProvidedError`. It does not report a refusal the user never made.
 
 ### Reach a server on the modern protocol era
 
@@ -238,32 +260,43 @@ A server may declare a **resolved parameter** — a tool parameter whose value c
 
 | field | what it hands over | default |
 |---|---|---|
-| `elicitation` | your user's attention — the question goes to `context.input()`, and so to the agent's `hitl_hook` | `"decline"` |
+| `elicitation` | Allows the server to send [forms](/docs/user-guide/tools/mcp_servers#answer-an-mcp-form) to the agent's `#!python hitl_hook` | `"decline"` |
 | `sampling` | Deprecated MCP capability: lends **your model budget** to the server | `False` |
 | `roots` | Deprecated MCP capability: reports your filesystem layout as plain paths, without `Variable` resolution | `()` |
 | `max_rounds` | nothing; it bounds how many times a server may come back before the call is abandoned | `10` |
 
-`elicitation` reuses the same two-valued `ElicitationPolicy` as `ACPConfig.elicitation_policy`, so the word means one thing across AG2's protocol integrations. `sampling` is named for the protocol operation rather than "model" on purpose: this side **lends** your model, while [serving](/docs/user-guide/tools/serving_mcp)'s `client_model=` **borrows** the caller's — opposite directions that must not share a word.
+`sampling` lets a server use your model. In the opposite direction, a [served agent](/docs/user-guide/tools/serving_mcp#compatibility-with-client-provided-models) can use its caller's model through `#!python client_model=True`.
 
 !!! warning "MCP has deprecated sampling and roots"
     SEP-2577 reached Final status on 2026-04-14 and deprecates sampling, roots and logging — not elicitation. The deprecation is annotation-only: each stays fully functional for a year past the release of every subsequent specification version. For `sampling`, the alternative SEP-2577 recommends is the server integrating an LLM provider API of its own. For `roots`, it recommends tool parameters, resource URIs, or the server's own configuration. Both fields stay here because a server that asks for one today needs an answer.
 
 ### A capability is advertised only when you enabled it
 
-So a conforming server never asks for what you would refuse. There is nothing to keep in step by hand: the client derives what it declares from which answering callbacks are supplied, and not enabling one *is* how it goes unadvertised.
+With `#!python elicitation="decline"` (the default), the toolkit advertises no elicitation capability. With `#!python elicitation="ask"`, it advertises forms only, not URL navigation.
 
 ### Refusal is asymmetric
 
-A server that asks anyway is refused, and the two refusals do not look alike:
+A user can decline an MCP form without failing the tool call. The server decides how to proceed. Sampling and roots have no equivalent refusal action: if the server requests a disabled capability, the tool call fails.
 
-- **Elicitation has a `decline` action on the wire.** A question this agent will not answer is declined, and the server can degrade deliberately.
-- **Sampling and roots have no such arm.** The error returned for one of those ends the client session's request loop, so the **tool call** fails with that message rather than the server hearing an answer.
+<a id="a-question-has-to-fit-a-one-line-answer"></a>
 
-### A question has to fit a one-line answer
+### Answer an MCP form
 
-`context.input()` is one string in, one string out, so that is the only shape of question this side can answer. A form-mode elicitation with exactly one property is put to your human and answered on that property, carrying the text they typed verbatim — a server that declared the property as a number receives that text, not a number.
+The [hook in the example](/docs/user-guide/tools/mcp_servers#declare-what-a-server-may-ask-you-for) receives an `#!python MCPElicitationRequest`, a subtype of `#!python HumanInputRequest`. Show the user `#!python event.server` (the configured label or endpoint) and `#!python event.content` (the server's question). Use `#!python event.params.requested_schema` to render the fields and let the user review and edit their answers.
 
-Anything else is declined without your human ever seeing it: a URL-mode elicitation, because a text channel cannot confirm that an out-of-band browser flow happened, and a form with more than one property, because splitting one free-text answer across fields would be fabricating data.
+Return `#!python mcp.types.ElicitResult` to distinguish the [user's decision](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation#response-actions){.external-link target="_blank"} from the form data:
+
+| User action | Return from the hook |
+|---|---|
+| Submit a name and a subscription preference | `#!python ElicitResult(action="accept", content={"name": "Ana", "subscribe": False})` |
+| Approve a request with no fields | `#!python ElicitResult(action="accept", content={})` |
+| Refuse the request | `#!python ElicitResult(action="decline")` |
+| Dismiss without deciding | `#!python ElicitResult(action="cancel")` |
+
+AG2 validates submitted data against the requested schema. It sends no form data on `decline` or `cancel`.
+
+!!! note "Text replies are field values, not decisions"
+    A string or a plain `#!python HumanMessage` can still answer a single text field. AG2 submits the text verbatim, including `no`, `cancel`, or an empty string, if the schema allows it. A text reply to a form with zero or multiple fields results in `decline`.
 
 ### What is *not* forwarded to your model
 
@@ -276,9 +309,9 @@ The server's `max_tokens`, `temperature`, `stop_sequences`, `model_preferences` 
 ### What a failing answer looks like
 
 - **A server exhausts `max_rounds`.** The tool call fails; the agent sees a tool error it can act on. Raise the bound only if a server legitimately needs that many rounds — an unbounded one could loop the agent.
-- **A server asks for something you did not enable.** Elicitation is declined on the wire; sampling and roots fail the tool call. See [Refusal is asymmetric](#refusal-is-asymmetric).
-- **A server asks a question and you configured no human-input hook.** The call surfaces the usual "human input was requested but not provided" failure rather than a silent decline.
-- **A server asks a question this side cannot shape an answer for.** A URL-mode elicitation, or a form with more than one property, is declined without your human seeing it. See [A question has to fit a one-line answer](#a-question-has-to-fit-a-one-line-answer).
+- **A server requests a disabled capability.** The SDK can reject the request before the hook runs. This is different from [a user declining a form](/docs/user-guide/tools/mcp_servers#refusal-is-asymmetric).
+- **No input channel is available.** See [When nobody can answer](/docs/user-guide/context/human_in_the_loop#when-nobody-can-answer).
+- **A hook submits invalid form data.** Missing required values, undeclared fields and mismatched types fail the call. AG2 does not convert text to numbers or booleans. See [Answer an MCP form](/docs/user-guide/tools/mcp_servers#answer-an-mcp-form).
 - **A server is only reachable on the modern era.** `"legacy"` performs the handshake and nothing else, so a server that announces itself through `server/discover` is never met there. Set `protocol_mode="auto"`.
 
 ### Connections are per-operation
@@ -339,7 +372,11 @@ Every field of both configs except `connection_timeout`, `max_sse_event_size`, `
 
 ### `MCPAnswerPolicy`
 
-`elicitation` (`"decline"`), `sampling` (`False`), `roots` (`()`), `max_rounds` (`10`) — see [What the MCP answer policy hands over](#what-the-mcp-answer-policy-hands-over).
+For parameters and defaults, see [What the MCP answer policy hands over](/docs/user-guide/tools/mcp_servers#what-the-mcp-answer-policy-hands-over).
+
+### `MCPElicitationRequest`
+
+`#!python ag2.tools.MCPElicitationRequest` carries the server label or endpoint in `#!python server`, the prompt in `#!python content`, and the SDK's `#!python ElicitRequestFormParams` in `#!python params`. See [Answer an MCP form](/docs/user-guide/tools/mcp_servers#answer-an-mcp-form).
 
 ---
 

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 from typing import Any, cast
 
+from ._mutation import KnowledgeMutationScope
 from .base import ChangeCallback, ChangeSubscription, _normalize
 from .polling import PollingChangeWatcher
 
@@ -107,6 +108,10 @@ class RedisKnowledgeStore:
             await self._client.set(self._key(path), content.encode("utf-8"))
             await self._index_add(normalized, version)
 
+    async def write_scoped(self, path: str, content: str, *, scope: KnowledgeMutationScope) -> None:
+        """Write content at the checked Redis-backed path."""
+        await self.write(scope.check_path(path), content)
+
     async def list(self, path: str = "/") -> list[str]:
         prefix = _normalize(path).rstrip("/") + "/"
         snapshot = await self._index_scan()
@@ -133,6 +138,10 @@ class RedisKnowledgeStore:
             keys = [self._key(p) for p in to_delete]
             await self._client.delete(*keys)
             await self._index_remove(*to_delete)
+
+    async def delete_scoped(self, path: str, *, scope: KnowledgeMutationScope) -> None:
+        """Delete a Redis-backed subtree after checking the scope."""
+        await self.delete(scope.check_path(path, recursive=True))
 
     async def exists(self, path: str) -> bool:
         normalized = _normalize(path)
