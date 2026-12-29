@@ -12,7 +12,7 @@ from ag2.exceptions import ToolConflictError, ToolNotFoundError
 from ag2.middleware import ToolExecution, ToolMiddleware, ToolResultType
 from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import Toolkit
-from ag2.tools.types import FunctionToolSchema
+from ag2.tools.types import FunctionTool, FunctionToolSchema
 
 
 def add(a: int, b: int) -> int:
@@ -173,6 +173,23 @@ class TestToolkit:
         [request] = config.calls
         assert request.tools == ()
         assert reply.body == "done"
+
+
+def test_registrations_isolate_function_tool_subclass_state() -> None:
+    class CustomTool(FunctionTool):
+        __slots__ = ("options",)
+        options: list[str]
+
+    original = CustomTool(tool(add).model, name="add", description="", schema={})
+    original.options = []
+    [first] = Toolkit(original).tools
+    [second] = Toolkit(original).tools
+    assert isinstance(first, CustomTool) and isinstance(second, CustomTool)
+
+    first.options.append("verbose")
+
+    assert original.options == []
+    assert second.options == []
 
 
 def test_tool_name_conflict() -> None:
