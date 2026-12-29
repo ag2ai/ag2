@@ -23,6 +23,7 @@ from ag2.events import (
     ModelResponse,
     ToolCallEvent,
     ToolResultEvent,
+    Usage,
 )
 from ag2.events.tool_events import BuiltinToolCallEvent, BuiltinToolResultEvent, ToolResult
 from ag2.exceptions import HumanInputNotProvidedError, UnsupportedToolError
@@ -33,6 +34,7 @@ from ag2.testing import Gate
 from ag2.tools.builtin.mcp_server import MCPServerTool
 from ag2.tools.builtin.web_search import WebSearchTool
 from ag2.tools.final.function_tool import FunctionTool
+from ag2.usage import UsageRecord
 from test.acp._helpers import GatewayToolSnapshots, gateway_client
 
 
@@ -121,9 +123,69 @@ async def test_ask_streams_thoughts_tools_and_returns_text() -> None:
         await cfg.aclose()
 
     assert result.body == "done"
+    assert result.response.usage == Usage(prompt_tokens=3, completion_tokens=1, total_tokens=4)
     assert any(isinstance(e, ModelReasoning) and e.content == "planning" for e in seen)
     assert any(isinstance(e, BuiltinToolCallEvent) and e.name == "Echo" for e in seen)
     assert any(isinstance(e, BuiltinToolResultEvent) for e in seen)
+
+
+@pytest.mark.asyncio
+async def test_usage_sums_only_token_updates_for_the_current_turn() -> None:
+    snapshot = schema.UsageUpdate(used=10, size=100, cumulative_usage=schema.CumulativeUsage(total_tokens=90))
+    cfg = fake_acp_config(
+        ACPTurn(
+            updates=[
+                schema.SessionUpdateTokenUsage(
+                    model="a", usage=schema.Usage(input_tokens=6, output_tokens=2, total_tokens=8, cached_read_tokens=4)
+                ),
+                snapshot,
+                _text_update("first"),
+                schema.SessionUpdateTokenUsage(model="b", usage=schema.Usage(total_tokens=3)),
+            ]
+        ),
+        ACPTurn(updates=[_text_update("second"), snapshot]),
+        model="session-model",
+    )
+    try:
+        first = await Agent("acp", config=cfg).ask("one")
+        second = await first.ask("two")
+    finally:
+        await cfg.aclose()
+
+    expected = Usage(prompt_tokens=6, completion_tokens=2, total_tokens=11, cache_read_input_tokens=4)
+    assert first.response.usage == expected
+    assert second.response.usage == Usage()
+    report = await second.usage()
+    assert report.total == expected
+    assert report.records == (
+        UsageRecord(expected, kind="model_call", model="session-model", provider="acp", finish_reason="end_turn"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_partial_usage_includes_known_cache_and_reasoning_in_their_parent_counts() -> None:
+    complete = schema.Usage(input_tokens=2, output_tokens=1, total_tokens=3)
+    partial = schema.Usage(cached_read_tokens=5, cached_write_tokens=1, thought_tokens=2, total_tokens=10)
+    turn = ACPTurn(
+        updates=[
+            schema.SessionUpdateTokenUsage(usage=complete),
+            schema.SessionUpdateTokenUsage(usage=partial),
+            _text_update("ok"),
+        ]
+    )
+    async with fake_acp_config(turn) as cfg:
+        reply = await Agent("acp", config=cfg).ask("hello")
+
+    expected = Usage(
+        prompt_tokens=8,
+        completion_tokens=3,
+        total_tokens=13,
+        cache_read_input_tokens=5,
+        cache_creation_input_tokens=1,
+        thinking_tokens=2,
+    )
+    assert reply.response.usage == expected
+    assert (await reply.usage()).total == expected
 
 
 @pytest.mark.asyncio
