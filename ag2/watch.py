@@ -138,11 +138,20 @@ class CadenceWatch(_BaseWatch):
         self._buffer: list[BaseEvent] = []
         self._timer_task: asyncio.Task[Any] | None = None
         self._callback: WatchCallback | None = None
+        self._subscription_token: object | None = None
 
     def arm(self, stream: Stream, callback: WatchCallback) -> None:
+        self.disarm()
+        token = object()
+        self._subscription_token = token
         self._stream = stream
         self._callback = callback
-        self._sub_id = stream.subscribe(self._handle_cadence_event, condition=self._condition)
+
+        async def handle_event(event: BaseEvent, ctx: Context) -> None:
+            if self._subscription_token is token:
+                await self._handle_cadence_event(event, ctx)
+
+        self._sub_id = stream.subscribe(handle_event, condition=self._condition)
         self._armed = True
 
     async def _handle_cadence_event(self, event: BaseEvent, ctx: Context) -> None:
@@ -164,10 +173,11 @@ class CadenceWatch(_BaseWatch):
                 await asyncio.sleep(self._max_wait)
             except asyncio.CancelledError:
                 return
-            if not (self._buffer and self._callback is not None):
+            if self._timer_task is not asyncio.current_task() or not (self._buffer and self._callback is not None):
                 return
             await self._fire(ctx)
-            if not self._buffer:
+            # The callback may have rearmed the watch and started another timer.
+            if self._timer_task is not asyncio.current_task() or not self._buffer:
                 return
 
     async def _fire(self, ctx: Context) -> None:
@@ -179,10 +189,14 @@ class CadenceWatch(_BaseWatch):
 
     def _cancel_timer(self) -> None:
         if self._timer_task is not None:
-            self._timer_task.cancel()
+            task = self._timer_task
             self._timer_task = None
+            # A timer callback can disarm/rearm its own watch without cancelling itself.
+            if task is not asyncio.current_task(loop=task.get_loop()):
+                task.cancel()
 
     def disarm(self) -> None:
+        self._subscription_token = None
         self._cancel_timer()
         self._buffer.clear()
         self._callback = None
