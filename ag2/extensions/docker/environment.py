@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.docker.DockerEnvironment once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.docker.DockerEnvironment once available.",
     category=None,
 )
 class DockerEnvironment:

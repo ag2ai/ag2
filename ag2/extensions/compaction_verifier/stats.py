@@ -46,7 +46,7 @@ _MAX_ENUMERATED = 20
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.PermutationTestTooLargeError.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.PermutationTestTooLargeError.",
     category=None,
 )
 class PermutationTestTooLargeError(ValueError):
@@ -58,7 +58,7 @@ class PermutationTestTooLargeError(ValueError):
     """
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.Interval.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.Interval.", category=None)
 @dataclass(frozen=True, slots=True)
 class Interval:
     """A mean with its percentile-bootstrap 95% interval over ``n`` units."""
@@ -73,7 +73,7 @@ class Interval:
         return self.low > 0 or self.high < 0
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.bootstrap_mean.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.bootstrap_mean.", category=None)
 def bootstrap_mean(
     values: Sequence[float],
     *,
@@ -97,7 +97,7 @@ def bootstrap_mean(
     return Interval(mean=mean, low=draws[int(0.025 * resamples)], high=draws[int(0.975 * resamples) - 1], n=n)
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.stats.median.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.stats.median.", category=None)
 def median(values: Sequence[float]) -> float:
     if not values:
         raise ValueError("median of an empty sample")
@@ -106,7 +106,7 @@ def median(values: Sequence[float]) -> float:
     return s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.exact_sign_test.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.exact_sign_test.", category=None)
 def exact_sign_test(diffs: Sequence[float]) -> float:
     """Two-sided exact binomial sign test p-value; zero differences are dropped."""
     nonzero = [d for d in diffs if d != 0]
@@ -119,7 +119,7 @@ def exact_sign_test(diffs: Sequence[float]) -> float:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.exact_permutation_test.", category=None
+    "AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.exact_permutation_test.", category=None
 )
 def exact_permutation_test(diffs: Sequence[float | Fraction]) -> float:
     """Two-sided exact sign-flip permutation p-value for a mean of paired differences.

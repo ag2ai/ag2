@@ -41,7 +41,7 @@ _FORMAT = "ag2.mi4afa.probe"
 _FORMAT_VERSION = 1
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.mi4afa.ProbeAttributor.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.mi4afa.ProbeAttributor.", category=None)
 class ProbeAttributor:
     """Attribute a failed multi-agent conversation to its decisive step by probing a model's activations.
 

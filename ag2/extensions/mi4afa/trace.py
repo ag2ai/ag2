@@ -37,7 +37,7 @@ __all__ = (
 )
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.mi4afa.TraceConversation.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.mi4afa.TraceConversation.", category=None)
 @dataclass(frozen=True, slots=True)
 class TraceConversation:
     """A conversation built from a trace, with each turn's source event.
@@ -51,7 +51,7 @@ class TraceConversation:
     event_indices: tuple[int, ...]
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.mi4afa.conversation_from_trace.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.mi4afa.conversation_from_trace.", category=None)
 def conversation_from_trace(
     trace: Trace,
     *,
@@ -112,7 +112,7 @@ def conversation_from_trace(
     )
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.mi4afa.subagent_names.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.mi4afa.subagent_names.", category=None)
 def subagent_names(agent: "Agent") -> dict[str, str]:
     """Map each delegation tool of ``agent`` to the name of the sub-agent it runs.
 

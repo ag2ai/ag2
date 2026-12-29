@@ -33,7 +33,7 @@ def _is_timeout(error: BoxdError) -> bool:
     return error.code is None and str(error).startswith("exec timed out")
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.boxd.sandbox.check_env_names.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.boxd.sandbox.check_env_names.", category=None)
 def check_env_names(env: dict[str, str] | None) -> None:
     """Raise ``ValueError`` unless every name in ``env`` is a shell identifier."""
     for key in env or {}:
@@ -45,7 +45,7 @@ def _text(value: str | bytes) -> str:
     return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.boxd.sandbox.BoxdSandbox.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.boxd.sandbox.BoxdSandbox.", category=None)
 class BoxdSandbox(SandboxBase):
     """Sandbox backed by a boxd machine (a KVM microVM).
 

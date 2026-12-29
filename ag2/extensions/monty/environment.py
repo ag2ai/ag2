@@ -31,7 +31,7 @@ from ag2.tools.builtin._resolve import resolve_variable
 from ag2.tools.code.environment.base import CodeLanguage, CodeRunResult
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.monty.MontyMount.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.monty.MontyMount.", category=None)
 @dataclass(frozen=True, slots=True, kw_only=True)
 class MontyMount:
     """Declare a directory to open for each Monty session, without opening it now.
@@ -219,7 +219,7 @@ class _MontySandbox:
             return self._result(output.output, str(exc), 1)
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.monty.MontyEnvironment.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.monty.MontyEnvironment.", category=None)
 @dataclass(slots=True, kw_only=True)
 class MontyEnvironment:
     """Run Monty's Python subset with no filesystem access by default.

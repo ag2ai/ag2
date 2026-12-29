@@ -126,13 +126,15 @@ class FunctionTool(Tool):
         cloned = object.__new__(type(self))
         memo[id(self)] = cloned
         call = self.model.call
-        if isinstance(call, MethodType) and id(call.__self__) not in memo:
-            # Methods of a composite being copied (e.g. CodeModeTool._run)
-            # must still bind to the new composite via the existing memo.
-            memo[id(call)] = call
-        # Include subclass fields, whether stored in __dict__ or slots. Only
-        # framework registration rebinds a copy to the original declaration.
-        state = object.__getstate__(self)
+        if isinstance(call, MethodType):
+            # Keep methods of the same receiver together. A composite being
+            # copied (e.g. CodeModeTool) already has its clone in the memo.
+            memo.setdefault(id(call.__self__), call.__self__)
+        state = self.__getstate__()
+        if hasattr(cloned, "__setstate__"):
+            cloned.__setstate__(deepcopy(state, memo))
+            cloned._registration = None
+            return cloned
         assert isinstance(state, tuple)  # FunctionTool has slots.
         attributes, slots = state
         for name, value in ((attributes or {}) | slots).items():

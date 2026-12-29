@@ -51,7 +51,7 @@ logger = logging.getLogger(__name__)
 BUDGET_REACHED = "[compaction verifier] action budget reached"
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.ActionBudget.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.ActionBudget.", category=None)
 class ActionBudget:
     """Middleware factory that ends a turn once ``limit`` tool calls have completed.
 
@@ -110,7 +110,7 @@ def _completed_results(events: Sequence[BaseEvent]) -> int:
     return sum(len(e.results) for e in events if isinstance(e, ToolResultsEvent))
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.run_rollout.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.run_rollout.", category=None)
 async def run_rollout(
     agent: Agent[Any],
     context: Sequence[BaseEvent],
@@ -159,7 +159,7 @@ class _EventLog:
         self.events.append(event)
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.Recording.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.Recording.", category=None)
 @dataclass(frozen=True, slots=True)
 class Recording:
     """A recorded run and the environment it ran against.
@@ -197,7 +197,7 @@ class Recording:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.CompactionVerifier.", category=None
+    "AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.CompactionVerifier.", category=None
 )
 class CompactionVerifier:
     """Measures whether compacting an agent's history makes its next actions worse.

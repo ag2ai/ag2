@@ -143,7 +143,7 @@ Either way, add the third-party package to the `optionals` **dependency group** 
 
 ### Deprecated: bundled extension imports (removed in 1.6.0)
 
-All of `ag2.extensions` moves to `ag2_extensions` in [ag2-extensions](https://github.com/ag2ai/ag2-extensions). Contribute new extensions there. Only the bundled import paths are deprecated. `ag2/extensions/__init__.py` warns once at the user's first import, an exception to the top-level side-effect rule.
+All of `ag2.extensions` moves to `ag2_extension` in [ag2-extension](https://github.com/ag2ai/ag2-extension). Contribute new extensions there. Only the bundled import paths are deprecated. `ag2/extensions/__init__.py` warns once at the user's first import, an exception to the top-level side-effect rule.
 
 - As each extension becomes available, verify the published module and extras before updating its examples and the [migration guide](website/docs/user-guide/extensions/extensions.mdx).
 - In 1.6.0, remove `ag2/extensions/`, its tests and the deprecation notes. Drop dependencies and CI settings used only by the bundled extensions.

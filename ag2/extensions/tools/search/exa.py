@@ -32,7 +32,7 @@ Livecrawl: TypeAlias = Literal["never", "fallback", "always", "preferred"]
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.exa.ExaSearchResult once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.exa.ExaSearchResult once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -46,7 +46,7 @@ class ExaSearchResult:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.exa.ExaSearchResponse once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.exa.ExaSearchResponse once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -56,7 +56,7 @@ class ExaSearchResponse:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.exa.ExaContentResult once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.exa.ExaContentResult once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -69,7 +69,7 @@ class ExaContentResult:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.exa.ExaAnswerCitation once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.exa.ExaAnswerCitation once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -80,7 +80,7 @@ class ExaAnswerCitation:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.exa.ExaAnswerResult once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.exa.ExaAnswerResult once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -90,7 +90,7 @@ class ExaAnswerResult:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.ExaToolkit once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.ExaToolkit once available.",
     category=None,
 )
 class ExaToolkit(Toolkit):

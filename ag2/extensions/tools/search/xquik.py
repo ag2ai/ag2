@@ -23,7 +23,7 @@ QueryType: TypeAlias = Literal["Latest", "Top"]
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.xquik.XquikTweetSearchResponse once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.xquik.XquikTweetSearchResponse once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -35,7 +35,7 @@ class XquikTweetSearchResponse:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.XquikSearchToolkit once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.XquikSearchToolkit once available.",
     category=None,
 )
 class XquikSearchToolkit(Toolkit):

@@ -22,7 +22,7 @@ from ag2.tools import CodeModeTool, LocalEnvironment, WebSearchTool
 from ag2.tools.builtin import ToolSearchTool
 from ag2.tools.code import CodeRunResult
 from ag2.tools.sandbox import CallbackSandbox, HostCallback
-from ag2.tools.types import ClientTool, FunctionDefinition, FunctionToolSchema
+from ag2.tools.types import ClientTool, FunctionDefinition, FunctionTool, FunctionToolSchema
 from test._helpers import ScriptedHuman
 
 
@@ -813,6 +813,26 @@ class TestCodeModeRegistration:
         assert lookup.schema in initial.tools
         assert after_direct.messages[-1] == events.ToolResultsEvent([events.ToolResultEvent.from_call(direct, "found")])
         assert after_program.messages[-1] == events.ToolResultsEvent([events.ToolResultEvent.from_call(outer, "found")])
+
+    async def test_shared_remote_function_keeps_its_first_registration(self) -> None:
+        class RemoteFunction(FunctionTool):
+            declared_in_code = False
+
+        @tool
+        def lookup() -> str:
+            return "first"
+
+        first = RemoteFunction(lookup.model, name="lookup", description="first", schema={})
+        second = ClientTool({"function": {"name": "lookup"}})
+        mode = CodeModeTool(Interpreter(unused_program), tools=[first])
+        model = TrackingConfig(TestConfig("done"))
+        await Agent("test", tools=[first, second, mode], config=model).ask("list tools")
+
+        [request] = model.calls
+        direct, outer = request.tools
+        assert direct == first.schema
+        assert isinstance(outer, FunctionToolSchema)
+        assert "tools.lookup()" in outer.function.description
 
     async def test_toolkit_registration_does_not_copy_the_method_receiver(self) -> None:
         class NonCopyableStore(Store):

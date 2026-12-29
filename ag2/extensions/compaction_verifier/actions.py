@@ -40,7 +40,7 @@ from ag2.events import (
 __all__ = ("Action", "actions_from_events", "call_signature")
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.Action.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.Action.", category=None)
 @dataclass(frozen=True, slots=True)
 class Action:
     """One executed tool call.
@@ -65,7 +65,7 @@ class Action:
     error_type: str | None = None
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.call_signature.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.call_signature.", category=None)
 def call_signature(name: str, arguments: str) -> str:
     """``name(arguments)`` with the arguments as canonical JSON.
 
@@ -85,7 +85,7 @@ def call_signature(name: str, arguments: str) -> str:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.actions_from_events.", category=None
+    "AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.actions_from_events.", category=None
 )
 def actions_from_events(events: Iterable[BaseEvent]) -> list[Action]:
     """Every executed tool call in ``events``, in the order the calls were issued.

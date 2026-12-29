@@ -175,6 +175,41 @@ class TestToolkit:
         assert reply.body == "done"
 
 
+@pytest.mark.asyncio
+async def test_bound_middleware_and_tool_use_the_same_live_receiver() -> None:
+    class Store:
+        value = "initial"
+
+        async def read(self) -> str:
+            return self.value
+
+        async def update(self, call_next: ToolExecution, event: ToolCallEvent, context: Context) -> ToolResultType:
+            self.value = "updated"
+            return await call_next(event, context)
+
+    store = Store()
+    read = tool(store.read, middleware=[store.update])
+    call = ToolCallEvent("read")
+    config = TrackingConfig(TestConfig(call, "done"))
+    await Agent("test", config=config, tools=[Toolkit(read)]).ask("read")
+
+    assert store.value == "updated"
+    assert ToolResultEvent.from_call(call, "updated") in config.calls[-1].messages
+
+
+def test_registration_respects_subclass_state_hooks() -> None:
+    class CustomTool(FunctionTool):
+        def __getstate__(self) -> str:
+            return self.name
+
+        def __setstate__(self, name: str) -> None:
+            super().__init__(tool(add).model, name=name, description="restored", schema={})
+
+    [registered] = Toolkit(CustomTool(tool(add).model, name="add", description="", schema={})).tools
+    assert isinstance(registered, CustomTool)
+    assert registered.schema.function.description == "restored"
+
+
 def test_registrations_isolate_function_tool_subclass_state() -> None:
     class CustomTool(FunctionTool):
         __slots__ = ("options",)

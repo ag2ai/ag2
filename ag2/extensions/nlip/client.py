@@ -25,7 +25,7 @@ _PROVIDER = "nlip"
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.nlip.client.NlipClient once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.client.NlipClient once available.",
     category=None,
 )
 class NlipClient(LLMClient):

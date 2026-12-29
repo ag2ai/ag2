@@ -7,7 +7,7 @@ from typing_extensions import deprecated
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.nlip.errors.NlipError once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.errors.NlipError once available.",
     category=None,
 )
 class NlipError(Exception):
@@ -15,7 +15,7 @@ class NlipError(Exception):
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.nlip.errors.NlipConnectionError once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.errors.NlipConnectionError once available.",
     category=None,
 )
 class NlipConnectionError(NlipError):
@@ -23,7 +23,7 @@ class NlipConnectionError(NlipError):
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.nlip.errors.NlipTimeoutError once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.errors.NlipTimeoutError once available.",
     category=None,
 )
 class NlipTimeoutError(NlipError):
@@ -31,7 +31,7 @@ class NlipTimeoutError(NlipError):
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.nlip.errors.NlipServerError once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.errors.NlipServerError once available.",
     category=None,
 )
 class NlipServerError(NlipError):
@@ -44,7 +44,7 @@ class NlipServerError(NlipError):
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.nlip.errors.RehydratedNlipToolError once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.errors.RehydratedNlipToolError once available.",
     category=None,
 )
 class RehydratedNlipToolError(Exception):
@@ -58,7 +58,7 @@ class RehydratedNlipToolError(Exception):
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.nlip.errors.NlipInputRequiredError once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.errors.NlipInputRequiredError once available.",
     category=None,
 )
 class NlipInputRequiredError(NlipError):

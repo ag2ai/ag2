@@ -132,8 +132,7 @@ def _with_catalogs(leaves: list[_Leaf]) -> Iterable[_Leaf]:
         expanded.append(leaf)
         if leaf.tool.declared_in_code:
             claimed.update(name for name, _ in leaf.keys)
-    # We walked backwards, so the first occurrence has the highest precedence.
-    return reversed(dict.fromkeys(expanded))
+    return reversed(expanded)
 
 
 def _select(leaves: list[_Leaf]) -> tuple[list[bool], dict[str, tuple[object, ...]]]:
@@ -146,6 +145,10 @@ def _select(leaves: list[_Leaf]) -> tuple[list[bool], dict[str, tuple[object, ..
             for rival, rival_is_function in owners.get(name, ()):
                 if (is_function or rival_is_function) and rival not in rivals:
                     rivals.append(rival)
+
+        # A second path to the current winner is not an override.
+        if leaf in rivals:
+            continue
 
         # A tool declared in code wins over every rival; a tool a remote peer
         # provides loses to any rival already in place.

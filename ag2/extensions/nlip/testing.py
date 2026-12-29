@@ -11,7 +11,7 @@ from .server import NlipServer
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.nlip.testing.make_test_client_factory once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.testing.make_test_client_factory once available.",
     category=None,
 )
 def make_test_client_factory(

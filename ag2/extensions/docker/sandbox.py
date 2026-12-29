@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.docker.sandbox.DockerSandbox once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.docker.sandbox.DockerSandbox once available.",
     category=None,
 )
 class DockerSandbox(SandboxBase):

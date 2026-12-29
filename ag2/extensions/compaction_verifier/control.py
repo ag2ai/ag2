@@ -13,7 +13,7 @@ from ag2.knowledge import KnowledgeStore
 __all__ = ("IdentityCompact",)
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.IdentityCompact.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.IdentityCompact.", category=None)
 class IdentityCompact:
     """A :class:`~ag2.compact.CompactStrategy` that returns the history unchanged.
 

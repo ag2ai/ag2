@@ -35,7 +35,7 @@ Component: TypeAlias = Literal["resid_pre", "mlp_in", "resid_final"]
 """
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.mi4afa.Turn.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.mi4afa.Turn.", category=None)
 @dataclass(frozen=True, slots=True)
 class Turn:
     """One step of a multi-agent conversation.
@@ -49,7 +49,7 @@ class Turn:
     content: str
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.mi4afa.Conversation.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.mi4afa.Conversation.", category=None)
 @dataclass(frozen=True, slots=True)
 class Conversation:
     """A multi-agent conversation to attribute, optionally with its label.
@@ -100,7 +100,7 @@ class Conversation:
         )
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.mi4afa.ActivationSite.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.mi4afa.ActivationSite.", category=None)
 @dataclass(frozen=True, slots=True, order=True)
 class ActivationSite:
     """A location in the model whose activations a probe reads.
@@ -117,7 +117,7 @@ class ActivationSite:
         return f"L{self.layer}.{self.component}"
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.mi4afa.SiteScore.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.mi4afa.SiteScore.", category=None)
 @dataclass(frozen=True, slots=True)
 class SiteScore:
     """Attribution accuracy of a probe at one site over a set of conversations.
@@ -135,7 +135,7 @@ class SiteScore:
     count: int
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.mi4afa.FitReport.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.mi4afa.FitReport.", category=None)
 @dataclass(frozen=True, slots=True)
 class FitReport:
     """Outcome of :meth:`ProbeAttributor.fit`.

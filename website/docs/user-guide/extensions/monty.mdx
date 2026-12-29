@@ -7,13 +7,13 @@ Monty runs Python calculations in a local worker process without a cloud account
 
 ## Installation
 
-Install [ag2-extensions](/docs/user-guide/extensions/extensions) with the `monty` extra for the Monty runtime:
+Install [ag2-extension](/docs/user-guide/extensions/extensions) with the `monty` extra for the Monty runtime:
 
 ```bash
-pip install "ag2-extensions[monty]"
+pip install "ag2-extension[monty]"
 ```
 
-Import `MontyEnvironment` and `MontyMount` from `ag2_extensions.monty`. The bundled version lacks callback support. The old `ag2[monty]` extra was removed in 1.4.4.
+Import `MontyEnvironment` and `MontyMount` from `ag2_extension.monty`. The bundled version lacks callback support. The old `ag2[monty]` extra was removed in 1.4.4.
 
 ## Choose how to run Python
 
@@ -34,7 +34,7 @@ You can try the Monty side of Code Mode on AG2 1.4.4 without a model or API key.
 import asyncio
 
 from ag2.tools.types import FunctionDefinition
-from ag2_extensions.monty import MontyEnvironment
+from ag2_extension.monty import MontyEnvironment
 from pydantic import JsonValue
 
 async def dispatch(name: str, arguments: dict[str, JsonValue]) -> JsonValue:
@@ -93,7 +93,7 @@ from ag2 import Agent, Variable
 from ag2.events import ToolCallEvent, ToolResultsEvent
 from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import SandboxCodeTool
-from ag2_extensions.monty import MontyEnvironment, MontyMount
+from ag2_extension.monty import MontyEnvironment, MontyMount
 
 async def main() -> None:
     with TemporaryDirectory() as directory:
@@ -130,7 +130,7 @@ For ordinary `run_code` calls, pass `ExternalModule` objects or async module fac
 import asyncio
 from pydantic_monty import ExternalModule
 
-from ag2_extensions.monty import MontyEnvironment
+from ag2_extension.monty import MontyEnvironment
 
 async def main() -> None:
     async with MontyEnvironment(
@@ -160,7 +160,7 @@ from ag2 import Agent
 from ag2.events import ToolCallEvent, ToolResultsEvent
 from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import SandboxCodeTool
-from ag2_extensions.monty import MontyEnvironment
+from ag2_extension.monty import MontyEnvironment
 
 def totals(rows):
     return pd.DataFrame(rows).groupby("currency")["amount"].sum().to_dict()

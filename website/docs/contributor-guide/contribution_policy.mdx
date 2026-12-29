@@ -37,7 +37,7 @@ Reliance on a third-party SDK is a strong signal that something belongs in Exten
 
 ## Where to contribute
 
-- For all Extensions, use [ag2ai/ag2-extensions](https://github.com/ag2ai/ag2-extensions){.external-link target="_blank"}. Put the implementation under `ag2_extensions/` and tests under `tests/`. The entire bundled `ag2.extensions` package is [deprecated](/docs/user-guide/extensions/extensions#migrate-existing-imports).
+- For all Extensions, use [ag2ai/ag2-extension](https://github.com/ag2ai/ag2-extension){.external-link target="_blank"}. Put the implementation under `ag2_extension/` and tests under `tests/`. The entire bundled `ag2.extensions` package is [deprecated](/docs/user-guide/extensions/extensions#migrate-existing-imports).
 - For Core and the documentation site, use [ag2ai/ag2](https://github.com/ag2ai/ag2){.external-link target="_blank"}. Link related pull requests when the implementation and guide are in different repositories.
 
 ## Contributing to Core
@@ -59,7 +59,7 @@ Extensions are held to the same quality bar as Core; the difference is that the 
 
 - Include **documentation** that lets a new user understand and use it — at minimum a module-level docstring summarising the Extension, docstrings on public classes and functions, and a page under the **Extensions** section of the docs. Following standards as noted in [Code Documentation example](#code-documentation-example).
 - Include **tests** covering the Extension's behaviour.
-- In `ag2-extensions`, declare optional SDKs as extras in [pyproject.toml](https://github.com/ag2ai/ag2-extensions/blob/main/pyproject.toml){.external-link target="_blank"}. Follow the [development instructions](https://github.com/ag2ai/ag2-extensions#development){.external-link target="_blank"} to test with the relevant extra installed.
+- In `ag2-extension`, declare optional SDKs as extras in [pyproject.toml](https://github.com/ag2ai/ag2-extension/blob/main/pyproject.toml){.external-link target="_blank"}. Follow the [development instructions](https://github.com/ag2ai/ag2-extension#development){.external-link target="_blank"} to test with the relevant extra installed.
 - Pass **code review by AG2** so we can confirm it is safe to ship alongside Core.
 - Have a **named maintainer** (you, your team, or a designated successor) who agrees to:
     - respond to issues and PRs,

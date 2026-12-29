@@ -21,7 +21,7 @@ def test_bundled_extensions_warn_once_at_the_first_import() -> None:
     first = next(number for number, line in enumerate(imports, 1) if line.startswith("from ag2.extensions"))
     assert warnings == [
         f"{caller}:{first}: DeprecationWarning: ag2.extensions and all its submodules are deprecated "
-        "and will be removed in AG2 1.6.0. Extensions are moving to ag2_extensions in the ag2-extensions package. "
+        "and will be removed in AG2 1.6.0. Extensions are moving to ag2_extension in the ag2-extension package. "
         "See https://docs.ag2.ai/latest/docs/user-guide/extensions/extensions/#migrate-existing-imports "
         "for availability and installation instructions."
     ]
@@ -31,7 +31,7 @@ def test_bundled_extensions_warn_once_at_the_first_import() -> None:
     "extension", [boxd, compaction_verifier, daytona, docker, e2b, mi4afa, monty, nlip, search, tealtiger, tenki]
 )
 def test_public_classes_and_functions_point_to_standalone_imports(extension: ModuleType) -> None:
-    replacement = extension.__name__.replace("ag2.extensions.", "ag2_extensions.")
+    replacement = extension.__name__.replace("ag2.extensions.", "ag2_extension.")
     for name in extension.__all__:
         obj = getattr(extension, name)
         # PEP 702 doesn't cover constants, type aliases or missing-SDK placeholders.
