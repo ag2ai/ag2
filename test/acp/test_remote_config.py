@@ -17,6 +17,7 @@ pytest.importorskip("h2")
 import subprocess
 import sys
 import textwrap
+from typing import Any
 
 from ag2.acp import ACPConfig, ACPRemoteConfig, ClaudeCodeConfig
 from ag2.acp.tool_gateway import GatewayAddress
@@ -34,21 +35,24 @@ class TestTransportResolution:
         # A gateway whose scheme says nothing about the transport is still usable.
         assert ACPRemoteConfig(url="acp+tls://box.internal/acp", transport="websocket").transport == "websocket"
 
-    def test_unknown_override_is_rejected(self) -> None:
+    def test_copy_rejects_an_unknown_transport_override(self) -> None:
+        config = ACPRemoteConfig(url="https://box.internal/acp")
         with pytest.raises(ValueError, match="unknown ACP transport"):
-            ACPRemoteConfig(url="https://box.internal/acp", transport="carrier-pigeon")  # type: ignore[arg-type]
+            config.copy(transport="carrier-pigeon")
 
 
 class TestConstruction:
-    def test_url_is_required(self) -> None:
-        with pytest.raises(TypeError, match="url"):
-            ACPRemoteConfig()  # type: ignore[call-arg]
-
-    def test_a_command_and_a_url_together_are_rejected(self) -> None:
-        # Not a precedence rule: a remote config carries no launch fields at all,
-        # so an ambiguous config cannot be constructed in the first place.
-        with pytest.raises(TypeError, match="command"):
-            ACPRemoteConfig(url="https://box.internal/acp", command=["claude-agent-acp"])  # type: ignore[call-arg]
+    @pytest.mark.parametrize(
+        ("kwargs", "field"),
+        [
+            ({}, "url"),
+            ({"url": "https://box.internal/acp", "command": ["agent"]}, "command"),
+            ({"url": "https://box.internal/acp", "env": {"MODE": "test"}}, "env"),
+        ],
+    )
+    def test_missing_url_or_launch_fields_are_rejected(self, kwargs: dict[str, Any], field: str) -> None:
+        with pytest.raises(TypeError, match=field):
+            ACPRemoteConfig(**kwargs)
 
     def test_create_returns_llmclient(self) -> None:
         assert isinstance(ACPRemoteConfig(url="https://box.internal/acp").create(), LLMClient)
@@ -139,13 +143,6 @@ class TestGatewayAddress:
 class TestLaunchFields:
     """A remote config drives an agent the same way, and launches nothing."""
 
-    @pytest.mark.parametrize("launch_field", ["command", "env"])
-    def test_a_launch_field_is_refused(self, launch_field: str) -> None:
-        # Refused rather than ignored: a caller who passes a command is telling
-        # AG2 to launch something, and this config cannot.
-        with pytest.raises(TypeError, match=launch_field):
-            ACPRemoteConfig(url="https://box.internal/acp", **{launch_field: ["agent"]})
-
     def test_a_launch_field_is_not_in_the_repr(self) -> None:
         assert "command" not in repr(ACPRemoteConfig(url="https://box.internal/acp"))
 
@@ -175,15 +172,18 @@ def test_import_without_the_extra_names_what_to_install() -> None:
         sys.meta_path.insert(0, Blocker())
 
         import ag2.acp
+        from ag2.acp.testing import fake_acp_config, fake_remote_acp_config
 
         assert ag2.acp.ACPConfig(command=["agent"]).command == ["agent"]  # the rest still works
+        assert fake_acp_config().sessions == {}
 
-        try:
-            ag2.acp.ACPRemoteConfig(url="https://box.internal/acp")
-        except ImportError as e:
-            print(e)
-        else:
-            print("NO ERROR RAISED")
+        for config in (ag2.acp.ACPRemoteConfig, fake_remote_acp_config):
+            try:
+                config(url="https://box.internal/acp")
+            except ImportError as e:
+                print(e)
+            else:
+                raise AssertionError("Expected the missing HTTP extra to be reported")
     """)
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
-    assert 'pip install "agent-client-protocol[http]"' in result.stdout
+    assert result.stdout.count('pip install "agent-client-protocol[http]"') == 2

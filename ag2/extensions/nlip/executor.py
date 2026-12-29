@@ -2,12 +2,14 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from collections.abc import Mapping
 from typing import Any
 
 from nlip_sdk.nlip import NLIP_Message
 
+from ag2._peer_variables import export_peer_variables, init_peer_variables
 from ag2.agent import Agent
-from ag2.context import ConversationContext, strip_reserved_variables
+from ag2.context import ConversationContext
 from ag2.events import BaseEvent, ModelRequest, ModelResponse, TextInput, ToolResultsEvent
 from ag2.stream import MemoryStream
 from ag2.tools.final.client_tool import ClientTool
@@ -50,8 +52,7 @@ class NlipExecutor:
         text = response.message.content if response.message else ""
         return build_response_message(
             text,
-            context_update=strip_reserved_variables(final_variables, source="an outgoing NLIP response", warn=False)
-            or None,
+            context_update=export_peer_variables(final_variables) or None,
             tool_calls=response.tool_calls.calls if response.tool_calls else (),
         )
 
@@ -72,21 +73,17 @@ class NlipExecutor:
         client_tools: list[ClientTool],
         *,
         incoming_variables: dict[str, Any],
-    ) -> tuple[ModelResponse, dict[str, Any]]:
+    ) -> tuple[ModelResponse, Mapping[str, Any]]:
         agent = self._agent
         if agent.config is None:
             raise RuntimeError("Agent.config is not set; cannot serve via NLIP")
         client = agent.config.create()
 
-        merged_variables = {
-            **dict(agent._agent_variables),
-            **strip_reserved_variables(incoming_variables, source="an inbound NLIP request"),
-        }
         ctx = ConversationContext(
             stream,
             prompt=list(agent._system_prompt),
             dependencies=dict(agent._agent_dependencies),
-            variables=merged_variables,
+            variables=init_peer_variables(agent.variables, incoming_variables, source="an inbound NLIP request"),
             dependency_provider=agent.dependency_provider,
         )
 
@@ -96,7 +93,7 @@ class NlipExecutor:
             client=client,
             additional_tools=client_tools,
         )
-        return reply.response, dict(ctx.variables)
+        return reply.response, ctx.variables
 
 
 __all__: tuple[str, ...] = ("NlipExecutor",)

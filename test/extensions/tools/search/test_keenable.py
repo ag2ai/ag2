@@ -2,446 +2,391 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import json
+import sys
 
 import httpx
 import pytest
-import respx
 from dirty_equals import IsPartialDict
 
-from ag2 import Agent, Context, DataInput, Variable
-from ag2.events import ModelResponse, ToolCallEvent, ToolCallsEvent, ToolResultsEvent
-from ag2.extensions.tools.search.keenable import (
-    KeenableFetchResult,
-    KeenableSearchResponse,
-    KeenableSearchResult,
-    KeenableSearchToolkit,
-)
-from ag2.testing import TestConfig, TrackingConfig
-from ag2.tools.final.function_tool import FunctionToolSchema
+pytest.importorskip("respx")
 
-KEENABLE_BASE_URL = "https://api.keenable.ai"
+from respx import MockRouter, Route
 
-# Shape of a real /v1/search result: the page text is in `snippet`, `description` is empty.
-SEARCH_PAYLOAD = {
-    "query": "AG2 agent framework",
-    "results": [
-        {
-            "title": "GitHub - ag2ai/ag2: AG2 (formerly AutoGen): The Open-Source AgentOS",
-            "url": "https://github.com/ag2ai/ag2",
-            "description": "",
-            "snippet": "AG2 is an open-source programming framework for building AI agents.",
-            "acquired_at": "2026-09-13T02:40:48Z",
-        },
-        {
-            "title": "AG2 documentation",
-            "url": "https://docs.ag2.ai/latest/",
-            "description": "",
-            "snippet": "Build production-ready AI agents in minutes, not months.",
-            "acquired_at": "2026-09-20T11:05:12Z",
-        },
-        "not-a-result",
-    ],
-}
+from ag2 import Agent, Context, Variable
+from ag2.events import ToolCallEvent
+from ag2.extensions.tools.search import KeenableSearchToolkit
+from ag2.extensions.tools.search.keenable import KeenableFetchResult, KeenableSearchResponse, KeenableSearchResult
+from ag2.testing import TestConfig
+from ag2.tools import ToolResult
+from test.extensions._helpers import run_module
 
-# Shape of a real /v1/fetch response.
-FETCH_PAYLOAD = {
-    "url": "https://en.wikipedia.org/wiki/Python_(programming_language)",
-    "title": "Python (programming language)",
-    "content": "Python is a high-level, general-purpose programming language.",
-    "description": "",
-    "author": "Contributors to Wikimedia projects",
-    "published_at": 1790359578,
-}
+from ._helpers import functions, invoke
 
 
-@pytest.fixture(autouse=True)
-def _no_ambient_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("KEENABLE_API_KEY", raising=False)
+@pytest.fixture
+def toolkit() -> KeenableSearchToolkit:
+    return KeenableSearchToolkit(api_key="test-key")
 
 
-def _tool_call_config(
-    arguments: dict[str, object],
+def _assert_search(
+    route: Route,
+    query: str,
     *,
-    tool_name: str = "keenable_search",
-    final_reply: str = "done",
-) -> TestConfig:
-    return TestConfig(
-        ModelResponse(
-            tool_calls=ToolCallsEvent([
-                ToolCallEvent(arguments=json.dumps(arguments), name=tool_name),
-            ]),
-        ),
-        final_reply,
-    )
+    key: str | None = "test-key",
+    base_url: str = "https://api.keenable.ai",
+    **options: object,
+) -> None:
+    assert route.call_count == 1
+    request = route.calls.last.request
+    path = "/v1/search/public" if key is None else "/v1/search"
+    assert request.method == "POST"
+    assert request.url == httpx.URL(base_url + path)
+    assert request.headers["X-Keenable-Title"] == "ag2"
+    assert request.headers.get("X-API-Key") == key
+    assert request.headers["Content-Type"] == "application/json"
+    assert json.loads(request.content) == {"query": query, "snippet_max_length": 1000, **options}
 
 
-def _fetch_config(url: str) -> TestConfig:
-    return _tool_call_config({"url": url}, tool_name="keenable_fetch")
+def _assert_fetch(route: Route, url: str, *, key: str | None = "test-key") -> None:
+    assert route.call_count == 1
+    request = route.calls.last.request
+    path = "/v1/fetch/public" if key is None else "/v1/fetch"
+    assert request.method == "GET"
+    assert request.url == httpx.URL("https://api.keenable.ai" + path, params={"url": url})
+    assert request.headers["X-Keenable-Title"] == "ag2"
+    assert request.headers.get("X-API-Key") == key
+    assert request.content == b""
+
+
+async def _http_error(toolkit: KeenableSearchToolkit, call: ToolCallEvent) -> httpx.HTTPStatusError:
+    # TrackingConfig cannot deepcopy HTTPStatusError's keyword-only request and response.
+    agent = Agent("search", config=TestConfig(call, "done"), tools=[toolkit])
+    with pytest.raises(httpx.HTTPStatusError) as exc:
+        await agent.ask("search")
+    return exc.value
+
+
+@pytest.mark.parametrize("key", [None, "env-key"], ids=["keyless", "environment"])
+def test_optional_credentials(key: str | None) -> None:
+    run_module(__name__, key or "", env={"KEENABLE_API_KEY": key} if key else None)
+
+
+async def _check_optional_credentials(key: str | None) -> None:
+    with MockRouter() as router:
+        toolkit = KeenableSearchToolkit()
+        search = router.post().respond(json={"results": []})
+        fetch = router.get().respond(json={"content": "# AG2"})
+        url = "https://example.com/"
+
+        assert await invoke(toolkit, "keenable_search", {"query": "AG2"}) == ToolResult(KeenableSearchResponse("AG2"))
+        assert await invoke(toolkit, "keenable_fetch", {"url": url}) == ToolResult(
+            KeenableFetchResult(url, content="# AG2")
+        )
+        _assert_search(search, "AG2", key=key)
+        _assert_fetch(fetch, url, key=key)
+
+    with MockRouter() as router:
+        limited = router.post().respond(429, headers={"Retry-After": "30"}, json={"message": "Rate limit exceeded."})
+        error = await _http_error(toolkit, ToolCallEvent("keenable_search", arguments='{"query":"AG2"}'))
+        _assert_search(limited, "AG2", key=key)
+        message = "Keenable API returned HTTP 429: Rate limit exceeded. (Retry-After: 30)"
+        if key is None:
+            message += " Set KEENABLE_API_KEY to raise the keyless rate limit."
+        assert str(error) == message
+        assert error.response.status_code == 429
+
+    if key is not None:
+        with MockRouter() as router:
+            override = router.post().respond(json={})
+            explicit = KeenableSearchToolkit(api_key="test-key")
+            result = await invoke(explicit, "keenable_search", {"query": "AG2"})
+            _assert_search(override, "AG2")
+            assert result == ToolResult(KeenableSearchResponse("AG2"))
 
 
 @pytest.mark.asyncio
 class TestSchema:
-    async def test_default_schemas(self, context: Context) -> None:
-        toolkit = KeenableSearchToolkit()
+    async def test_default_tools(self, toolkit: KeenableSearchToolkit, context: Context) -> None:
+        search, fetch = await functions(toolkit, context)
 
-        schemas = list(await toolkit.schemas(context))
-
-        search_schema, fetch_schema = schemas
-        assert isinstance(search_schema, FunctionToolSchema)
-        assert isinstance(fetch_schema, FunctionToolSchema)
-        assert search_schema.function.name == "keenable_search"
-        assert search_schema.function.parameters == IsPartialDict({
+        assert (search.name, fetch.name) == ("keenable_search", "keenable_fetch")
+        assert search.parameters == {
+            "type": "object",
             "required": ["query"],
-            "properties": IsPartialDict({"query": IsPartialDict({"type": "string"})}),
-        })
-        assert fetch_schema.function.name == "keenable_fetch"
-        assert fetch_schema.function.parameters == IsPartialDict({
+            "properties": {"query": IsPartialDict({"type": "string", "description": "The search query string."})},
+        }
+        assert fetch.parameters == {
+            "type": "object",
             "required": ["url"],
-            "properties": IsPartialDict({"url": IsPartialDict({"type": "string"})}),
-        })
+            "properties": {
+                "url": IsPartialDict({"type": "string", "description": "The http or https URL of the page to fetch."})
+            },
+        }
 
-    async def test_custom_name_and_description(self, context: Context) -> None:
-        toolkit = KeenableSearchToolkit()
-        custom = toolkit.fetch(name="read_page", description="Read a web page.")
+    async def test_custom_fetch(self, toolkit: KeenableSearchToolkit, context: Context, respx_mock: MockRouter) -> None:
+        fetch = toolkit.fetch(name="read_page", description="Read a web page.")
+        [definition] = await functions(fetch, context)
+        assert (definition.name, definition.description) == ("read_page", "Read a web page.")
+        route = respx_mock.get().respond(json={"title": "Example", "content": "# Example"})
+        url = "https://example.com"
 
-        [schema] = list(await custom.schemas(context))
+        result = await invoke(fetch, "read_page", {"url": url})
 
-        assert schema.function.name == "read_page"
-        assert schema.function.description == "Read a web page."
+        _assert_fetch(route, url)
+        assert result == ToolResult(KeenableFetchResult(url, title="Example", content="# Example"))
 
 
 @pytest.mark.asyncio
 class TestSearch:
-    @respx.mock
-    async def test_returns_snippet_text(self) -> None:
-        respx.post(f"{KEENABLE_BASE_URL}/v1/search/public").mock(return_value=httpx.Response(200, json=SEARCH_PAYLOAD))
-        config = TrackingConfig(_tool_call_config({"query": "AG2 agent framework"}))
-        agent = Agent("a", config=config, tools=[KeenableSearchToolkit()])
+    async def test_preserves_rank_and_uses_description_only_as_fallback(
+        self, toolkit: KeenableSearchToolkit, respx_mock: MockRouter
+    ) -> None:
+        route = respx_mock.post().respond(
+            json={
+                "query": "normalized",
+                "results": [
+                    {
+                        "title": "AG2",
+                        "url": "https://github.com/ag2ai/ag2",
+                        "snippet": "Build AI agents.",
+                        "description": "Not the snippet",
+                        "acquired_at": "2026-09-13T02:40:48Z",
+                    },
+                    "not-a-result",
+                    {
+                        "title": "AG2 documentation",
+                        "url": "https://docs.ag2.ai/",
+                        "description": "",
+                        "snippet": "Get started.",
+                        "acquired_at": "2026-09-20T11:05:12Z",
+                    },
+                    {"title": "Example", "url": "https://example.com", "description": "From description"},
+                    {"title": 42, "url": None, "snippet": [], "description": "Fallback", "acquired_at": False},
+                ],
+            }
+        )
 
-        await agent.ask("search")
+        result = await invoke(toolkit, "keenable_search", {"query": "AG2 agent framework"})
 
-        tool_results_event: ToolResultsEvent = config.mock.call_args_list[1].args[0]
-        assert tool_results_event.results[0].result.parts[0] == DataInput(
+        _assert_search(route, "AG2 agent framework")
+        assert result == ToolResult(
             KeenableSearchResponse(
                 query="AG2 agent framework",
                 results=[
                     KeenableSearchResult(
-                        title="GitHub - ag2ai/ag2: AG2 (formerly AutoGen): The Open-Source AgentOS",
-                        url="https://github.com/ag2ai/ag2",
-                        snippet="AG2 is an open-source programming framework for building AI agents.",
-                        acquired_at="2026-09-13T02:40:48Z",
+                        "AG2", "https://github.com/ag2ai/ag2", "Build AI agents.", "2026-09-13T02:40:48Z"
                     ),
                     KeenableSearchResult(
-                        title="AG2 documentation",
-                        url="https://docs.ag2.ai/latest/",
-                        snippet="Build production-ready AI agents in minutes, not months.",
-                        acquired_at="2026-09-20T11:05:12Z",
+                        "AG2 documentation", "https://docs.ag2.ai/", "Get started.", "2026-09-20T11:05:12Z"
                     ),
+                    KeenableSearchResult("Example", "https://example.com", "From description"),
+                    KeenableSearchResult("", "", "Fallback"),
                 ],
             )
         )
 
-    @respx.mock
-    async def test_keyless_by_default(self) -> None:
-        route = respx.post(f"{KEENABLE_BASE_URL}/v1/search/public").mock(
-            return_value=httpx.Response(200, json={"results": []})
-        )
-        agent = Agent("a", config=_tool_call_config({"query": "AG2"}), tools=[KeenableSearchToolkit()])
+    @pytest.mark.parametrize("payload", [["unexpected"], {}, {"results": []}, {"results": "not a list"}])
+    async def test_empty_or_malformed_results(
+        self, toolkit: KeenableSearchToolkit, respx_mock: MockRouter, payload: object
+    ) -> None:
+        route = respx_mock.post().respond(json=payload)
 
-        await agent.ask("search")
+        result = await invoke(toolkit, "keenable_search", {"query": "AG2"})
 
-        request = route.calls.last.request
-        assert json.loads(request.content) == {"query": "AG2", "snippet_max_length": 1000}
-        assert request.headers["X-Keenable-Title"] == "ag2"
-        assert "X-API-Key" not in request.headers
+        _assert_search(route, "AG2")
+        assert result == ToolResult(KeenableSearchResponse("AG2"))
 
-    @respx.mock
-    async def test_api_key_uses_keyed_endpoint(self) -> None:
-        route = respx.post(f"{KEENABLE_BASE_URL}/v1/search").mock(
-            return_value=httpx.Response(200, json={"results": []})
-        )
-        agent = Agent(
-            "a",
-            config=_tool_call_config({"query": "AG2"}),
-            tools=[KeenableSearchToolkit(api_key="test-key")],
-        )
-
-        await agent.ask("search")
-
-        request = route.calls.last.request
-        assert request.headers["X-API-Key"] == "test-key"
-        assert request.headers["X-Keenable-Title"] == "ag2"
-
-    @respx.mock
-    async def test_api_key_falls_back_to_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("KEENABLE_API_KEY", "env-key")
-        route = respx.post(f"{KEENABLE_BASE_URL}/v1/search").mock(
-            return_value=httpx.Response(200, json={"results": []})
-        )
-        agent = Agent("a", config=_tool_call_config({"query": "AG2"}), tools=[KeenableSearchToolkit()])
-
-        await agent.ask("search")
-
-        assert route.calls.last.request.headers["X-API-Key"] == "env-key"
-
-    @respx.mock
-    async def test_forwards_search_defaults(self) -> None:
-        route = respx.post(f"{KEENABLE_BASE_URL}/v1/search/public").mock(
-            return_value=httpx.Response(200, json={"results": []})
-        )
+    async def test_toolkit_defaults(self, respx_mock: MockRouter) -> None:
         toolkit = KeenableSearchToolkit(
+            api_key="test-key",
             max_results=5,
             site="docs.python.org",
             published_after="2026-01-01",
             snippet_max_length=500,
         )
-        agent = Agent("a", config=_tool_call_config({"query": "asyncio"}), tools=[toolkit])
+        route = respx_mock.post().respond(json={"results": []})
 
-        await agent.ask("search")
+        result = await invoke(toolkit, "keenable_search", {"query": "asyncio"})
 
-        assert json.loads(route.calls.last.request.content) == {
-            "query": "asyncio",
-            "max_results": 5,
-            "site": "docs.python.org",
-            "published_after": "2026-01-01",
-            "snippet_max_length": 500,
-        }
-
-    @respx.mock
-    async def test_resolves_variables(self) -> None:
-        route = respx.post(f"{KEENABLE_BASE_URL}/v1/search/public").mock(
-            return_value=httpx.Response(200, json={"results": []})
+        _assert_search(
+            route,
+            "asyncio",
+            max_results=5,
+            site="docs.python.org",
+            published_after="2026-01-01",
+            snippet_max_length=500,
         )
-        toolkit = KeenableSearchToolkit()
-        agent = Agent(
-            "a",
-            config=_tool_call_config({"query": "AG2"}),
-            tools=[
-                toolkit.search(
-                    site=Variable(), max_results=Variable("limit"), snippet_max_length=Variable("snippet_len")
-                )
-            ],
-            variables={"site": "github.com", "limit": 3, "snippet_len": 250},
+        assert result == ToolResult(KeenableSearchResponse("asyncio"))
+
+    async def test_selected_search_resolves_variables(
+        self, toolkit: KeenableSearchToolkit, context: Context, respx_mock: MockRouter
+    ) -> None:
+        search = toolkit.search(
+            name="find_docs",
+            description="Find documentation.",
+            site=Variable(),
+            max_results=Variable("limit"),
+            published_after=Variable("since"),
+            snippet_max_length=Variable("snippet_len"),
         )
+        [definition] = await functions(search, context)
+        assert (definition.name, definition.description) == ("find_docs", "Find documentation.")
+        route = respx_mock.post().respond(json={})
 
-        await agent.ask("search")
-
-        assert json.loads(route.calls.last.request.content) == {
-            "query": "AG2",
-            "site": "github.com",
-            "max_results": 3,
-            "snippet_max_length": 250,
-        }
-
-    async def test_missing_variable_raises(self) -> None:
-        toolkit = KeenableSearchToolkit()
-        agent = Agent(
-            "a",
-            config=_tool_call_config({"query": "AG2"}),
-            tools=[toolkit.search(max_results=Variable("limit"))],
+        result = await invoke(
+            search,
+            "find_docs",
+            {"query": "AG2"},
+            variables={"site": "github.com", "limit": 3, "since": "2026-02-01", "snippet_len": 250},
         )
 
-        with pytest.raises(KeyError):
-            await agent.ask("search")
-
-    @respx.mock
-    async def test_non_object_payload_yields_no_results(self) -> None:
-        respx.post(f"{KEENABLE_BASE_URL}/v1/search/public").mock(return_value=httpx.Response(200, json=["unexpected"]))
-        config = TrackingConfig(_tool_call_config({"query": "AG2"}))
-        agent = Agent("a", config=config, tools=[KeenableSearchToolkit()])
-
-        await agent.ask("search")
-
-        tool_results_event: ToolResultsEvent = config.mock.call_args_list[1].args[0]
-        assert tool_results_event.results[0].result.parts[0] == DataInput(KeenableSearchResponse(query="AG2"))
-
-    @respx.mock
-    async def test_description_is_the_snippet_fallback(self) -> None:
-        respx.post(f"{KEENABLE_BASE_URL}/v1/search/public").mock(
-            return_value=httpx.Response(
-                200,
-                json={"results": [{"title": "T", "url": "https://example.com", "description": "from description"}]},
-            )
+        _assert_search(
+            route, "AG2", site="github.com", max_results=3, published_after="2026-02-01", snippet_max_length=250
         )
-        config = TrackingConfig(_tool_call_config({"query": "AG2"}))
-        agent = Agent("a", config=config, tools=[KeenableSearchToolkit()])
+        assert result == ToolResult(KeenableSearchResponse("AG2"))
 
-        await agent.ask("search")
+    async def test_missing_variable_fails_before_request(
+        self, toolkit: KeenableSearchToolkit, respx_mock: MockRouter
+    ) -> None:
+        search = toolkit.search(max_results=Variable("limit"))
+        with pytest.raises(KeyError, match="limit"):
+            await invoke(search, "keenable_search", {"query": "AG2"})
+        assert not respx_mock.calls.called
 
-        tool_results_event: ToolResultsEvent = config.mock.call_args_list[1].args[0]
-        assert tool_results_event.results[0].result.parts[0] == DataInput(
-            KeenableSearchResponse(
-                query="AG2",
-                results=[KeenableSearchResult(title="T", url="https://example.com", snippet="from description")],
-            )
+    async def test_custom_connection_settings(self, respx_mock: MockRouter) -> None:
+        toolkit = KeenableSearchToolkit(
+            api_key="test-key",
+            base_url="https://gateway.example.com/keenable//",
+            timeout=7.5,
+            proxy="http://proxy.example.com:3128",
+            verify=False,
         )
+        route = respx_mock.post().respond(json={})
+
+        result = await invoke(toolkit, "keenable_search", {"query": "AG2"})
+
+        _assert_search(route, "AG2", base_url="https://gateway.example.com/keenable")
+        request = route.calls.last.request
+        assert request.extensions["timeout"] == httpx.Timeout(7.5).as_dict()
+        assert result == ToolResult(KeenableSearchResponse("AG2"))
 
 
 @pytest.mark.asyncio
 class TestFetch:
-    @respx.mock
-    async def test_returns_page_content(self) -> None:
-        route = respx.get(f"{KEENABLE_BASE_URL}/v1/fetch/public").mock(
-            return_value=httpx.Response(200, json=FETCH_PAYLOAD)
+    async def test_encodes_url_and_returns_canonical_page(
+        self, toolkit: KeenableSearchToolkit, respx_mock: MockRouter
+    ) -> None:
+        url = "https://example.com/a page?q=AG2+tools&lang=fr#résumé"
+        route = respx_mock.get().respond(
+            json={
+                "url": "https://example.com/article",
+                "title": "AG2",
+                "content": "# Introduction\nBuild AI agents.",
+                "author": "Example author",
+                "published_at": 1790359578,
+            }
         )
-        page_url = "https://en.wikipedia.org/wiki/Python_(programming_language)"
-        config = TrackingConfig(_fetch_config(page_url))
-        agent = Agent("a", config=config, tools=[KeenableSearchToolkit()])
 
-        await agent.ask("fetch")
+        result = await invoke(toolkit, "keenable_fetch", {"url": url})
 
-        request = route.calls.last.request
-        assert dict(request.url.params) == {"url": page_url}
-        assert request.headers["X-Keenable-Title"] == "ag2"
-        assert "X-API-Key" not in request.headers
-        tool_results_event: ToolResultsEvent = config.mock.call_args_list[1].args[0]
-        assert tool_results_event.results[0].result.parts[0] == DataInput(
+        _assert_fetch(route, url)
+        assert result == ToolResult(
             KeenableFetchResult(
-                url=page_url,
-                title="Python (programming language)",
-                content="Python is a high-level, general-purpose programming language.",
-                author="Contributors to Wikimedia projects",
+                url="https://example.com/article",
+                title="AG2",
+                content="# Introduction\nBuild AI agents.",
+                author="Example author",
                 published_at="2026-09-25T18:06:18+00:00",
             )
-        )
-
-    @respx.mock
-    async def test_api_key_uses_keyed_endpoint(self) -> None:
-        route = respx.get(f"{KEENABLE_BASE_URL}/v1/fetch").mock(return_value=httpx.Response(200, json=FETCH_PAYLOAD))
-        agent = Agent(
-            "a",
-            config=_fetch_config("https://example.com"),
-            tools=[KeenableSearchToolkit(api_key="test-key")],
-        )
-
-        await agent.ask("fetch")
-
-        assert route.calls.last.request.headers["X-API-Key"] == "test-key"
-
-    @respx.mock
-    async def test_missing_fields_fall_back_to_defaults(self) -> None:
-        respx.get(f"{KEENABLE_BASE_URL}/v1/fetch/public").mock(
-            return_value=httpx.Response(200, json={"title": "Example", "content": "# Example", "description": ""})
-        )
-        config = TrackingConfig(_fetch_config("https://example.com"))
-        agent = Agent("a", config=config, tools=[KeenableSearchToolkit().fetch()])
-
-        await agent.ask("fetch")
-
-        tool_results_event: ToolResultsEvent = config.mock.call_args_list[1].args[0]
-        assert tool_results_event.results[0].result.parts[0] == DataInput(
-            KeenableFetchResult(url="https://example.com", title="Example", content="# Example")
         )
 
     @pytest.mark.parametrize(
         ("published_at", "expected"),
         [
-            pytest.param("2026-09-25", "2026-09-25", id="string-passes-through"),
-            pytest.param(True, "", id="bool-is-not-a-timestamp"),
-            pytest.param(10**20, "", id="out-of-range-int"),
-            pytest.param(None, "", id="missing"),
+            ("2026-09-25", "2026-09-25"),
+            (0.25, "1970-01-01T00:00:00.250000+00:00"),
+            (True, ""),
+            (10**20, ""),
+            (None, ""),
         ],
     )
-    @respx.mock
-    async def test_published_at(self, published_at: object, expected: str) -> None:
-        respx.get(f"{KEENABLE_BASE_URL}/v1/fetch/public").mock(
-            return_value=httpx.Response(200, json={"content": "# Example", "published_at": published_at})
-        )
-        config = TrackingConfig(_fetch_config("https://example.com"))
-        agent = Agent("a", config=config, tools=[KeenableSearchToolkit()])
+    async def test_published_at(
+        self, toolkit: KeenableSearchToolkit, respx_mock: MockRouter, published_at: object, expected: str
+    ) -> None:
+        url = "https://example.com"
+        route = respx_mock.get().respond(json={"content": "# Example", "published_at": published_at})
 
-        await agent.ask("fetch")
+        result = await invoke(toolkit, "keenable_fetch", {"url": url})
 
-        tool_results_event: ToolResultsEvent = config.mock.call_args_list[1].args[0]
-        assert tool_results_event.results[0].result.parts[0] == DataInput(
-            KeenableFetchResult(url="https://example.com", content="# Example", published_at=expected)
-        )
+        _assert_fetch(route, url)
+        assert result == ToolResult(KeenableFetchResult(url, content="# Example", published_at=expected))
+
+    @pytest.mark.parametrize("payload", [[], {}, {"url": False, "title": [], "content": 10, "author": {}}])
+    async def test_empty_or_malformed_page(
+        self, toolkit: KeenableSearchToolkit, respx_mock: MockRouter, payload: object
+    ) -> None:
+        url = "https://example.com"
+        route = respx_mock.get().respond(json=payload)
+
+        result = await invoke(toolkit, "keenable_fetch", {"url": url})
+
+        _assert_fetch(route, url)
+        assert result == ToolResult(KeenableFetchResult(url))
 
 
 @pytest.mark.asyncio
 class TestErrors:
-    @respx.mock
-    async def test_error_carries_api_message(self) -> None:
-        respx.get(f"{KEENABLE_BASE_URL}/v1/fetch/public").mock(
-            return_value=httpx.Response(
-                404,
-                json={"error": "Not found", "message": "The page does not exist at this URL."},
-            )
-        )
-        agent = Agent("a", config=_fetch_config("https://example.com/missing"), tools=[KeenableSearchToolkit()])
-
-        with pytest.raises(httpx.HTTPStatusError, match="HTTP 404: The page does not exist at this URL"):
-            await agent.ask("fetch")
-
-    @respx.mock
-    async def test_keyless_rate_limit_reports_retry_after(self) -> None:
-        respx.post(f"{KEENABLE_BASE_URL}/v1/search/public").mock(
-            return_value=httpx.Response(
-                429,
-                headers={"Retry-After": "30"},
-                json={"error": "Too many requests", "message": "Rate limit exceeded."},
-            )
-        )
-        agent = Agent("a", config=_tool_call_config({"query": "AG2"}), tools=[KeenableSearchToolkit()])
-
-        with pytest.raises(httpx.HTTPStatusError, match=r"Retry-After: 30.*KEENABLE_API_KEY"):
-            await agent.ask("search")
-
-    @respx.mock
-    async def test_keyed_rate_limit_omits_api_key_hint(self) -> None:
-        respx.post(f"{KEENABLE_BASE_URL}/v1/search").mock(
-            return_value=httpx.Response(429, headers={"Retry-After": "30"}, json={"message": "Rate limit exceeded."})
-        )
-        agent = Agent(
-            "a",
-            config=_tool_call_config({"query": "AG2"}),
-            tools=[KeenableSearchToolkit(api_key="secret-key")],
+    async def test_fetch_includes_api_message(self, toolkit: KeenableSearchToolkit, respx_mock: MockRouter) -> None:
+        url = "https://example.com/missing"
+        route = respx_mock.get().respond(
+            404, json={"error": "Not found", "message": "The page does not exist at this URL."}
         )
 
-        with pytest.raises(httpx.HTTPStatusError) as exc_info:
-            await agent.ask("search")
+        error = await _http_error(toolkit, ToolCallEvent("keenable_fetch", arguments=json.dumps({"url": url})))
 
-        assert str(exc_info.value) == "Keenable API returned HTTP 429: Rate limit exceeded. (Retry-After: 30)"
+        _assert_fetch(route, url)
+        assert error.response.status_code == 404
+        assert str(error) == "Keenable API returned HTTP 404: The page does not exist at this URL."
 
-    @respx.mock
-    async def test_error_does_not_echo_api_key(self) -> None:
-        respx.post(f"{KEENABLE_BASE_URL}/v1/search").mock(return_value=httpx.Response(401, text="Unauthorized"))
-        agent = Agent(
-            "a",
-            config=_tool_call_config({"query": "AG2"}),
-            tools=[KeenableSearchToolkit(api_key="secret-key")],
-        )
+    @pytest.mark.parametrize(
+        ("status", "body", "expected"),
+        [
+            (401, "Unauthorized", "Keenable API returned HTTP 401"),
+            (429, '["slow down"]', "Keenable API returned HTTP 429"),
+            (503, '{"message": 500}', "Keenable API returned HTTP 503"),
+        ],
+    )
+    async def test_unusable_detail_never_exposes_key(
+        self, toolkit: KeenableSearchToolkit, respx_mock: MockRouter, status: int, body: str, expected: str
+    ) -> None:
+        route = respx_mock.post().respond(status, text=body)
 
-        with pytest.raises(httpx.HTTPStatusError) as exc_info:
-            await agent.ask("search")
+        error = await _http_error(toolkit, ToolCallEvent("keenable_search", arguments='{"query":"AG2"}'))
 
-        assert str(exc_info.value) == "Keenable API returned HTTP 401"
-        assert "secret-key" not in str(exc_info.value.request.url)
+        _assert_search(route, "AG2")
+        assert error.request.url == httpx.URL("https://api.keenable.ai/v1/search")
+        assert error.response.status_code == status
+        assert error.response.text == body
+        assert str(error) == expected
+
+    @pytest.mark.parametrize("body", ["", '{"results":'])
+    async def test_malformed_json(self, toolkit: KeenableSearchToolkit, respx_mock: MockRouter, body: str) -> None:
+        route = respx_mock.post().respond(text=body)
+        with pytest.raises(json.JSONDecodeError):
+            await invoke(toolkit, "keenable_search", {"query": "AG2"})
+        _assert_search(route, "AG2")
+
+    async def test_fetch_timeout_is_not_retried(self, toolkit: KeenableSearchToolkit, respx_mock: MockRouter) -> None:
+        route = respx_mock.get().mock(side_effect=httpx.ReadTimeout("read timed out"))
+        url = "https://example.com"
+        with pytest.raises(httpx.ReadTimeout, match="read timed out"):
+            await invoke(toolkit, "keenable_fetch", {"url": url})
+        _assert_fetch(route, url)
+        request = route.calls.last.request
+        assert request.extensions["timeout"] == httpx.Timeout(60).as_dict()
 
 
-@pytest.mark.asyncio
-class TestConnection:
-    @respx.mock
-    async def test_custom_base_url_strips_trailing_slashes(self) -> None:
-        route = respx.post("https://proxy.example.com/keenable/v1/search/public").mock(
-            return_value=httpx.Response(200, json={"results": []})
-        )
-        toolkit = KeenableSearchToolkit(base_url="https://proxy.example.com/keenable//")
-        agent = Agent("a", config=_tool_call_config({"query": "AG2"}), tools=[toolkit])
-
-        await agent.ask("search")
-
-        assert route.called
-
-    @respx.mock
-    async def test_accepts_proxy_and_tls_verify_settings(self) -> None:
-        route = respx.post(f"{KEENABLE_BASE_URL}/v1/search/public").mock(
-            return_value=httpx.Response(200, json={"results": []})
-        )
-        toolkit = KeenableSearchToolkit(proxy="http://proxy.example.com:3128", verify=False)
-        agent = Agent("a", config=_tool_call_config({"query": "AG2"}), tools=[toolkit])
-
-        await agent.ask("search")
-
-        assert route.called
+if __name__ == "__main__":
+    asyncio.run(_check_optional_credentials(sys.argv[1] or None))

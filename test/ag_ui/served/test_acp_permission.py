@@ -17,16 +17,16 @@ import pytest
 
 pytest.importorskip("acp")
 
-import acp  # noqa: E402
-from acp import schema  # noqa: E402
+import acp
+from acp import schema
 
-from ag2 import Agent  # noqa: E402
-from ag2.acp.testing import duplex_acp_config  # noqa: E402
-from ag2.ag_ui import AGUIStream, ChoicePayload  # noqa: E402
-from ag2.events import ToolCallEvent  # noqa: E402
-from ag2.testing import TestConfig  # noqa: E402
-from test.acp.test_bridge import ALLOW, ALLOW_ALWAYS, REJECT, CallingAgent, selected  # noqa: E402
-from test.ag_ui.serving import answer, app_for, ask_once, post_run, run_body  # noqa: E402
+from ag2 import Agent
+from ag2.acp.testing import duplex_acp_config
+from ag2.ag_ui import AGUIStream, ChoicePayload
+from ag2.events import ToolCallEvent
+from ag2.testing import TestConfig
+from test.acp.test_bridge import ALLOW, ALLOW_ALWAYS, REJECT, CallingAgent, selected
+from test.ag_ui.serving import answer, app_for, ask_once, post_run, run_body
 
 pytestmark = pytest.mark.asyncio
 

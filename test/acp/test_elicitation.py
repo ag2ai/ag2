@@ -9,7 +9,6 @@ the events on the Run's stream, the prompts the human was shown, and the respons
 the scripted agent got back.
 """
 
-import asyncio
 from typing import Any
 
 import pytest
@@ -20,6 +19,7 @@ from ag2.acp.elicitation import MAX_ATTEMPTS
 from ag2.acp.events import ACPElicitation
 from ag2.acp.testing import FAKE_SESSION_ID, ACPTurn, ScriptedElicitation, fake_acp_config
 from ag2.events import BaseEvent, HumanInputRequest, ModelResponse
+from ag2.testing import Gate
 
 AUTH_URL = "https://example.com/authorize"
 
@@ -78,6 +78,7 @@ async def _reply_body(cfg: Any, human: Human | None = None) -> str:
         result = await agent.ask("hello")
     finally:
         await cfg.aclose()
+    assert result.body is not None
     return result.body
 
 
@@ -605,22 +606,16 @@ class TestDegradation:
         [response] = [e for e in seen if isinstance(e, ModelResponse)]
         assert response.finish_reason == "timeout"
         # ...and the question went with it.
-        assert human.prompted, "the human was never asked, so nothing was cancelled"
-        assert human.cancelled, "the abandoned run left a prompt waiting for input"
+        assert human.gate.peak == 1, "the human was never asked, so nothing was cancelled"
+        assert human.gate.cancelled, "the abandoned run left a prompt waiting for input"
 
 
 class _NeverAnswers:
     """A human who is shown the question and never answers it."""
 
     def __init__(self) -> None:
-        self.prompted = False
-        self.cancelled = False
+        self.gate = Gate()
 
     async def answer(self, event: HumanInputRequest) -> str:
-        self.prompted = True
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            self.cancelled = True
-            raise
-        return ""  # pragma: no cover - the wait above never completes
+        await self.gate.pause()
+        return ""  # pragma: no cover - the question is cancelled first

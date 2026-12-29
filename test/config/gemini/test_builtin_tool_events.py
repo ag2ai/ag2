@@ -2,462 +2,140 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from types import SimpleNamespace
-from unittest.mock import patch
+import json
 
 import pytest
 from google.genai import types
 
-from ag2 import Context, MemoryStream, ToolResult
-from ag2.config.gemini.events import (
-    GeminiServerToolCallEvent,
-    GeminiServerToolResultEvent,
+from ag2 import Context, ToolResult
+from ag2.config.gemini.events import GeminiServerToolCallEvent, GeminiServerToolResultEvent
+from ag2.events import BinaryType, ModelMessage, ModelResponse, TextInput, UrlInput
+
+from ._helpers import GeminiAPI, candidate, generate
+
+
+def test_text_part_is_not_code_or_result() -> None:
+    part = types.Part(text="hello")
+    assert GeminiServerToolCallEvent.from_executable_code(part) is None
+    assert GeminiServerToolResultEvent.from_code_execution_result(part, parent_id="x") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    ("language", "output", "expected"),
+    [
+        (types.Language.PYTHON, "42\n", ToolResult(TextInput("42\n"), metadata={"outcome": "OUTCOME_OK"})),
+        (None, "", ToolResult(metadata={"outcome": "OUTCOME_OK"})),
+    ],
 )
-from ag2.config.gemini.gemini_client import GeminiClient
-from ag2.config.gemini.mappers import grounding_tool_name
-from ag2.events import BinaryType, TextInput, UrlInput
-from ag2.tools.builtin.code_execution import CODE_EXECUTION_TOOL_NAME
-from ag2.tools.builtin.file_search import FILE_SEARCH_TOOL_NAME
-from ag2.tools.builtin.google_maps import GOOGLE_MAPS_TOOL_NAME
-from ag2.tools.builtin.web_fetch import WEB_FETCH_TOOL_NAME
-from ag2.tools.builtin.web_search import WEB_SEARCH_TOOL_NAME
-
-
-def _candidate(parts: list, grounding_metadata=None) -> SimpleNamespace:
-    return SimpleNamespace(
-        content=SimpleNamespace(parts=parts),
-        finish_reason=None,
-        grounding_metadata=grounding_metadata,
+async def test_code_execution_pairs_results_across_parts(
+    api: GeminiAPI,
+    context: Context,
+    streaming: bool,
+    language: types.Language | None,
+    output: str,
+    expected: ToolResult,
+) -> None:
+    code = types.Part(executable_code=types.ExecutableCode(code="print(42)", language=language))
+    result = types.Part(
+        code_execution_result=types.CodeExecutionResult(outcome=types.Outcome.OUTCOME_OK, output=output)
     )
+    # Neither a leading orphan nor a second result may be attached to a completed call.
+    api.reply_parts(result, code, result, result, streaming=streaming)
 
+    response = await generate(api.config.copy(streaming=streaming), context)
 
-def _response(candidates: list[SimpleNamespace]) -> SimpleNamespace:
-    return SimpleNamespace(candidates=candidates, usage_metadata=None)
-
-
-@pytest.fixture
-def client() -> GeminiClient:
-    with patch("ag2.config.gemini.gemini_client.genai.Client"):
-        return GeminiClient(model="gemini-2.5-flash-lite", api_key="test-key")
-
-
-@pytest.fixture
-def memory_context() -> tuple[Context, MemoryStream]:
-    stream = MemoryStream()
-    return Context(stream=stream), stream
-
-
-class TestFactoryFromExecutableCode:
-    def test_returns_event_for_executable_code_part(self) -> None:
-        part = types.Part(executable_code=types.ExecutableCode(code="print(1)", language="PYTHON"))
-
-        event = GeminiServerToolCallEvent.from_executable_code(part)
-
-        assert event == GeminiServerToolCallEvent(
-            id=event.id,
-            name=CODE_EXECUTION_TOOL_NAME,
-            arguments='{"code": "print(1)", "language": "PYTHON"}',
-            part=part,
-        )
-
-    def test_returns_none_for_non_code_part(self) -> None:
-        assert GeminiServerToolCallEvent.from_executable_code(types.Part(text="hello")) is None
-
-    def test_reports_an_empty_language_when_the_part_omits_one(self) -> None:
-        """`ExecutableCode.language` is optional, and a part that omits it used to crash."""
-        part = types.Part(executable_code=types.ExecutableCode(code="print(1)"))
-
-        event = GeminiServerToolCallEvent.from_executable_code(part)
-
-        assert event is not None
-        assert event.arguments == '{"code": "print(1)", "language": ""}'
-
-
-class TestFactoryFromCodeExecutionResult:
-    def test_returns_event_for_result_part(self) -> None:
-        part = types.Part(code_execution_result=types.CodeExecutionResult(outcome="OUTCOME_OK", output="42"))
-
-        event = GeminiServerToolResultEvent.from_code_execution_result(part, parent_id="call-1")
-
-        assert event == GeminiServerToolResultEvent(
-            parent_id="call-1",
-            name=CODE_EXECUTION_TOOL_NAME,
-            result=ToolResult(TextInput("42"), metadata={"outcome": "OUTCOME_OK"}),
-            part=part,
-        )
-
-    def test_returns_none_for_non_result_part(self) -> None:
-        assert GeminiServerToolResultEvent.from_code_execution_result(types.Part(text="hello"), parent_id="x") is None
-
-
-class TestFactoryFromGrounding:
-    def test_call_carries_queries_in_arguments(self) -> None:
-        gm = types.GroundingMetadata(web_search_queries=["bitcoin price"])
-
-        event = GeminiServerToolCallEvent.from_grounding(gm, name=WEB_SEARCH_TOOL_NAME)
-
-        assert event == GeminiServerToolCallEvent(
-            id=event.id,
-            name=WEB_SEARCH_TOOL_NAME,
-            arguments='{"queries": ["bitcoin price"]}',
-            grounding_metadata=gm,
-        )
-
-    def test_result_links_to_call_via_parent_id(self) -> None:
-        gm = types.GroundingMetadata(web_search_queries=["x"])
-
-        event = GeminiServerToolResultEvent.from_grounding(gm, parent_id="call-1", name=WEB_SEARCH_TOOL_NAME)
-
-        assert event == GeminiServerToolResultEvent(
-            parent_id="call-1",
-            name=WEB_SEARCH_TOOL_NAME,
-            result=ToolResult(),
-            grounding_metadata=gm,
-        )
-
-
-class TestGroundingToolName:
-    def test_web_search_when_queries_present(self) -> None:
-        gm = types.GroundingMetadata(web_search_queries=["bitcoin"])
-
-        assert grounding_tool_name(gm) == WEB_SEARCH_TOOL_NAME
-
-    def test_web_fetch_when_no_queries(self) -> None:
-        gm = types.GroundingMetadata()
-
-        assert grounding_tool_name(gm) == WEB_FETCH_TOOL_NAME
-
-    def test_google_maps_when_maps_chunk_present(self) -> None:
-        chunk = types.GroundingChunk(maps=types.GroundingChunkMaps(uri="https://maps/x", title="Cafe", place_id="p1"))
-        gm = types.GroundingMetadata(grounding_chunks=[chunk])
-
-        assert grounding_tool_name(gm) == GOOGLE_MAPS_TOOL_NAME
-
-    def test_google_maps_when_maps_chunk_present_with_queries(self) -> None:
-        # Google Maps grounding populates web_search_queries alongside maps chunks;
-        # the chunk type must win over the presence of queries.
-        chunk = types.GroundingChunk(maps=types.GroundingChunkMaps(uri="https://maps/x", title="Cafe", place_id="p1"))
-        gm = types.GroundingMetadata(web_search_queries=["coffee shop near me"], grounding_chunks=[chunk])
-
-        assert grounding_tool_name(gm) == GOOGLE_MAPS_TOOL_NAME
-
-    def test_file_search_when_retrieved_context_present(self) -> None:
-        chunk = types.GroundingChunk(
-            retrieved_context=types.GroundingChunkRetrievedContext(uri="https://doc/1", title="Doc")
-        )
-        gm = types.GroundingMetadata(grounding_chunks=[chunk])
-
-        assert grounding_tool_name(gm) == FILE_SEARCH_TOOL_NAME
-
-    def test_file_search_when_retrieved_context_present_with_queries(self) -> None:
-        chunk = types.GroundingChunk(
-            retrieved_context=types.GroundingChunkRetrievedContext(uri="https://doc/1", title="Doc")
-        )
-        gm = types.GroundingMetadata(web_search_queries=["q"], grounding_chunks=[chunk])
-
-        assert grounding_tool_name(gm) == FILE_SEARCH_TOOL_NAME
+    assert response == ModelResponse()
+    call, observed = await context.stream.history.get_events()
+    assert isinstance(call, GeminiServerToolCallEvent) and call.id
+    assert call == GeminiServerToolCallEvent(
+        id=call.id,
+        name="code_execution",
+        arguments=json.dumps({"code": "print(42)", "language": "PYTHON" if language else ""}),
+        part=code,
+    )
+    assert isinstance(observed, GeminiServerToolResultEvent)
+    assert (observed.parent_id, observed.name, observed.result) == (call.id, "code_execution", expected)
+    assert observed.part == result
 
 
 @pytest.mark.asyncio
-class TestProcessResponseEmitsBuiltinEvents:
-    async def test_code_execution_pair(
-        self, client: GeminiClient, memory_context: tuple[Context, MemoryStream]
-    ) -> None:
-        ctx, stream = memory_context
-        code_part = types.Part(executable_code=types.ExecutableCode(code="print(1)", language="PYTHON"))
-        result_part = types.Part(code_execution_result=types.CodeExecutionResult(outcome="OUTCOME_OK", output="1\n"))
-        response = _response([_candidate([code_part, result_part])])
-
-        await client._process_response(response, ctx)
-
-        events = list(await stream.history.get_events())
-        [call_event, result_event] = events
-        assert events == [
-            GeminiServerToolCallEvent(
-                id=call_event.id,
-                name=CODE_EXECUTION_TOOL_NAME,
-                arguments='{"code": "print(1)", "language": "PYTHON"}',
-                part=code_part,
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    ("grounding", "name", "queries", "result"),
+    [
+        pytest.param(types.GroundingMetadata(), "web_fetch", [], ToolResult(), id="url-context"),
+        pytest.param(
+            types.GroundingMetadata(web_search_queries=["bitcoin price"]),
+            "web_search",
+            ["bitcoin price"],
+            ToolResult(),
+            id="search-without-chunks",
+        ),
+        pytest.param(
+            types.GroundingMetadata(
+                web_search_queries=["q"],
+                grounding_chunks=[
+                    types.GroundingChunk(web=types.GroundingChunkWeb(uri="https://x", title="X", domain="x.com")),
+                    types.GroundingChunk(web=types.GroundingChunkWeb(uri="https://y", title="Y", domain="y.com")),
+                ],
             ),
-            GeminiServerToolResultEvent(
-                parent_id=call_event.id,
-                name=CODE_EXECUTION_TOOL_NAME,
-                result=ToolResult(TextInput("1\n"), metadata={"outcome": "OUTCOME_OK"}),
-                part=result_part,
+            "web_search",
+            ["q"],
+            ToolResult(
+                UrlInput("https://x", kind=BinaryType.BINARY, metadata={"title": "X", "domain": "x.com"}),
+                UrlInput("https://y", kind=BinaryType.BINARY, metadata={"title": "Y", "domain": "y.com"}),
+                metadata={"queries": ["q"]},
             ),
-        ]
-
-    async def test_grounding_synthesises_call_result_pair(
-        self, client: GeminiClient, memory_context: tuple[Context, MemoryStream]
-    ) -> None:
-        ctx, stream = memory_context
-        gm = types.GroundingMetadata(web_search_queries=["bitcoin price"])
-        response = _response([_candidate([types.Part(text="It is $X")], grounding_metadata=gm)])
-
-        await client._process_response(response, ctx)
-
-        events = list(await stream.history.get_events())
-        [call_event, _] = events
-        assert events == [
-            GeminiServerToolCallEvent(
-                id=call_event.id,
-                name=WEB_SEARCH_TOOL_NAME,
-                arguments='{"queries": ["bitcoin price"]}',
-                grounding_metadata=gm,
+            id="search-urls",
+        ),
+        pytest.param(
+            types.GroundingMetadata(
+                grounding_chunks=[
+                    types.GroundingChunk(
+                        maps=types.GroundingChunkMaps(uri="https://maps/x", title="Cafe", place_id="p1")
+                    )
+                ]
             ),
-            GeminiServerToolResultEvent(
-                parent_id=call_event.id,
-                name=WEB_SEARCH_TOOL_NAME,
-                result=ToolResult(),
-                grounding_metadata=gm,
-            ),
-        ]
-
-    async def test_url_context_uses_web_fetch_name(
-        self, client: GeminiClient, memory_context: tuple[Context, MemoryStream]
-    ) -> None:
-        ctx, stream = memory_context
-        gm = types.GroundingMetadata()
-        response = _response([_candidate([types.Part(text="H1: Example")], grounding_metadata=gm)])
-
-        await client._process_response(response, ctx)
-
-        events = list(await stream.history.get_events())
-        [call_event, _] = events
-        assert events == [
-            GeminiServerToolCallEvent(
-                id=call_event.id,
-                name=WEB_FETCH_TOOL_NAME,
-                arguments='{"queries": []}',
-                grounding_metadata=gm,
-            ),
-            GeminiServerToolResultEvent(
-                parent_id=call_event.id,
-                name=WEB_FETCH_TOOL_NAME,
-                result=ToolResult(),
-                grounding_metadata=gm,
-            ),
-        ]
-
-
-@pytest.mark.asyncio
-class TestProcessStreamEmitsBuiltinEvents:
-    async def test_code_execution_pair_across_chunks(
-        self, client: GeminiClient, memory_context: tuple[Context, MemoryStream]
-    ) -> None:
-        ctx, stream = memory_context
-        code_part = types.Part(executable_code=types.ExecutableCode(code="print(2)", language="PYTHON"))
-        result_part = types.Part(code_execution_result=types.CodeExecutionResult(outcome="OUTCOME_OK", output="2\n"))
-
-        async def chunks():
-            yield _response([_candidate([code_part])])
-            yield _response([_candidate([result_part])])
-
-        await client._process_stream(chunks(), ctx)
-
-        events = list(await stream.history.get_events())
-        [call_event, _] = events
-        assert events == [
-            GeminiServerToolCallEvent(
-                id=call_event.id,
-                name=CODE_EXECUTION_TOOL_NAME,
-                arguments='{"code": "print(2)", "language": "PYTHON"}',
-                part=code_part,
-            ),
-            GeminiServerToolResultEvent(
-                parent_id=call_event.id,
-                name=CODE_EXECUTION_TOOL_NAME,
-                result=ToolResult(TextInput("2\n"), metadata={"outcome": "OUTCOME_OK"}),
-                part=result_part,
-            ),
-        ]
-
-    async def test_grounding_emitted_once_after_stream_completes(
-        self, client: GeminiClient, memory_context: tuple[Context, MemoryStream]
-    ) -> None:
-        ctx, stream = memory_context
-        gm = types.GroundingMetadata(web_search_queries=["x"])
-
-        async def chunks():
-            yield _response([_candidate([types.Part(text="part 1 ")], grounding_metadata=gm)])
-            yield _response([_candidate([types.Part(text="part 2")], grounding_metadata=gm)])
-
-        await client._process_stream(chunks(), ctx)
-
-        events = list(await stream.history.get_events())
-        [call_event, _] = events
-        assert events == [
-            GeminiServerToolCallEvent(
-                id=call_event.id,
-                name=WEB_SEARCH_TOOL_NAME,
-                arguments='{"queries": ["x"]}',
-                grounding_metadata=gm,
-            ),
-            GeminiServerToolResultEvent(
-                parent_id=call_event.id,
-                name=WEB_SEARCH_TOOL_NAME,
-                result=ToolResult(),
-                grounding_metadata=gm,
-            ),
-        ]
-
-
-@pytest.mark.asyncio
-class TestResultParts:
-    async def test_code_execution_result_emits_output_text(
-        self, client: GeminiClient, memory_context: tuple[Context, MemoryStream]
-    ) -> None:
-        ctx, stream = memory_context
-        code_part = types.Part(executable_code=types.ExecutableCode(code="print(42)", language="PYTHON"))
-        result_part = types.Part(code_execution_result=types.CodeExecutionResult(outcome="OUTCOME_OK", output="42"))
-
-        await client._process_response(_response([_candidate([code_part, result_part])]), ctx)
-
-        events = list(await stream.history.get_events())
-        [call_event, _] = events
-        assert events == [
-            GeminiServerToolCallEvent(
-                id=call_event.id,
-                name=CODE_EXECUTION_TOOL_NAME,
-                arguments='{"code": "print(42)", "language": "PYTHON"}',
-                part=code_part,
-            ),
-            GeminiServerToolResultEvent(
-                parent_id=call_event.id,
-                name=CODE_EXECUTION_TOOL_NAME,
-                result=ToolResult(TextInput("42"), metadata={"outcome": "OUTCOME_OK"}),
-                part=result_part,
-            ),
-        ]
-
-    async def test_code_execution_result_no_output_empty_parts(
-        self, client: GeminiClient, memory_context: tuple[Context, MemoryStream]
-    ) -> None:
-        ctx, stream = memory_context
-        code_part = types.Part(executable_code=types.ExecutableCode(code="noop()", language="PYTHON"))
-        result_part = types.Part(code_execution_result=types.CodeExecutionResult(outcome="OUTCOME_OK", output=""))
-
-        await client._process_response(_response([_candidate([code_part, result_part])]), ctx)
-
-        events = list(await stream.history.get_events())
-        [call_event, _] = events
-        assert events == [
-            GeminiServerToolCallEvent(
-                id=call_event.id,
-                name=CODE_EXECUTION_TOOL_NAME,
-                arguments='{"code": "noop()", "language": "PYTHON"}',
-                part=code_part,
-            ),
-            GeminiServerToolResultEvent(
-                parent_id=call_event.id,
-                name=CODE_EXECUTION_TOOL_NAME,
-                result=ToolResult(metadata={"outcome": "OUTCOME_OK"}),
-                part=result_part,
-            ),
-        ]
-
-    async def test_grounding_emits_url_inputs_per_chunk(
-        self, client: GeminiClient, memory_context: tuple[Context, MemoryStream]
-    ) -> None:
-        ctx, stream = memory_context
-        chunk = types.GroundingChunk(web=types.GroundingChunkWeb(uri="https://x", title="X", domain="x.com"))
-        gm = types.GroundingMetadata(web_search_queries=["q"], grounding_chunks=[chunk])
-
-        await client._process_response(_response([_candidate([types.Part(text="answer")], grounding_metadata=gm)]), ctx)
-
-        events = list(await stream.history.get_events())
-        [call_event, _] = events
-        assert events == [
-            GeminiServerToolCallEvent(
-                id=call_event.id,
-                name=WEB_SEARCH_TOOL_NAME,
-                arguments='{"queries": ["q"]}',
-                grounding_metadata=gm,
-            ),
-            GeminiServerToolResultEvent(
-                parent_id=call_event.id,
-                name=WEB_SEARCH_TOOL_NAME,
-                result=ToolResult(
-                    UrlInput("https://x", kind=BinaryType.BINARY, metadata={"title": "X", "domain": "x.com"}),
-                    metadata={"queries": ["q"]},
-                ),
-                grounding_metadata=gm,
-            ),
-        ]
-
-    async def test_grounding_url_context_no_chunks_empty_parts(
-        self, client: GeminiClient, memory_context: tuple[Context, MemoryStream]
-    ) -> None:
-        # url_context-only responses arrive without grounding chunks; the provider
-        # does not return the fetched bytes, so parts/metadata stay empty.
-        ctx, stream = memory_context
-        gm = types.GroundingMetadata()
-
-        await client._process_response(_response([_candidate([types.Part(text="answer")], grounding_metadata=gm)]), ctx)
-
-        events = list(await stream.history.get_events())
-        [call_event, _] = events
-        assert events == [
-            GeminiServerToolCallEvent(
-                id=call_event.id,
-                name=WEB_FETCH_TOOL_NAME,
-                arguments='{"queries": []}',
-                grounding_metadata=gm,
-            ),
-            GeminiServerToolResultEvent(
-                parent_id=call_event.id,
-                name=WEB_FETCH_TOOL_NAME,
-                result=ToolResult(),
-                grounding_metadata=gm,
-            ),
-        ]
-
-    async def test_grounding_emits_maps_chunk_url(
-        self, client: GeminiClient, memory_context: tuple[Context, MemoryStream]
-    ) -> None:
-        ctx, stream = memory_context
-        chunk = types.GroundingChunk(maps=types.GroundingChunkMaps(uri="https://maps/x", title="Cafe", place_id="p1"))
-        gm = types.GroundingMetadata(grounding_chunks=[chunk])
-
-        await client._process_response(
-            _response([_candidate([types.Part(text="near you")], grounding_metadata=gm)]), ctx
-        )
-
-        events = list(await stream.history.get_events())
-        [call_event, result_event] = events
-        assert call_event.name == GOOGLE_MAPS_TOOL_NAME
-        assert result_event == GeminiServerToolResultEvent(
-            parent_id=call_event.id,
-            name=GOOGLE_MAPS_TOOL_NAME,
-            result=ToolResult(
+            "google_maps",
+            [],
+            ToolResult(
                 UrlInput("https://maps/x", kind=BinaryType.BINARY, metadata={"title": "Cafe", "place_id": "p1"}),
                 metadata={"queries": []},
             ),
-            grounding_metadata=gm,
-        )
-
-    async def test_grounding_emits_retrieved_context_url(
-        self, client: GeminiClient, memory_context: tuple[Context, MemoryStream]
-    ) -> None:
-        ctx, stream = memory_context
-        chunk = types.GroundingChunk(
-            retrieved_context=types.GroundingChunkRetrievedContext(
-                uri="https://doc/1", title="Doc", file_search_store="projects/p/fileSearchStores/s"
-            )
-        )
-        gm = types.GroundingMetadata(grounding_chunks=[chunk])
-
-        await client._process_response(
-            _response([_candidate([types.Part(text="per your files")], grounding_metadata=gm)]), ctx
-        )
-
-        events = list(await stream.history.get_events())
-        [call_event, result_event] = events
-        assert call_event.name == FILE_SEARCH_TOOL_NAME
-        assert result_event == GeminiServerToolResultEvent(
-            parent_id=call_event.id,
-            name=FILE_SEARCH_TOOL_NAME,
-            result=ToolResult(
+            id="maps",
+        ),
+        pytest.param(
+            types.GroundingMetadata(
+                web_search_queries=["coffee"],
+                grounding_chunks=[
+                    types.GroundingChunk(
+                        maps=types.GroundingChunkMaps(uri="https://maps/x", title="Cafe", place_id="p1")
+                    )
+                ],
+            ),
+            "google_maps",
+            ["coffee"],
+            ToolResult(
+                UrlInput("https://maps/x", kind=BinaryType.BINARY, metadata={"title": "Cafe", "place_id": "p1"}),
+                metadata={"queries": ["coffee"]},
+            ),
+            id="maps-before-web-search",
+        ),
+        pytest.param(
+            types.GroundingMetadata(
+                grounding_chunks=[
+                    types.GroundingChunk(
+                        retrieved_context=types.GroundingChunkRetrievedContext(
+                            uri="https://doc/1", title="Doc", file_search_store="projects/p/fileSearchStores/s"
+                        )
+                    )
+                ]
+            ),
+            "file_search",
+            [],
+            ToolResult(
                 UrlInput(
                     "https://doc/1",
                     kind=BinaryType.BINARY,
@@ -465,47 +143,94 @@ class TestResultParts:
                 ),
                 metadata={"queries": []},
             ),
-            grounding_metadata=gm,
-        )
-
-    async def test_grounding_emits_retrieved_context_text_and_retrieval_queries(
-        self, client: GeminiClient, memory_context: tuple[Context, MemoryStream]
-    ) -> None:
-        # file_search grounding carries the retrieved chunk in `text` (not `uri`)
-        # and the queries in `retrieval_queries` (not `web_search_queries`).
-        ctx, stream = memory_context
-        chunk = types.GroundingChunk(
-            retrieved_context=types.GroundingChunkRetrievedContext(
-                text="Kestrel's hot cache is Dragonfly, not Redis.",
-                title="Handbook",
-                file_search_store="projects/p/fileSearchStores/s",
-            )
-        )
-        gm = types.GroundingMetadata(retrieval_queries=["hot cache"], grounding_chunks=[chunk])
-
-        await client._process_response(
-            _response([_candidate([types.Part(text="Dragonfly")], grounding_metadata=gm)]), ctx
-        )
-
-        events = list(await stream.history.get_events())
-        [call_event, result_event] = events
-        assert call_event.name == FILE_SEARCH_TOOL_NAME
-        assert call_event.arguments == '{"queries": ["hot cache"]}'
-        assert result_event == GeminiServerToolResultEvent(
-            parent_id=call_event.id,
-            name=FILE_SEARCH_TOOL_NAME,
-            result=ToolResult(
+            id="file-url",
+        ),
+        pytest.param(
+            types.GroundingMetadata(
+                retrieval_queries=["hot cache"],
+                grounding_chunks=[
+                    types.GroundingChunk(
+                        retrieved_context=types.GroundingChunkRetrievedContext(text="Dragonfly", title="Handbook")
+                    )
+                ],
+            ),
+            "file_search",
+            ["hot cache"],
+            ToolResult(
                 TextInput(
-                    "Kestrel's hot cache is Dragonfly, not Redis.",
+                    "Dragonfly",
                     metadata={
                         "title": "Handbook",
                         "uri": None,
                         "document_name": None,
-                        "file_search_store": "projects/p/fileSearchStores/s",
+                        "file_search_store": None,
                         "page_number": None,
                     },
                 ),
                 metadata={"queries": ["hot cache"]},
             ),
-            grounding_metadata=gm,
+            id="file-retrieval-only",
+        ),
+        pytest.param(
+            types.GroundingMetadata(
+                web_search_queries=["storage"],
+                retrieval_queries=["hot cache"],
+                grounding_chunks=[
+                    types.GroundingChunk(
+                        retrieved_context=types.GroundingChunkRetrievedContext(
+                            text="Dragonfly, not Redis.",
+                            title="Handbook",
+                            file_search_store="projects/p/fileSearchStores/s",
+                            page_number=3,
+                        )
+                    )
+                ],
+            ),
+            "file_search",
+            ["storage", "hot cache"],
+            ToolResult(
+                TextInput(
+                    "Dragonfly, not Redis.",
+                    metadata={
+                        "title": "Handbook",
+                        "uri": None,
+                        "document_name": None,
+                        "file_search_store": "projects/p/fileSearchStores/s",
+                        "page_number": 3,
+                    },
+                ),
+                metadata={"queries": ["storage", "hot cache"]},
+            ),
+            id="file-text-before-web-search",
+        ),
+    ],
+)
+async def test_only_final_grounding_produces_a_call_and_result(
+    api: GeminiAPI,
+    context: Context,
+    streaming: bool,
+    grounding: types.GroundingMetadata,
+    name: str,
+    queries: list[str],
+    result: ToolResult,
+) -> None:
+    if streaming:
+        api.reply(
+            candidate(types.Part(text="an"), grounding=types.GroundingMetadata(web_search_queries=["interim"])),
+            candidate(types.Part(text="swer"), grounding=grounding),
+            streaming=True,
         )
+    else:
+        api.reply(candidate(types.Part(text="answer"), grounding=grounding))
+
+    response = await generate(api.config.copy(streaming=streaming), context)
+
+    assert response == ModelResponse(ModelMessage("answer"))
+    call, observed = await context.stream.history.get_events()
+    assert isinstance(call, GeminiServerToolCallEvent) and call.id
+    assert call == GeminiServerToolCallEvent(
+        id=call.id, name=name, arguments=json.dumps({"queries": queries}), grounding_metadata=grounding
+    )
+    assert isinstance(observed, GeminiServerToolResultEvent)
+    assert (observed.parent_id, observed.name, observed.result) == (call.id, name, result)
+    assert observed.grounding_metadata == grounding

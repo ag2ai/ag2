@@ -16,6 +16,7 @@ from typing import Annotated, Any
 
 import pytest
 from dirty_equals import IsPartialDict
+from mcp import ClientSession
 from mcp.client.extension import advertise
 from mcp.client.session import ClientRequestContext
 from mcp.server.apps import APP_MIME_TYPE, EXTENSION_ID
@@ -26,6 +27,7 @@ from mcp.types import (
     ElicitRequestParams,
     ElicitResult,
     InputRequiredResult,
+    InputResponses,
     ListRootsRequest,
     ListRootsResult,
     Root,
@@ -36,8 +38,9 @@ from pydantic import BaseModel
 from ag2 import Depends
 from ag2.mcp import MCPApp, MCPFunctionTool, MCPServer, mcp_tool
 from ag2.mcp.testing import connect, connect_modern
+from ag2.testing import Gate
 
-from ._helpers import greeter, outstanding
+from ._helpers import greeter, outstanding, retry_arguments
 
 
 class Colour(BaseModel):
@@ -105,14 +108,23 @@ async def accepts_blue(context: ClientRequestContext, params: ElicitRequestParam
     return accepts("blue")
 
 
-async def _call(session: Any, **kwargs: Any) -> Any:
-    return await session.call_tool("paint", {"room": "kitchen"}, allow_input_required=True, **kwargs)
+async def _call(
+    session: ClientSession, *, input_responses: InputResponses | None = None, request_state: str | None = None
+) -> CallToolResult | InputRequiredResult:
+    return await session.call_tool(
+        "paint",
+        {"room": "kitchen"},
+        allow_input_required=True,
+        input_responses=input_responses,
+        request_state=request_state,
+    )
 
 
-async def _answer(session: Any, paused: InputRequiredResult, response: Any) -> Any:
+async def _answer(
+    session: ClientSession, paused: InputRequiredResult, response: ElicitResult
+) -> CallToolResult | InputRequiredResult:
     """Retry the paused call, answering the question it came back with."""
-    key, _request = outstanding(paused)
-    return await _call(session, input_responses={key: response}, request_state=paused.request_state)
+    return await _call(session, **retry_arguments(paused, response))
 
 
 @pytest.mark.asyncio
@@ -212,18 +224,17 @@ async def test_an_app_bound_tool_retains_its_resolver(modern: bool) -> None:
             result = await session.call_tool("paint", {"room": "kitchen"})
 
     assert listed["paint"].meta == {"ui": {"resourceUri": "ui://paint/card"}}
+    assert isinstance(result, CallToolResult)
     assert result.content == [TextContent(type="text", text="painted kitchen blue")]
     assert result.meta == IsPartialDict({"ai.ag2/tool": "paint"})
 
 
 @pytest.mark.asyncio
 async def test_resolver_wait_keeps_caller_bindings_and_di_separate() -> None:
-    started = asyncio.Event()
-    resume = asyncio.Event()
+    gate = Gate()
 
     async def choose_colour(room: str) -> str:
-        started.set()
-        await resume.wait()
+        await gate.pause()
         return f"blue for {room}"
 
     def finish() -> str:
@@ -238,9 +249,9 @@ async def test_resolver_wait_keeps_caller_bindings_and_di_separate() -> None:
     arguments = {"room": "kitchen"}
     async with asyncio.TaskGroup() as tasks:
         pending = tasks.create_task(decorate.call(arguments))
-        await asyncio.wait_for(started.wait(), timeout=2)
+        await gate.wait_until_running(timeout=2)
         arguments["room"] = "hall"
-        resume.set()
+        gate.release()
 
     result = pending.result()
     assert not isinstance(result, InputRequiredResult)

@@ -80,7 +80,7 @@ class _Entry:
         self.stream_id = stream_id
         self.handle = handle
         # The principal that created this conversation, revalidated on every
-        # handle lookup. ``None`` when no authentication is configured, in which
+        # lookup. ``None`` when no authentication is configured, in which
         # case the handle is the sole credential.
         self.principal = principal
         self.last = last
@@ -149,7 +149,11 @@ class SessionStore:
 
     @asynccontextmanager
     async def session(self, session_id: str, *, principal: str | None = None) -> AsyncGenerator[Conversation]:
-        """Yield the conversation named by ``session_id``, holding its turn lock."""
+        """Yield this principal's conversation named by ``session_id``, holding its turn lock.
+
+        Raises:
+            UnknownConversationError: The conversation belongs to a different principal.
+        """
         entry = await self._entry(session_id, principal=principal)
         async with self._held(entry) as conversation:
             yield conversation
@@ -203,8 +207,10 @@ class SessionStore:
     async def acquire(self, session_id: str, *, principal: str | None = None) -> MemoryStream:
         """Return a stream carrying ``session_id``'s accumulated conversation.
 
-        Does not hold the turn lock — prefer :meth:`session` on the serving
-        path. ``principal`` is recorded when this call creates the conversation.
+        Does not hold the turn lock — prefer :meth:`session` on the serving path.
+
+        Raises:
+            UnknownConversationError: The conversation belongs to a different principal.
         """
         entry = await self._entry(session_id, principal=principal)
         return self._stream(entry)
@@ -243,6 +249,8 @@ class SessionStore:
                 entry = _Entry(stream_id=uuid4(), handle=handle or str(uuid4()), principal=principal, last=now)
                 self._entries[key] = entry
                 self._by_handle[entry.handle] = key
+            elif entry.principal != principal:
+                raise UnknownConversationError()
             else:
                 entry.last = now
                 self._entries.move_to_end(key)

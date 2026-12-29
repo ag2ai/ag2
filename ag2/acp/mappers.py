@@ -42,6 +42,8 @@ from ag2.events import (
     ToolErrorEvent,
     ToolResultEvent,
     ToolResultsEvent,
+    UsageEvent,
+    is_nested_tool_event,
 )
 from ag2.events.input_events import BinaryInput, BinaryType, FileIdInput, UrlInput
 from ag2.events.tool_events import BuiltinToolCallEvent, BuiltinToolResultEvent, ToolResult
@@ -152,24 +154,25 @@ def _tool_call_result(content: list[ToolCallContent] | None, status: "schema.Too
     return ToolResult(parts=parts) if parts else ToolResult(status or "")
 
 
-def map_usage(usage: schema.Usage | None) -> Usage:
-    """Map an ACP ``Usage`` onto AG2's :class:`Usage` (absent -> empty).
+def map_usage(usage: schema.Usage) -> Usage:
+    """Map the counts from a ``token_usage`` update onto AG2's :class:`Usage`.
 
-    ACP's ``inputTokens`` leaves out the cache: its ``totalTokens`` sums input,
-    output and both cache counts. ``Usage`` counts the whole input in
-    ``prompt_tokens`` (ADR 0036), so both cache counts are added to it here. A
-    reported total below the whole input plus output is not believed.
+    Since SDK 1.2, ``inputTokens`` includes the cache and ``outputTokens``
+    includes reasoning, as in ADR 0036. Only ``totalTokens`` is required.
     """
-    if usage is None:
-        return Usage()
-    prompt = usage.input_tokens + (usage.cached_read_tokens or 0) + (usage.cached_write_tokens or 0)
+    # An agent can report just the parts. Count at least those known tokens
+    # before summing calls, so cached input cannot exceed the combined input.
+    cached = (usage.cached_read_tokens or 0) + (usage.cached_write_tokens or 0)
+    prompt = max(usage.input_tokens or 0, cached) if cached else usage.input_tokens
+    thinking = usage.thought_tokens
+    completion = max(usage.output_tokens or 0, thinking) if thinking else usage.output_tokens
     return Usage(
         prompt_tokens=prompt,
-        completion_tokens=usage.output_tokens,
-        total_tokens=max(usage.total_tokens, prompt + usage.output_tokens),
+        completion_tokens=completion,
+        total_tokens=max(usage.total_tokens, (prompt or 0) + (completion or 0)),
         cache_read_input_tokens=usage.cached_read_tokens,
         cache_creation_input_tokens=usage.cached_write_tokens,
-        thinking_tokens=usage.thought_tokens,
+        thinking_tokens=thinking,
     )
 
 
@@ -178,8 +181,8 @@ def map_session_update(update: SessionUpdate) -> BaseEvent | None:
 
     Returns ``None`` for variants with no meaningful AG2 representation
     (``user_message_chunk``, ``usage_update``, ``session_info_update``,
-    ``config_option_update``, a ``markdown`` plan update). ``usage_update`` is
-    handled out-of-band by the client via :func:`map_usage`.
+    ``config_option_update``, a ``markdown`` plan update). The client collects
+    ``token_usage`` separately for the turn's model response.
 
     ``prompt_suggestions_update``, ``cursor_update``, ``subagent_update``,
     ``session_message`` and ``session_message_chunk`` also return ``None``. An
@@ -221,10 +224,8 @@ def map_session_update(update: SessionUpdate) -> BaseEvent | None:
     if isinstance(update, schema.AvailableCommandsUpdate):
         return ACPAvailableCommands(commands=[c.name for c in update.available_commands])
 
-    # ``usage_update`` is consumed out-of-band by map_usage; anything else reaching
-    # here is a session update this version has no event for — say so rather than
-    # dropping it silently, so a protocol addition is visible in a debug log.
-    if not isinstance(update, schema.UsageUpdate):
+    # Neither a session snapshot nor a turn's token counts are standalone events.
+    if not isinstance(update, schema.UsageUpdate | schema.SessionUpdateTokenUsage):
         logger.debug("no AG2 event for ACP session update %r; ignored", getattr(update, "session_update", update))
     return None
 
@@ -331,6 +332,13 @@ def event_to_session_update(event: BaseEvent, *, stream_thoughts: bool = False) 
     its text was already delivered chunk by chunk, and re-sending it would show
     the reply twice.
     """
+    # ACP has no parent provenance: a client would replay a host observation
+    # as a new conversational builtin call or result.
+    if is_nested_tool_event(event):
+        return None
+    if isinstance(event, UsageEvent):
+        return _token_usage_update(event)
+
     if isinstance(event, ModelMessageChunk):
         return schema.AgentMessageChunk(content=text_block(event.content))
 
@@ -344,6 +352,53 @@ def event_to_session_update(event: BaseEvent, *, stream_thoughts: bool = False) 
         return _tool_call_start(event)
 
     return None
+
+
+def _token_count(value: float | None) -> int | None:
+    # AG2 allows floats; ACP accepts only non-negative whole token counts.
+    if value is None or value < 0 or not float(value).is_integer():
+        return None
+    return int(value)
+
+
+def _token_usage_update(event: UsageEvent) -> schema.SessionUpdateTokenUsage | None:
+    usage = event.usage
+    prompt = _token_count(usage.prompt_tokens)
+    completion = _token_count(usage.completion_tokens)
+    total = _token_count(usage.total_tokens)
+    if total is None:
+        if prompt is None or completion is None:
+            return None  # ACP requires a total. A single part isn't enough to infer one.
+        total = prompt + completion
+
+    total = max(total, (prompt or 0) + (completion or 0))
+    # A breakdown is optional, not evidence of additional spend. Reject only
+    # the inconsistent side when its parent (or the remaining total) is known.
+    read = _token_count(usage.cache_read_input_tokens)
+    write = _token_count(usage.cache_creation_input_tokens)
+    thinking = _token_count(usage.thinking_tokens)
+    if (read or 0) + (write or 0) > (prompt if prompt is not None else total - (completion or 0)):
+        read = write = None
+    if (thinking or 0) > (completion if completion is not None else total - (prompt or 0)):
+        thinking = None
+    if prompt is None and completion is None and (read or 0) + (write or 0) + (thinking or 0) > total:
+        read = write = thinking = None  # Neither breakdown can be trusted over the other.
+
+    # ACP requires the two parts to sum to the total when both are present.
+    if prompt is not None and completion is not None and total > prompt + completion:
+        prompt = completion = None
+
+    return schema.SessionUpdateTokenUsage(
+        model=event.model,
+        usage=schema.Usage(
+            total_tokens=total,
+            input_tokens=prompt,
+            output_tokens=completion,
+            cached_read_tokens=read,
+            cached_write_tokens=write,
+            thought_tokens=thinking,
+        ),
+    )
 
 
 def _tool_call_start(event: ToolCallEvent) -> SessionUpdate:
@@ -454,6 +509,8 @@ def history_to_session_updates(events: "Sequence[BaseEvent]", *, session_id: str
             updates.append(_tool_result_update(result))
 
     for event in events:
+        if is_nested_tool_event(event):
+            continue
         if isinstance(event, ModelRequest):
             user_turns += 1
             message_id = f"{session_id}:u{user_turns}"

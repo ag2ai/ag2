@@ -4,6 +4,7 @@
 
 from collections.abc import Awaitable, Callable
 
+from a2a.plugins import PluginManager
 from a2a.server.agent_execution import AgentExecutor
 from a2a.server.cluster import TaskEventStream, VersionedTaskStore
 from a2a.server.routes.jsonrpc_routes import create_jsonrpc_routes
@@ -45,6 +46,7 @@ def build_jsonrpc_asgi(
     push_sender: PushNotificationSender | None = None,
     push_url_validator: Callable[[str], Awaitable[bool]] | None = None,
     validate_input_modes: bool = False,
+    plugins: PluginManager | None = None,
     rpc_url: str = "/",
     card_url: str = DEFAULT_AGENT_CARD_PATH,
     legacy_card_url: str | None = LEGACY_AGENT_CARD_PATH,
@@ -72,6 +74,7 @@ def build_jsonrpc_asgi(
         push_sender=push_sender,
         push_url_validator=push_url_validator,
         validate_input_modes=validate_input_modes,
+        plugins=plugins,
     )
     routes: list[BaseRoute] = list(create_jsonrpc_routes(handler, rpc_url=rpc_url))
     routes.extend(

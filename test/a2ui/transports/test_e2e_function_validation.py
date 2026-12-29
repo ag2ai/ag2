@@ -3,63 +3,43 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
-from typing import Any
 
-import httpx
 import pytest
 
 from ag2 import Agent
-from ag2.a2ui import A2UIServer, a2ui_action
-from ag2.a2ui.transports import RestTransport
-from ag2.events import ModelRequest, TextInput
+from ag2.a2ui import a2ui_action
+from ag2.a2ui._types import FunctionResponseContent, JsonObject, JsonSchema, JsonValue
+from ag2.events import ModelRequest
 from ag2.testing import TestConfig, TrackingConfig
 
+from .._helpers import post_jsonl
+from ._helpers import call_agent_function, function_server
 
-def _catalog(allowed_callers: str = "agentOnly") -> dict[str, Any]:
-    return {
-        "$id": "https://example.com/catalog.json",
-        "functions": {
-            "lookup": {
-                "type": "object",
-                "returnType": "string",
-                "allowedCallers": allowed_callers,
-                "properties": {"@call": {"const": "lookup"}},
-                "required": ["@call"],
-            },
-        },
+pytestmark = pytest.mark.asyncio
+
+_CUSTOM_ID = "https://example.com/catalog.json"
+_BASIC_ID = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
+
+
+def _catalog(*names: str, allowed_callers: str = "agentOnly") -> JsonSchema:
+    functions: JsonObject = {
+        name: {
+            "type": "object",
+            "returnType": "string",
+            "allowedCallers": allowed_callers,
+            "properties": {"@call": {"const": name}},
+            "required": ["@call"],
+        }
+        for name in names
     }
+    return {"$id": _CUSTOM_ID, "functions": functions}
 
 
-async def _post(app: A2UIServer, body: dict[str, Any]) -> list[dict[str, Any]]:
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://a2ui.test") as client:
-        response = await client.post("/a2ui", json=body)
-    assert response.status_code == 200
-    return [json.loads(line) for line in response.text.splitlines() if line]
-
-
-@pytest.mark.asyncio
 async def test_empty_function_name_receives_an_unknown_function_reply() -> None:
     tracking = TrackingConfig(TestConfig("UNEXPECTED MODEL CALL"))
-    app = A2UIServer(
-        Agent("ui", config=tracking),
-        protocol_version="v1.0",
-        transport=RestTransport(encoding="jsonl"),
-    )
-    messages = await _post(
-        app,
-        {
-            "a2ui": [
-                {
-                    "version": "1.0",
-                    "callAgentFunction": {
-                        "surfaceId": "s",
-                        "functionCallId": "fc-1",
-                        "callFunction": {"@call": "", "args": {}},
-                    },
-                }
-            ]
-        },
-    )
+    app = function_server(Agent("ui", config=tracking))
+
+    messages = await call_agent_function(app, {"@call": "", "args": {}})
 
     assert messages == [
         {
@@ -73,74 +53,46 @@ async def test_empty_function_name_receives_an_unknown_function_reply() -> None:
     assert tracking.calls == []
 
 
-@pytest.mark.asyncio
 async def test_empty_function_call_id_is_preserved_in_the_rpc_reply() -> None:
     @a2ui_action
     def lookup() -> str:
         return "found"
 
     tracking = TrackingConfig(TestConfig("UNEXPECTED MODEL CALL"))
-    app = A2UIServer(
-        Agent("ui", config=tracking),
-        actions=[lookup],
-        protocol_version="v1.0",
-        transport=RestTransport(encoding="jsonl"),
-    )
-    messages = await _post(
-        app,
-        {
-            "a2ui": [
-                {
-                    "version": "1.0",
-                    "callAgentFunction": {
-                        "surfaceId": "s",
-                        "functionCallId": "",
-                        "callFunction": {"@call": "lookup", "args": {}},
-                    },
-                }
-            ]
-        },
-    )
+    app = function_server(Agent("ui", config=tracking), lookup)
+
+    messages = await call_agent_function(app, {"@call": "lookup", "args": {}}, call_id="")
 
     assert messages == [{"version": "1.0", "agentFunctionResponse": {"functionCallId": "", "value": "found"}}]
     assert tracking.calls == []
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "result", [{"value": "Berlin"}, {"error": {"code": "FAILED", "message": "Location unavailable"}}]
+    ("result", "expected"),
+    [
+        ({"value": "Berlin"}, "Berlin"),
+        ({"error": {"code": "FAILED", "message": "Location unavailable"}}, "Location unavailable"),
+    ],
 )
-async def test_renderer_result_with_empty_call_id_reaches_the_model(result: dict[str, Any]) -> None:
+async def test_renderer_result_with_empty_call_id_reaches_the_model(result: JsonObject, expected: str) -> None:
     tracking = TrackingConfig(TestConfig("Recorded."))
-    app = A2UIServer(
-        Agent("ui", config=tracking),
-        protocol_version="v1.0",
-        transport=RestTransport(encoding="jsonl"),
-    )
-    messages = await _post(
-        app,
-        {
-            "a2ui": [
-                {
-                    "version": "1.0",
-                    "rendererFunctionResponse": {"functionCallId": "", **result},
-                }
-            ]
-        },
+    app = function_server(Agent("ui", config=tracking))
+
+    messages = await post_jsonl(
+        app, {"a2ui": [{"version": "1.0", "rendererFunctionResponse": {"functionCallId": "", **result}}]}
     )
 
     assert messages == [{"text": "Recorded."}]
-    assert len(tracking.calls) == 1
-    sent = tracking.mock.call_args.args[0]
+    [call] = tracking.calls
+    [sent] = call.messages
     assert isinstance(sent, ModelRequest)
-    prompt = " ".join(part.content for part in sent.parts if isinstance(part, TextInput))
+    prompt = " ".join(call.input_texts)
     assert "id=)" in prompt
-    assert "Berlin" in prompt or "Location unavailable" in prompt
+    assert expected in prompt
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("args", [None, ["cancel"], "cancel", 7, True])
-async def test_non_object_function_arguments_do_not_execute_handler(args: Any) -> None:
+async def test_non_object_function_arguments_do_not_execute_handler(args: JsonValue) -> None:
     calls: list[str] = []
 
     @a2ui_action
@@ -149,28 +101,9 @@ async def test_non_object_function_arguments_do_not_execute_handler(args: Any) -
         return choice
 
     tracking = TrackingConfig(TestConfig("UNEXPECTED MODEL CALL"))
-    app = A2UIServer(
-        Agent("ui", config=tracking),
-        actions=[submit],
-        protocol_version="v1.0",
-        transport=RestTransport(encoding="jsonl"),
-    )
+    app = function_server(Agent("ui", config=tracking), submit)
 
-    messages = await _post(
-        app,
-        {
-            "a2ui": [
-                {
-                    "version": "1.0",
-                    "callAgentFunction": {
-                        "surfaceId": "s",
-                        "functionCallId": "fc-1",
-                        "callFunction": {"@call": "submit", "args": args},
-                    },
-                }
-            ],
-        },
-    )
+    messages = await call_agent_function(app, {"@call": "submit", "args": args})
 
     assert calls == []
     assert tracking.calls == []
@@ -185,7 +118,6 @@ async def test_non_object_function_arguments_do_not_execute_handler(args: Any) -
     ]
 
 
-@pytest.mark.asyncio
 async def test_unknown_function_argument_does_not_execute_handler_defaults() -> None:
     calls: list[int] = []
 
@@ -194,29 +126,13 @@ async def test_unknown_function_argument_does_not_execute_handler_defaults() -> 
         calls.append(count)
         return count
 
-    app = A2UIServer(
-        Agent("ui", config=TestConfig("UNEXPECTED MODEL CALL")),
-        actions=[buy],
-        protocol_version="v1.0",
-        transport=RestTransport(encoding="jsonl"),
-    )
-    messages = await _post(
-        app,
-        {
-            "a2ui": [
-                {
-                    "version": "1.0",
-                    "callAgentFunction": {
-                        "surfaceId": "s",
-                        "functionCallId": "fc-1",
-                        "callFunction": {"@call": "buy", "args": {"coutn": 5}},
-                    },
-                }
-            ]
-        },
-    )
+    tracking = TrackingConfig(TestConfig("UNEXPECTED MODEL CALL"))
+    app = function_server(Agent("ui", config=tracking), buy)
+
+    messages = await call_agent_function(app, {"@call": "buy", "args": {"coutn": 5}})
 
     assert calls == []
+    assert tracking.calls == []
     assert messages == [
         {
             "version": "1.0",
@@ -228,83 +144,38 @@ async def test_unknown_function_argument_does_not_execute_handler_defaults() -> 
     ]
 
 
-@pytest.mark.asyncio
 async def test_function_accepting_extra_keywords_receives_them() -> None:
     @a2ui_action
-    def collect(**values: Any) -> str:
-        return values["value"]
+    def collect(**values: object) -> str:
+        value = values["value"]
+        assert isinstance(value, str)
+        return value
 
-    app = A2UIServer(
-        Agent("ui", config=TestConfig("UNEXPECTED MODEL CALL")),
-        actions=[collect],
-        protocol_version="v1.0",
-        transport=RestTransport(encoding="jsonl"),
-    )
-    messages = await _post(
-        app,
-        {
-            "a2ui": [
-                {
-                    "version": "1.0",
-                    "callAgentFunction": {
-                        "surfaceId": "s",
-                        "functionCallId": "fc-1",
-                        "callFunction": {"@call": "collect", "args": {"value": "ok"}},
-                    },
-                }
-            ]
-        },
-    )
+    tracking = TrackingConfig(TestConfig("UNEXPECTED MODEL CALL"))
+    app = function_server(Agent("ui", config=tracking), collect)
 
-    assert messages == [
-        {
-            "version": "1.0",
-            "agentFunctionResponse": {"functionCallId": "fc-1", "value": "ok"},
-        }
-    ]
+    messages = await call_agent_function(app, {"@call": "collect", "args": {"value": "ok"}})
+
+    assert messages == [{"version": "1.0", "agentFunctionResponse": {"functionCallId": "fc-1", "value": "ok"}}]
+    assert tracking.calls == []
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("include_args", [False, True])
-async def test_omitted_or_empty_function_arguments_use_handler_defaults(include_args: bool) -> None:
+@pytest.mark.parametrize("call", [{"@call": "submit"}, {"@call": "submit", "args": {}}], ids=["omitted", "empty"])
+async def test_omitted_or_empty_function_arguments_use_handler_defaults(call: JsonObject) -> None:
     @a2ui_action
     def submit(choice: str = "default") -> str:
         return choice
 
-    call: dict[str, Any] = {"@call": "submit"}
-    if include_args:
-        call["args"] = {}
-    app = A2UIServer(
-        Agent("ui", config=TestConfig("UNEXPECTED MODEL CALL")),
-        actions=[submit],
-        protocol_version="v1.0",
-        transport=RestTransport(encoding="jsonl"),
-    )
+    tracking = TrackingConfig(TestConfig("UNEXPECTED MODEL CALL"))
+    app = function_server(Agent("ui", config=tracking), submit)
 
-    messages = await _post(
-        app,
-        {
-            "a2ui": [
-                {
-                    "version": "1.0",
-                    "callAgentFunction": {"surfaceId": "s", "functionCallId": "fc-1", "callFunction": call},
-                }
-            ],
-        },
-    )
+    messages = await call_agent_function(app, call)
 
-    assert messages == [
-        {
-            "version": "1.0",
-            "agentFunctionResponse": {"functionCallId": "fc-1", "value": "default"},
-        }
-    ]
+    assert messages == [{"version": "1.0", "agentFunctionResponse": {"functionCallId": "fc-1", "value": "default"}}]
+    assert tracking.calls == []
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "catalog_id", [None, "https://example.com/catalog.json", "https://unrelated.example/catalog.json"]
-)
+@pytest.mark.parametrize("catalog_id", [None, _CUSTOM_ID, "https://unrelated.example/catalog.json"])
 async def test_function_calls_resolve_only_in_the_active_catalog(catalog_id: str | None) -> None:
     calls: list[str] = []
 
@@ -313,33 +184,19 @@ async def test_function_calls_resolve_only_in_the_active_catalog(catalog_id: str
         calls.append(choice)
         return choice
 
-    call: dict[str, Any] = {"@call": "lookup", "args": {}}
+    call: JsonObject = {"@call": "lookup", "args": {}}
     if catalog_id is not None:
         call["catalogId"] = catalog_id
     tracking = TrackingConfig(TestConfig("UNEXPECTED MODEL CALL"))
-    app = A2UIServer(
-        Agent("ui", config=tracking),
-        actions=[lookup],
-        protocol_version="v1.0",
-        custom_catalog=_catalog("rendererOrAgent"),
-        transport=RestTransport(encoding="jsonl"),
+    app = function_server(
+        Agent("ui", config=tracking), lookup, catalog=_catalog("lookup", allowed_callers="rendererOrAgent")
     )
 
-    messages = await _post(
-        app,
-        {
-            "a2ui": [
-                {
-                    "version": "1.0",
-                    "callAgentFunction": {"surfaceId": "s", "functionCallId": "fc-1", "callFunction": call},
-                }
-            ],
-        },
-    )
+    messages = await call_agent_function(app, call)
 
-    if catalog_id is None or catalog_id == "https://example.com/catalog.json":
+    if catalog_id in (None, _CUSTOM_ID):
         assert calls == ["default"]
-        expected = {"functionCallId": "fc-1", "value": "default"}
+        expected: FunctionResponseContent = {"functionCallId": "fc-1", "value": "default"}
     else:
         assert calls == []
         expected = {
@@ -350,9 +207,8 @@ async def test_function_calls_resolve_only_in_the_active_catalog(catalog_id: str
     assert tracking.calls == []
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("catalog_id", [None, 42, True, [], ["https://foreign.example/catalog.json"], {}])
-async def test_invalid_catalog_override_does_not_execute_handler(catalog_id: Any) -> None:
+async def test_invalid_catalog_override_does_not_execute_handler(catalog_id: JsonValue) -> None:
     calls: list[str] = []
 
     @a2ui_action
@@ -361,27 +217,9 @@ async def test_invalid_catalog_override_does_not_execute_handler(catalog_id: Any
         return "ok"
 
     tracking = TrackingConfig(TestConfig("UNEXPECTED MODEL CALL"))
-    app = A2UIServer(
-        Agent("ui", config=tracking),
-        actions=[lookup],
-        protocol_version="v1.0",
-        transport=RestTransport(encoding="jsonl"),
-    )
-    messages = await _post(
-        app,
-        {
-            "a2ui": [
-                {
-                    "version": "1.0",
-                    "callAgentFunction": {
-                        "surfaceId": "s",
-                        "functionCallId": "fc-1",
-                        "callFunction": {"@call": "lookup", "args": {}, "catalogId": catalog_id},
-                    },
-                }
-            ]
-        },
-    )
+    app = function_server(Agent("ui", config=tracking), lookup)
+
+    messages = await call_agent_function(app, {"@call": "lookup", "args": {}, "catalogId": catalog_id})
 
     assert calls == []
     assert tracking.calls == []
@@ -396,36 +234,29 @@ async def test_invalid_catalog_override_does_not_execute_handler(catalog_id: Any
     ]
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("message_key", ["createSurface", "updateComponents"])
 @pytest.mark.parametrize("binding", ["property", "action", "nested"])
 async def test_agent_only_bindings_trigger_a_corrective_retry(message_key: str, binding: str) -> None:
-    call = {"@call": "lookup"}
-    components: list[dict[str, Any]]
+    call: JsonObject = {"@call": "lookup"}
+    components: list[JsonObject]
     if binding == "action":
         components = [
             {"id": "root", "component": "Button", "child": "label", "action": {"functionCall": call}},
             {"id": "label", "component": "Text", "text": "Lookup"},
         ]
     else:
-        value = {"@call": "formatString", "args": {"value": call}} if binding == "nested" else call
+        value: JsonObject = {"@call": "formatString", "args": {"value": call}} if binding == "nested" else call
         components = [{"id": "root", "component": "Text", "text": value}]
     operation = {"version": "1.0", message_key: {"surfaceId": "s", "components": components}}
     tracking = TrackingConfig(TestConfig(f"<a2ui-json>{json.dumps(operation)}</a2ui-json>", "Corrected."))
-    app = A2UIServer(
-        Agent("ui", config=tracking),
-        protocol_version="v1.0",
-        custom_catalog=_catalog(),
-        transport=RestTransport(encoding="jsonl"),
-    )
+    app = function_server(Agent("ui", config=tracking), catalog=_catalog("lookup"))
 
-    messages = await _post(app, {"messages": [{"role": "user", "content": "Show lookup"}]})
+    messages = await post_jsonl(app, {"messages": [{"role": "user", "content": "Show lookup"}]})
 
     assert messages == [{"text": "Corrected."}]
     assert len(tracking.calls) == 2
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("allowed_callers", ["rendererOnly", "rendererOrAgent"])
 async def test_renderer_callable_bindings_are_emitted(allowed_callers: str) -> None:
     operation = {
@@ -436,20 +267,14 @@ async def test_renderer_callable_bindings_are_emitted(allowed_callers: str) -> N
         },
     }
     tracking = TrackingConfig(TestConfig(f"<a2ui-json>{json.dumps(operation)}</a2ui-json>"))
-    app = A2UIServer(
-        Agent("ui", config=tracking),
-        protocol_version="v1.0",
-        custom_catalog=_catalog(allowed_callers),
-        transport=RestTransport(encoding="jsonl"),
-    )
+    app = function_server(Agent("ui", config=tracking), catalog=_catalog("lookup", allowed_callers=allowed_callers))
 
-    messages = await _post(app, {"messages": [{"role": "user", "content": "Show lookup"}]})
+    messages = await post_jsonl(app, {"messages": [{"role": "user", "content": "Show lookup"}]})
 
     assert messages == [operation]
     assert len(tracking.calls) == 1
 
 
-@pytest.mark.asyncio
 async def test_agent_only_rpc_and_literal_call_objects_are_emitted() -> None:
     operations = [
         {
@@ -472,31 +297,34 @@ async def test_agent_only_rpc_and_literal_call_objects_are_emitted() -> None:
             "version": "1.0",
             "callRendererFunction": {
                 "functionCallId": "fc-1",
-                "callFunction": {"@call": "lookup", "catalogId": "https://example.com/catalog.json"},
+                "callFunction": {"@call": "lookup", "catalogId": _CUSTOM_ID},
             },
         },
     ]
     tracking = TrackingConfig(TestConfig(f"<a2ui-json>{json.dumps(operations)}</a2ui-json>"))
-    app = A2UIServer(
-        Agent("ui", config=tracking),
-        protocol_version="v1.0",
-        custom_catalog=_catalog(),
-        transport=RestTransport(encoding="jsonl"),
-    )
+    app = function_server(Agent("ui", config=tracking), catalog=_catalog("lookup"))
 
-    messages = await _post(app, {"messages": [{"role": "user", "content": "Look up"}]})
+    messages = await post_jsonl(app, {"messages": [{"role": "user", "content": "Look up"}]})
 
     assert messages == operations
     assert len(tracking.calls) == 1
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["basic_rpc", "basic_binding", "custom_rpc", "custom_binding", "unknown_rpc"])
-async def test_function_schema_and_callers_follow_the_explicit_catalog(kind: str) -> None:
-    basic_id = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
-    custom_id = "https://example.com/catalog.json"
-    catalog = {
-        "$id": custom_id,
+@pytest.mark.parametrize(
+    ("catalog_id", "binding", "retry"),
+    [
+        pytest.param(_BASIC_ID, False, True, id="basic_rpc"),
+        pytest.param(_BASIC_ID, True, False, id="basic_binding"),
+        pytest.param(_CUSTOM_ID, False, False, id="custom_rpc"),
+        pytest.param(_CUSTOM_ID, True, True, id="custom_binding"),
+        pytest.param("https://unknown.example/catalog.json", False, True, id="unknown_rpc"),
+    ],
+)
+async def test_function_schema_and_callers_follow_the_explicit_catalog(
+    catalog_id: str, binding: bool, retry: bool
+) -> None:
+    catalog: JsonSchema = {
+        "$id": _CUSTOM_ID,
         "functions": {
             "openUrl": {
                 "type": "object",
@@ -510,16 +338,13 @@ async def test_function_schema_and_callers_follow_the_explicit_catalog(kind: str
             }
         },
     }
-    selected = basic_id if kind.startswith("basic") else custom_id
-    if kind == "unknown_rpc":
-        selected = "https://unknown.example/catalog.json"
-    call = {"@call": "openUrl", "catalogId": selected, "args": {"url": "https://example.com"}}
-    if kind.endswith("binding"):
+    call = {"@call": "openUrl", "catalogId": catalog_id, "args": {"url": "https://example.com"}}
+    if binding:
         operation = {
             "version": "1.0",
             "createSurface": {
                 "surfaceId": "s",
-                "catalogId": custom_id,
+                "catalogId": _CUSTOM_ID,
                 "components": [
                     {"id": "root", "component": "Button", "child": "label", "action": {"functionCall": call}},
                     {"id": "label", "component": "Text", "text": "Open"},
@@ -529,68 +354,44 @@ async def test_function_schema_and_callers_follow_the_explicit_catalog(kind: str
     else:
         operation = {"version": "1.0", "callRendererFunction": {"functionCallId": "fc-1", "callFunction": call}}
     tracking = TrackingConfig(TestConfig(f"<a2ui-json>{json.dumps(operation)}</a2ui-json>", "Corrected."))
-    app = A2UIServer(
-        Agent("ui", config=tracking),
-        protocol_version="v1.0",
-        custom_catalog=catalog,
-        transport=RestTransport(encoding="jsonl"),
-    )
+    app = function_server(Agent("ui", config=tracking), catalog=catalog)
 
-    messages = await _post(app, {"messages": [{"role": "user", "content": "Open the page"}]})
+    messages = await post_jsonl(app, {"messages": [{"role": "user", "content": "Open the page"}]})
 
-    if kind in ("basic_binding", "custom_rpc"):
-        assert messages == [operation]
-        assert len(tracking.calls) == 1
-    else:
+    if retry:
         assert messages == [{"text": "Corrected."}]
         assert len(tracking.calls) == 2
+    else:
+        assert messages == [operation]
+        assert len(tracking.calls) == 1
 
 
-@pytest.mark.asyncio
 async def test_identical_renderer_call_ids_do_not_mix_function_names_between_clients() -> None:
-    catalog = _catalog()
-    catalog["functions"]["otherLookup"] = {
-        "type": "object",
-        "returnType": "string",
-        "allowedCallers": "agentOnly",
-        "properties": {"@call": {"const": "otherLookup"}},
-        "required": ["@call"],
-    }
-    agent = Agent("ui", config=TestConfig("unused"))
-    app = A2UIServer(
-        agent,
-        protocol_version="v1.0",
-        custom_catalog=catalog,
-        transport=RestTransport(encoding="jsonl"),
-    )
-    for name in ("lookup", "otherLookup"):
-        operation = {
+    operations = [
+        {
             "version": "1.0",
             "callRendererFunction": {
                 "functionCallId": "fc-1",
-                "callFunction": {"@call": name, "catalogId": catalog["$id"]},
+                "callFunction": {"@call": name, "catalogId": _CUSTOM_ID},
             },
         }
-        agent.config = TestConfig(f"<a2ui-json>{json.dumps(operation)}</a2ui-json>")
-        await _post(app, {"messages": [{"role": "user", "content": "Look up"}]})
-    tracking = TrackingConfig(TestConfig("Recorded."))
-    agent.config = tracking
+        for name in ("lookup", "otherLookup")
+    ]
+    replies = [f"<a2ui-json>{json.dumps(operation)}</a2ui-json>" for operation in operations]
+    tracking = TrackingConfig(TestConfig(*replies, "Recorded.", persistent=True))
+    app = function_server(Agent("ui", config=tracking), catalog=_catalog("lookup", "otherLookup"))
+    for operation in operations:
+        messages = await post_jsonl(app, {"messages": [{"role": "user", "content": "Look up"}]})
+        assert messages == [operation]
 
-    await _post(
-        app,
-        {
-            "a2ui": [
-                {
-                    "version": "1.0",
-                    "rendererFunctionResponse": {"functionCallId": "fc-1", "value": 23},
-                }
-            ]
-        },
+    await post_jsonl(
+        app, {"a2ui": [{"version": "1.0", "rendererFunctionResponse": {"functionCallId": "fc-1", "value": 23}}]}
     )
 
-    sent = tracking.mock.call_args.args[0]
+    [_, _, call] = tracking.calls
+    [sent] = call.messages
     assert isinstance(sent, ModelRequest)
-    text = " ".join(part.content for part in sent.parts if isinstance(part, TextInput))
+    text = " ".join(call.input_texts)
     assert "fc-1" in text
     assert "23" in text
     assert "function=otherLookup" not in text

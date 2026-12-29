@@ -15,7 +15,7 @@ from ag2.ag_ui import UNSUPPORTED_PROTOCOL_VERSION, AGUIStream
 from ag2.events import BaseEvent, ClientToolCallEvent, ToolCallEvent
 from ag2.middleware import BaseMiddleware, Middleware, ToolExecution, ToolResultType
 from ag2.observers import observer
-from ag2.testing import TestConfig
+from ag2.testing import Gate, TestConfig
 from test.ag_ui.harness import every, only, outcome_of, sole_interrupt, types_of, weather_tool
 from test.ag_ui.serving import QUESTION, answer, app_for, ask_once, asking_agent, post_run, run_body
 
@@ -50,29 +50,30 @@ async def test_a_resuming_run_declares_the_version_too() -> None:
 
 
 class _HoldsClientCalls(BaseMiddleware):
-    """Holds each client tool call until `release` is set."""
+    """Holds each client tool call until the gate opens."""
 
-    def __init__(self, event: BaseEvent, context: Context, release: asyncio.Event) -> None:
+    def __init__(self, event: BaseEvent, context: Context, gate: Gate) -> None:
         super().__init__(event, context)
-        self.release = release
+        self.gate = gate
 
     async def on_tool_execution(
         self, call_next: ToolExecution, event: ToolCallEvent, context: Context
     ) -> ToolResultType:
         if event.name == "get_weather":
-            await self.release.wait()
+            await self.gate.pause()
         return await call_next(event, context)
 
 
 async def test_a_client_call_made_while_the_question_waited_is_pending_on_the_resumed_run() -> None:
-    release, made = asyncio.Event(), asyncio.Event()
+    gate = Gate()
+    made = asyncio.Event()
     agent = Agent(
         "test_agent",
         config=TestConfig([
             ToolCallEvent(name="ask_human", arguments="{}"),
             ToolCallEvent(name="get_weather", arguments='{"location":"Paris"}'),
         ]),
-        middleware=[Middleware(_HoldsClientCalls, release=release)],
+        middleware=[Middleware(_HoldsClientCalls, gate=gate)],
         observers=[observer(ClientToolCallEvent, lambda _event: made.set(), sync_to_thread=False)],
     )
 
@@ -85,7 +86,8 @@ async def test_a_client_call_made_while_the_question_waited_is_pending_on_the_re
     tools = [weather_tool().model_dump(by_alias=True)]
 
     first = await post_run(app, {**run_body(thread_id="t1", run_id="r1"), "tools": tools})
-    release.set()
+    await gate.wait_until_running()
+    gate.release()
     await made.wait()
     resume = run_body(thread_id="t1", run_id="r2", text=None, resume=answer(sole_interrupt(first), "blue"))
     second = await post_run(app, {**resume, "tools": tools})

@@ -4,4 +4,4 @@
 
 import pytest
 
-boxd = pytest.importorskip("boxd")
+pytest.importorskip("boxd")

@@ -10,6 +10,7 @@ from typing import Any, Self
 
 import pytest
 
+from ag2 import Agent
 from ag2.annotations import Context
 from ag2.config import LLMClient, ModelConfig, ModelProvider
 from ag2.context import ConversationContext
@@ -18,6 +19,7 @@ from ag2.events import (
     AudioPlaybackCompletedEvent,
     AudioPlaybackStartedEvent,
     BaseEvent,
+    ClientToolHandoff,
     ModelMessage,
     ModelMessageChunk,
     ModelRequest,
@@ -28,14 +30,18 @@ from ag2.events import (
     TextInput,
     ToolCallEvent,
     ToolCallsEvent,
+    ToolResultEvent,
+    ToolResultsEvent,
     TranscriptionCompletedEvent,
     Usage,
 )
 from ag2.live import CascadeConfig, LiveAgent, SilenceTurnDetector
 from ag2.live.stt import STTConfig, VoiceInput
 from ag2.stream import MemoryStream
-from ag2.testing import TestConfig
+from ag2.testing import Gate, TestConfig, TrackingConfig
 from ag2.tools import tool
+from ag2.tools.executor import nested_dispatch
+from ag2.tools.types import ClientTool
 
 SAMPLE_RATE = 24000
 
@@ -63,6 +69,14 @@ async def speak_one_turn(context: ConversationContext) -> None:
         await context.send(RecordedAudioEvent(pcm(0.1, 6000)))
     for _ in range(4):
         await context.send(RecordedAudioEvent(pcm(0.1, 0)))
+
+
+async def start_streaming_reply(context: ConversationContext, gate: Gate) -> None:
+    """Wait until the model is paused and the first audio has actually arrived."""
+    async with context.stream.get(SynthesizedAudioEvent) as audio:
+        await speak_one_turn(context)
+        await gate.wait_until_running(timeout=1)
+        await asyncio.wait_for(audio, timeout=1)
 
 
 class FakeSTT(STTConfig):
@@ -99,6 +113,7 @@ class FakeTextStreamingTTS(FakeTTS):
         super().__init__()
         self.replies: list[list[str]] = []
         self.closed = 0
+        self.reply_closed = asyncio.Event()
 
     async def stream_text(self, text: AsyncIterator[str]) -> AsyncIterator[bytes]:
         pieces: list[str] = []
@@ -109,6 +124,20 @@ class FakeTextStreamingTTS(FakeTTS):
                 yield f"audio:{piece}".encode()
         finally:
             self.closed += 1
+            self.reply_closed.set()
+
+
+class SlowClosingTTS(FakeTextStreamingTTS):
+    def __init__(self) -> None:
+        super().__init__()
+        self.closing = Gate()
+
+    async def stream_text(self, text: AsyncIterator[str]) -> AsyncIterator[bytes]:
+        try:
+            async for chunk in super().stream_text(text):
+                yield chunk
+        finally:
+            await self.closing.pause()
 
 
 class RecordingConfig(ModelConfig):
@@ -337,28 +366,16 @@ class TestCascadeSession:
 
     async def test_barge_in_closes_the_reply_being_streamed(self) -> None:
         stt, tts = FakeSTT(), FakeTextStreamingTTS()
-        started = asyncio.Event()
-
-        class StallingConfig(ChunkingConfig):
-            def create(self) -> LLMClient:
-                async def client(messages: Sequence[BaseEvent], context: Context, **kwargs: Any) -> ModelResponse:
-                    await context.send(ModelMessageChunk("Let me "))
-                    started.set()
-                    await asyncio.sleep(10)  # outlives the barge-in
-                    raise AssertionError("an interrupted turn must not finish")
-
-                return client  # type: ignore[return-value]
-
+        gate = Gate()
+        model = TestConfig(ModelMessageChunk("Let me "), gate, "unreachable")
         context = ConversationContext(stream=MemoryStream())
 
-        config = cascade(StallingConfig(), stt, tts, barge_in=True)
+        config = cascade(model, stt, tts, barge_in=True)
         async with config.session(context, serializer=None):  # type: ignore[arg-type]
-            await speak_one_turn(context)
-            await asyncio.wait_for(started.wait(), timeout=1)
-            await asyncio.sleep(0.01)
-
+            await start_streaming_reply(context, gate)
             await context.send(RecordedAudioEvent(pcm(0.1, 6000)))
-            await asyncio.sleep(0.05)
+            await asyncio.wait_for(tts.reply_closed.wait(), timeout=1)
+            assert gate.cancelled
 
         assert tts.replies == [["Let me "]]
         assert tts.closed == 1
@@ -367,58 +384,35 @@ class TestCascadeSession:
         """A realtime connection can take seconds to close: the user's next
         utterance must still be heard, and the abandoned reply's cancellation
         must not reach whoever is sending the microphone audio."""
-        stt = FakeSTT()
-        started = asyncio.Event()
-
-        class SlowClosingTTS(FakeTextStreamingTTS):
-            async def stream_text(self, text: AsyncIterator[str]) -> AsyncIterator[bytes]:
-                try:
-                    async for chunk in super().stream_text(text):
-                        yield chunk
-                finally:
-                    await asyncio.sleep(10)  # the server is slow to finish the closing handshake
-
-        class StallingConfig(ChunkingConfig):
-            def create(self) -> LLMClient:
-                async def client(messages: Sequence[BaseEvent], context: Context, **kwargs: Any) -> ModelResponse:
-                    await context.send(ModelMessageChunk("Let me "))
-                    started.set()
-                    await asyncio.sleep(10)  # outlives the barge-in
-                    raise AssertionError("an interrupted turn must not finish")
-
-                return client  # type: ignore[return-value]
-
+        stt, tts = FakeSTT(), SlowClosingTTS()
+        gate = Gate()
+        model = TestConfig(ModelMessageChunk("Let me "), gate, "unreachable")
         context = ConversationContext(stream=MemoryStream())
 
-        config = cascade(StallingConfig(), stt, SlowClosingTTS(), barge_in=True)
+        config = cascade(model, stt, tts, barge_in=True)
         async with config.session(context, serializer=None):  # type: ignore[arg-type]
-            await speak_one_turn(context)
-            await asyncio.wait_for(started.wait(), timeout=1)
-            await asyncio.sleep(0.01)
-
-            await asyncio.wait_for(speak_one_turn(context), timeout=1)
-            await asyncio.sleep(0.05)
-
-            assert len(stt.calls) == 2
+            await start_streaming_reply(context, gate)
+            try:
+                async with context.stream.get(TranscriptionCompletedEvent) as second:
+                    await asyncio.wait_for(speak_one_turn(context), timeout=1)
+                    await tts.closing.wait_until_running(timeout=1)
+                    await asyncio.wait_for(second, timeout=1)
+                assert len(stt.calls) == 2
+            finally:
+                tts.closing.release()
 
     async def test_model_failure_closes_the_reply_being_streamed(self) -> None:
         stt, tts = FakeSTT(), FakeTextStreamingTTS()
 
-        class FailingConfig(ChunkingConfig):
-            def create(self) -> LLMClient:
-                async def client(messages: Sequence[BaseEvent], context: Context, **kwargs: Any) -> ModelResponse:
-                    await context.send(ModelMessageChunk("Let me "))
-                    await asyncio.sleep(0.01)  # lets the reply's request open first
-                    raise ConnectionError("model stream broke")
-
-                return client  # type: ignore[return-value]
-
+        gate = Gate()
+        model = TestConfig(ModelMessageChunk("Let me "), gate, ConnectionError("model stream broke"))
         context = ConversationContext(stream=MemoryStream())
 
-        config = cascade(FailingConfig(), stt, tts)
+        config = cascade(model, stt, tts)
         async with config.session(context, serializer=None):  # type: ignore[arg-type]
-            await speak_one_turn(context)
-            await asyncio.sleep(0.05)
+            await start_streaming_reply(context, gate)
+            gate.release()
+            await asyncio.wait_for(tts.reply_closed.wait(), timeout=1)
 
         assert tts.replies == [["Let me "]]
         assert tts.closed == 1
@@ -455,27 +449,17 @@ class TestBargeIn:
         """Talking over a reply cancels it and tells the player to drop audio
         it has already queued."""
         stt, tts = FakeSTT(), FakeTTS()
-        started = asyncio.Event()
-
-        class SlowConfig(ChunkingConfig):
-            def create(self) -> LLMClient:
-                async def client(messages: Sequence[BaseEvent], context: Context, **kwargs: Any) -> ModelResponse:
-                    started.set()
-                    await asyncio.sleep(10)  # outlives the barge-in
-                    raise AssertionError("an interrupted turn must not finish")
-
-                return client  # type: ignore[return-value]
-
+        gate = Gate()
         context = ConversationContext(stream=MemoryStream())
         interrupts: list[AudioInterruptedEvent] = []
         context.stream.where(AudioInterruptedEvent).subscribe(
             lambda e: interrupts.append(e),  # type: ignore[arg-type,return-value]
         )
 
-        config = cascade(SlowConfig(), stt, tts, barge_in=True)
+        config = cascade(TestConfig(gate, "unreachable"), stt, tts, barge_in=True)
         async with config.session(context, serializer=None):  # type: ignore[arg-type]
             await speak_one_turn(context)
-            await asyncio.wait_for(started.wait(), timeout=1)
+            await gate.wait_until_running(timeout=1)
 
             # A second utterance begins while the model is still thinking.
             await context.send(RecordedAudioEvent(pcm(0.1, 6000)))
@@ -550,6 +534,89 @@ class TestHalfDuplex:
 
 @pytest.mark.asyncio
 class TestLiveAgentIntegration:
+    async def test_nested_calls_stay_out_of_model_inputs(self) -> None:
+        @tool
+        def lookup(key: str) -> str:
+            return f"private {key}"
+
+        @tool
+        async def report(context: Context) -> str:
+            async with nested_dispatch(context, allowed=[lookup]) as dispatch:
+                row = await dispatch("lookup", {"key": "argument"})
+            assert row.result.parts == [TextInput("private argument")]
+            return "public"
+
+        outer = ToolCallEvent("report")
+        model = TrackingConfig(TestConfig(outer, "done"))
+        agent = LiveAgent("voice", config=cascade(model, FakeSTT(), FakeTTS()), tools=[lookup, report])
+        async with agent.run() as context, context.stream.get(SynthesizedAudioEvent) as spoken:
+            await speak_one_turn(context)
+            await asyncio.wait_for(spoken, timeout=1)
+
+        _, second = model.calls
+        assert [e for e in second.messages if isinstance(e, (ToolCallEvent, ToolResultEvent))] == [
+            outer,
+            ToolResultEvent.from_call(outer, "public"),
+        ]
+
+    async def test_nested_delegation_is_observed_but_not_replayed_to_the_cascade(self) -> None:
+        delegate = Agent("research", config=TestConfig("private-result")).as_tool(description="Research")
+
+        @tool
+        async def report(context: Context) -> str:
+            async with nested_dispatch(context, allowed=[delegate]) as dispatch:
+                await dispatch(delegate.name, {"objective": "private-objective"})
+            return "public"
+
+        model = TrackingConfig(TestConfig(ToolCallEvent("report"), "done"))
+        agent = LiveAgent("voice", config=cascade(model, FakeSTT(), FakeTTS()), tools=[delegate, report])
+        async with agent.run() as context, context.stream.get(SynthesizedAudioEvent) as spoken:
+            await speak_one_turn(context)
+            await asyncio.wait_for(spoken, timeout=2)
+        _, second = model.calls
+        history = str([event.to_dict() for event in await context.stream.history.get_events()])
+        assert "private-result" in history and "private-objective" in history
+        sent = str([event.to_dict() for event in second.messages])
+        assert "public" in sent and "private-" not in sent
+
+    async def test_next_utterance_replays_mixed_tool_batch_without_handoff(self) -> None:
+        @tool(name="local")
+        def local_tool() -> str:
+            return "amber"
+
+        local = ToolCallEvent(name="local")
+        remote = ToolCallEvent(name="remote")
+        response = ModelResponse(tool_calls=ToolCallsEvent([local, remote]))
+        local_result = ToolResultsEvent([ToolResultEvent.from_call(local, "amber")])
+        remote_result = ToolResultsEvent([ToolResultEvent.from_call(remote, "indigo")])
+        client_tool = ClientTool({"function": {"name": "remote", "description": "Remote tool", "parameters": {}}})
+        model = TrackingConfig(TestConfig(response, "Done."))
+        stream = MemoryStream(persist_all=True)
+        agent = LiveAgent(
+            "voice",
+            config=cascade(model, FakeSTT(), FakeTTS()),
+            tools=[local_tool, client_tool],
+            stream=stream,
+        )
+
+        async with agent.run() as context:
+            async with stream.get(ClientToolHandoff) as handoff:
+                await speak_one_turn(context)
+                await asyncio.wait_for(handoff, timeout=1)
+
+            assert len(model.calls) == 1
+            await context.send(remote_result)
+            async with stream.get(ModelResponse) as next_response:
+                await speak_one_turn(context)
+                await asyncio.wait_for(next_response, timeout=1)
+
+        _, second_call = model.calls
+        assert [event for event in second_call.messages if isinstance(event, (ModelResponse, ToolResultsEvent))] == [
+            response,
+            local_result,
+            remote_result,
+        ]
+
     async def test_tool_call_round_trip(self) -> None:
         """Tool calls run through the executor `LiveAgent` registered, and the
         result feeds a second model call whose answer is spoken."""

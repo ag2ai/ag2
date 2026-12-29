@@ -2,111 +2,114 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import AsyncGenerator
-from unittest.mock import AsyncMock, patch
-
 import pytest
-from dashscope import AioMultiModalConversation
-from dashscope.api_entities.dashscope_response import DashScopeAPIResponse, MultiModalConversationResponse
-from fast_depends.pydantic import PydanticSerializer
 
-from ag2.config import DashScopeConfig
-from ag2.config.dashscope import DashScopeClient
-from ag2.context import ConversationContext
-from ag2.events import ModelRequest, Usage
-from ag2.stream import MemoryStream
+from ag2 import Context
+from ag2.config import DashScopeConfig, ModelProvider
+from ag2.config.dashscope.mappers import normalize_usage
+from ag2.events import ModelMessage, ModelResponse, MultipartModelMessage, Usage
+from test.config.dashscope._helpers import ask, payload, serve
 
 
-def test_copy_without_overrides_returns_new_equal_instance() -> None:
-    config = DashScopeConfig(model="qwen-plus", temperature=0.2, streaming=True)
+class TestDashScopeConfig:
+    def test_defaults(self) -> None:
+        config = DashScopeConfig(model="qwen-plus")
 
-    copied = config.copy()
+        assert config.provider is ModelProvider.DASHSCOPE
+        assert config.base_url == "https://dashscope-intl.aliyuncs.com/api/v1"
+        assert config.api_key is None
+        assert config.streaming is False
 
-    assert copied == config
-    assert copied is not config
+    def test_copy_without_overrides_returns_new_equal_instance(self) -> None:
+        config = DashScopeConfig(model="qwen-plus", temperature=0.2, streaming=True)
 
+        copied = config.copy()
 
-def test_copy_applies_overrides_without_mutating_original() -> None:
-    config = DashScopeConfig(model="qwen-plus", temperature=0.2, streaming=False)
+        assert copied == config
+        assert copied is not config
 
-    copied = config.copy(model="qwen-max", temperature=0.8, streaming=True)
+    def test_copy_applies_overrides_without_mutating_original(self) -> None:
+        config = DashScopeConfig(model="qwen-plus", temperature=0.2, seed=7)
 
-    assert copied.model == "qwen-max"
-    assert copied.temperature == 0.8
-    assert copied.streaming is True
+        copied = config.copy(model="qwen-max", temperature=0.8, streaming=True)
 
-    assert config.model == "qwen-plus"
-    assert config.temperature == 0.2
-    assert config.streaming is False
-
-
-def test_create_returns_dashscope_client() -> None:
-    config = DashScopeConfig(model="qwen-plus", api_key="test-key")
-    client = config.create()
-
-    assert isinstance(client, DashScopeClient)
-
-
-def test_defaults() -> None:
-    config = DashScopeConfig(model="qwen-plus")
-    assert config.base_url == "https://dashscope-intl.aliyuncs.com/api/v1"
-    assert config.api_key is None
-    assert config.streaming is False
-    assert config.temperature is None
-    assert config.max_tokens is None
-
-
-def test_base_url_can_be_overridden() -> None:
-    config = DashScopeConfig(model="qwen-plus", base_url="https://dashscope.aliyuncs.com/api/v1")
-    assert config.base_url == "https://dashscope.aliyuncs.com/api/v1"
-
-
-async def _stream_response(
-    response: MultiModalConversationResponse,
-) -> AsyncGenerator[MultiModalConversationResponse]:
-    yield response
+        assert copied == DashScopeConfig(model="qwen-max", temperature=0.8, streaming=True, seed=7)
+        assert config == DashScopeConfig(model="qwen-plus", temperature=0.2, seed=7)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
-@pytest.mark.parametrize(
-    ("reported_total", "expected_total"),
-    [
-        pytest.param(None, 1326, id="missing-total"),
-        pytest.param(0, 1326, id="zero-total"),
-        pytest.param(1300, 1326, id="undersized-total"),
-        pytest.param(1500, 1500, id="larger-total"),
-    ],
-)
-async def test_usage_total_is_at_least_input_plus_output(
-    streaming: bool, reported_total: int | None, expected_total: int
-) -> None:
-    usage = {"input_tokens": 1271, "output_tokens": 55, "image_tokens": 1247}
-    if reported_total is not None:
-        usage["total_tokens"] = reported_total
+class TestDashScopeClient:
+    async def test_generation_options(self, context: Context, streaming: bool) -> None:
+        context.prompt = ["Be concise.", "Answer in English."]
+        async with serve(payload("A dog."), streaming=streaming) as server:
+            config = server.config("qwen-plus").copy(
+                temperature=0.0,
+                top_p=0.7,
+                max_tokens=50,
+                stop=["END", "STOP"],
+                seed=42,
+                frequency_penalty=0.1,
+                presence_penalty=0.2,
+            )
+            result = await ask(config, context)
 
-    raw_response = DashScopeAPIResponse(
-        status_code=200,
-        request_id="r",
-        code="",
-        message="",
-        output={
-            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": [{"text": "A dog."}]}}]
-        },
-        usage=usage,
+        assert server.requests == [
+            {
+                "model": "qwen-plus",
+                "input": {
+                    "messages": [
+                        {"role": "system", "content": "Be concise."},
+                        {"role": "system", "content": "Answer in English."},
+                        {"role": "user", "content": "Describe"},
+                    ]
+                },
+                "parameters": {
+                    "result_format": "message",
+                    "temperature": 0.0,
+                    "top_p": 0.7,
+                    "max_tokens": 50,
+                    "stop": ["END", "STOP"],
+                    "seed": 42,
+                    "frequency_penalty": 0.1,
+                    "presence_penalty": 0.2,
+                    **({"incremental_output": True} if streaming else {}),
+                },
+            }
+        ]
+        assert result.message == ModelMessage("A dog.")
+        assert (result.model, result.provider, result.finish_reason) == ("qwen-plus", "dashscope", "stop")
+
+    @pytest.mark.parametrize(
+        ("reported_total", "expected_total"),
+        [
+            pytest.param(None, 1326, id="missing-total"),
+            pytest.param(0, 1326, id="zero-total"),
+            pytest.param(1300, 1326, id="undersized-total"),
+            pytest.param(1500, 1500, id="larger-total"),
+        ],
     )
-    response = MultiModalConversationResponse.from_api_response(raw_response)
-    client = DashScopeConfig(model="qwen-vl-max", api_key="k", streaming=streaming).create()
-    context = ConversationContext(stream=MemoryStream())
-    sdk_result = _stream_response(response) if streaming else response
+    async def test_usage_total_is_at_least_input_plus_output(
+        self, context: Context, streaming: bool, reported_total: int | None, expected_total: int
+    ) -> None:
+        usage = {"input_tokens": 1271, "output_tokens": 55, "image_tokens": 1247}
+        if reported_total is not None:
+            usage["total_tokens"] = reported_total
 
-    with patch.object(AioMultiModalConversation, "call", AsyncMock(return_value=sdk_result)):
-        result = await client(
-            [ModelRequest.ensure_request(["describe"])],
-            context,
-            tools=(),
-            response_schema=None,
-            serializer=PydanticSerializer(),
+        async with serve(payload([{"text": "A dog."}], usage=usage), streaming=streaming) as server:
+            result = await ask(server.config(), context)
+
+        assert result == ModelResponse(
+            ModelMessage("A dog.") if streaming else MultipartModelMessage(["A dog."]),
+            usage=Usage(prompt_tokens=1271, completion_tokens=55, total_tokens=expected_total),
         )
 
-    assert result.usage == Usage(prompt_tokens=1271, completion_tokens=55, total_tokens=expected_total)
+    async def test_provider_error(self, context: Context, streaming: bool) -> None:
+        error: dict[str, object] = {"request_id": "offline", "code": "InvalidParameter", "message": "invalid input"}
+        async with serve(error, streaming=streaming, status=400) as server:
+            with pytest.raises(RuntimeError, match="DashScope error: InvalidParameter - invalid input"):
+                await ask(server.config(), context)
+
+
+def test_missing_usage_is_unknown() -> None:
+    assert normalize_usage(None) == Usage()

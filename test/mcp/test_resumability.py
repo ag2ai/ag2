@@ -24,12 +24,13 @@ from mcp.server.streamable_http import EventCallback, EventId, EventMessage, Eve
 from mcp.types import JSONRPCMessage
 
 from ag2 import Agent
+from ag2.events import ModelMessageChunk
 from ag2.mcp import MCPServer, TransportConfig
+from ag2.testing import Gate, TestConfig
 from test._serving import serving
 
-from ._helpers import JSON_HEADERS, ChunkConfig, initialize_request
+from ._helpers import open_handshake_session
 
-_HEADERS = {**JSON_HEADERS, "MCP-Protocol-Version": "2025-06-18"}
 _ENDPOINT = "/mcp"
 
 _CALL = {
@@ -67,31 +68,20 @@ class RecordingEventStore(EventStore):
         return stream_id
 
 
-async def _handshake(client: httpx.AsyncClient) -> dict[str, str]:
-    """Open an MCP session, returning the headers every later request carries."""
-    opened = await client.post(_ENDPOINT, headers=_HEADERS, json=initialize_request(version="2025-06-18"))
-    assert opened.status_code == 200, opened.text
-    headers = {**_HEADERS, "mcp-session-id": opened.headers["mcp-session-id"]}
-    await client.post(_ENDPOINT, headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
-    return headers
-
-
-async def _progress_until_dropped(client: httpx.AsyncClient, headers: dict[str, str]) -> tuple[str, str]:
+async def _first_progress(stream: httpx.Response) -> tuple[str, str]:
     """Read one progress notification off the server's stream, then walk away.
 
     Returns what arrived and the id of the event that carried it — the
     ``Last-Event-ID`` a reconnecting client presents.
     """
-    async with client.stream("GET", _ENDPOINT, headers=headers) as stream:
-        assert stream.status_code == 200
-        event_id = None
-        async for line in stream.aiter_lines():
-            if line.startswith("id: "):
-                event_id = line.removeprefix("id: ")
-            elif line.startswith("data: ") and event_id is not None:
-                message = json.loads(line.removeprefix("data: "))
-                if message.get("method") == "notifications/progress":
-                    return message["params"]["message"], event_id
+    event_id = None
+    async for line in stream.aiter_lines():
+        if line.startswith("id: "):
+            event_id = line.removeprefix("id: ")
+        elif line.startswith("data: ") and event_id is not None:
+            message = json.loads(line.removeprefix("data: "))
+            if message.get("method") == "notifications/progress":
+                return message["params"]["message"], event_id
     raise AssertionError("the stream ended without a resumable progress notification")
 
 
@@ -123,15 +113,32 @@ async def test_a_dropped_stream_resumes_and_receives_what_it_missed() -> None:
     connection, and the server issues the other two with nobody listening.
     Reconnecting with a ``Last-Event-ID`` is what gets them delivered.
     """
-    agent = Agent("streamer", config=ChunkConfig("one ", "two ", "three ", pause=0.6))
+    gate = Gate()
+    agent = Agent(
+        "streamer",
+        config=TestConfig(
+            ModelMessageChunk("one "),
+            gate,
+            ModelMessageChunk("two "),
+            ModelMessageChunk("three "),
+            "one two three ",
+        ),
+    )
+
     app = MCPServer(agent, transport=TransportConfig(event_store=RecordingEventStore()))
 
     async with serving(app) as base_url, httpx.AsyncClient(base_url=base_url, timeout=15.0) as client:
-        headers = await _handshake(client)
-        call = asyncio.create_task(client.post(_ENDPOINT, headers=headers, json=_CALL))
-
-        before_drop, last_event_id = await _progress_until_dropped(client, headers)
-        answered = await call
+        headers = await open_handshake_session(client, version="2025-06-18")
+        async with asyncio.TaskGroup() as tasks:
+            try:
+                async with client.stream("GET", _ENDPOINT, headers=headers) as stream:
+                    assert stream.status_code == 200
+                    call = tasks.create_task(client.post(_ENDPOINT, headers=headers, json=_CALL))
+                    before_drop, last_event_id = await _first_progress(stream)
+                    await gate.wait_until_running()
+            finally:
+                gate.release()
+        answered = call.result()
         after_resume = await _progress_after(client, {**headers, "Last-Event-ID": last_event_id}, expected=2)
 
     assert answered.status_code == 200

@@ -90,6 +90,10 @@ ATTR_NET_AUDIENCE = "ag2.network.audience"
 # ``RESUME_SOURCE_TENANT`` / ``RESUME_SOURCE_OBSERVED`` from
 # ``ag2.network.hub.audit`` so the span value matches the audit record.
 ATTR_AGENT_ID = "ag2.agent.id"
+# Additional telemetry layers can record the same invocation in another exporter.
+ATTR_OUTER_TURN_SPAN_ID = "ag2.turn.outer_span_id"
+# The worker's own delegation path, independent of the exporter's span hierarchy.
+ATTR_DELEGATION_PATH = "ag2.delegation.path"
 ATTR_AGENT_CAPABILITY = "ag2.agent.capability"
 ATTR_AGENT_OUTCOME = "ag2.agent.outcome"
 ATTR_AGENT_RESUME_SOURCE = "ag2.agent.resume_source"
@@ -106,15 +110,31 @@ ATTR_EXPECTATION_VIOLATORS = "ag2.expectation.violators"
 ATTR_INBOX_PENDING = "ag2.inbox.pending"
 ATTR_INBOX_CAP = "ag2.inbox.cap"
 
-# ── Usage capture (``ag2.usage.*``) ──────────────────────────────────────────
+# ── Usage capture ─────────────────────────────────────────────────────────────
+# Both LLM and usage spans carry these counts. Readers prefer the first key
+# and keep accepting aliases for archived traces. Writers emit the aliases
+# for one release so existing dashboards can migrate to GenAI v0.1.0.
+ATTR_USAGE_INPUT = "gen_ai.usage.input_tokens"
+ATTR_USAGE_OUTPUT = "gen_ai.usage.output_tokens"
+USAGE_CACHE_WRITE_KEYS = (
+    "gen_ai.usage.cache_write.input_tokens",
+    "gen_ai.usage.cache_creation.input_tokens",  # Earlier OTel Python conventions
+    "gen_ai.usage.cache_creation_input_tokens",  # Original AG2 spelling
+)
+USAGE_EXTENDED_CACHE_WRITE_KEYS = (
+    "ag2.usage.cache_creation_extended_input_tokens",
+    "gen_ai.usage.cache_creation_extended_input_tokens",
+)
+USAGE_CACHE_READ_KEYS = ("gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_read_input_tokens")
+USAGE_REASONING_KEYS = ("gen_ai.usage.reasoning.output_tokens", "gen_ai.usage.thinking_tokens")
+
 # ``UsageEvent`` — the framework's accounting record — carried onto its own
-# span by ``TelemetryMiddleware`` and read back by the eval reconstructor. The
-# token counts themselves reuse the OTel ``gen_ai.usage.*`` keys; only the
-# attribution that has no gen_ai equivalent lives under ``ag2.usage.*``.
+# span by ``TelemetryMiddleware`` and read back by the eval reconstructor.
 #
 # This span is the only route by which spend that never becomes an LLM span —
 # a sub-task rollup, history compaction, memory aggregation, a live session —
 # reaches a trace.
+ATTR_USAGE_EVENT_ID = "ag2.usage.event_id"
 ATTR_USAGE_KIND = "ag2.usage.kind"  # "model_call" / "subtask" / "compaction" / "aggregation"
 ATTR_USAGE_LABEL = "ag2.usage.label"  # attribution, e.g. the worker's name on a subtask rollup
 ATTR_USAGE_TOTAL = "ag2.usage.total_tokens"  # provider-reported total; gen_ai semconv has no key for it
@@ -125,10 +145,19 @@ ATTR_USAGE_TOTAL = "ag2.usage.total_tokens"  # provider-reported total; gen_ai s
 ATTR_HUMAN_INPUT_PROMPT = "ag2.human_input.prompt"
 ATTR_HUMAN_INPUT_RESPONSE = "ag2.human_input.response"
 
+# Presence of a non-empty turn reply, including a final tool result, even without content capture.
+ATTR_RESPONSE_HAS_CONTENT = "ag2.response.has_content"
+# A final tool can supply the turn's reply without another chat span.
+ATTR_RESPONSE_TEXT = "ag2.response.text"
+
 # ── Tool-result capture ──────────────────────────────────────────────────────
 # Set when ``gen_ai.tool.call.result`` was cut at ``max_tool_result_chars``;
 # the eval trace reconstructor copies it onto the result part's metadata.
 ATTR_TOOL_RESULT_TRUNCATED = "ag2.tool.call.result.truncated"
+
+# ToolResult metadata preserved even without tool content capture.
+ATTR_SUBAGENT_NAME = "ag2.subagent.name"
+ATTR_SUBAGENT_STATUS = "ag2.subagent.status"
 
 # ── Checkpoint capture (span-events on the active span) ──────────────────────
 # Emitted by ``HubBackedCheckpointStore`` write/read so task checkpoint

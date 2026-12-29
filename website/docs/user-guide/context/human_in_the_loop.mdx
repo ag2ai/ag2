@@ -58,7 +58,9 @@ agent = Agent(
 
 To handle the input requests made by `context.input()`, you must register a **HITL hook** on your `Agent`.
 
-A **HITL** hook is a callback function that consumes a `HumanInputRequest` event and returns a `HumanMessage`. Like tools, HITL hooks support all context features, including dependency injection and variables.
+A **HITL hook** receives a `#!python HumanInputRequest`. For a question from `#!python context.input()`, return a string or a `#!python HumanMessage`. Like tools, hooks support dependency injection and variables.
+
+Some requests also accept a structured reply. For example, an [MCP form](/docs/user-guide/tools/mcp_servers#answer-an-mcp-form) accepts the MCP SDK's `#!python ElicitResult` so the user can submit, decline, or dismiss the form.
 
 ### By Argument
 
@@ -120,7 +122,7 @@ A tool that raises is recorded as a failed tool call and the turn carries on: th
 | The hook raised | `HumanInputFailedError` (original on `.cause`) |
 | Nobody answered within `timeout=` | `HumanInputTimeoutError` |
 
-All three are `HumanInputError`, which is the type tool execution refuses to record as a tool result. The same holds one level down: a sub-agent whose question nobody could answer fails the delegating turn rather than reporting a failed sub-task.
+All three are `#!python HumanInputError`. Tool execution propagates the exception instead of recording a tool result. With foreground delegation (`#!python agent.as_tool()` or `#!python subagent_tool()`), an uncaught exception also ends the parent's turn. For a worker that can outlive that turn, see [Human input for background work](/docs/user-guide/subagents#human-input-for-background-work).
 
 !!! note "Served over AG-UI, there is somebody to ask"
 

@@ -2,53 +2,46 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from contextlib import ExitStack
-
 import pytest
-from fast_depends.use import SerializerCls
 
-from ag2 import Context, MemoryStream, ToolResult
-from ag2.events import (
-    ToolCallEvent,
-    ToolNotFoundEvent,
-)
+from ag2 import Agent, MemoryStream, tool
+from ag2.events import BuiltinToolCallEvent, ToolCallEvent, ToolNotFoundEvent, ToolResultEvent, ToolResultsEvent
 from ag2.exceptions import ToolNotFoundError
-from ag2.tools.executor import ToolExecutor
-
-
-def _not_found_events(events: list) -> list[ToolNotFoundEvent]:
-    return [e for e in events if isinstance(e, ToolNotFoundEvent)]
+from ag2.testing import TestConfig, TrackingConfig
+from ag2.tools import WebSearchTool
 
 
 @pytest.mark.asyncio
 class TestToolNotFoundFallback:
-    """Fallback `_tool_not_found` fires for unknown client-side tools only."""
+    async def test_only_unknown_tool_triggers_not_found(self) -> None:
+        @tool
+        def known_func() -> str:
+            return "ok"
 
-    async def test_regular_unknown_tool_triggers_not_found(self) -> None:
+        known = ToolCallEvent("known_func")
+        unknown = ToolCallEvent("unknown_func")
+        config = TestConfig([known, unknown], "done", raise_tool_errors=False)
         stream = MemoryStream()
-        context = Context(stream=stream)
+        agent = Agent("assistant", config=config, tools=[known_func])
 
-        with ExitStack() as stack:
-            ToolExecutor(SerializerCls).register(stack, context, tools=[], known_tools={"known_func"})
-            await context.send(ToolCallEvent(id="tc_1", name="unknown_func", arguments="{}"))
+        reply = await agent.ask("Call both tools", stream=stream)
 
-        expected_err = ToolNotFoundError("unknown_func")
-        assert _not_found_events(list(await stream.history.get_events())) == [
-            ToolNotFoundEvent(
-                parent_id="tc_1",
-                name="unknown_func",
-                content=repr(expected_err),
-                error=expected_err,
-                result=ToolResult(),
-            ),
+        assert reply.body == "done"
+        error = ToolNotFoundEvent.from_call(unknown, ToolNotFoundError("unknown_func"))
+        assert await stream.history.where(ToolNotFoundEvent).all() == [error]
+        assert await stream.history.where(ToolResultsEvent).all() == [
+            ToolResultsEvent([ToolResultEvent.from_call(known, "ok"), error])
         ]
 
-    async def test_regular_known_tool_is_skipped(self) -> None:
+    async def test_provider_executed_tool_needs_no_local_result(self) -> None:
+        search = BuiltinToolCallEvent("web_search")
+        config = TrackingConfig(TestConfig(search, "found it"))
         stream = MemoryStream()
-        context = Context(stream=stream)
+        agent = Agent("assistant", config=config, tools=[WebSearchTool()])
 
-        with ExitStack() as stack:
-            ToolExecutor(SerializerCls).register(stack, context, tools=[], known_tools={"known_func"})
-            await context.send(ToolCallEvent(id="tc_1", name="known_func", arguments="{}"))
+        reply = await agent.ask("Search the web", stream=stream)
 
-        assert _not_found_events(list(await stream.history.get_events())) == []
+        assert reply.body == "found it"
+        assert len(config.calls) == 1
+        assert await stream.history.where(BuiltinToolCallEvent).all() == [search]
+        assert await stream.history.where(ToolResultEvent | ToolResultsEvent).all() == []

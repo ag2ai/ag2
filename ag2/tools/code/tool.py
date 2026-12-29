@@ -4,13 +4,15 @@
 
 from collections.abc import Iterable
 from contextlib import AsyncExitStack, ExitStack
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated
+
+from pydantic import Field
 
 from ag2.annotations import Context
 from ag2.middleware import BaseMiddleware, ToolMiddleware
 from ag2.tools.final import tool
 from ag2.tools.final.function_tool import FunctionTool
-from ag2.tools.sandbox import CodeAdapter, SandboxFactory
+from ag2.tools.sandbox import CodeAdapter, InterpreterAdapter, InterpreterFactory, SandboxFactory
 from ag2.tools.tool import Tool
 
 from .environment import CodeEnvironment, CodeLanguage
@@ -24,11 +26,9 @@ class SandboxCodeTool(Tool):
     code inside an *environment* you choose — Docker, Daytona, or any
     custom backend.
 
-    The **environment** decides *where* code runs and carries all backend
-    configuration; the **tool** decides which ``languages`` are accepted
-    and how each maps to a runner. The same environment can back both a
-    :class:`SandboxCodeTool` and a
-    :class:`~ag2.tools.SandboxShellTool`.
+    Pass a command sandbox or an interpreter factory directly. Command
+    sandboxes can also back a :class:`~ag2.tools.SandboxShellTool`;
+    interpreters need neither a shell nor a working directory.
 
     Unlike :class:`~ag2.tools.CodeExecutionTool` (which delegates
     execution to the LLM provider's built-in sandbox), ``SandboxCodeTool``
@@ -61,24 +61,24 @@ class SandboxCodeTool(Tool):
         )
 
     Args:
-        environment: What runs the code. Either a **backend** — a
-                     :class:`~ag2.tools.sandbox.SandboxFactory`
-                     (``DockerEnvironment`` / ``DaytonaEnvironment`` /
-                     ``LocalEnvironment``), wrapped in a :class:`CodeAdapter`
-                     using ``languages`` / ``runners`` — or a ready
-                     :class:`~ag2.tools.code.CodeEnvironment` (incl.
-                     a pre-built :class:`CodeAdapter`), used as-is. Required.
-        languages: Languages this tool accepts (backend form only).
-        runners: Override / extend the default language→runner mapping
-                 (backend form only).
+        environment: A :class:`~ag2.tools.sandbox.SandboxFactory` uses command
+                     runners. An :class:`~ag2.tools.sandbox.InterpreterFactory`
+                     runs code directly. If a factory supports both, commands
+                     take precedence; pass ``InterpreterAdapter(env, timeout=5)``
+                     to select direct execution. A pre-built :class:`CodeEnvironment`
+                     is used as-is.
+        languages: Defaults to Python and Bash for command factories, Python
+                   only for interpreters. Pre-built environments set their own.
+                   At least one language must be enabled. Duplicates are advertised only once.
+        runners: Override the language→runner mapping for command factories only.
         name / description / middleware: Tool wiring.
     """
 
     def __init__(
         self,
-        environment: "SandboxFactory | CodeEnvironment",
+        environment: "SandboxFactory | InterpreterFactory | CodeEnvironment",
         *,
-        languages: tuple[CodeLanguage, ...] = ("python", "bash"),
+        languages: tuple[CodeLanguage, ...] | None = None,
         runners: "dict[CodeLanguage, LanguageRunner] | None" = None,
         name: str = "run_code",
         description: str = "Execute code in a sandboxed environment. Supported languages: {languages}.",
@@ -86,18 +86,26 @@ class SandboxCodeTool(Tool):
     ) -> None:
         env: CodeEnvironment
         if isinstance(environment, SandboxFactory):
-            env = CodeAdapter(environment, languages=languages, runners=runners)
+            env = CodeAdapter(
+                environment, languages=languages if languages is not None else ("python", "bash"), runners=runners
+            )
+        elif runners is not None:
+            raise ValueError("`runners` only applies to command backends (SandboxFactory).")
+        elif isinstance(environment, InterpreterFactory):
+            env = InterpreterAdapter(environment, languages=languages if languages is not None else ("python",))
         else:
-            # Already a CodeEnvironment (incl. CodeAdapter) — use as-is.
-            if runners is not None:
-                raise ValueError(
-                    "`runners` only applies when `environment` is a backend "
-                    "(SandboxFactory); configure runners on your "
-                    "CodeAdapter / CodeEnvironment instead."
-                )
             env = environment
 
-        async def run_code(code: str, language: CodeLanguage, ctx: Context) -> str:
+        advertised = list(dict.fromkeys(env.supported_languages))
+        if not advertised:
+            raise ValueError("SandboxCodeTool requires at least one language.")
+
+        # Narrow only the schema: disabled languages still get the adapter's exit code.
+        async def run_code(
+            code: str,
+            language: Annotated[CodeLanguage, Field(json_schema_extra={"enum": advertised})],
+            ctx: Context,
+        ) -> str:
             result = await env.run(code, language, context=ctx)
             if result.exit_code != 0:
                 suffix = f"[exit code: {result.exit_code}]"
@@ -108,15 +116,14 @@ class SandboxCodeTool(Tool):
         self._tool: FunctionTool = tool(
             run_code,
             name=name,
-            description=description.format(languages=", ".join(env.supported_languages)),
+            description=description.format(languages=", ".join(advertised)),
             middleware=middleware,
         )
         self.name = name
 
     @property
     def environment(self) -> "CodeEnvironment":
-        """The underlying code environment (a :class:`CodeAdapter` when a
-        backend was passed, otherwise the object you supplied)."""
+        """The adapter selected for the factory, or the supplied code environment."""
         return self._env
 
     async def schemas(self, context: "Context") -> list:  # type: ignore[type-arg]

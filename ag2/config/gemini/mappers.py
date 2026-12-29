@@ -2,7 +2,6 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-import json
 import logging
 from collections.abc import Iterable
 from typing import Any, cast
@@ -283,7 +282,7 @@ def convert_messages(
                     function_call=types.FunctionCall(
                         id=call.id,
                         name=call.name,
-                        args=json.loads(call.arguments or "{}"),
+                        args=call.replay_arguments_dict(),
                     ),
                 )
                 if isinstance(call, GeminiToolCallEvent) and call.thought_signature is not None:

@@ -3,72 +3,75 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from dataclasses import asdict
-from typing import Annotated, Any
+from typing import Annotated
 
+import pytest
 from dirty_equals import IsPartialDict
-from pydantic import Field
+from pydantic import Field, ValidationError
 
-from ag2 import Depends, Inject
-from ag2.tools import tool
-from ag2.tools.final import FunctionTool
+from ag2 import Context, Depends, Inject, tool
+from ag2.events import ToolCallEvent, ToolErrorEvent
+from ag2.tools.types import FunctionTool
 
-DEFAULT_SCHEMA = {
-    "function": {
-        "description": "Tool description.",
-        "name": "my_tool",
-        "parameters": {
-            "properties": {
-                "a": {
-                    "title": "A",
-                    "type": "string",
+
+class TestDefaultSchema:
+    expected = {
+        "function": {
+            "description": "Tool description.",
+            "name": "my_tool",
+            "parameters": {
+                "properties": {
+                    "a": {"title": "A", "type": "string"},
+                    "b": {"title": "B", "type": "integer"},
                 },
-                "b": {
-                    "title": "B",
-                    "type": "integer",
-                },
+                "required": ["a", "b"],
+                "type": "object",
             },
-            "required": [
-                "a",
-                "b",
-            ],
-            "type": "object",
         },
-    },
-    "type": "function",
-    "defer_loading": False,
-}
+        "type": "function",
+        "defer_loading": False,
+    }
 
+    def test_simple_tool(self) -> None:
+        @tool
+        def my_tool(a: str, b: int) -> str:
+            """Tool description."""
+            return a * b
 
-def test_simple_tool() -> None:
-    @tool
-    def my_tool(a: str, b: int) -> str:
-        """Tool description."""
-        return ""
+        assert asdict(my_tool.schema) == self.expected
 
-    assert asdict(my_tool.schema) == DEFAULT_SCHEMA
+    def test_tool_schema_exposes_dependency_inputs_but_not_injected_values(self) -> None:
+        def get_dep(b: int) -> int:
+            return b
 
+        @tool
+        def my_tool(
+            a: str,
+            depends: Annotated[int, Depends(get_dep)],
+            dep: Annotated[str, Inject()],
+        ) -> str:
+            """Tool description."""
+            return dep + a * depends
 
-def test_tool_schema_ignores_di() -> None:
-    def get_dep(b: int) -> int:
-        return b
+        assert asdict(my_tool.schema) == self.expected
 
-    @tool
-    def my_tool(
-        a: str,
-        depends: Annotated[int, Depends(get_dep)],
-        dep: Annotated[str, Inject()],
-    ) -> str:
-        """Tool description."""
-        return ""
+    @pytest.mark.parametrize("decorated", [False, True], ids=["plain", "decorated"])
+    def test_ensure_tool(self, decorated: bool) -> None:
+        def my_tool(a: str, b: int) -> str:
+            """Tool description."""
+            return a * b
 
-    assert asdict(my_tool.schema) == DEFAULT_SCHEMA
+        ensured = FunctionTool.ensure_tool(tool(my_tool) if decorated else my_tool)
+
+        assert isinstance(ensured, FunctionTool)
+        assert asdict(ensured.schema) == self.expected
 
 
 def test_override_options() -> None:
     @tool(name="another_name", description="another_description")
     def my_tool(a: str, b: int) -> str:
         """Tool description."""
-        return ""
+        return a * b
 
     assert asdict(my_tool.schema) == {
         "function": IsPartialDict({
@@ -80,47 +83,24 @@ def test_override_options() -> None:
     }
 
 
-def test_ensure_tools() -> None:
-    def my_tool(a: str, b: int) -> str:
-        """Tool description."""
-        return ""
-
-    assert asdict(FunctionTool.ensure_tool(my_tool).schema) == DEFAULT_SCHEMA
-
-
-def test_ensure_tool_from_tool() -> None:
-    @tool
-    def my_tool(a: str, b: int) -> str:
-        """Tool description."""
-        return ""
-
-    assert asdict(FunctionTool.ensure_tool(my_tool).schema) == DEFAULT_SCHEMA
-
-
-def test_option_description() -> None:
+@pytest.mark.asyncio
+async def test_option_description_and_minimum(context: Context) -> None:
     @tool
     def my_tool(
         a: Annotated[str, Field(..., description="Just A")],
         b: int = Field(..., description="Just B", ge=1),
     ) -> str:
         """Tool description."""
-        return ""
+        return a * b
 
-    assert asdict(FunctionTool.ensure_tool(my_tool).schema) == {
+    ensured = FunctionTool.ensure_tool(my_tool)
+    assert isinstance(ensured, FunctionTool)
+    assert asdict(ensured.schema) == {
         "function": IsPartialDict({
             "parameters": IsPartialDict({
                 "properties": {
-                    "a": {
-                        "title": "A",
-                        "description": "Just A",
-                        "type": "string",
-                    },
-                    "b": {
-                        "title": "B",
-                        "description": "Just B",
-                        "minimum": 1,
-                        "type": "integer",
-                    },
+                    "a": {"title": "A", "description": "Just A", "type": "string"},
+                    "b": {"title": "B", "description": "Just B", "minimum": 1, "type": "integer"},
                 }
             }),
         }),
@@ -128,21 +108,25 @@ def test_option_description() -> None:
         "defer_loading": False,
     }
 
+    result = await ensured(ToolCallEvent("my_tool", arguments='{"a": "text", "b": 0}'), context)
+    assert isinstance(result, ToolErrorEvent)
+    assert isinstance(result.error, ValidationError)
+    assert result.error.errors() == [IsPartialDict({"loc": ("b",), "type": "greater_than_equal"})]
+
 
 def test_empty_args() -> None:
     @tool
     def my_tool() -> str:
         """Tool description."""
-        return ""
+        return "done"
 
-    assert asdict(FunctionTool.ensure_tool(my_tool).schema) == {
+    ensured = FunctionTool.ensure_tool(my_tool)
+    assert isinstance(ensured, FunctionTool)
+    assert asdict(ensured.schema) == {
         "function": {
             "description": "Tool description.",
             "name": "my_tool",
-            "parameters": {
-                "type": "object",
-                "properties": {},
-            },
+            "parameters": {"type": "object", "properties": {}},
         },
         "type": "function",
         "defer_loading": False,
@@ -150,18 +134,16 @@ def test_empty_args() -> None:
 
 
 def test_explicit_schema_is_preserved() -> None:
-    explicit = {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]}
-
-    @tool(schema=explicit)
+    @tool(schema={"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]})
     def my_tool() -> str:
         """Tool description."""
-        return ""
+        return "done"
 
     assert asdict(my_tool.schema) == {
         "function": {
             "description": "Tool description.",
             "name": "my_tool",
-            "parameters": explicit,
+            "parameters": {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]},
         },
         "type": "function",
         "defer_loading": False,
@@ -170,11 +152,13 @@ def test_explicit_schema_is_preserved() -> None:
 
 def test_create_dynamic_options() -> None:
     @tool
-    def my_tool(a: str | None = None, **kwargs: Any) -> str:
+    def my_tool(a: str | None = None, **kwargs: object) -> str:
         """Tool description."""
-        return ""
+        return a or ""
 
-    assert asdict(FunctionTool.ensure_tool(my_tool).schema) == {
+    ensured = FunctionTool.ensure_tool(my_tool)
+    assert isinstance(ensured, FunctionTool)
+    assert asdict(ensured.schema) == {
         "function": {
             "description": "Tool description.",
             "name": "my_tool",
@@ -183,10 +167,7 @@ def test_create_dynamic_options() -> None:
                     "a": {
                         "title": "A",
                         "default": None,
-                        "anyOf": [
-                            {"type": "string"},
-                            {"type": "null"},
-                        ],
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
                     },
                 },
                 "type": "object",
@@ -200,13 +181,13 @@ def test_create_dynamic_options() -> None:
 
 def test_dynamic_options_under_any_name() -> None:
     @tool
-    def my_tool(a: str, **extra: Any) -> str:
+    def my_tool(a: str, **extra: object) -> str:
         """Tool description."""
-        return ""
+        return a
 
-    parameters = FunctionTool.ensure_tool(my_tool).schema.function.parameters
-
-    assert parameters == {
+    ensured = FunctionTool.ensure_tool(my_tool)
+    assert isinstance(ensured, FunctionTool)
+    assert ensured.schema.function.parameters == {
         "properties": {"a": {"title": "A", "type": "string"}},
         "required": ["a"],
         "type": "object",
@@ -215,11 +196,11 @@ def test_dynamic_options_under_any_name() -> None:
 
 
 def test_explicit_schema_is_kept_for_dynamic_options() -> None:
-    explicit = {"type": "object", "properties": {"q": {"type": "string"}}}
-
-    @tool(schema=explicit)
-    def my_tool(**kwargs: Any) -> str:
+    @tool(schema={"type": "object", "properties": {"q": {"type": "string"}}})
+    def my_tool(**kwargs: object) -> str:
         """Tool description."""
-        return ""
+        return str(kwargs["q"])
 
-    assert FunctionTool.ensure_tool(my_tool).schema.function.parameters == explicit
+    ensured = FunctionTool.ensure_tool(my_tool)
+    assert isinstance(ensured, FunctionTool)
+    assert ensured.schema.function.parameters == {"type": "object", "properties": {"q": {"type": "string"}}}

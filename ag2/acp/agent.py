@@ -356,7 +356,7 @@ class _ConnectionScope:
     connection.
     """
 
-    __slots__ = ("_owner", "_client", "_sessions", "_initialized", "_authenticated", "_client_capabilities")
+    __slots__ = ("_owner", "_client", "_sessions", "_initialized", "_authenticated", "_send_token_usage")
 
     def __init__(self, owner: "ACPAgent", client: "acp.Client | None") -> None:
         self._owner = owner
@@ -364,7 +364,7 @@ class _ConnectionScope:
         self._sessions = SessionStore.from_config(owner._session_config)
         self._initialized = False
         self._authenticated = owner._auth is None
-        self._client_capabilities: schema.ClientCapabilities | None = None
+        self._send_token_usage = False
 
     @property
     def sessions(self) -> SessionStore:
@@ -395,7 +395,8 @@ class _ConnectionScope:
         but the SDK router does not enforce it, so this class does.
         """
         self._initialized = True
-        self._client_capabilities = client_capabilities
+        session_caps = client_capabilities.session if client_capabilities is not None else None
+        self._send_token_usage = session_caps is not None and session_caps.token_usage is not None
         return schema.InitializeResponse(
             protocol_version=min(protocol_version, acp.PROTOCOL_VERSION),
             agent_capabilities=self._capabilities(),
@@ -668,6 +669,7 @@ class _ConnectionScope:
                         client=client,
                         blocks=prompt,
                         meta=meta,
+                        send_token_usage=self._send_token_usage,
                     )
                 )
                 session.turn_task = task

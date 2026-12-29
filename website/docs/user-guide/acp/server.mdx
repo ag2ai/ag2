@@ -132,6 +132,17 @@ prompts, middleware, observers and tool events all behave exactly as they do off
     streaming=True)`, and the same flag on the other providers. Tool calls are reported live
     either way; it is the *text* that waits.
 
+### Token usage
+
+To receive token counts, set `clientCapabilities.session.tokenUsage` to `{}` during
+`initialize`. `ACPAgent` sends one `token_usage` update per reported call, including
+subagent calls and history compaction. Each update includes the model when known.
+AG2 skips an update if it has neither a total nor both input and output counts.
+
+Sum the updates for the turn. Cached tokens are already part of the input count,
+and reasoning tokens are part of the output count. AG2 omits a breakdown that
+would exceed its input, output or total count. Loading a session does not replay usage.
+
 ## Sessions
 
 Each `#!python session/new` gets its own conversation. Two things are isolated per session:
