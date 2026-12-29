@@ -6,6 +6,7 @@ import asyncio
 import json
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Annotated, Never
 
@@ -367,6 +368,20 @@ class TestCodeModeRegistration:
         assert environment.calls == [(code, [orders.schema.function])]
         assert calls == ["orders"]
 
+    async def test_user_copy_is_a_separate_declaration_after_registration(self) -> None:
+        @tool
+        def lookup() -> str:
+            return "found"
+
+        mode = CodeModeTool(Interpreter(unused_program), tools=[lookup])
+        direct = deepcopy(lookup)
+        direct.timeout = 10
+        model = TrackingConfig(TestConfig("done"))
+        await Agent("test", tools=[direct, mode], config=model).ask("list tools")
+
+        [initial] = model.calls
+        assert [s.function.name for s in initial.tools if isinstance(s, FunctionToolSchema)] == ["code_mode"]
+
     @pytest.mark.parametrize("rival", ["earlier_local", "earlier_client", "later_client"])
     async def test_losing_direct_tool_cannot_expose_a_program_method(self, rival: str) -> None:
         calls: list[str] = []
@@ -511,17 +526,55 @@ class TestCodeModeRegistration:
         model = TestConfig(events.ToolCallEvent("lookup"), code_call(), "done")
         await Agent("test", tools=tools, config=model).ask("run")
 
-    async def test_equal_instances_do_not_share_method_access(self) -> None:
-        first, second = Store(), Store()
+    async def test_async_method_reads_live_state_in_both_catalogs(self) -> None:
+        class AsyncStore:
+            value = "initial"
+
+            async def lookup(self) -> str:
+                return self.value
+
+        store = AsyncStore()
+
+        async def program(callback: HostCallback) -> str:
+            assert await callback("lookup", {}) == "updated"
+            return "done"
+
+        mode = CodeModeTool(Interpreter(program), tools=[store.lookup])
+        direct = events.ToolCallEvent("lookup")
+        model = TrackingConfig(TestConfig(direct, code_call(), "done"))
+        agent = Agent("test", tools=[Toolkit(store.lookup), mode], config=model)
+        store.value = "updated"
+        await agent.ask("run")
+
+        _, after_direct, _ = model.calls
+        expected = events.ToolResultEvent.from_call(direct, "updated")
+        assert after_direct.messages[-1] == events.ToolResultsEvent([expected])
+
+    @pytest.mark.parametrize("program_first", [False, True])
+    async def test_builtin_method_can_be_registered_both_ways(self, program_first: bool) -> None:
+        items = [1, 2]
+
+        async def program(callback: HostCallback) -> str:
+            assert await callback("copy", {}) == items
+            return "done"
+
+        mode = CodeModeTool(Interpreter(program), tools=[items.copy])
+        tools = (mode, items.copy) if program_first else (items.copy, mode)
+        model = TestConfig(events.ToolCallEvent("copy"), code_call("await tools.copy()"), "done")
+        await Agent("test", tools=tools, config=model).ask("run")
+
+    @pytest.mark.parametrize("builtin", [False, True])
+    async def test_equal_instances_do_not_share_method_access(self, builtin: bool) -> None:
+        first, second = ([1].copy, [1].copy) if builtin else (Store().lookup, Store().lookup)
 
         async def program(callback: HostCallback) -> str:
             with pytest.raises(ToolNotFoundError):
-                await callback("lookup", {})
+                await callback(first.__name__, {})
             return "blocked"
 
-        mode = CodeModeTool(Interpreter(program), tools=[first.lookup])
-        model = TestConfig(code_call(), "done")
-        await Agent("test", tools=[mode, second.lookup], config=model).ask("run")
+        mode = CodeModeTool(Interpreter(program), tools=[first])
+        model = TestConfig(code_call(f"await tools.{first.__name__}()"), "done")
+        await Agent("test", tools=[mode, second], config=model).ask("run")
 
     @pytest.mark.parametrize("shared_function", [False, True])
     async def test_one_program_cannot_use_another_catalog(self, shared_function: bool) -> None:
