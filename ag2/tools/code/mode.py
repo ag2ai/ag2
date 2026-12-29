@@ -11,7 +11,6 @@ from functools import partial
 from typing import Any, Protocol
 from unicodedata import is_normalized
 
-from fast_depends.exceptions import ValidationError as ArgumentValidationError
 from pydantic import JsonValue, ValidationError
 from pydantic_core import from_json, to_json
 
@@ -128,8 +127,11 @@ class CodeModeTool(Tool):
             if not isinstance(sandbox, CallbackSandbox):
                 raise TypeError("CodeModeTool requires a CallbackSandbox")
             async with nested_dispatch(context, allowed=self._functions.values()) as dispatch:
+                assert context._tool_scope is not None
+                invalid_calls: set[str] = set()
+                context._tool_scope.invalid_calls = invalid_calls
                 result = await sandbox.run_code_with_callbacks(
-                    code, functions=definitions, callback=partial(_call, dispatch, self._functions)
+                    code, functions=definitions, callback=partial(_call, dispatch, self._functions, invalid_calls)
                 )
         return result.output
 
@@ -137,6 +139,7 @@ class CodeModeTool(Tool):
 async def _call(
     dispatch: Callable[[str, dict[str, Any]], Awaitable[ToolResultEvent]],
     functions: dict[str, FunctionTool],
+    invalid_calls: set[str],
     name: str,
     arguments: dict[str, JsonValue],
 ) -> JsonValue:
@@ -145,9 +148,10 @@ async def _call(
         # Only the public schema is safe to show. Validator messages and inputs
         # can contain private values, including injected dependencies.
         error = event.error
-        if isinstance(error, ArgumentValidationError) and isinstance(error.original_error, ValidationError):
+        if event.parent_id in invalid_calls and isinstance(error, ValidationError):
+            invalid_calls.discard(event.parent_id)
             fields = functions[name].schema.function.parameters.get("properties", {})
-            for detail in error.original_error.errors(include_input=False, include_context=False, include_url=False):
+            for detail in error.errors(include_input=False, include_context=False, include_url=False):
                 if (loc := detail["loc"]) and loc[0] in fields:
                     field = loc[0]
                     hint = (

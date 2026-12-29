@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from fast_depends import Provider
 from fast_depends.core import CallModel
-from fast_depends.exceptions import ValidationError as ArgumentValidationError
+from fast_depends.exceptions import ValidationError as FastDependsValidationError
 from fast_depends.library.serializer import Serializer
 from fast_depends.pydantic import PydanticSerializer
 from pydantic import AliasChoices, AliasPath, BaseModel, ValidationError
@@ -20,6 +20,10 @@ from .utils import CONTEXT_OPTION_NAME
 if TYPE_CHECKING:
     from .context import ConversationContext
     from .mcp.tools import MCPExecutionContext
+
+
+class NestedInputError(FastDependsValidationError):
+    """Validation of a nested tool's own arguments, before its body runs."""
 
 
 class InvocationArgumentsError(ValueError):
@@ -162,7 +166,7 @@ class _GuardArguments(Serializer):
                 raise
             # Mark only the root argument binding. Neither dependency execution
             # nor return validation runs inside this call.
-            raise ArgumentValidationError(
+            raise NestedInputError(
                 incoming_options={},
                 expected=self.options,
                 locations=[e["loc"][0] for e in exc.errors(include_input=False) if e["loc"]],

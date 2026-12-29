@@ -10,11 +10,12 @@ from dataclasses import dataclass
 from typing import Annotated
 
 import pytest
+from fast_depends import inject
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter, ValidationError
 
 from ag2 import Agent, Context, Inject, events, tool
 from ag2.exceptions import ToolNotFoundError
-from ag2.middleware import ToolExecution, ToolResultType, approval_required
+from ag2.middleware import BaseMiddleware, ToolExecution, ToolResultType, approval_required
 from ag2.testing import Gate, TestConfig, TrackingConfig
 from ag2.tools import CodeModeTool, LocalEnvironment, WebSearchTool
 from ag2.tools.builtin import ToolSearchTool
@@ -249,12 +250,17 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
             ({"limit": "private-input"}, ValueError, "Invalid arguments for 'lookup': limit must match"),
             ({"limit": 1}, RuntimeError, "Host tool 'lookup' failed"),
             ({"limit": 3}, RuntimeError, "Host tool 'lookup' failed"),
+            ({"limit": 4}, RuntimeError, "Host tool 'lookup' failed"),
         ],
     )
     @pytest.mark.parametrize("recover", [True, False], ids=["caught", "unhandled"])
     async def test_callback_error_in_model_requests(
         self, arguments: dict[str, JsonValue], exception: type[Exception], expected: str, recover: bool
     ) -> None:
+        @inject
+        def internal(limit: int) -> int:
+            return limit
+
         class Internal(BaseModel, title="lookup"):
             limit: int
 
@@ -264,6 +270,8 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
                 raise ValueError(f"Access denied for {token}")
             if limit == 3:
                 Internal.model_validate({})
+            if limit == 4:
+                internal(token)  # type: ignore[arg-type]
             return "found"
 
         async def program(callback: HostCallback) -> str:
@@ -293,6 +301,8 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
         assert [c.name for c in children] == (["lookup", "lookup"] if recover else ["lookup"])
         [failure] = [e for e in seen if isinstance(e, events.ToolErrorEvent)]
         assert failure.parent_id == children[0].id
+        if exception is ValueError:
+            assert isinstance(failure.error, ValidationError)
         if arguments == {"limit": 1}:
             assert str(failure.error) == "Access denied for private-token"
         _, follow_up, continued = model.calls
@@ -321,16 +331,41 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
         _, follow_up = model.calls
         assert follow_up.messages[-1] == events.ToolResultsEvent([events.ToolResultEvent.from_call(call, diagnostic)])
 
-    async def test_backend_failure_remains_a_tool_error(self) -> None:
+    @pytest.mark.parametrize("source", ["backend", "tool", "agent"])
+    async def test_unhandled_host_failure_reaches_the_model_as_a_tool_error(self, source: str) -> None:
         async def program(callback: HostCallback) -> str:
             raise OSError("worker stopped")
 
+        async def check(call_next: ToolExecution, event: events.ToolCallEvent, context: Context) -> ToolResultType:
+            if source == "tool":
+                raise ValueError("tool middleware failed")
+            return await call_next(event, context)
+
+        class Check(BaseMiddleware):
+            async def on_tool_execution(
+                self, call_next: ToolExecution, event: events.ToolCallEvent, context: Context
+            ) -> ToolResultType:
+                if source == "agent":
+                    raise ValueError("agent middleware failed")
+                return await call_next(event, context)
+
         environment = Interpreter(program)
-        mode = CodeModeTool(environment, tools=[])
-        agent = Agent("test", tools=[mode], config=TestConfig(code_call()))
-        with pytest.raises(OSError, match="worker stopped"):
-            await agent.ask("run")
-        assert environment.closed
+        mode = CodeModeTool(environment, tools=[], middleware=[check])
+        call = code_call()
+        model = TrackingConfig(TestConfig(call, "done", "continued", raise_tool_errors=False))
+        agent = Agent("test", tools=[mode], config=model, middleware=[Check])
+        reply = await agent.ask("run")
+        await reply.ask("continue")
+
+        error = OSError("worker stopped") if source == "backend" else ValueError(f"{source} middleware failed")
+        expected = events.ToolErrorEvent.from_call(call, error)
+        _, follow_up, continued = model.calls
+        for request in (follow_up, continued):
+            [batch] = [m for m in request.messages if isinstance(m, events.ToolResultsEvent)]
+            assert batch.results == [expected]
+            if source == "backend":
+                assert [m for m in request.messages if isinstance(m, events.ToolErrorEvent)] == [expected]
+        assert environment.closed == (source == "backend")
 
     async def test_direct_and_nested_calls_keep_distinct_validation_errors(self) -> None:
         @tool
