@@ -77,11 +77,15 @@ class _Terminal:
             chunk = await stream.read(4096)
             if not chunk:
                 break
-            if self.limit is not None and len(self.buf) + len(chunk) > self.limit:
-                self.buf.extend(chunk[: max(0, self.limit - len(self.buf))])
+            self.buf.extend(chunk)
+            if self.limit is not None and len(self.buf) > self.limit:
+                # ACP retains the newest output. Skip any UTF-8 continuation
+                # bytes at the cut so the retained text starts on a character.
+                start = len(self.buf) - self.limit
+                while start < len(self.buf) and self.buf[start] & 0xC0 == 0x80:
+                    start += 1
+                del self.buf[:start]
                 self.truncated = True
-            else:
-                self.buf.extend(chunk)
 
     def exit_status(self) -> schema.TerminalExitStatus | None:
         rc = self.proc.returncode

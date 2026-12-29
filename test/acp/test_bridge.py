@@ -286,17 +286,29 @@ class TestTerminal:
         assert (exited.exit_code, exited.signal) == (0, None)
         assert (output.output, output.truncated) == ("hello", False)
 
-    async def test_output_past_the_byte_limit_is_truncated(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("text", "limit", "expected"),
+        [
+            ("abcdefghij", 4, "ghij"),
+            ("a界b", 3, "b"),
+            ("a界b", 4, "界b"),
+            ("a" * 5000 + "done", 4, "done"),
+            ("abc", 0, ""),
+        ],
+    )
+    async def test_output_past_the_byte_limit_is_truncated(
+        self, tmp_path: Path, text: str, limit: int, expected: str
+    ) -> None:
         async def act(conn: acp.Client, sid: str) -> Any:
             terminal = await conn.create_terminal(
-                session_id=sid, command="printf", args=["abcdefghij"], output_byte_limit=4
+                session_id=sid, command="printf", args=[text], output_byte_limit=limit
             )
             await conn.wait_for_terminal_exit(session_id=sid, terminal_id=terminal.terminal_id)
             return await conn.terminal_output(session_id=sid, terminal_id=terminal.terminal_id)
 
         output = await agent_asks(act, tmp_path)
 
-        assert (output.output, output.truncated) == ("abcd", True)
+        assert (output.output, output.truncated) == (expected, True)
 
     async def test_a_working_directory_outside_the_workspace_is_refused(self, tmp_path: Path) -> None:
         async def act(conn: acp.Client, sid: str) -> Any:
