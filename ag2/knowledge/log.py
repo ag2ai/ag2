@@ -54,14 +54,14 @@ class EventLogWriter:
     async def persist_dropped(self, stream_id: StreamId, events: Iterable[BaseEvent]) -> None:
         """Write compaction-dropped events to /log/{stream_id}.dropped-{n}.jsonl.
 
-        Discovers existing segments in the store to avoid overwriting.
+        Concurrent writers may share a segment; atomic appends preserve both batches.
         """
         # Number after the highest existing segment, not the count: once an older
         # segment is gone, the count would reuse (and overwrite) a live one.
         n = await self._last_dropped_segment(stream_id) + 1
         path = f"{LOG_PREFIX}{stream_id}.dropped-{n}.jsonl"
         lines = self._serialize_events(events)
-        await self._store.write(path, "\n".join(lines))
+        await self._store.append(path, "\n".join(lines) + "\n")
 
     async def load(self, stream_id: StreamId) -> list[UnknownEvent]:
         """Load events from WAL files: all dropped segments in order, then final.
