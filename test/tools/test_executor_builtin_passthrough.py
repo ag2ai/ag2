@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
+
 import pytest
 
 from ag2 import Agent, MemoryStream, tool
@@ -32,6 +34,21 @@ class TestToolNotFoundFallback:
         assert await stream.history.where(ToolResultsEvent).all() == [
             ToolResultsEvent([ToolResultEvent.from_call(known, "ok"), error])
         ]
+
+    async def test_unknown_builtin_in_a_local_batch_settles_as_not_found(self) -> None:
+        unknown = BuiltinToolCallEvent("unknown")
+        config = TrackingConfig(TestConfig([unknown], "done", raise_tool_errors=False))
+        agent = Agent("assistant", config=config, tools=[WebSearchTool()])
+
+        async with asyncio.timeout(5):
+            await agent.ask("Run the batch")
+
+        _, follow_up = config.calls
+        batch = follow_up.messages[-1]
+        assert isinstance(batch, ToolResultsEvent)
+        [failure] = batch.results
+        assert isinstance(failure, ToolNotFoundEvent)
+        assert failure.parent_id == unknown.id
 
     async def test_provider_executed_tool_needs_no_local_result(self) -> None:
         search = BuiltinToolCallEvent("web_search")
