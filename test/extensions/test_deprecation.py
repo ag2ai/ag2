@@ -2,11 +2,13 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from inspect import isclass, isfunction
 from pathlib import Path
-from unittest.mock import Mock
+from types import ModuleType
 
 import pytest
 
+from ag2.extensions import boxd, compaction_verifier, daytona, docker, e2b, mi4afa, monty, nlip, tealtiger, tenki
 from ag2.extensions.tools import search
 from test.extensions._helpers import run_module
 
@@ -25,11 +27,15 @@ def test_bundled_extensions_warn_once_at_the_first_import() -> None:
     ]
 
 
-@pytest.mark.parametrize("name", [name for name in search.__all__ if name.endswith("Toolkit")])
-def test_search_toolkit_deprecation_points_to_standalone_import(name: str) -> None:
-    toolkit = getattr(search, name)
-    if isinstance(toolkit, Mock):
-        pytest.skip(f"Optional SDK for {name} is not installed")
-
-    assert "1.6.0" in toolkit.__deprecated__
-    assert f"ag2_extensions.tools.search.{name}" in toolkit.__deprecated__
+@pytest.mark.parametrize(
+    "extension", [boxd, compaction_verifier, daytona, docker, e2b, mi4afa, monty, nlip, search, tealtiger, tenki]
+)
+def test_public_classes_and_functions_point_to_standalone_imports(extension: ModuleType) -> None:
+    replacement = extension.__name__.replace("ag2.extensions.", "ag2_extensions.")
+    for name in extension.__all__:
+        obj = getattr(extension, name)
+        # PEP 702 doesn't cover constants, type aliases or missing-SDK placeholders.
+        if isclass(obj) or isfunction(obj):
+            message = getattr(obj, "__deprecated__", "")
+            assert f"{replacement}.{name}" in message
+            assert "1.6.0" in message

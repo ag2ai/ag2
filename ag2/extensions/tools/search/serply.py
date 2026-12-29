@@ -40,6 +40,10 @@ _USER_AGENT = "ag2-serply-extension"
 _NEWS_MAX_RESULTS = 10
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.serply.SerplyWebResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class SerplyWebResult:
     title: str
@@ -48,12 +52,20 @@ class SerplyWebResult:
     position: int | None = None
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.serply.SerplyWebSearchResponse once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class SerplyWebSearchResponse:
     query: str
     results: list[SerplyWebResult] = field(default_factory=list)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.serply.SerplyNewsResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class SerplyNewsResult:
     title: str
@@ -62,12 +74,20 @@ class SerplyNewsResult:
     source: str = ""
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.serply.SerplyNewsSearchResponse once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class SerplyNewsSearchResponse:
     query: str
     results: list[SerplyNewsResult] = field(default_factory=list)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.serply.SerplyScholarResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class SerplyScholarResult:
     title: str
@@ -77,6 +97,10 @@ class SerplyScholarResult:
     citations: int | None = None
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.serply.SerplyScholarSearchResponse once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class SerplyScholarSearchResponse:
     query: str

@@ -49,6 +49,10 @@ def _content(value: Any, remaining: int | None) -> tuple[Any, int | None, bool]:
     return text[:remaining], 0, True
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.GlasserResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class GlasserResult:
     """The Glasser outcome, with content bounded separately from billing and retrieval fields."""

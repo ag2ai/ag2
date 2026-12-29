@@ -31,6 +31,10 @@ Category: TypeAlias = Literal[
 Livecrawl: TypeAlias = Literal["never", "fallback", "always", "preferred"]
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.exa.ExaSearchResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class ExaSearchResult:
     title: str
@@ -41,12 +45,20 @@ class ExaSearchResult:
     text: str | None = None
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.exa.ExaSearchResponse once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class ExaSearchResponse:
     query: str
     results: list[ExaSearchResult] = field(default_factory=list)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.exa.ExaContentResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class ExaContentResult:
     url: str
@@ -56,6 +68,10 @@ class ExaContentResult:
     published_date: str | None = None
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.exa.ExaAnswerCitation once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class ExaAnswerCitation:
     url: str
@@ -63,6 +79,10 @@ class ExaAnswerCitation:
     text: str
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.exa.ExaAnswerResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class ExaAnswerResult:
     answer: str

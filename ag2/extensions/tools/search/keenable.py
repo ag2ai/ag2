@@ -41,6 +41,10 @@ _APP_TITLE = "ag2"
 _DEFAULT_SNIPPET_MAX_LENGTH = 1000
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.keenable.KeenableSearchResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class KeenableSearchResult:
     title: str
@@ -49,12 +53,20 @@ class KeenableSearchResult:
     acquired_at: str = ""
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.keenable.KeenableSearchResponse once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class KeenableSearchResponse:
     query: str
     results: list[KeenableSearchResult] = field(default_factory=list)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.keenable.KeenableFetchResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class KeenableFetchResult:
     url: str

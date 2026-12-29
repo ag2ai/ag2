@@ -77,6 +77,10 @@ def _as_list(value: Any) -> list[Any] | None:
     return list(value)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.firecrawl.FirecrawlSearchResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class FirecrawlSearchResult:
     url: str
@@ -87,6 +91,10 @@ class FirecrawlSearchResult:
     truncated: bool = False
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.firecrawl.FirecrawlNewsResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class FirecrawlNewsResult:
     url: str
@@ -98,6 +106,10 @@ class FirecrawlNewsResult:
     truncated: bool = False
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.firecrawl.FirecrawlSearchResponse once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class FirecrawlSearchResponse:
     query: str
@@ -105,6 +117,10 @@ class FirecrawlSearchResponse:
     news: list[FirecrawlNewsResult] = field(default_factory=list)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.firecrawl.FirecrawlScrapeResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class FirecrawlScrapeResult:
     url: str

@@ -35,6 +35,10 @@ def _safe_url(url: str) -> bool:
     return urlparse(url).scheme.lower() in _SAFE_URL_SCHEMES
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.tinyfish.TinyFishSearchResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class TinyFishSearchResult:
     position: int
@@ -44,6 +48,10 @@ class TinyFishSearchResult:
     url: str
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.tinyfish.TinyFishSearchResponse once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class TinyFishSearchResponse:
     query: str
@@ -51,6 +59,10 @@ class TinyFishSearchResponse:
     total_results: int = 0
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.tinyfish.TinyFishFetchResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class TinyFishFetchResult:
     url: str
@@ -66,12 +78,20 @@ class TinyFishFetchResult:
     image_links: list[str] = field(default_factory=list)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.tinyfish.TinyFishFetchError once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class TinyFishFetchError:
     url: str
     error: str
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.tinyfish.TinyFishFetchResponse once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class TinyFishFetchResponse:
     results: list[TinyFishFetchResult] = field(default_factory=list)
