@@ -21,9 +21,17 @@ Use `#!python FilesAPI` when you want to:
 - `#!python AnthropicConfig`
 - `#!python GeminiConfig`
 - `#!python XAIConfig`
+- `#!python MistralConfig`
+- `#!python ZAIConfig`
 
 !!! note
     Gemini does not support downloading file bytes via its Files API. `#!python FilesAPI.read()` raises `#!python NotImplementedError` for Gemini.
+
+!!! note "Provider-specific file purposes"
+
+    Mistral defaults to the `ocr` purpose, which is needed to reference uploaded files in agent messages. See [Mistral multimodal inputs](/docs/user-guide/multimodal/inputs#mistral).
+
+    Z.AI defaults to the `batch` purpose. Its listing operation queries only the `batch`, `fine-tune`, and `voice-clone-input` purposes. Files uploaded with the `retrieval` purpose require a `knowledge_id` and are not included in `#!python FilesAPI.list()`.
 
 ## Create a Files API client
 
@@ -68,7 +76,7 @@ If `#!python data` is provided without `#!python filename`, `#!python upload()` 
 ## Read, list, and delete
 
 ```python linenums="1"
-# list all uploaded files for this provider/account
+# list files enumerable by this provider
 all_files = await files.list()
 
 # download bytes for one file (not supported by Gemini)
