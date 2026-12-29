@@ -42,7 +42,7 @@ _DEFAULT_SNIPPET_MAX_LENGTH = 1000
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.keenable.KeenableSearchResult once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.keenable.KeenableSearchResult once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -54,7 +54,7 @@ class KeenableSearchResult:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.keenable.KeenableSearchResponse once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.keenable.KeenableSearchResponse once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -64,7 +64,7 @@ class KeenableSearchResponse:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.keenable.KeenableFetchResult once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.keenable.KeenableFetchResult once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -173,7 +173,7 @@ async def _request(
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.KeenableSearchToolkit once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.KeenableSearchToolkit once available.",
     category=None,
 )
 class KeenableSearchToolkit(Toolkit):

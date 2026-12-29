@@ -58,7 +58,7 @@ def _posix_exit_code(result: CommandResult) -> int:
     return 1
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.tenki.sandbox.TenkiSandbox.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.tenki.sandbox.TenkiSandbox.", category=None)
 class TenkiSandbox(SandboxBase):
     """Sandbox backed by a Tenki managed cloud sandbox.
 

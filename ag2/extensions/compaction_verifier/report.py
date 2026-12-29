@@ -42,7 +42,7 @@ as significant: a percentile bootstrap over so few units is not reliable, and
 over one unit it collapses to the point estimate."""
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.Rollout.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.Rollout.", category=None)
 @dataclass(frozen=True, slots=True)
 class Rollout:
     """One free-running continuation from a boundary.
@@ -65,7 +65,7 @@ class Rollout:
     error: str | None = None
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.BoundaryResult.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.BoundaryResult.", category=None)
 @dataclass(frozen=True, slots=True)
 class BoundaryResult:
     """One strategy at one boundary."""
@@ -98,7 +98,7 @@ class BoundaryResult:
         raise KeyError(horizon)
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.HorizonSummary.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.HorizonSummary.", category=None)
 @dataclass(frozen=True, slots=True)
 class HorizonSummary:
     """Mean POST-minus-PRE burden across boundaries at one horizon."""
@@ -112,7 +112,7 @@ class HorizonSummary:
     stopped: Interval
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.StrategyReport.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.StrategyReport.", category=None)
 @dataclass(frozen=True, slots=True)
 class StrategyReport:
     """Everything measured for one strategy."""
@@ -210,7 +210,7 @@ def _permutation_p(deltas: Sequence[Fraction]) -> tuple[float | None, str | None
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.VerificationReport.", category=None
+    "AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.VerificationReport.", category=None
 )
 @dataclass(frozen=True, slots=True)
 class VerificationReport:

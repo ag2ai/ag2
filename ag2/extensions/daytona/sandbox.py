@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.daytona.sandbox.DaytonaSandbox once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.daytona.sandbox.DaytonaSandbox once available.",
     category=None,
 )
 class DaytonaSandbox(SandboxBase):

@@ -49,7 +49,7 @@ __all__ = (
 )
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.ContextSize.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.ContextSize.", category=None)
 @dataclass(frozen=True, slots=True)
 class ContextSize:
     """Size of a context as the model would see it."""
@@ -67,7 +67,7 @@ class ContextSize:
         )
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.Boundary.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.Boundary.", category=None)
 @dataclass(frozen=True, slots=True)
 class Boundary:
     """One cut of one recorded trajectory.
@@ -94,9 +94,7 @@ class Boundary:
         return ContextSize.of(self.context)
 
 
-@deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.CompactedContext.", category=None
-)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.CompactedContext.", category=None)
 @dataclass(frozen=True, slots=True)
 class CompactedContext:
     """What a strategy made of a boundary's history — the POST context."""
@@ -110,13 +108,13 @@ class CompactedContext:
         return ContextSize.of(self.events)
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.resumable_cuts.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.resumable_cuts.", category=None)
 def resumable_cuts(events: Sequence[BaseEvent]) -> list[int]:
     """Every ``i`` such that ``events[:i]`` ends with a ``ToolResultsEvent``."""
     return [i + 1 for i, e in enumerate(events) if isinstance(e, ToolResultsEvent)]
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.select_cuts.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.select_cuts.", category=None)
 def select_cuts(
     events: Sequence[BaseEvent],
     *,
@@ -153,7 +151,7 @@ def select_cuts(
     return cuts
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.make_boundary.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.make_boundary.", category=None)
 def make_boundary(events: Sequence[BaseEvent], cut: int, *, trajectory: int = 0) -> Boundary:
     """The boundary of ``events`` at ``cut``.
 
@@ -174,7 +172,7 @@ def make_boundary(events: Sequence[BaseEvent], cut: int, *, trajectory: int = 0)
     )
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.compaction_verifier.compact_context.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.compact_context.", category=None)
 async def compact_context(strategy: CompactStrategy, boundary: Boundary) -> CompactedContext:
     """Run ``strategy`` on a boundary's history and return the POST context.
 

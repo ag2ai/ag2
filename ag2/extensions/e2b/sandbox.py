@@ -36,7 +36,7 @@ _LIFETIME_GRACE = 30
 _API_PARAMS = frozenset(ApiParams.__annotations__)
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.e2b.sandbox.E2BSandbox.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.e2b.sandbox.E2BSandbox.", category=None)
 class E2BSandbox(SandboxBase):
     """Sandbox backed by an E2B cloud sandbox.
 

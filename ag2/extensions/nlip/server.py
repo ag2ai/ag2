@@ -37,7 +37,7 @@ class _AgentNlipSession(NLIP_Session):
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.nlip.NlipServer once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.NlipServer once available.",
     category=None,
 )
 class NlipServer:

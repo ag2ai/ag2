@@ -36,7 +36,7 @@ def _safe_url(url: str) -> bool:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.tinyfish.TinyFishSearchResult once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.tinyfish.TinyFishSearchResult once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -49,7 +49,7 @@ class TinyFishSearchResult:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.tinyfish.TinyFishSearchResponse once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.tinyfish.TinyFishSearchResponse once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -60,7 +60,7 @@ class TinyFishSearchResponse:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.tinyfish.TinyFishFetchResult once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.tinyfish.TinyFishFetchResult once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -79,7 +79,7 @@ class TinyFishFetchResult:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.tinyfish.TinyFishFetchError once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.tinyfish.TinyFishFetchError once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -89,7 +89,7 @@ class TinyFishFetchError:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.tinyfish.TinyFishFetchResponse once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.tinyfish.TinyFishFetchResponse once available.",
     category=None,
 )
 @dataclass(slots=True)
@@ -99,7 +99,7 @@ class TinyFishFetchResponse:
 
 
 @deprecated(
-    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.TinyFishSearchToolkit once available.",
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.TinyFishSearchToolkit once available.",
     category=None,
 )
 class TinyFishSearchToolkit(Toolkit):

@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from ag2.context import ConversationContext
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.boxd.BoxdResources.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.boxd.BoxdResources.", category=None)
 @dataclass(slots=True)
 class BoxdResources:
     """Size of a boxd machine.
@@ -43,7 +43,7 @@ class BoxdResources:
     disk: int | str | None = None
 
 
-@deprecated("AG2 1.6.0 will remove this import. Use ag2_extensions.boxd.BoxdEnvironment.", category=None)
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.boxd.BoxdEnvironment.", category=None)
 class BoxdEnvironment:
     """:class:`SandboxFactory` for :class:`BoxdSandbox`.
 
