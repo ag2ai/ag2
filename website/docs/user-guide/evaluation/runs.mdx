@@ -209,7 +209,8 @@ result.aggregates.budget_violations  # int
 
 # Human-readable
 result.summary()           # printable multi-line table
-result.save(path=None)     # re-save the run JSON (path defaults to store_dir/<run_id>.json)
+result.save("runs/result.json")  # save to an explicit path
+result.save()               # requires store_dir to have been set on the run
 ```
 
 ### `summary()`
@@ -218,7 +219,7 @@ Returns a multi-line string suitable for a CI log:
 
 ```
 Run 25be826dc1a94a4b9d50a4f94449139e
-  Schema:      0.1
+  Schema:      0.2
   Created:     2026-05-11T01:38:04.157919+00:00
   Duration:    5292ms
   Suite:       dataset (5 tasks, source: eval/dataset.jsonl)
