@@ -4,14 +4,15 @@
 
 import math
 from collections.abc import Callable
-from functools import wraps
+from functools import partial, wraps
 from typing import Any
 
+from anyio.to_thread import run_sync
 from fast_depends import dependency_provider
 from fast_depends.core import CallModel, build_call_model
 from fast_depends.dependencies import Provider
 from fast_depends.pydantic import PydanticSerializer
-from fast_depends.utils import is_coroutine_callable, run_in_threadpool
+from fast_depends.utils import is_coroutine_callable
 
 CONTEXT_OPTION_NAME = "__ctx__"
 AGENT_CONTEXT_DEPENDENCY_KEY = "__ag2_agent__"
@@ -62,7 +63,8 @@ def _to_async(
 
         @wraps(func)
         async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-            return await run_in_threadpool(func, *args, **kwargs)
+            # A timeout must stop waiting even though the worker thread keeps running.
+            return await run_sync(partial(func, *args, **kwargs), abandon_on_cancel=True)
 
     else:
 
