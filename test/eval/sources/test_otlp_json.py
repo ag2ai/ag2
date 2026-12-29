@@ -153,6 +153,7 @@ async def test_preserves_structured_tool_parameters(batch_key: str) -> None:
         "kvlistValue": {
             "values": [
                 {"key": "city", "value": {"stringValue": "Paris"}},
+                {"key": "optional", "value": {}},
                 {
                     "key": "options",
                     "value": {
@@ -184,7 +185,7 @@ async def test_preserves_structured_tool_parameters(batch_key: str) -> None:
         source = TempoTraceSource("http://tempo", client=client, conventions=[recorder, *DEFAULT_CONVENTIONS])
         trace = await source.load(TraceRef("structured"))
 
-    expected = {"city": "Paris", "options": [{"limit": 3}, {}]}
+    expected = {"city": "Paris", "optional": None, "options": [{"limit": 3}, {}]}
     [call] = trace.events_of(ToolCallEvent)
     assert call.name == "lookup"
     assert json.loads(call.arguments) == expected
