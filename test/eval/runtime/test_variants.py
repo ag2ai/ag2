@@ -111,3 +111,32 @@ async def test_tie_shares_a_rank_and_has_no_unique_best(tmp_path) -> None:
 
     assert {row.rank for row in board.leaderboard("final_answer_matches")} == {1}  # both rank 1
     assert board.best("final_answer_matches") is None  # no unique winner
+
+
+@pytest.mark.asyncio()
+async def test_failed_scorer_does_not_beat_negative_score(tmp_path) -> None:
+    @scorer
+    def neg_or_fail(outputs) -> float:
+        if "fail" in outputs.get("body", ""):
+            raise RuntimeError("boom")
+        return -1.0
+
+    variants = Variants({
+        "negative": _build(config=TestConfig("ok")),
+        "failed": _build(config=TestConfig("fail")),
+    })
+
+    board = await run_variants(
+        Suite.from_list([{"task_id": "t1", "inputs": {"input": "hi"}}]),
+        variants=variants,
+        scorers=[neg_or_fail],
+        store_dir=tmp_path,
+    )
+
+    lb = board.leaderboard("neg_or_fail")
+    assert [(row.variant, row.score, row.n, row.rank) for row in lb] == [
+        ("negative", -1.0, 1, 1),
+        ("failed", None, 0, 2),
+    ]
+    assert board.best("neg_or_fail") == "negative"
+    assert "n/a" in board.summary("neg_or_fail")
