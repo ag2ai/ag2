@@ -298,6 +298,10 @@ async def _execute_call(
     ) as result:
         try:
             await context.send(call)
+            # Standalone provider notifications need no reply, but each entry
+            # in an executable batch must settle even if it has no local handler.
+            if isinstance(call, BuiltinToolCallEvent) and not result.done():
+                await context.send(ToolNotFoundEvent.from_call(call, ToolNotFoundError(call.name)))
             # A nested host call must settle during send. It cannot wait for
             # a client to resume the program after an intercepted call.
             if call.outer_call_id is not None and not result.done():

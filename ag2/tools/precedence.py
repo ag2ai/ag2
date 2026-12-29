@@ -11,7 +11,7 @@ from ag2.annotations import Context
 
 from .builtin.tool_search import ToolSearchTool, ToolSearchToolSchema
 from .code.mode import CodeModeTool
-from .final import FunctionToolSchema, Toolkit
+from .final import FunctionTool, FunctionToolSchema, Toolkit
 from .schemas import ToolSchema
 from .tool import Tool
 
@@ -35,7 +35,6 @@ class _Leaf:
     """``(name, is_function)`` for each schema: function name, or built-in type."""
     source: str
     declarations: tuple[object, ...]
-    program_only: bool = False
 
 
 async def resolve_tools(tools: Iterable[Tool], context: Context) -> ResolvedTools:
@@ -113,21 +112,28 @@ def _with_catalogs(leaves: list[_Leaf]) -> Iterable[_Leaf]:
     """
     if not any(isinstance(leaf.tool, CodeModeTool) for leaf in leaves):
         return leaves
+    # Share a leaf across catalogs, preferring the direct registration when
+    # present so the winning implementation keeps both call paths.
+    members = {
+        (leaf.tool.name, leaf.tool._registration_key): leaf for leaf in leaves if isinstance(leaf.tool, FunctionTool)
+    }
     claimed: set[str] = set()
     expanded: list[_Leaf] = []
     for leaf in reversed(leaves):
         if isinstance(leaf.tool, CodeModeTool) and leaf.tool.name not in claimed:
             for name, function in reversed(leaf.tool._functions.items()):
-                source = f"{leaf.source} > {type(function).__name__}({name!r})"
-                expanded.append(
-                    _Leaf(function, [(name, True)], source, (function._registration_key,), program_only=True)
-                )
+                key = (name, function._registration_key)
+                if key not in members:
+                    source = f"{leaf.source} > {type(function).__name__}({name!r})"
+                    members[key] = _Leaf(function, [(name, True)], source, (function._registration_key,))
+                expanded.append(members[key])
                 if function.declared_in_code:
                     claimed.add(name)
         expanded.append(leaf)
         if leaf.tool.declared_in_code:
             claimed.update(name for name, _ in leaf.keys)
-    return reversed(expanded)
+    # We walked backwards, so the first occurrence has the highest precedence.
+    return reversed(dict.fromkeys(expanded))
 
 
 def _select(leaves: list[_Leaf]) -> tuple[list[bool], dict[str, tuple[object, ...]]]:
@@ -140,17 +146,6 @@ def _select(leaves: list[_Leaf]) -> tuple[list[bool], dict[str, tuple[object, ..
             for rival, rival_is_function in owners.get(name, ()):
                 if (is_function or rival_is_function) and rival not in rivals:
                     rivals.append(rival)
-
-        # Sharing a declaration adds a path to the same handler. Keep its
-        # direct registration, whichever path appeared first.
-        if len(rivals) == 1 and (leaf.program_only or rivals[0].program_only):
-            rival = rivals[0]
-            if leaf.tool._registration_key == rival.tool._registration_key:
-                if leaf.program_only:
-                    continue
-                kept.remove(rival)
-                del owners[leaf.tool.name]
-                rivals.clear()
 
         # A tool declared in code wins over every rival; a tool a remote peer
         # provides loses to any rival already in place.

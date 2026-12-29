@@ -9,8 +9,8 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
 from inspect import Parameter
-from types import MethodType
-from typing import Any, TypeAlias, get_origin, overload
+from types import BuiltinMethodType, MethodType
+from typing import Any, Self, TypeAlias, get_origin, overload
 
 from fast_depends.core import CallModel
 from fast_depends.exceptions import ValidationError as FastDependsValidationError
@@ -122,6 +122,24 @@ class FunctionTool(Tool):
 
     _supports_nested = True
 
+    def __deepcopy__(self, memo: dict[int, object]) -> Self:
+        cloned = object.__new__(type(self))
+        memo[id(self)] = cloned
+        call = self.model.call
+        if isinstance(call, MethodType) and id(call.__self__) not in memo:
+            # Methods of a composite being copied (e.g. CodeModeTool._run)
+            # must still bind to the new composite via the existing memo.
+            memo[id(call)] = call
+        # Include subclass fields, whether stored in __dict__ or slots. Only
+        # framework registration rebinds a copy to the original declaration.
+        state = object.__getstate__(self)
+        assert isinstance(state, tuple)  # FunctionTool has slots.
+        attributes, slots = state
+        for name, value in ((attributes or {}) | slots).items():
+            if name != "_registration":
+                object.__setattr__(cloned, name, deepcopy(value, memo))
+        return cloned
+
     @property
     def source(self) -> str:
         """The implementation behind this tool: its function and the name it is called by."""
@@ -167,6 +185,9 @@ class FunctionTool(Tool):
             # A fresh bound method object is created on each attribute access.
             if isinstance(func, MethodType):
                 wrapped._registration = _CallableKey(wrapped.name, func.__func__, func.__self__)
+            elif isinstance(func, BuiltinMethodType):
+                # Builtins lack __func__, but compare by native function and receiver identity.
+                wrapped._registration = (wrapped.name, func)
             else:
                 wrapped._registration = _CallableKey(wrapped.name, func)
             return wrapped
