@@ -6,6 +6,7 @@
 import logging
 import sys
 from collections.abc import Awaitable, Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -17,35 +18,26 @@ from acp.meta import CLIENT_METHODS
 from ag2 import Agent
 from ag2.acp import PermissionPolicy
 from ag2.acp.events import ACPPermissionOption, ACPPermissionRequest, ACPToolLocation
-from ag2.acp.testing import duplex_acp_config
+from ag2.acp.testing import FAKE_SESSION_ID, ACPTurn, FakeACPConnection, duplex_acp_config
 from ag2.events import ApprovalChoice, ApprovalChoiceMessage, HumanInputRequest, HumanMessage
 from ag2.hitl import HumanHook
-
-SESSION_ID = "calling-session"
 
 Act = Callable[[acp.Client, str], Awaitable[Any]]
 
 
-class CallingAgent:
-    """An ACP agent whose one prompt turn is a script of requests to the client."""
+async def _call_client(conn: acp.Client, act: Act, outcome: list[Any]) -> None:
+    try:
+        outcome.append(await act(conn, FAKE_SESSION_ID))
+    except RequestError as error:
+        outcome.append(error)
+
+
+class CallingAgent(FakeACPConnection):
+    """Run one client request script for the ACP bridge and AG-UI permission tests."""
 
     def __init__(self, conn: acp.Client, act: Act, outcome: list[Any]) -> None:
-        self._conn = conn
-        self._act = act
-        self._outcome = outcome
-
-    async def initialize(self, **kwargs: Any) -> schema.InitializeResponse:
-        return schema.InitializeResponse(protocol_version=acp.PROTOCOL_VERSION)
-
-    async def new_session(self, **kwargs: Any) -> schema.NewSessionResponse:
-        return schema.NewSessionResponse(session_id=SESSION_ID)
-
-    async def prompt(self, **kwargs: Any) -> schema.PromptResponse:
-        try:
-            self._outcome.append(await self._act(self._conn, SESSION_ID))
-        except RequestError as error:
-            self._outcome.append(error)
-        return schema.PromptResponse(stop_reason="end_turn")
+        turn = ACPTurn(on_prompt=partial(_call_client, conn, act, outcome))
+        super().__init__(conn, iter([turn]))
 
 
 async def agent_asks(

@@ -64,7 +64,7 @@ def _assert_fetch(route: Route, body: dict[str, object]) -> None:
     request = _request(route)
     assert request.method == "POST"
     assert request.url == httpx.URL(FETCH_URL)
-    assert json.loads(request.content) == {**body, "api_integration": "ag2"}
+    assert json.loads(request.content) == body
 
 
 @pytest.mark.asyncio
@@ -400,7 +400,7 @@ class TestClientErrors:
 
 
 @pytest.mark.parametrize("previous", [None, "existing"])
-def test_fetch_restores_integration_on_success_and_failure(previous: str | None) -> None:
+def test_fetch_preserves_integration_on_success_and_failure(previous: str | None) -> None:
     env = {"TINYFISH_API_KEY": "dummy-env-key"}
     if previous is not None:
         env["TF_API_INTEGRATION"] = previous
