@@ -2,12 +2,12 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Annotated
+from typing import Annotated, Union
 
 import pytest
 
 from ag2 import Agent, Context, Depends, Inject, Variable, observer, tool
-from ag2.events import BaseEvent, ModelRequest, ModelResponse, ToolCallEvent
+from ag2.events import BaseEvent, ModelMessage, ModelRequest, ModelResponse, MultipartModelMessage, ToolCallEvent
 from ag2.testing import TestConfig
 
 
@@ -104,6 +104,51 @@ class TestObserverFilters:
 
         assert persistent == [first.response, second.response]
         assert temporary == [first.response]
+
+
+@pytest.mark.asyncio
+class TestObserverInterruption:
+    @pytest.mark.parametrize(
+        ("message", "expected"),
+        [
+            (ModelMessage("hello"), ModelMessage("HELLO")),
+            (
+                MultipartModelMessage(["hello", " world"], metadata={"source": "fixture"}),
+                MultipartModelMessage(["HELLO", " WORLD"], metadata={"source": "fixture"}),
+            ),
+        ],
+    )
+    async def test_interrupter_edits_response_text_without_dropping_tool_calls(
+        self,
+        message: Union[ModelMessage, MultipartModelMessage],  # noqa: UP007
+        expected: Union[ModelMessage, MultipartModelMessage],  # noqa: UP007
+    ) -> None:
+        responses: list[ModelResponse] = []
+        call = ToolCallEvent(name="ping")
+
+        @observer(ModelResponse, interrupt=True)
+        def intercept(event: ModelResponse) -> ModelResponse:
+            if isinstance(event.message, ModelMessage):
+                event.message.content = event.message.content.upper()
+            elif isinstance(event.message, MultipartModelMessage):
+                event.message.parts = [part.upper() for part in event.message.parts]
+            return event
+
+        agent = Agent(
+            "test",
+            config=TestConfig(call, ModelResponse(message)),
+            tools=[tool(lambda: "pong", name="ping")],
+            observers=[intercept, observer(ModelResponse, lambda event: responses.append(event))],
+        )
+
+        reply = await agent.ask("Hi!")
+
+        assert len(responses) == 2
+        assert responses[0].message is None
+        assert responses[0].tool_calls.calls == [call]
+        assert responses[1].message == expected
+        assert reply.response.message == expected
+        assert reply.body == expected.content
 
 
 @pytest.mark.asyncio
