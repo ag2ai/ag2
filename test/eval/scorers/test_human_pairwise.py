@@ -11,7 +11,7 @@ import pytest
 from ag2.eval import InMemoryTraceSource, PairwiseCase, TraceRef, evaluate_pairwise
 from ag2.eval.scorers import export_pairwise_cases, human_labels, human_pairwise
 from ag2.eval.trace import Trace
-from ag2.events import ModelMessage, ModelResponse
+from ag2.events import ModelMessage, ModelResponse, ToolCallEvent, ToolCallsEvent
 
 
 def _trace(answer: str) -> Trace:
@@ -20,6 +20,26 @@ def _trace(answer: str) -> Trace:
 
 def _src(label: str, task_ids) -> InMemoryTraceSource:
     return InMemoryTraceSource([(TraceRef(f"{label}-{t}", task_id=t), _trace(label)) for t in task_ids])
+
+
+@pytest.mark.asyncio()
+async def test_export_does_not_present_tool_call_text_as_a_final_answer(tmp_path) -> None:
+    trace = Trace(
+        events=[
+            ModelResponse(
+                message=ModelMessage("Let me look that up."),
+                tool_calls=ToolCallsEvent([ToolCallEvent(name="lookup")]),
+            )
+        ],
+        exception=None,
+        duration_ms=0,
+    )
+    source = InMemoryTraceSource([(TraceRef("trace", task_id="t1"), trace)])
+
+    path = await export_pairwise_cases(source, source, criteria=["quality"], out=str(tmp_path / "cases.jsonl"))
+
+    record = json.loads(path.read_text())
+    assert record["response_1"] == record["response_2"] == "(no answer)"
 
 
 @pytest.mark.asyncio()
