@@ -209,15 +209,18 @@ result.aggregates.budget_violations  # int
 
 # Human-readable
 result.summary()           # printable multi-line table
-result.save("runs/result.json")  # save to an explicit path
-result.save()               # requires store_dir to have been set on the run
+
+# Save to an explicit path
+result.save("runs/result.json")
 ```
+
+Calling `#!python result.save()` without a path overwrites `store_dir/<run_id>.json` if you passed `#!python store_dir` to `#!python run_agent()`. Otherwise, it raises `#!python ValueError`.
 
 ### `summary()`
 
 Returns a multi-line string suitable for a CI log:
 
-```
+```text
 Run 25be826dc1a94a4b9d50a4f94449139e
   Schema:      0.2
   Created:     2026-05-11T01:38:04.157919+00:00

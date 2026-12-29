@@ -86,7 +86,7 @@ asyncio.run(main())
 
 Output is a printed summary table plus a JSON file under `./runs/`.
 
-```
+```text
 Run abc123def
   Suite:       inline (2 tasks, source: inline)
   Runs:        2
@@ -128,7 +128,7 @@ Same suite, same scorers, no API key required. Output is identical on every mach
 
 ## What you get back
 
-Every `run_agent()` returns a `RunResult`. When you supply `store_dir`, the run also writes a JSON file there; otherwise it stays in memory until you save it explicitly. The result exposes:
+`#!python run_agent()` returns a `#!python RunResult`. By default, the result stays in memory until you save it explicitly. Pass `#!python store_dir` to save it automatically as JSON. The result exposes:
 
 - `result.summary()` — a printable text table (above)
 - `result.pass_rate("scorer_name")` — float between 0 and 1 for boolean scorers
