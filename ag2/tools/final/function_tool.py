@@ -68,6 +68,10 @@ class _CallableKey:
     function: object
     receiver: object | None = None
 
+    def __deepcopy__(self, memo: dict[int, object]) -> "_CallableKey":
+        # Registration copies must not clone the receiver or its live resources.
+        return self
+
     def __hash__(self) -> int:
         return hash((self.name, id(self.function), id(self.receiver)))
 

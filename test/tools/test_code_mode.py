@@ -7,12 +7,12 @@ import json
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Annotated
+from typing import Annotated, Never
 
 import pytest
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter
 
-from ag2 import Agent, Context, Inject, events, tool
+from ag2 import Agent, Context, Inject, Toolkit, events, tool
 from ag2.exceptions import ToolNotFoundError
 from ag2.middleware import approval_required
 from ag2.testing import Gate, TestConfig, TrackingConfig
@@ -462,6 +462,43 @@ class TestCodeModeRegistration:
         assert completed.messages[-1] == events.ToolResultsEvent([events.ToolResultEvent.from_call(outer, "done")])
 
     @pytest.mark.parametrize("program_first", [False, True])
+    async def test_winning_function_keeps_both_paths_after_an_intervening_override(self, program_first: bool) -> None:
+        @tool
+        def lookup() -> str:
+            return "found"
+
+        @tool(name="lookup")
+        def other() -> str:
+            pytest.fail("The last declaration of lookup wins")
+
+        async def program(callback: HostCallback) -> str:
+            return str(await callback("lookup", {}))
+
+        mode = CodeModeTool(Interpreter(program), tools=[lookup])
+        tools = [mode, other, lookup] if program_first else [lookup, other, mode]
+        direct, outer = events.ToolCallEvent("lookup"), code_call()
+        model = TrackingConfig(TestConfig(direct, outer, "done"))
+        await Agent("test", tools=tools, config=model).ask("run")
+
+        initial, after_direct, after_program = model.calls
+        assert lookup.schema in initial.tools
+        assert after_direct.messages[-1] == events.ToolResultsEvent([events.ToolResultEvent.from_call(direct, "found")])
+        assert after_program.messages[-1] == events.ToolResultsEvent([events.ToolResultEvent.from_call(outer, "found")])
+
+    async def test_toolkit_registration_does_not_copy_the_method_receiver(self) -> None:
+        class NonCopyableStore(Store):
+            def __deepcopy__(self, memo: dict[int, object]) -> Never:
+                pytest.fail("Registering a bound method must not copy its receiver")
+
+        store = NonCopyableStore()
+        call = events.ToolCallEvent("lookup")
+        model = TrackingConfig(TestConfig(call, "done"))
+        await Agent("test", tools=[Toolkit(store.lookup)], config=model).ask("run")
+
+        _, follow_up = model.calls
+        assert follow_up.messages[-1] == events.ToolResultsEvent([events.ToolResultEvent.from_call(call, "found")])
+
+    @pytest.mark.parametrize("program_first", [False, True])
     async def test_bound_method_can_be_registered_both_ways(self, program_first: bool) -> None:
         store = Store()
 
@@ -501,6 +538,27 @@ class TestCodeModeRegistration:
         public = CodeModeTool(Interpreter(program), tools=[private_orders] if shared_function else [])
         model = TestConfig(code_call("await tools.private_orders()"), "done")
         await Agent("test", tools=[sales, public], config=model).ask("run")
+
+    async def test_shared_program_method_is_not_an_override(self, caplog: pytest.LogCaptureFixture) -> None:
+        def lookup() -> str:
+            return "found"
+
+        async def program(callback: HostCallback) -> str:
+            assert await callback("lookup", {}) == "found"
+            return "done"
+
+        sales = CodeModeTool(Interpreter(program), name="sales", tools=[lookup])
+        billing = CodeModeTool(Interpreter(program), name="billing", tools=[lookup])
+        calls = [
+            events.ToolCallEvent(name, arguments='{"code":"await tools.lookup()"}') for name in ("sales", "billing")
+        ]
+        model = TrackingConfig(TestConfig(calls, "done"))
+        with caplog.at_level("WARNING"):
+            await Agent("test", tools=[sales, billing], config=model).ask("run")
+
+        initial, _ = model.calls
+        assert [s.function.name for s in initial.tools if isinstance(s, FunctionToolSchema)] == ["sales", "billing"]
+        assert "overridden" not in caplog.text
 
     async def test_overridden_executor_does_not_shadow_direct_tools(self) -> None:
         @tool
@@ -584,6 +642,11 @@ class TestCodeModeRegistration:
         history = reply.context.stream.history
         error = events.ToolNotFoundEvent.from_call(call, ToolNotFoundError("tool_search"))
         assert await history.where(events.ToolResultEvent).all() == [error]
+        _, follow_up = model.calls
+        batch = follow_up.messages[-1]
+        assert isinstance(batch, events.ToolResultsEvent)
+        [failure] = batch.results
+        assert failure.result == error.result
 
     async def test_deferred_function_has_a_complete_program_signature(self) -> None:
         @tool
