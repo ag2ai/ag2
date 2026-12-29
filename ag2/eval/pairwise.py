@@ -331,12 +331,21 @@ async def evaluate_pairwise(
     else:
         eval_ctx, on_case = None, None
 
-    case_lists = await asyncio.gather(
-        *(
+    tasks = [
+        asyncio.create_task(
             _evaluate_pair(semaphore, source_a, source_b, ra, rb, comparator_list, tasks_by_id, on_case)
-            for ra, rb in pairs
         )
-    )
+        for ra, rb in pairs
+    ]
+    try:
+        case_lists = await asyncio.gather(*tasks)
+    except BaseException:
+        # A failed trace load can leave other pairs running judges or publishing
+        # events after the caller has already seen the error. Drain them first.
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
     cases = tuple(case for case_list in case_lists for case in case_list)
     duration_ms = int((time.perf_counter() - started) * 1000)
 
