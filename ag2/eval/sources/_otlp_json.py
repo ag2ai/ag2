@@ -71,6 +71,8 @@ def _attr_value(value: dict[str, Any]) -> Any:
         return bool(value["boolValue"])
     if "arrayValue" in value:
         return [_attr_value(v) for v in value["arrayValue"].get("values", [])]
+    if "kvlistValue" in value:
+        return _flatten_attributes(value["kvlistValue"].get("values", []))
     return None
 
 
