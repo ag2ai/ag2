@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextlib import AsyncExitStack
 from copy import copy
 from itertools import chain
@@ -10,10 +10,9 @@ from typing import TYPE_CHECKING, Any
 
 from fast_depends import Provider
 from fast_depends.core import CallModel
-from fast_depends.exceptions import ValidationError as FastDependsValidationError
 from fast_depends.library.serializer import Serializer
 from fast_depends.pydantic import PydanticSerializer
-from pydantic import AliasChoices, AliasPath, BaseModel, ValidationError
+from pydantic import AliasChoices, AliasPath, BaseModel
 
 from .utils import CONTEXT_OPTION_NAME
 
@@ -22,8 +21,7 @@ if TYPE_CHECKING:
     from .mcp.tools import MCPExecutionContext
 
 
-class NestedInputError(FastDependsValidationError):
-    """Validation of a nested tool's own arguments, before its body runs."""
+_InputValidator = Callable[[dict[str, Any]], dict[str, Any]]
 
 
 class InvocationArgumentsError(ValueError):
@@ -44,7 +42,7 @@ def prepare_call(
     *,
     provider: Provider | None = None,
     resolved_names: Collection[str] = (),
-    wrap_input_errors: bool = False,
+    validate_inputs: _InputValidator | None = None,
 ) -> CallModel:
     """Validate input bindings and snapshot the same dependency edges for execution.
 
@@ -86,9 +84,9 @@ def prepare_call(
             # raw variadic binding can expand into the final call after DI.
             raw_variadic.update(variadic.difference(source.alias_arguments))
         variadic_name = source.kwargs_name if protected else None
-        wrap = wrap_input_errors and target is root
-        if source.serializer is not None and (variadic_name is not None or wrap):
-            target.serializer = _GuardArguments(source.serializer, variadic_name, protected, wrap)
+        validate = validate_inputs if target is root else None
+        if source.serializer is not None and (variadic_name is not None or validate is not None):
+            target.serializer = _GuardArguments(source.serializer, variadic_name, protected, validate)
 
         target.dependency_provider = Provider()
         for key in chain(source.dependencies.values(), source.extra_dependencies):
@@ -145,10 +143,10 @@ def _check_binding_aliases(model: CallModel, protected: set[str], variadic: set[
 
 
 class _GuardArguments(Serializer):
-    """Distinguish nested input errors and check extra keywords before FastDepends merges them."""
+    """Validate arguments and check extra keywords before FastDepends merges them."""
 
     def __init__(
-        self, serializer: Serializer, variadic: str | None, protected: set[str], wrap_input_errors: bool
+        self, serializer: Serializer, variadic: str | None, protected: set[str], validate_inputs: _InputValidator | None
     ) -> None:
         self.name = serializer.name
         self.options = serializer.options
@@ -156,22 +154,10 @@ class _GuardArguments(Serializer):
         self._serializer = serializer
         self._variadic = variadic
         self._protected = protected
-        self._wrap_input_errors = wrap_input_errors
+        self._validate = validate_inputs or serializer
 
     def __call__(self, call_kwargs: dict[str, Any]) -> dict[str, Any]:
-        try:
-            normalized = self._serializer(call_kwargs)
-        except ValidationError as exc:
-            if not self._wrap_input_errors:
-                raise
-            # Mark only the root argument binding. Neither dependency execution
-            # nor return validation runs inside this call.
-            raise NestedInputError(
-                incoming_options={},
-                expected=self.options,
-                locations=[e["loc"][0] for e in exc.errors(include_input=False) if e["loc"]],
-                original_error=exc,
-            ) from exc
+        normalized = self._validate(call_kwargs)
         if self._variadic is None:
             return normalized
         if self._variadic in normalized:
@@ -222,8 +208,8 @@ async def guarded_call(
     context: "ConversationContext | MCPExecutionContext",
     *,
     provider: Provider | None = None,
-    wrap_input_errors: bool = False,
+    validate_inputs: _InputValidator | None = None,
 ) -> Any:
     snapshot = copy_call_arguments(arguments)
-    prepared = prepare_call(model, snapshot, provider=provider, wrap_input_errors=wrap_input_errors)
+    prepared = prepare_call(model, snapshot, provider=provider, validate_inputs=validate_inputs)
     return await execute_call(prepared, snapshot, context)

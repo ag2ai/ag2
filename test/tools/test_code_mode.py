@@ -245,9 +245,9 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
     @pytest.mark.parametrize(
         ("arguments", "exception", "expected"),
         [
-            ({}, ValueError, "Invalid arguments for 'lookup': limit is required"),
-            ({"limit": 30}, ValueError, "Invalid arguments for 'lookup': limit must match"),
-            ({"limit": "private-input"}, ValueError, "Invalid arguments for 'lookup': limit must match"),
+            ({}, ValueError, "Field required"),
+            ({"limit": 30}, ValueError, "Input should be less than or equal to 20"),
+            ({"limit": "private-input"}, ValueError, "Input should be a valid integer"),
             ({"limit": 1}, RuntimeError, "Host tool 'lookup' failed"),
             ({"limit": 3}, RuntimeError, "Host tool 'lookup' failed"),
             ({"limit": 4}, RuntimeError, "Host tool 'lookup' failed"),
@@ -303,13 +303,15 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
         assert failure.parent_id == children[0].id
         if exception is ValueError:
             assert isinstance(failure.error, ValidationError)
+            diagnostic = str(failure.error)
+            assert "limit" in diagnostic
+            assert expected in diagnostic
+            for private in ("input_value", "private-input", "private-token", "__ctx__", "token"):
+                assert private not in diagnostic
+            expected = diagnostic
         if arguments == {"limit": 1}:
             assert str(failure.error) == "Access denied for private-token"
         _, follow_up, continued = model.calls
-        if expected.endswith("must match"):
-            field = lookup.schema.function.parameters["properties"]["limit"]
-            assert field["maximum"] == 20
-            expected += f" {json.dumps(field)}"
         output = f"{expected}. Retry: found" if recover else expected
         result = events.ToolResultEvent.from_call(outer, output)
         for request in (follow_up, continued):
@@ -373,14 +375,14 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
             return str(limit)
 
         async def program(callback: HostCallback) -> str:
-            with pytest.raises(ValueError, match="limit is required"):
+            with pytest.raises(ValueError, match="Field required"):
                 await callback("lookup", {})
             return "handled"
 
         mode = CodeModeTool(Interpreter(program), tools=[lookup])
-        direct = events.ToolCallEvent("lookup")
+        direct = events.ToolCallEvent("lookup", arguments='{"limit": "direct"}')
         agent = Agent("test", tools=[lookup, mode], config=TestConfig(code_call(), direct))
-        with pytest.raises(ValidationError, match="limit"):
+        with pytest.raises(ValidationError, match="input_value='direct'"):
             await agent.ask("run")
 
     async def test_expected_failure_is_a_value_in_the_program(self) -> None:
@@ -396,20 +398,22 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
         mode = CodeModeTool(Interpreter(program), tools=[lookup])
         await Agent("test", tools=[mode], config=TestConfig(code_call(), "done")).ask("run")
 
-    async def test_dependency_and_return_validation_stay_private(self) -> None:
+    @pytest.mark.parametrize(("name", "arguments"), [("lookup", {}), ("read", {}), ("read", {"limit": "invalid"})])
+    async def test_dependency_and_return_validation_stay_private(
+        self, name: str, arguments: dict[str, JsonValue]
+    ) -> None:
         @tool(validate_output=True)
         def lookup() -> int:
             return "private-output"  # type: ignore[return-value]
 
         @tool
-        def read(token: Annotated[int, Inject(cast=True)]) -> str:
+        def read(token: Annotated[int, Inject(cast=True)], limit: int = 1) -> str:
             return str(token)
 
         async def program(callback: HostCallback) -> str:
-            for name in ("lookup", "read"):
-                with pytest.raises(RuntimeError) as failure:
-                    await callback(name, {})
-                assert str(failure.value) == f"Host tool {name!r} failed"
+            with pytest.raises(RuntimeError) as failure:
+                await callback(name, arguments)
+            assert str(failure.value) == f"Host tool {name!r} failed"
             return "handled"
 
         mode = CodeModeTool(Interpreter(program), tools=[lookup, read])

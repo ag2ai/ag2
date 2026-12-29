@@ -11,7 +11,7 @@ from functools import partial
 from typing import Any, Protocol
 from unicodedata import is_normalized
 
-from pydantic import JsonValue, ValidationError
+from pydantic import JsonValue
 from pydantic_core import from_json, to_json
 
 from ag2.annotations import Context
@@ -128,38 +128,24 @@ class CodeModeTool(Tool):
                 raise TypeError("CodeModeTool requires a CallbackSandbox")
             async with nested_dispatch(context, allowed=self._functions.values()) as dispatch:
                 assert context._tool_scope is not None
-                invalid_calls: set[str] = set()
-                context._tool_scope.invalid_calls = invalid_calls
+                input_errors: dict[str, str] = {}
+                context._tool_scope.input_errors = input_errors
                 result = await sandbox.run_code_with_callbacks(
-                    code, functions=definitions, callback=partial(_call, dispatch, self._functions, invalid_calls)
+                    code, functions=definitions, callback=partial(_call, dispatch, input_errors)
                 )
         return result.output
 
 
 async def _call(
     dispatch: Callable[[str, dict[str, Any]], Awaitable[ToolResultEvent]],
-    functions: dict[str, FunctionTool],
-    invalid_calls: set[str],
+    input_errors: dict[str, str],
     name: str,
     arguments: dict[str, JsonValue],
 ) -> JsonValue:
     event = await dispatch(name, arguments)
     if isinstance(event, ToolErrorEvent):
-        # Only the public schema is safe to show. Validator messages and inputs
-        # can contain private values, including injected dependencies.
-        error = event.error
-        if event.parent_id in invalid_calls and isinstance(error, ValidationError):
-            invalid_calls.discard(event.parent_id)
-            fields = functions[name].schema.function.parameters.get("properties", {})
-            for detail in error.errors(include_input=False, include_context=False, include_url=False):
-                if (loc := detail["loc"]) and loc[0] in fields:
-                    field = loc[0]
-                    hint = (
-                        "is required"
-                        if len(loc) == 1 and detail["type"] == "missing"
-                        else f"must match {json.dumps(fields[field])}"
-                    )
-                    raise ValueError(f"Invalid arguments for {name!r}: {field} {hint}") from None
+        if message := input_errors.pop(event.parent_id, None):
+            raise ValueError(message) from None
         raise RuntimeError(f"Host tool {name!r} failed") from None
     match event.result.parts:
         case [TextInput(content=text)]:

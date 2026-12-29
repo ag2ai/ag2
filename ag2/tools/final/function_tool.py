@@ -7,15 +7,19 @@ from collections.abc import Awaitable, Callable, Iterable
 from contextlib import AsyncExitStack, ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import cached_property, partial
+from inspect import Parameter
 from types import MethodType
 from typing import Any, TypeAlias, get_origin, overload
 
 from fast_depends.core import CallModel
+from fast_depends.exceptions import ValidationError as FastDependsValidationError
+from fast_depends.library.serializer import Serializer
+from fast_depends.pydantic import PydanticSerializer
 from fast_depends.pydantic.schema import get_schema
 from fast_depends.utils import get_typed_signature
 
-from ag2._invocation import NestedInputError, guarded_call
+from ag2._invocation import guarded_call
 from ag2.annotations import Context
 from ag2.events import Input, ToolCallEvent, ToolErrorEvent, ToolResult, ToolResultEvent
 from ag2.exceptions import HumanInputError
@@ -202,25 +206,34 @@ class FunctionTool(Tool):
             error = TimeoutError(f"Tool {self.name!r} timed out after {self.timeout} seconds")
             return ToolErrorEvent.from_call(event, error=error)
 
+    @cached_property
+    def _callback_inputs(self) -> Serializer | None:
+        # Keep the original serializer for direct calls and return validation.
+        factory = self.model.serializer_cls
+        serializer = self.model.serializer
+        if type(factory) is not PydanticSerializer or serializer is None:
+            return None
+        return PydanticSerializer(
+            pydantic_config={**(factory.config or {}), "hide_input_in_errors": True},
+        )(name=serializer.name, options=list(serializer.options.values()), response_type=Parameter.empty)
+
     async def _execute(self, event: "ToolCallEvent", context: "Context") -> "ToolResultEvent":
         scope = context._tool_scope.invocation() if context._tool_scope else None
         invocation = replace(context, tool_call_id=event.id, _tool_scope=scope)
-        invalid_calls = context._tool_scope.invalid_calls if context._tool_scope and event.outer_call_id else None
+        input_errors = context._tool_scope.input_errors if context._tool_scope and event.outer_call_id else None
         try:
+            validate_inputs = None
+            if input_errors is not None and (inputs := self._callback_inputs) is not None:
+                validate_inputs = partial(_validate_callback, inputs, input_errors, event.id)
             result = await guarded_call(
                 self.model,
                 event.serialized_arguments,
                 invocation,
                 provider=context.dependency_provider,
-                wrap_input_errors=invalid_calls is not None,
+                validate_inputs=validate_inputs,
             )
 
             return ToolResultEvent.from_call(event, result=result)
-
-        except NestedInputError as exc:
-            if invalid_calls is not None:
-                invalid_calls.add(event.id)
-            return ToolErrorEvent.from_call(event, error=exc.original_error)
 
         except NestedFinal as final:
             return ToolResultEvent.from_call(event, final.result)
@@ -236,6 +249,18 @@ class FunctionTool(Tool):
             # Retaining a tool context must not authorize dispatch into a later turn.
             if scope:
                 scope.close()
+
+
+def _validate_callback(
+    inputs: Serializer, input_errors: dict[str, str], call_id: str, arguments: dict[str, Any]
+) -> dict[str, Any]:
+    try:
+        return inputs(arguments)
+    except FastDependsValidationError as exc:
+        # An injected field failing validation is a host failure.
+        if all(field.source is None for field in exc.error_fields):
+            input_errors[call_id] = str(exc.original_error)
+        raise exc.original_error from None
 
 
 @overload

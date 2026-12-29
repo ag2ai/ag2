@@ -362,7 +362,9 @@ AG2 resolves names for each turn. A later local declaration wins over an earlier
 
 Monty runs a subset of Python. With callbacks, use `#!python scope="call"`. Variables and callbacks expire after each program, even within the same `#!python ask`. Keep dependent steps in one program as shown above.
 
-A function can return an expected outcome such as “no matches” in a `#!python ToolResult`. Python receives its value directly. A rejected argument raises `#!python ValueError` in the program with a hint from the public argument schema. Other host failures raise a generic `#!python RuntimeError`. The program can catch either exception and retry.
+A function can return an expected outcome such as “no matches” in a `#!python ToolResult`. Python receives its value directly. A rejected argument raises `#!python ValueError` in the program with Pydantic's validation message. Other host failures raise a generic `#!python RuntimeError`. The program can catch either exception and retry.
+
+Code Mode hides input values in Pydantic's diagnostics. Keep secrets out of custom validator messages because the program can read that text.
 
 Monty reports a syntax error or an uncaught Python exception in the program output. The agent receives that output as an ordinary tool result. If the interpreter itself fails, AG2 handles the exception like any other tool failure.
 

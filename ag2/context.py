@@ -160,7 +160,7 @@ class _ToolScope:
     owner: asyncio.Task[Any] | None = None
     parent: "_ToolScope | None" = None
     # An interpreter can track rejected inputs without changing host error events.
-    invalid_calls: set[str] | None = None
+    input_errors: dict[str, str] | None = None
 
     def invocation(self) -> "_ToolScope":
         return _ToolScope(
