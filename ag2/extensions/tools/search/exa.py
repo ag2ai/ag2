@@ -9,6 +9,7 @@ from typing import Annotated, Any, Literal, TypeAlias
 from exa_py import AsyncExa
 from exa_py.api import AnswerResponse
 from pydantic import Field
+from typing_extensions import deprecated
 
 from ag2.annotations import Context, Variable
 from ag2.events import ToolResult
@@ -68,6 +69,10 @@ class ExaAnswerResult:
     citations: list[ExaAnswerCitation] = field(default_factory=list)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.ExaToolkit once available.",
+    category=None,
+)
 class ExaToolkit(Toolkit):
     """Toolkit that exposes the Exa neural search engine as four related tools
     sharing one HTTP client.

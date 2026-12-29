@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 from firecrawl.v2.client_async import AsyncFirecrawlClient
 from firecrawl.v2.types import Document
 from pydantic import Field
+from typing_extensions import deprecated
 
 from ag2.annotations import Context, Variable
 from ag2.events import ToolResult
@@ -117,6 +118,10 @@ class FirecrawlScrapeResult:
     truncated: bool = False
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.FirecrawlToolkit once available.",
+    category=None,
+)
 class FirecrawlToolkit(Toolkit):
     """Toolkit that exposes Firecrawl Search and Scrape as agent tools.
 

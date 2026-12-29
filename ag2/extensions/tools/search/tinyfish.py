@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 
 from pydantic import Field
 from tinyfish import AsyncTinyFish
+from typing_extensions import deprecated
 
 from ag2.annotations import Context, Variable
 from ag2.events import ToolResult
@@ -77,6 +78,10 @@ class TinyFishFetchResponse:
     errors: list[TinyFishFetchError] = field(default_factory=list)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.TinyFishSearchToolkit once available.",
+    category=None,
+)
 class TinyFishSearchToolkit(Toolkit):
     """Toolkit that exposes TinyFish Search and Fetch APIs as agent tools.
 

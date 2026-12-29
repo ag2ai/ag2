@@ -17,6 +17,7 @@ from typing import Annotated, Any, Literal, TypeAlias
 
 import httpx
 from pydantic import Field
+from typing_extensions import deprecated
 
 from ag2.annotations import Context, Variable
 from ag2.events import ToolResult
@@ -142,6 +143,10 @@ async def _get(
     return raw if isinstance(raw, dict) else {}
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.SerplySearchToolkit once available.",
+    category=None,
+)
 class SerplySearchToolkit(Toolkit):
     """Toolkit that searches Google web, news and scholar results through the Serply REST API.
 

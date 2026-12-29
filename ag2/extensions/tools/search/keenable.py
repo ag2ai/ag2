@@ -21,6 +21,7 @@ from typing import Annotated, Any
 
 import httpx
 from pydantic import Field
+from typing_extensions import deprecated
 
 from ag2.annotations import Context, Variable
 from ag2.events import ToolResult
@@ -159,6 +160,10 @@ async def _request(
     return raw if isinstance(raw, dict) else {}
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extensions.tools.search.KeenableSearchToolkit once available.",
+    category=None,
+)
 class KeenableSearchToolkit(Toolkit):
     """Toolkit that exposes Keenable web search and page fetch as agent tools.
 
