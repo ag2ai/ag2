@@ -26,7 +26,6 @@ from .events import (
     MessageEnqueued,
     ModelRequest,
     ToolCallEvent,
-    ToolErrorEvent,
 )
 from .events.conditions import Condition
 from .exceptions import HumanInputError, HumanInputFailedError, HumanInputTimeoutError
@@ -160,7 +159,6 @@ class _ToolScope:
     hosts: dict[str, Callable[[ToolCallEvent, "ConversationContext"], Awaitable[None]]] = field(default_factory=dict)
     owner: asyncio.Task[Any] | None = None
     parent: "_ToolScope | None" = None
-    error_handlers: dict[str, Callable[[ToolCallEvent, Exception], ToolErrorEvent]] = field(default_factory=dict)
 
     def invocation(self) -> "_ToolScope":
         return _ToolScope(
@@ -169,7 +167,6 @@ class _ToolScope:
             self.hosts,
             asyncio.current_task(),
             self if self.owner else None,
-            self.error_handlers,
         )
 
     @property
@@ -184,7 +181,6 @@ class _ToolScope:
     def close(self) -> None:
         if self.owner is None:  # The turn owns the registered subscribers.
             self.hosts.clear()
-            self.error_handlers.clear()
         self.owner = self.parent = None
         self.targets = {}
 

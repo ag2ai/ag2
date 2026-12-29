@@ -8,15 +8,15 @@ from collections.abc import Awaitable, Callable, Iterable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, ExitStack
 from copy import copy, deepcopy
 from functools import partial
-from traceback import walk_tb
 from typing import Any, Protocol
 from unicodedata import is_normalized
 
+from fast_depends.exceptions import ValidationError as ArgumentValidationError
 from pydantic import JsonValue, ValidationError
 from pydantic_core import from_json, to_json
 
 from ag2.annotations import Context
-from ag2.events import DataInput, TextInput, ToolCallEvent, ToolErrorEvent, ToolResult, ToolResultEvent
+from ag2.events import DataInput, TextInput, ToolErrorEvent, ToolResultEvent
 from ag2.middleware import BaseMiddleware, ToolMiddleware
 from ag2.tools.executor import nested_dispatch
 from ag2.tools.final import FunctionDefinition, FunctionTool, FunctionToolSchema, tool
@@ -120,7 +120,6 @@ class CodeModeTool(Tool):
         for name, function in self._functions.items():
             if name not in scope.hosts:
                 scope.hosts[name] = function._handler(middleware)
-        scope.error_handlers[self.name] = _safe_error
         self._outer.register(stack, context, middleware=middleware)
 
     async def _run(self, code: str, context: Context) -> str:
@@ -132,66 +131,7 @@ class CodeModeTool(Tool):
                 result = await sandbox.run_code_with_callbacks(
                     code, functions=definitions, callback=partial(_call, dispatch, self._functions)
                 )
-        if result.exit_code:
-            raise _ProgramError(f"Code Mode exited with code {result.exit_code}: {result.output}")
         return result.output
-
-
-class _ProgramError(RuntimeError):
-    """A diagnostic safe to return to the program and the model."""
-
-
-def _safe_error(event: ToolCallEvent, cause: Exception) -> ToolErrorEvent:
-    # Construct a fresh exception so neither traceback nor chained causes enter history.
-    error: Exception
-    if isinstance(cause, _ProgramError):
-        error = RuntimeError(str(cause))
-    elif isinstance(cause, TimeoutError):
-        error = TimeoutError(f"Tool {event.name!r} timed out")
-    else:
-        error = RuntimeError("Code Mode execution failed")
-    return ToolErrorEvent(parent_id=event.id, name=event.name, error=error, result=ToolResult(str(error)))
-
-
-def _failure(function: FunctionTool, error: Exception) -> str:
-    # Never echo validation messages, inputs, nested keys or validator context.
-    # An unrelated model inside the host function can also fail validation.
-    definition = function.schema.function
-    model = getattr(function.model.serializer, "model", None)
-    # Match the generated argument model by identity. The host can validate
-    # a different model with the same title and field names.
-    if (
-        isinstance(error, ValidationError)
-        and model is not None
-        and any(type(frame.f_locals.get("self")) is model for frame, _ in walk_tb(error.__traceback__))
-    ):
-        properties = definition.parameters.get("properties", {})
-        for detail in error.errors(include_input=False, include_context=False, include_url=False):
-            location = detail["loc"]
-            if not location or location[0] not in properties:
-                continue
-            field = location[0]
-            prefix = f"Invalid arguments for {definition.name!r}: {field}"
-            if len(location) == 1 and detail["type"] == "missing":
-                return f"{prefix} is required"
-            schema = properties[field]
-            if not isinstance(schema, dict):
-                return prefix
-            constraints = [schema["type"]] if isinstance(schema.get("type"), str) else []
-            for key in (
-                "minimum",
-                "maximum",
-                "exclusiveMinimum",
-                "exclusiveMaximum",
-                "minLength",
-                "maxLength",
-                "minItems",
-                "maxItems",
-            ):
-                if key in schema:
-                    constraints.append(f"{key} {schema[key]}")
-            return f"{prefix} ({', '.join(constraints)})" if constraints else prefix
-    return f"Host tool {definition.name!r} failed"
 
 
 async def _call(
@@ -202,7 +142,21 @@ async def _call(
 ) -> JsonValue:
     event = await dispatch(name, arguments)
     if isinstance(event, ToolErrorEvent):
-        raise _ProgramError(_failure(functions[name], event.error)) from None
+        # Only the public schema is safe to show. Validator messages and inputs
+        # can contain private values, including injected dependencies.
+        error = event.error
+        if isinstance(error, ArgumentValidationError) and isinstance(error.original_error, ValidationError):
+            fields = functions[name].schema.function.parameters.get("properties", {})
+            for detail in error.original_error.errors(include_input=False, include_context=False, include_url=False):
+                if (loc := detail["loc"]) and loc[0] in fields:
+                    field = loc[0]
+                    hint = (
+                        "is required"
+                        if len(loc) == 1 and detail["type"] == "missing"
+                        else f"must match {json.dumps(fields[field])}"
+                    )
+                    raise ValueError(f"Invalid arguments for {name!r}: {field} {hint}") from None
+        raise RuntimeError(f"Host tool {name!r} failed") from None
     match event.result.parts:
         case [TextInput(content=text)]:
             return text

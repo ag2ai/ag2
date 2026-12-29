@@ -314,10 +314,6 @@ async def _execute_call(
             raise
 
         except Exception as e:
-            # A subscriber can fail before or after a tool publishes its outcome.
-            # Apply the same error policy to the batch as to the individual event.
-            if context._tool_scope is not None and (handler := context._tool_scope.error_handlers.get(call.name)):
-                return handler(call, e)
             error = ToolErrorEvent.from_call(call, e)
             # A middleware exception can bypass the handler's publication.
             # Nested calls have no later batch to carry that failure.

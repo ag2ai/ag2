@@ -211,6 +211,7 @@ class FunctionTool(Tool):
                 event.serialized_arguments,
                 invocation,
                 provider=context.dependency_provider,
+                wrap_input_errors=event.outer_call_id is not None,
             )
 
             return ToolResultEvent.from_call(event, result=result)

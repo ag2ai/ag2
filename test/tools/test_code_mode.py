@@ -10,11 +10,11 @@ from dataclasses import dataclass
 from typing import Annotated
 
 import pytest
-from pydantic import BaseModel, Field, JsonValue, TypeAdapter
+from pydantic import BaseModel, Field, JsonValue, TypeAdapter, ValidationError
 
 from ag2 import Agent, Context, Inject, events, tool
 from ag2.exceptions import ToolNotFoundError
-from ag2.middleware import BaseMiddleware, ToolExecution, ToolResultType, approval_required
+from ag2.middleware import ToolExecution, ToolResultType, approval_required
 from ag2.testing import Gate, TestConfig, TrackingConfig
 from ag2.tools import CodeModeTool, LocalEnvironment, WebSearchTool
 from ag2.tools.builtin import ToolSearchTool
@@ -242,18 +242,18 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
         await Agent("test", tools=[mode], config=TestConfig(code_call(), "done")).ask("run")
 
     @pytest.mark.parametrize(
-        ("arguments", "expected"),
+        ("arguments", "exception", "expected"),
         [
-            ({}, "Invalid arguments for 'lookup': limit is required"),
-            ({"limit": 30}, "Invalid arguments for 'lookup': limit (integer, maximum 20)"),
-            ({"limit": "private-input"}, "Invalid arguments for 'lookup': limit (integer, maximum 20)"),
-            ({"limit": 1}, "Host tool 'lookup' failed"),
-            ({"limit": 3}, "Host tool 'lookup' failed"),
+            ({}, ValueError, "Invalid arguments for 'lookup': limit is required"),
+            ({"limit": 30}, ValueError, "Invalid arguments for 'lookup': limit must match"),
+            ({"limit": "private-input"}, ValueError, "Invalid arguments for 'lookup': limit must match"),
+            ({"limit": 1}, RuntimeError, "Host tool 'lookup' failed"),
+            ({"limit": 3}, RuntimeError, "Host tool 'lookup' failed"),
         ],
     )
     @pytest.mark.parametrize("recover", [True, False], ids=["caught", "unhandled"])
     async def test_callback_error_in_model_requests(
-        self, arguments: dict[str, JsonValue], expected: str, recover: bool
+        self, arguments: dict[str, JsonValue], exception: type[Exception], expected: str, recover: bool
     ) -> None:
         class Internal(BaseModel, title="lookup"):
             limit: int
@@ -267,14 +267,13 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
             return "found"
 
         async def program(callback: HostCallback) -> str:
-            try:
+            with pytest.raises(exception) as failure:
                 await callback("lookup", arguments)
-            except Exception as exc:
-                if not recover:
-                    raise
+            if recover:
                 result = await callback("lookup", {"limit": 2})
-                return f"{exc}. Retry: {result}"
-            pytest.fail("The first lookup should fail")
+                return f"{failure.value}. Retry: {result}"
+            # Like Monty, the interpreter reports an unhandled guest exception as output.
+            return str(failure.value)
 
         seen: list[events.BaseEvent] = []
 
@@ -282,9 +281,9 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
             seen.append(event)
 
         outer = code_call()
-        model = TrackingConfig(TestConfig(outer, "done", "continued", raise_tool_errors=False))
-        mode = CodeModeTool(Interpreter(program), tools=[lookup])
-        agent = Agent("test", tools=[mode], config=model)
+        model = TrackingConfig(TestConfig(outer, "done", "continued"))
+        mode = CodeModeTool(Interpreter(program, exit_code=0 if recover else 1), tools=[lookup])
+        agent = Agent("test", tools=[mode, lookup], config=model)
         async with agent.run("run", dependencies={"token": "private-token"}) as run:
             run.stream.subscribe(capture)
             reply = await run.result()
@@ -292,73 +291,95 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
 
         children = [e for e in seen if isinstance(e, events.ToolCallEvent) and e.outer_call_id == outer.id]
         assert [c.name for c in children] == (["lookup", "lookup"] if recover else ["lookup"])
-        [failure] = [e for e in seen if isinstance(e, events.ToolErrorEvent) and e.outer_call_id == outer.id]
+        [failure] = [e for e in seen if isinstance(e, events.ToolErrorEvent)]
         assert failure.parent_id == children[0].id
         if arguments == {"limit": 1}:
             assert str(failure.error) == "Access denied for private-token"
         _, follow_up, continued = model.calls
+        if expected.endswith("must match"):
+            field = lookup.schema.function.parameters["properties"]["limit"]
+            assert field["maximum"] == 20
+            expected += f" {json.dumps(field)}"
+        output = f"{expected}. Retry: found" if recover else expected
+        result = events.ToolResultEvent.from_call(outer, output)
         for request in (follow_up, continued):
-            [single] = [m for m in request.messages if isinstance(m, events.ToolResultEvent)]
-            [batch] = [m for m in request.messages if isinstance(m, events.ToolResultsEvent)]
-            [batched] = batch.results
-            for result in (single, batched):
-                assert result.parent_id == outer.id
-                if recover:
-                    assert result == events.ToolResultEvent.from_call(outer, f"{expected}. Retry: found")
-                else:
-                    assert isinstance(result, events.ToolErrorEvent)
-                    assert str(result.error) == expected
-                    assert result.result == events.ToolResult(expected)
+            assert [m for m in request.messages if isinstance(m, events.ToolResultEvent)] == [result]
+            assert [m for m in request.messages if isinstance(m, events.ToolResultsEvent)] == [
+                events.ToolResultsEvent([result])
+            ]
 
-    @pytest.mark.parametrize("source", ["guest", "backend", "middleware", "agent", "observer"])
-    async def test_only_guest_diagnostics_reach_the_model(self, source: str) -> None:
+    async def test_guest_error_is_an_ordinary_result(self) -> None:
         diagnostic = "line 2: NameError: name 'false' is not defined"
 
         async def program(callback: HostCallback) -> str:
-            if source == "backend":
-                raise ValueError("private session path")
             return diagnostic
 
-        async def check(call_next: ToolExecution, event: events.ToolCallEvent, context: Context) -> ToolResultType:
-            if source == "middleware":
-                raise ValueError("private middleware config")
-            return await call_next(event, context)
-
-        class Check(BaseMiddleware):
-            async def on_tool_execution(
-                self, call_next: ToolExecution, event: events.ToolCallEvent, context: Context
-            ) -> ToolResultType:
-                if source == "agent":
-                    raise ValueError("private agent config")
-                return await call_next(event, context)
-
-        async def observe(event: events.ToolResultEvent) -> None:
-            if source == "observer":
-                raise ValueError("private observer config")
-
-        environment = Interpreter(program, exit_code=1 if source == "guest" else 0)
-        mode = CodeModeTool(environment, tools=[], middleware=[check])
+        mode = CodeModeTool(Interpreter(program, exit_code=1), tools=[])
         call = code_call("x = 1\nfalse")
-        model = TrackingConfig(TestConfig(call, "done", "continued", raise_tool_errors=False))
-        async with Agent("test", tools=[mode], config=model, middleware=[Check]).run("run") as run:
-            run.stream.where(events.ToolResultEvent).subscribe(observe)
-            reply = await run.result()
-        await reply.ask("continue")
+        model = TrackingConfig(TestConfig(call, "done"))
+        await Agent("test", tools=[mode], config=model).ask("run")
+        _, follow_up = model.calls
+        assert follow_up.messages[-1] == events.ToolResultsEvent([events.ToolResultEvent.from_call(call, diagnostic)])
 
-        _, follow_up, continued = model.calls
-        expected = f"Code Mode exited with code 1: {diagnostic}" if source == "guest" else "Code Mode execution failed"
-        for request in (follow_up, continued):
-            [batch] = [m for m in request.messages if isinstance(m, events.ToolResultsEvent)]
-            [failure] = batch.results
-            assert isinstance(failure, events.ToolErrorEvent)
-            assert failure.result == events.ToolResult(expected)
-            assert str(failure.error) == expected
-            if source != "observer":
-                [single] = [m for m in request.messages if isinstance(m, events.ToolResultEvent)]
-                assert single == failure
-                assert single.result == events.ToolResult(expected)
-        if source not in ("middleware", "agent"):
-            assert environment.closed
+    async def test_backend_failure_remains_a_tool_error(self) -> None:
+        async def program(callback: HostCallback) -> str:
+            raise OSError("worker stopped")
+
+        environment = Interpreter(program)
+        mode = CodeModeTool(environment, tools=[])
+        agent = Agent("test", tools=[mode], config=TestConfig(code_call()))
+        with pytest.raises(OSError, match="worker stopped"):
+            await agent.ask("run")
+        assert environment.closed
+
+    async def test_direct_and_nested_calls_keep_distinct_validation_errors(self) -> None:
+        @tool
+        def lookup(limit: int) -> str:
+            return str(limit)
+
+        async def program(callback: HostCallback) -> str:
+            with pytest.raises(ValueError, match="limit is required"):
+                await callback("lookup", {})
+            return "handled"
+
+        mode = CodeModeTool(Interpreter(program), tools=[lookup])
+        direct = events.ToolCallEvent("lookup")
+        agent = Agent("test", tools=[lookup, mode], config=TestConfig(code_call(), direct))
+        with pytest.raises(ValidationError, match="limit"):
+            await agent.ask("run")
+
+    async def test_expected_failure_is_a_value_in_the_program(self) -> None:
+        @tool
+        def lookup() -> events.ToolResult:
+            return events.ToolResult("No matching records")
+
+        async def program(callback: HostCallback) -> str:
+            result = await callback("lookup", {})
+            assert result == "No matching records"
+            return "nothing to read"
+
+        mode = CodeModeTool(Interpreter(program), tools=[lookup])
+        await Agent("test", tools=[mode], config=TestConfig(code_call(), "done")).ask("run")
+
+    async def test_dependency_and_return_validation_stay_private(self) -> None:
+        @tool(validate_output=True)
+        def lookup() -> int:
+            return "private-output"  # type: ignore[return-value]
+
+        @tool
+        def read(token: Annotated[int, Inject(cast=True)]) -> str:
+            return str(token)
+
+        async def program(callback: HostCallback) -> str:
+            for name in ("lookup", "read"):
+                with pytest.raises(RuntimeError) as failure:
+                    await callback(name, {})
+                assert str(failure.value) == f"Host tool {name!r} failed"
+            return "handled"
+
+        mode = CodeModeTool(Interpreter(program), tools=[lookup, read])
+        agent = Agent("test", tools=[mode], config=TestConfig(code_call(), "done"))
+        await agent.ask("run", dependencies={"token": "private-token"})
 
     async def test_non_finite_data_is_not_json(self) -> None:
         def lookup() -> float:
@@ -473,7 +494,7 @@ sum(row["amount"] for row in rows if row["currency"] == "EUR")"""
                 [error] = batch.results
                 assert isinstance(error, events.ToolErrorEvent)
                 assert isinstance(error.error, TimeoutError)
-                assert error.result == events.ToolResult("Tool 'code_mode' timed out")
+                assert "code_mode" in str(error.error)
         [child] = seen
         assert child.outer_call_id == outer.id
         assert stopped.is_set()

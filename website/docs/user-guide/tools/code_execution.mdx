@@ -362,6 +362,8 @@ AG2 resolves names for each turn. A later local declaration wins over an earlier
 
 Monty runs a subset of Python. With callbacks, use `#!python scope="call"`. Variables and callbacks expire after each program, even within the same `#!python ask`. Keep dependent steps in one program as shown above.
 
-Python can catch ordinary callback errors and retry. Validation errors can identify a public argument and its constraints. The host keeps the original exception in a nested `#!python ToolErrorEvent`. The model receives the program's output or a diagnostic without host stack frames.
+A function can return an expected outcome such as “no matches” in a `#!python ToolResult`. Python receives its value directly. A rejected argument raises `#!python ValueError` in the program with a hint from the public argument schema. Other host failures raise a generic `#!python RuntimeError`. The program can catch either exception and retry.
+
+Monty reports a syntax error or an uncaught Python exception in the program output. The agent receives that output as an ordinary tool result. If the interpreter itself fails, AG2 handles the exception like any other tool failure.
 
 A nested `#!python ToolResult(final=True)` ends the program and supplies the agent reply. Set `#!python timeout=` on `#!python CodeModeTool` for a deadline covering the program and its host calls. Cancellation and timeout stop further dispatch. Completed effects remain, and synchronous work already running in a thread can finish.
