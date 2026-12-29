@@ -134,7 +134,10 @@ async def track(event: ModelResponse, ctx: Context) -> None:
 
 Since observers are stream subscribers, they support the same `interrupt` and `sync_to_thread` parameters as `#!python stream.subscribe()`:
 
-```python linenums="1" hl_lines="2 7"
+```python linenums="1"
+from ag2 import observer
+from ag2.events import ModelMessage, ModelResponse, MultipartModelMessage
+
 # Async observer — disable sync_to_thread since it's already async
 @observer(ModelResponse, sync_to_thread=False)
 async def async_tracker(event: ModelResponse) -> None:
@@ -143,9 +146,14 @@ async def async_tracker(event: ModelResponse) -> None:
 # Interrupter — processes before regular subscribers and can modify events
 @observer(ModelResponse, interrupt=True)
 def intercept(event: ModelResponse) -> ModelResponse:
-    event.content = event.content.upper()
+    if isinstance(event.message, ModelMessage):
+        event.message.content = event.message.content.upper()
+    elif isinstance(event.message, MultipartModelMessage):
+        event.message.parts = [part.upper() for part in event.message.parts]
     return event
 ```
+
+`ModelResponse.content` is a read-only convenience property. To modify response text, update the underlying message; multipart messages keep their individual text parts. A response containing only tool calls has no message, so leave it unchanged.
 
 ## Callback timeouts
 
