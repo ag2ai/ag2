@@ -3,8 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import Callable, Iterable
-from copy import copy, deepcopy
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any, Self, TypeAlias
 
 from ag2.annotations import Context
 from ag2.events import ToolResult
@@ -38,14 +37,10 @@ class SubagentTool(FunctionTool):
         )
         self.agent = agent
 
-    def __deepcopy__(self, memo: dict[int, object]) -> "SubagentTool":
-        # The target Agent owns locks and live state; tool registration must
-        # retain it, while isolating the tool's own configuration.
-        cloned = copy(self)
-        cloned.model = deepcopy(self.model, memo)
-        cloned.schema = deepcopy(self.schema, memo)
-        cloned._middleware = deepcopy(self._middleware, memo)
-        return cloned
+    def __deepcopy__(self, memo: dict[int, object]) -> Self:
+        # The target agent owns live state, not tool configuration.
+        memo.setdefault(id(self.agent), self.agent)
+        return super().__deepcopy__(memo)
 
 
 def subagent_tool(

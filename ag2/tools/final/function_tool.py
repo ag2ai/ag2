@@ -8,7 +8,8 @@ from contextlib import AsyncExitStack, ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Any, TypeAlias, get_origin, overload
+from types import BuiltinMethodType, MethodType
+from typing import Any, Self, TypeAlias, get_origin, overload
 
 from fast_depends.core import CallModel
 from fast_depends.pydantic.schema import get_schema
@@ -59,6 +60,26 @@ class FunctionToolSchema(ToolSchema):
         return cls(function=FunctionDefinition(**func_data), defer_loading=data.get("defer_loading", False))
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class _CallableKey:
+    """Compare raw declarations without invoking a callable's equality or hash."""
+
+    name: str
+    function: object
+    receiver: object | None = None
+
+    def __hash__(self) -> int:
+        return hash((self.name, id(self.function), id(self.receiver)))
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, _CallableKey)
+            and self.name == other.name
+            and self.function is other.function
+            and self.receiver is other.receiver
+        )
+
+
 class FunctionTool(Tool):
     __slots__ = (
         "model",
@@ -96,6 +117,26 @@ class FunctionTool(Tool):
         self.name = name
 
     _supports_nested = True
+
+    def __deepcopy__(self, memo: dict[int, object]) -> Self:
+        cloned = object.__new__(type(self))
+        memo[id(self)] = cloned
+        call = self.model.call
+        if isinstance(call, MethodType):
+            # Keep methods of the same receiver together. A composite being
+            # copied (e.g. CodeModeTool) already has its clone in the memo.
+            memo.setdefault(id(call.__self__), call.__self__)
+        state = self.__getstate__()
+        if hasattr(cloned, "__setstate__"):
+            cloned.__setstate__(deepcopy(state, memo))
+            cloned._registration = None
+            return cloned
+        assert isinstance(state, tuple)  # FunctionTool has slots.
+        attributes, slots = state
+        for name, value in ((attributes or {}) | slots).items():
+            if name != "_registration":
+                object.__setattr__(cloned, name, deepcopy(value, memo))
+        return cloned
 
     @property
     def source(self) -> str:
@@ -138,7 +179,16 @@ class FunctionTool(Tool):
     @staticmethod
     def ensure_tool(func: "Tool | Callable[..., Any]") -> "Tool":
         if not isinstance(func, Tool):
-            return tool(func)
+            wrapped = tool(func)
+            # A fresh bound method object is created on each attribute access.
+            if isinstance(func, MethodType):
+                wrapped._registration = _CallableKey(wrapped.name, func.__func__, func.__self__)
+            elif isinstance(func, BuiltinMethodType):
+                # Builtins lack __func__, but compare by native function and receiver identity.
+                wrapped._registration = (wrapped.name, func)
+            else:
+                wrapped._registration = _CallableKey(wrapped.name, func)
+            return wrapped
         cloned = deepcopy(func)
         cloned._bind_registration(func)
         return cloned
