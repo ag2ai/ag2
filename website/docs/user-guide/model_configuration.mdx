@@ -1052,6 +1052,23 @@ The SDK answer, minus its `type`, is kept on `reply.response.metadata`. A yes/no
 
 Structured data extraction, one of the decision shapes in [TypeSafe's docs](https://docs.typesafe.ai){.external-link target="_blank"}, is the one this provider cannot express: an object schema is rejected, since Jev answers one decision per question.
 
+#### Other servers on the TypeSafe API
+
+`TypeSafeConfig` also works with other servers that speak the TypeSafe API. [Drex](https://console.nace.ai/docs/drex/guides/migrate-from-typesafe){.external-link target="_blank"} from Nace is one: set `base_url` to `https://console.nace.ai`, `model` to `drex-latest` and `api_key` to a key from the [Nace console](https://console.nace.ai){.external-link target="_blank"}. It answers yes/no, choice and score schemas, with or without an image and without the opt-in header. It rejects `BoundingBox` with a `422`.
+
+```python linenums="1"
+import os
+
+from ag2.config import TypeSafeConfig
+
+config = TypeSafeConfig(
+    model="drex-latest",
+    base_url="https://console.nace.ai",
+    api_key=os.environ["NACE_API_KEY"],
+    headers={"X-Nace-Client": "ag2-nace/1"},  # optional: tells Nace the calls come from AG2
+)
+```
+
 ### Self-Hosted and OpenAI-Compatible Models (vLLM, LM Studio, etc.)
 
 If you are using a self-hosted model or an API that is compatible with the OpenAI format (such as **vLLM**, **LM Studio**, **FastChat**, or **Together AI**), you can use the `OpenAICompletionsConfig` class and specify a custom `base_url`.
