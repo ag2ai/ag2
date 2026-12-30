@@ -152,3 +152,47 @@ class TestDiff:
         diff = current.diff(baseline, strict=False)
         assert diff.scorers_only_in_current == ("b",)
         assert "a" in diff.pass_rate_deltas
+
+
+class TestDiffRepeatedKeys:
+    def test_regression_under_a_key_shared_by_several_feedbacks(self) -> None:
+        # threshold(..., key="gate") renames every feedback of a multi-check scorer to "gate".
+        baseline = _run(
+            _tr("t1", (Feedback(key="gate", score=True), Feedback(key="gate", score=True))),
+            run_id="base",
+        )
+        current = _run(
+            _tr("t1", (Feedback(key="gate", score=False), Feedback(key="gate", score=True))),
+            run_id="cur",
+        )
+
+        diff = current.diff(baseline)
+
+        assert baseline.pass_rate("gate") == 1.0
+        assert current.pass_rate("gate") == 0.5
+        assert diff.pass_rate_deltas["gate"] == (1.0, 0.5)
+        assert diff.regressions == (("gate", "t1"),)
+
+    def test_recovery_under_a_key_shared_by_several_feedbacks(self) -> None:
+        baseline = _run(
+            _tr("t1", (Feedback(key="gate", score=False), Feedback(key="gate", score=True))),
+            run_id="base",
+        )
+        current = _run(
+            _tr("t1", (Feedback(key="gate", score=True), Feedback(key="gate", score=True))),
+            run_id="cur",
+        )
+
+        diff = current.diff(baseline)
+
+        assert diff.pass_rate_deltas["gate"] == (0.5, 1.0)
+        assert diff.flipped_to_pass == (("gate", "t1"),)
+        assert diff.regressions == ()
+
+    def test_numeric_feedbacks_sharing_a_key_all_count_toward_the_mean(self) -> None:
+        baseline = _run(_tr("t1", (Feedback(key="score", score=1.0), Feedback(key="score", score=0.0))), run_id="base")
+        current = _run(_tr("t1", (Feedback(key="score", score=0.5), Feedback(key="score", score=0.5))), run_id="cur")
+
+        diff = current.diff(baseline)
+
+        assert diff.mean_deltas["score"] == (0.5, 0.5)

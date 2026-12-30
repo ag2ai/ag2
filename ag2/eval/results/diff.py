@@ -132,23 +132,26 @@ def compute_diff(current: RunResult, baseline: RunResult, *, strict: bool = True
     flipped_to_pass: list[tuple[str, str]] = []
 
     for key in shared_keys:
-        base_bools = [s for t in comparable if (s := _bool(base_fb[t].get(key))) is not None]
-        cur_bools = [s for t in comparable if (s := _bool(cur_fb[t].get(key))) is not None]
+        # A scorer may emit several feedbacks under one key (e.g. `threshold(..., key=...)`
+        # renames every feedback it wraps). Count each of them, as `RunResult.pass_rate` does.
+        base_bools = [s for t in comparable for fb in base_fb[t].get(key, ()) if (s := _bool(fb)) is not None]
+        cur_bools = [s for t in comparable for fb in cur_fb[t].get(key, ()) if (s := _bool(fb)) is not None]
         if base_bools or cur_bools:
             pass_rate_deltas[key] = (_rate(base_bools), _rate(cur_bools))
 
-        base_nums = [n for t in comparable if (n := _num(base_fb[t].get(key))) is not None]
-        cur_nums = [n for t in comparable if (n := _num(cur_fb[t].get(key))) is not None]
+        base_nums = [n for t in comparable for fb in base_fb[t].get(key, ()) if (n := _num(fb)) is not None]
+        cur_nums = [n for t in comparable for fb in cur_fb[t].get(key, ()) if (n := _num(fb)) is not None]
         if base_nums or cur_nums:
             mean_deltas[key] = (_mean(base_nums), _mean(cur_nums))
 
         for t in comparable:
-            b, c = base_fb[t].get(key), cur_fb[t].get(key)
-            if b is None or c is None or not isinstance(b.score, bool) or not isinstance(c.score, bool):
+            # A task passes a key only when every boolean verdict under that key passes.
+            b, c = _verdict(base_fb[t].get(key)), _verdict(cur_fb[t].get(key))
+            if b is None or c is None:
                 continue
-            if b.score and not c.score:
+            if b and not c:
                 flipped_to_fail.append((key, t))
-            elif not b.score and c.score:
+            elif not b and c:
                 flipped_to_pass.append((key, t))
 
     return RunDiff(
@@ -171,8 +174,17 @@ def _keys(tasks: tuple[TaskResult, ...]) -> set[str]:
     return {fb.key for tr in tasks for fb in tr.feedback}
 
 
-def _by_key(tr: TaskResult) -> dict[str, Feedback]:
-    return {fb.key: fb for fb in tr.feedback}
+def _by_key(tr: TaskResult) -> dict[str, list[Feedback]]:
+    grouped: dict[str, list[Feedback]] = {}
+    for fb in tr.feedback:
+        grouped.setdefault(fb.key, []).append(fb)
+    return grouped
+
+
+def _verdict(fbs: list[Feedback] | None) -> bool | None:
+    """`True` if every boolean verdict under the key passed, `False` if any failed, else `None`."""
+    verdicts = [fb.score for fb in fbs or () if isinstance(fb.score, bool)]
+    return all(verdicts) if verdicts else None
 
 
 def _bool(fb: Feedback | None) -> bool | None:
