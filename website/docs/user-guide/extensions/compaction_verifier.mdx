@@ -3,25 +3,22 @@ title: Compaction Verifier
 sidebarTitle: Compaction Verifier
 ---
 
-The `ag2.extensions.compaction_verifier` module measures whether a [compaction strategy](/docs/user-guide/advanced/compaction) makes an agent's next actions worse. It answers one question about a `CompactStrategy`: **when the agent's raw history is replaced by what the strategy keeps, do its next tool calls fail or repeat work more often?**
+The `ag2_extension.compaction_verifier` module measures whether a [compaction strategy](/docs/user-guide/advanced/compaction) makes an agent's next actions worse. It answers one question about a `CompactStrategy`: **when the agent's raw history is replaced by what the strategy keeps, do its next tool calls fail or repeat work more often?**
 
 A strategy that summarizes well and one that silently drops the session token look the same from the outside — both shrink the context. The difference only shows in what the agent does next, so that is what the verifier measures, from real execution.
 
 This is the TRACE method (Trajectory-Relative Agent Context comprEssion), expressed in AG2's events.
 
-!!! warning "Deprecated import path"
-    These examples use `ag2.extensions.compaction_verifier`, which AG2 1.6.0 will remove. Once [ag2-extensions](https://github.com/ag2ai/ag2-extensions){.external-link target="_blank"} is on PyPI, install it without extras and import from `ag2_extensions.compaction_verifier` instead.
-
 ## Installation
 
-The bundled verifier needs no additional package or API key beyond what your agent itself needs.
+The verifier is part of the base [ag2-extension](/docs/user-guide/extensions/extensions) package. It needs no extra or API key of its own. The quick start uses the OpenAI provider:
 
 ```bash
-pip install "ag2<1.6"
+pip install ag2-extension "ag2[openai]"
 ```
 
 ```python linenums="1"
-from ag2.extensions.compaction_verifier import (
+from ag2_extension.compaction_verifier import (
     CompactionVerifier,
     IdentityCompact,
     Recording,
@@ -57,7 +54,7 @@ import asyncio
 from ag2 import Agent, MemoryStream, tool
 from ag2.compact import SummarizeCompact, TailWindowCompact
 from ag2.config import OpenAICompletionsConfig
-from ag2.extensions.compaction_verifier import (
+from ag2_extension.compaction_verifier import (
     CompactionVerifier,
     IdentityCompact,
     Recording,

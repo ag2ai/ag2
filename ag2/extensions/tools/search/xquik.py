@@ -10,6 +10,7 @@ from typing import Annotated, Any, Literal, TypeAlias
 
 import httpx
 from pydantic import Field
+from typing_extensions import deprecated
 
 from ag2.annotations import Context, Variable
 from ag2.events import ToolResult
@@ -21,6 +22,10 @@ from ag2.tools.final.function_tool import FunctionTool
 QueryType: TypeAlias = Literal["Latest", "Top"]
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.xquik.XquikTweetSearchResponse once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class XquikTweetSearchResponse:
     query: str
@@ -29,6 +34,10 @@ class XquikTweetSearchResponse:
     next_cursor: str = ""
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.XquikSearchToolkit once available.",
+    category=None,
+)
 class XquikSearchToolkit(Toolkit):
     """Toolkit that searches public X posts through the Xquik REST API.
 

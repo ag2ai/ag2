@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 from firecrawl.v2.client_async import AsyncFirecrawlClient
 from firecrawl.v2.types import Document
 from pydantic import Field
+from typing_extensions import deprecated
 
 from ag2.annotations import Context, Variable
 from ag2.events import ToolResult
@@ -76,6 +77,10 @@ def _as_list(value: Any) -> list[Any] | None:
     return list(value)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.firecrawl.FirecrawlSearchResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class FirecrawlSearchResult:
     url: str
@@ -86,6 +91,10 @@ class FirecrawlSearchResult:
     truncated: bool = False
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.firecrawl.FirecrawlNewsResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class FirecrawlNewsResult:
     url: str
@@ -97,6 +106,10 @@ class FirecrawlNewsResult:
     truncated: bool = False
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.firecrawl.FirecrawlSearchResponse once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class FirecrawlSearchResponse:
     query: str
@@ -104,6 +117,10 @@ class FirecrawlSearchResponse:
     news: list[FirecrawlNewsResult] = field(default_factory=list)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.firecrawl.FirecrawlScrapeResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class FirecrawlScrapeResult:
     url: str
@@ -117,6 +134,10 @@ class FirecrawlScrapeResult:
     truncated: bool = False
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.FirecrawlToolkit once available.",
+    category=None,
+)
 class FirecrawlToolkit(Toolkit):
     """Toolkit that exposes Firecrawl Search and Scrape as agent tools.
 

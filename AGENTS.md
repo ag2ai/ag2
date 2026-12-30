@@ -143,10 +143,10 @@ Either way, add the third-party package to the `optionals` **dependency group** 
 
 ### Deprecated: bundled extension imports (removed in 1.6.0)
 
-`ag2.extensions.{boxd,compaction_verifier,e2b,mi4afa,monty,tealtiger,tenki}` move to `ag2_extensions` in [ag2-extensions](https://github.com/ag2ai/ag2-extensions). Only the import paths are deprecated. These seven packages call `warn_moved_extension` at module level so the warning points to the user's import. This is an exception to the top-level side-effect rule.
+All of `ag2.extensions` moves to `ag2_extension` in [ag2-extension](https://github.com/ag2ai/ag2-extension). Contribute new extensions there. Only the bundled import paths are deprecated. `ag2/extensions/__init__.py` warns once at the user's first import, an exception to the top-level side-effect rule.
 
-- Once the package is on PyPI, switch the installation commands and examples in `website/docs/user-guide/{extensions,tools}` to the published package. Check its extras before updating the commands.
-- In 1.6.0, remove the seven bundled packages, their tests, `ag2/extensions/_compat.py`, `test/extensions/test_deprecation.py`, and the deprecation notes. Drop dependencies and CI settings used only by those packages. Keep `ag2.extensions` and its other packages.
+- As each extension becomes available, verify the published module and extras before updating its examples and the [migration guide](website/docs/user-guide/extensions/extensions.mdx).
+- In 1.6.0, remove `ag2/extensions/`, its tests and the deprecation notes. Drop dependencies and CI settings used only by the bundled extensions.
 
 ### Design principles
 

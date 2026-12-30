@@ -4,6 +4,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import pytest
 
@@ -35,6 +36,8 @@ class Notebook:
 
 def test_replay_environment_satisfies_the_protocol(environment: ReplayEnvironment) -> None:
     assert isinstance(environment, Environment)
+    # Third-party implementations need only restore(), not the protocol's __deprecated__ marker.
+    assert isinstance(SimpleNamespace(restore=environment.restore), Environment)
 
 
 @pytest.mark.asyncio

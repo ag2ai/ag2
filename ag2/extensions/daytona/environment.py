@@ -15,6 +15,7 @@ from daytona import (
     DaytonaConfig,
     Resources,
 )
+from typing_extensions import deprecated
 
 from ag2.annotations import Variable
 from ag2.tools.builtin._resolve import resolve_variable
@@ -27,6 +28,10 @@ if TYPE_CHECKING:
     from ag2.context import ConversationContext
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.daytona.DaytonaResources once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class DaytonaResources:
     """Resource limits for a Daytona sandbox.
@@ -40,6 +45,10 @@ class DaytonaResources:
     disk: int | None = None
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.daytona.DaytonaEnvironment once available.",
+    category=None,
+)
 class DaytonaEnvironment:
     """:class:`SandboxFactory` for :class:`DaytonaSandbox`.
 

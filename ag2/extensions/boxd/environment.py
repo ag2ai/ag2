@@ -12,6 +12,7 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from boxd import AsyncBoxd
+from typing_extensions import deprecated
 
 from ag2.annotations import Variable
 from ag2.tools.builtin._resolve import resolve_variable
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from ag2.context import ConversationContext
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.boxd.BoxdResources.", category=None)
 @dataclass(slots=True)
 class BoxdResources:
     """Size of a boxd machine.
@@ -41,6 +43,7 @@ class BoxdResources:
     disk: int | str | None = None
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.boxd.BoxdEnvironment.", category=None)
 class BoxdEnvironment:
     """:class:`SandboxFactory` for :class:`BoxdSandbox`.
 

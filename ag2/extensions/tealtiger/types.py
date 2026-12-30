@@ -11,7 +11,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from typing_extensions import deprecated
 
+
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.tealtiger.GovernanceMode.", category=None)
 class GovernanceMode(str, Enum):
     """Governance enforcement mode."""
 
@@ -20,6 +23,7 @@ class GovernanceMode(str, Enum):
     ENFORCE = "ENFORCE"  # Log decisions AND block denied tool calls
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.tealtiger.OutputAction.", category=None)
 class OutputAction(str, Enum):
     """What an ``output_scan`` detector does with a finding in a tool result."""
 
@@ -37,6 +41,7 @@ _OUTPUT_ACTION_SEVERITY: dict[OutputAction, int] = {
 }
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.tealtiger.types.most_restrictive.", category=None)
 def most_restrictive(actions: Iterable[OutputAction], default: OutputAction) -> OutputAction:
     """The most restrictive of `actions` (BLOCK > REDACT > FLAG), or `default` if empty."""
     return max(actions, key=lambda a: _OUTPUT_ACTION_SEVERITY[a], default=default)
@@ -147,6 +152,7 @@ def _normalize_arg_spec(arg_name: str, spec: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.tealtiger.GovernancePolicy.", category=None)
 @dataclass
 class GovernancePolicy:
     """A governance policy definition.
@@ -514,6 +520,7 @@ class GovernancePolicy:
         )
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.tealtiger.GovernanceDecision.", category=None)
 @dataclass
 class GovernanceDecision:
     """A governance evaluation result."""
@@ -531,6 +538,7 @@ class GovernanceDecision:
     timestamp_ms: float = field(default_factory=lambda: time.time() * 1000)
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.tealtiger.TEECReceipt.", category=None)
 @dataclass
 class TEECReceipt:
     """Typed Evidence & Evidence Contract receipt — tamper-evident governance record."""
@@ -550,6 +558,7 @@ class TEECReceipt:
 # ── Prompt injection patterns ────────────────────────────────────────────────
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.tealtiger.InjectionPattern.", category=None)
 @dataclass(frozen=True)
 class InjectionPattern:
     """A compiled prompt-injection regex together with its technique and confidence."""
@@ -560,6 +569,7 @@ class InjectionPattern:
     confidence: float
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.tealtiger.InjectionFinding.", category=None)
 @dataclass(frozen=True)
 class InjectionFinding:
     """One prompt-injection pattern match found in scanned text."""

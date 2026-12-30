@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from nlip_sdk.nlip import NLIP_Message
+from typing_extensions import deprecated
 
 from ag2._peer_variables import export_peer_variables, init_peer_variables
 from ag2.agent import Agent
@@ -18,6 +19,10 @@ from ag2.tools.final.function_tool import FunctionToolSchema
 from .mappers import build_response_message, parse_request_message
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.executor.NlipExecutor once available.",
+    category=None,
+)
 class NlipExecutor:
     """Bridge a single NLIP request/response exchange to ``Agent._execute``.
 

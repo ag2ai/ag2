@@ -21,6 +21,7 @@ from typing import Annotated, Any
 
 import httpx
 from pydantic import Field
+from typing_extensions import deprecated
 
 from ag2.annotations import Context, Variable
 from ag2.events import ToolResult
@@ -40,6 +41,10 @@ _APP_TITLE = "ag2"
 _DEFAULT_SNIPPET_MAX_LENGTH = 1000
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.keenable.KeenableSearchResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class KeenableSearchResult:
     title: str
@@ -48,12 +53,20 @@ class KeenableSearchResult:
     acquired_at: str = ""
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.keenable.KeenableSearchResponse once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class KeenableSearchResponse:
     query: str
     results: list[KeenableSearchResult] = field(default_factory=list)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.keenable.KeenableFetchResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class KeenableFetchResult:
     url: str
@@ -159,6 +172,10 @@ async def _request(
     return raw if isinstance(raw, dict) else {}
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.KeenableSearchToolkit once available.",
+    category=None,
+)
 class KeenableSearchToolkit(Toolkit):
     """Toolkit that exposes Keenable web search and page fetch as agent tools.
 

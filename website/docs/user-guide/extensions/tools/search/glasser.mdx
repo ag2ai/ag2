@@ -5,6 +5,8 @@ sidebarTitle: Glasser
 
 `#!python GlasserToolkit` gives AG2 agents six focused paid-data tools through [Glasser](https://glasser.ai){.external-link target="_blank"}. An application supplies one Glasser API key and selects which tools the agent may call.
 
+The `ag2.extensions.tools.search` import is [deprecated](/docs/user-guide/extensions/extensions#migrate-existing-imports). These examples require `ag2<1.6.0`.
+
 !!! note
     Each call can incur a charge. The toolkit uses AG2's existing `#!python httpx` dependency. Set `GLASSER_API_KEY` in your environment; the toolkit does not read environment variables itself.
 
