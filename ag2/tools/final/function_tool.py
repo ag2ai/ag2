@@ -353,6 +353,9 @@ def tool(
     indefinitely. It covers the function and its dependencies, outside middleware.
     Expiry returns a ``ToolErrorEvent``; cancelling a synchronous tool's await
     does not stop the worker thread.
+
+    When ``name`` is omitted, use the callable's ``__name__`` if it is a
+    non-blank string; otherwise use its class name.
     """
 
     def make_tool(f: Callable[..., Any]) -> FunctionTool:
@@ -367,9 +370,13 @@ def tool(
             serialize_result=validate_output,
         )
 
+        inferred_name = getattr(f, "__name__", None)
+        if not isinstance(inferred_name, str) or not inferred_name.strip():
+            inferred_name = type(f).__name__
+
         return FunctionTool(
             call_model,
-            name=name or f.__name__,
+            name=name or inferred_name,
             description=description or f.__doc__ or "",
             schema=_normalize_parameters(schema, call_model),
             output_schema=_infer_output_schema(call_model) if isinstance(output_schema, Omit) else output_schema,
