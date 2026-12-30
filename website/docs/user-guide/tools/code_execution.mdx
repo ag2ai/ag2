@@ -53,7 +53,7 @@ Use [ag2-extension](/docs/user-guide/extensions/extensions) for Monty, Tenki, E2
 
 <Tabs>
   <Tab title="Monty">
-Monty runs a subset of Python in a local worker process. Install it with `pip install "ag2-extension[monty]"`, then give the agent a `SandboxCodeTool`. This example uses a fixed tool call instead of an API key:
+Monty runs a subset of Python in a local worker process. Install the [Monty extension](/docs/user-guide/extensions/monty#installation), then give the agent a `#!python SandboxCodeTool`. This example uses a fixed tool call instead of an API key:
 
 ```python linenums="1"
 import asyncio
@@ -79,7 +79,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Each snippet starts fresh by default. See the [Monty guide](/docs/user-guide/extensions/monty) to share state within a turn, mount files or set limits. To call selected host functions from a Python program, see [Code Mode callbacks](/docs/user-guide/extensions/monty#code-mode-callbacks).
+Each snippet starts fresh by default. See the [Monty guide](/docs/user-guide/extensions/monty) to share state within a turn, mount files or set limits. To let Python call selected tools, see [Call host functions from Python](#call-host-functions-from-python).
   </Tab>
   <Tab title="Tenki">
 [Tenki](https://tenki.cloud/){.external-link target="_blank"} provides managed, isolated cloud sandboxes with a bounded server-side lifetime.
@@ -292,7 +292,13 @@ For most chat-style agents, instantiate one `CodeEnvironment` per agent (or per 
 
 Use `#!python CodeModeTool` when one operation needs the result of another. The model writes a Python program and receives its output. AG2 runs each selected function on the host with the current dependencies, middleware and approval policy. Observers can follow the nested calls by their `#!python outer_call_id`. Intermediate tool results stay out of subsequent model requests unless the program includes them in its output.
 
-Install Monty with `pip install "ag2-extension[monty]"`. In this example, `#!python TestConfig` supplies the program a model might write. Monty runs it against fictional sources. The program selects the first matching ID and reads that source in the same call.
+Install AG2 1.4.5 or later with the Monty extension:
+
+```bash
+pip install "ag2>=1.4.5,<2" "ag2-extension[monty]"
+```
+
+In this example, `#!python TestConfig` supplies the program a model might write. Monty runs it against fictional sources. The program selects the first matching ID and reads that source in the same call.
 
 ```python linenums="1"
 import asyncio

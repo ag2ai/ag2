@@ -63,7 +63,6 @@ from ag2_extension.compaction_verifier import (
 
 config = OpenAICompletionsConfig(model="gpt-4.1-mini", temperature=0.7)
 
-
 class Shop:
     """Deterministic state: the same calls always leave it the same way."""
 
@@ -100,11 +99,9 @@ class Shop:
         if not self.session or session != self.session:
             raise PermissionError("invalid session; call login first")
 
-
 def fresh_tools() -> dict:
     shop = Shop()
     return {"login": shop.login, "list_items": shop.list_items, "check": shop.check, "reorder": shop.reorder}
-
 
 async def main() -> None:
     # 1. Record a few runs, uncompacted.
@@ -131,7 +128,6 @@ async def main() -> None:
         min_prefix=3,
     )
     print(report.summary())
-
 
 asyncio.run(main())
 ```
