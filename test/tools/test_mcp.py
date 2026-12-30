@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
+from typing import Any
 
 import pytest
 
@@ -63,18 +64,46 @@ async def test_tool_registered_from_http_mcp_server(context: Context) -> None:
 
 
 @pytest.mark.asyncio
-async def test_mcp_tool_result_is_returned_to_agent() -> None:
-    catalog = Catalog({None: page("echo")}, CallToolResult(content=[TextContent(type="text", text="hello world")]))
-    call = ToolCallEvent(name="echo")
-    tracking = TrackingConfig(TestConfig(call, "done"))
-    async with serve_mcp(catalog.server) as url:
-        agent = Agent("test", tools=[MCPToolkit(url)], config=tracking)
-        result = await agent.ask("test")
+@pytest.mark.parametrize(
+    "output_schema",
+    [None, {"type": "object", "properties": {"count": {"type": "integer"}}}],
+    ids=["undeclared", "declared"],
+)
+class TestMCPToolResult:
+    async def test_agent_receives_text_content(self, output_schema: dict[str, Any] | None) -> None:
+        echo = MCPTool(name="echo", inputSchema={"type": "object"}, outputSchema=output_schema)
+        response = CallToolResult(
+            content=[TextContent(type="text", text="hello world")],
+            structuredContent={"count": 2} if output_schema is not None else None,
+        )
+        catalog = Catalog({None: page(echo)}, response)
+        call = ToolCallEvent(name="echo")
+        tracking = TrackingConfig(TestConfig(call, "done"))
+        async with serve_mcp(catalog.server) as url:
+            agent = Agent("test", tools=[MCPToolkit(url)], config=tracking)
+            result = await agent.ask("test")
 
-    assert result.body == "done"
-    assert catalog.calls == [("echo", {})]
-    _, follow_up = tracking.calls
-    assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, "hello world")])
+        assert result.body == "done"
+        assert catalog.calls == [("echo", {})]
+        initial, follow_up = tracking.calls
+        [schema] = initial.tools
+        assert isinstance(schema, FunctionToolSchema)
+        assert schema.function == FunctionDefinition(
+            name="echo", parameters={"type": "object"}, output_schema=output_schema
+        )
+        message = follow_up.messages[-1]
+        assert message == ToolResultsEvent([ToolResultEvent.from_call(call, "hello world")])
+
+    async def test_error_is_not_reported_as_success(self, output_schema: dict[str, Any] | None) -> None:
+        search = MCPTool(name="search", inputSchema={"type": "object"}, outputSchema=output_schema)
+        failure = CallToolResult(isError=True, content=[TextContent(type="text", text="lookup failed")])
+        catalog = Catalog({None: page(search)}, failure)
+        async with serve_mcp(catalog.server) as url:
+            result = await run_tool(MCPToolkit(url), ToolCallEvent(name="search"))
+
+        assert isinstance(result, ToolErrorEvent)
+        assert "lookup failed" in str(result.error)
+        assert catalog.calls == [("search", {})]
 
 
 @pytest.mark.asyncio
@@ -113,18 +142,6 @@ async def test_prefixes_keep_two_servers_exposing_the_same_tool_name_apart() -> 
     assert function_names(tracking.calls[0].tools) == ["github_search", "docs_search"]
     assert github.calls == []
     assert docs.calls == [("search", {})]
-
-
-@pytest.mark.asyncio
-async def test_an_mcp_error_result_is_not_reported_as_success() -> None:
-    failure = CallToolResult(isError=True, content=[TextContent(type="text", text="lookup failed")])
-    catalog = Catalog({None: page("search")}, failure)
-    async with serve_mcp(catalog.server) as url:
-        result = await run_tool(MCPToolkit(url), ToolCallEvent(name="search"))
-
-    assert isinstance(result, ToolErrorEvent)
-    assert "lookup failed" in str(result.error)
-    assert catalog.calls == [("search", {})]
 
 
 @pytest.mark.asyncio

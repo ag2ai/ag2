@@ -15,6 +15,8 @@ Store an optional JSON Schema on `FunctionDefinition.output_schema`. An omitted 
 
 Keep output validation and publication to models independent and opt-in.
 
+For remote MCP tools, use the server's `outputSchema` from `tools/list`. This describes the declared structured result independently of which content blocks the adapter forwards to the model.
+
 ## Consequences
 
 Adding the field alone changes neither returned values nor provider requests. FastDepends owns support for Python types. Code Mode can use the schema locally even when a provider lacks a result-schema field. Provider adapters must check that the declared shape matches their encoding before publishing it. Textual fallback can increase prompt size.
