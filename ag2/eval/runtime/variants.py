@@ -70,7 +70,7 @@ class LeaderboardRow:
     """One ranked row: variant, its score, sample size, and rank (tied scores share a rank)."""
 
     variant: str
-    score: float
+    score: float | None
     n: int
     rank: int
 
@@ -89,20 +89,26 @@ class VariantRunResult:
         """Variants ranked best-first by scorer ``key`` (pass-rate for boolean, mean for numeric).
 
         Tied scores share a rank (competition ranking — ``1, 1, 1, 4``).
+        Variants with no numeric graded (``score=None``) are ranked last.
         """
+        entries = [(name, *self._metric(res, key)) for name, res in self.results.items()]
         scored = sorted(
-            ((name, *self._metric(res, key)) for name, res in self.results.items()),
+            ((name, score,n) for name, score,n in entries if score is not None),
             key=itemgetter(1),
             reverse=True,
         )
-        return [
-            LeaderboardRow(variant=name, score=score, n=n, rank=1 + sum(1 for _, other, _ in scored if other > score))
-            for name, score, n in scored
+        ungraded = [(name, score, n) for name, score, n in entries if score is None]
+        rows = [
+            LeaderboardRow(variant=name, score=score, n=n, rank=1+sum(1 for _,other, _ in scored if other > score))
+            for name, score , n in scored
         ]
+        ungraded_rank = len(scored)+1
+        rows.extend(LeaderboardRow(variant=name, score = None, n=n, rank=ungraded_rank) for name,_, n in ungraded)
+        return rows
 
     def best(self, key: str) -> str | None:
-        """Top-ranked variant for ``key`` — or ``None`` when the top score is shared (no unique winner)."""
-        leaders = [row for row in self.leaderboard(key) if row.rank == 1]
+        """Top-ranked variant for ``key`` — or ``None`` when the top score is shared or no variant is graded."""
+        leaders = [row for row in self.leaderboard(key) if row.score is not None and row.rank == 1]
         return leaders[0].variant if len(leaders) == 1 else None
 
     def summary(self, key: str) -> str:
@@ -112,15 +118,20 @@ class VariantRunResult:
         width = max((len(row.variant) for row in rows), default=0)
         lines = [f"Variants (axis: {self.axis}) — ranked by {key}:"]
         for row in rows:
-            value = f"{row.score * 100:5.1f}%" if is_rate else f"{row.score:.3f}"
+            if row.score is None:
+                value = " n/a"
+            else:
+                value = f"{row.score * 100:5.1f}%" if is_rate else f"{row.score:.3f}"
             lines.append(f"  {row.rank}. {row.variant:<{width}}  {value}  (n={row.n})")
         return "\n".join(lines)
 
     @staticmethod
-    def _metric(res: RunResult, key: str) -> tuple[float, int]:
+    def _metric(res: RunResult, key: str) -> tuple[float | None, int]:
         if key in res.aggregates.pass_rate:
             return res.pass_rate(key), len(res.tasks)
         stats = res.score_stats(key)
+        if stats.n == 0:
+            return None,0
         return stats.mean, stats.n
 
 
