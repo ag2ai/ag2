@@ -105,101 +105,79 @@ We are building **AG2** to make agent development simpler, more modern, and easi
 
 Source: https://docs.ag2.ai/docs/user-guide/quick-start/
 
-Get up and running with **AG2** in a few minutes. You'll install the framework, configure a model provider, and build your first agent - then give it a tool.
+Choose a model, start a conversation, and give your agent a tool. Only the model configuration depends on the provider.
 
 ## 1. Install AG2
 
-Install AG2 with the extra for your model provider:
+Choose one provider. Install its extra, set your API key, and use the resulting `config` in the examples below.
 
 === "OpenAI"
     ```bash
     pip install "ag2[openai]"
+    export OPENAI_API_KEY="your-api-key"
+    ```
+
+    ```python linenums="1"
+    from ag2.config import OpenAIResponsesConfig
+
+    config = OpenAIResponsesConfig(model="gpt-6-luna")
     ```
 
 === "Anthropic"
     ```bash
     pip install "ag2[anthropic]"
+    export ANTHROPIC_API_KEY="your-api-key"
+    ```
+
+    ```python linenums="1"
+    from ag2.config import AnthropicConfig
+
+    config = AnthropicConfig(model="claude-haiku-5-5")
     ```
 
 === "Gemini"
     ```bash
     pip install "ag2[gemini]"
-    ```
-
-Then export your provider's API key:
-
-=== "OpenAI"
-    ```bash
-    export OPENAI_API_KEY="your-api-key"
-    ```
-
-=== "Anthropic"
-    ```bash
-    export ANTHROPIC_API_KEY="your-api-key"
-    ```
-
-=== "Gemini"
-    ```bash
     export GEMINI_API_KEY="your-api-key"
+    ```
+
+    ```python linenums="1"
+    from ag2.config import GeminiConfig
+
+    config = GeminiConfig(model="gemini-3.8-flash")
     ```
 
 ## 2. Build your first agent
 
-AG2 is async throughout, so the example runs inside an `async` function driven by `asyncio.run`. `Agent.ask(...)` starts a turn and returns an `AgentReply`; read the text with `reply.body`.
+Start a conversation with `agent.ask()` and read the answer from `reply.body`. Call `reply.ask()` to continue with the same history.
 
 ```python
-import asyncio
 from ag2 import Agent
-from ag2.config import OpenAICompletionsConfig
 
-agent = Agent(
-    "assistant",
-    prompt="You are a helpful assistant.",
-    config=OpenAICompletionsConfig("gpt-4o-mini"),
-)
+agent = Agent("assistant", config=config)
 
-async def main() -> None:
-    reply = await agent.ask("Give me one sentence about AG2.")
-    print(reply.body)
+reply = await agent.ask("Give me one sentence about AG2.")
+print(reply.body)
 
-asyncio.run(main())
-```
-
-To continue the same conversation, call `ask` again on the reply - it preserves context and history:
-
-```python
-async def main() -> None:
-    reply = await agent.ask("Give me one sentence about AG2.")
-    follow_up = await reply.ask("Now make it shorter.")
-    print(follow_up.body)
+follow_up = await reply.ask("Now make it shorter.")
+print(follow_up.body)
 ```
 
 ## 3. Give your agent a tool
 
-Decorate a plain Python function with `@tool` and pass it to the agent. AG2 manages the full tool-calling lifecycle - the model decides when to call it, AG2 executes it, and feeds the result back.
+Decorate a Python function with `@tool` and register it with `tools=`. When the model calls the tool, AG2 runs the function and sends its result back to the model.
 
 ```python
-import asyncio
 from ag2 import Agent, tool
-from ag2.config import OpenAICompletionsConfig
 
 @tool
-async def get_weather(city: str) -> str:
+def get_weather(city: str) -> str:
     """Return the current weather for a city."""
     return f"It's sunny in {city}."
 
-agent = Agent(
-    "assistant",
-    prompt="Use tools when helpful.",
-    config=OpenAICompletionsConfig("gpt-4o-mini"),
-    tools=[get_weather],
-)
-
-async def main() -> None:
-    reply = await agent.ask("What's the weather in Paris?")
-    print(reply.body)
-
-asyncio.run(main())
+agent = Agent("assistant", config=config, tools=[get_weather])
+reply = await agent.ask("What's the weather in Paris?")
+print(reply.body)
 ```
 
 ## Next steps
@@ -207,6 +185,7 @@ asyncio.run(main())
 - [Agents](agents.md) - the full agent communication API, streaming, and live runs.
 - [Models & Providers](model_configuration.md) - configure OpenAI, Anthropic, Gemini, and more.
 - [Tools](tools/tools.md) - tools, toolkits, and built-in tools.
+- [Extensions](extensions/extensions.md) - install `ag2-extension` for sandboxes, tool policies and evaluation.
 - [Multi-Agent Network](network/overview.md) - coordinate multiple agents.
 - [Coding with AI Assistants](coding_with_ai.md) - set up your AI assistant to build with AG2.
 
@@ -229,7 +208,7 @@ Before upgrading:
 | `OpenAIConfig` selecting Chat Completions | `OpenAICompletionsConfig`, or `OpenAIConfig` / `OpenAIResponsesConfig` for the Responses API |
 | `temperature`, `top_p`, `top_k` on `AnthropicConfig` | Remove these arguments; the API rejects them |
 | `anthropic` 1.x | `anthropic>=2,<3` |
-| `google-genai` 2.x | `google-genai>=3.2,<4` |
+| `google-genai` versions below 3.11 | `google-genai>=3.11,<4` |
 | `Agent(assembly=...)` | `middleware=[Middleware(AssemblerMiddleware, ...), Middleware(HaltCheckMiddleware)]` |
 | `Agent(knowledge=KnowledgeConfig(...))` | `plugins=[KnowledgePlugin(...)]` |
 | `Agent(tasks=TaskConfig(...))`, `Agent.tasks`, `run_subtask` / `run_subtasks` | Worker Agents exposed through `Agent.as_tool()` |
@@ -275,7 +254,7 @@ If you pass `AnthropicConfig` options positionally, rewrite them as named argume
 
 ## google-genai 3.x
 
-`ag2[gemini]` requires `google-genai>=3.2,<4`. Upgrade with `pip install -U "google-genai>=3.2,<4"`. Developer API requests now go to `v1` by default; set `api_version="v1beta"` for the `-latest` aliases and the `-preview` models that exist only there. See [Gemini API Version and HTTP Client](model_configuration.md#gemini-api-version-and-http-client). For realtime sessions, see [Gemini Live configuration](live/live_agent.md#providers).
+`ag2[gemini]` requires `google-genai>=3.11,<4`. Upgrade with `pip install -U "google-genai>=3.11,<4"`. Developer API requests now go to `v1` by default; set `api_version="v1beta"` for the `-latest` aliases and the `-preview` models that exist only there. See [Gemini API Version and HTTP Client](model_configuration.md#gemini-api-version-and-http-client). For realtime sessions, see [Gemini Live configuration](live/live_agent.md#providers).
 
 ## Context policies: `assembly=`
 
@@ -721,7 +700,7 @@ To configure a model, import the specific provider's configuration class and ini
     )
     ```
 
-    `ag2[gemini]` requires `google-genai>=3.2,<4`. See [Gemini API Version and HTTP Client](#gemini-api-version-and-http-client) for the defaults that came with `google-genai` 3.x.
+    `ag2[gemini]` requires `google-genai>=3.11,<4`. See [Gemini API Version and HTTP Client](#gemini-api-version-and-http-client) for the defaults that came with `google-genai` 3.x.
 
 === "Amazon Bedrock"
     ```python linenums="1"
@@ -1129,7 +1108,7 @@ gemini25 = VertexAIConfig(
 
 For full control (e.g. enabling `include_thoughts`), pass a `google.genai.types.ThinkingConfig` directly via `thinking_config`. When set, it takes precedence over the shorthand fields.
 
-The number of thinking tokens consumed is reported on `ModelResponse.usage.thinking_tokens` and emitted as the `gen_ai.usage.thinking_tokens` OpenTelemetry attribute by `TelemetryMiddleware`.
+The number of thinking tokens consumed is reported on `ModelResponse.usage.thinking_tokens` and emitted as the `gen_ai.usage.reasoning.output_tokens` OpenTelemetry attribute by `TelemetryMiddleware`.
 
 ### Gemini Responses Cut at the Token Limit
 
@@ -1150,7 +1129,7 @@ A response cut short then reports `response.finish_reason == "continuation"`, so
 
 ### Gemini API Version and HTTP Client
 
-`ag2[gemini]` requires `google-genai>=3.2`, which changed two defaults from 2.x.
+`google-genai` 3.x changed two defaults from 2.x.
 
 **API version.** `google-genai` 3.x sends Developer API requests to `v1`; 2.x sent them to `v1beta`. The `-latest` aliases (such as `gemini-flash-latest`) and some `-preview` models exist only on `v1beta`, so a request for one of them fails until you set `api_version`:
 
@@ -3418,25 +3397,21 @@ agent = Agent(
 
 ### On each conversation turn
 
-While dynamic prompt hooks are evaluated once per conversation, you might need to update the prompt dynamically on each turn. You can do this by mutating the `prompt` list within the `Context` directly between calls to `reply.ask()`.
+To change the instructions without losing the conversation history, update `reply.context.prompt` before calling `reply.ask()`. Here `config` is your [model configuration](quick-start.md#1-install-ag2).
 
 ```python
-# Initial conversation turn
-reply = await agent.ask("Hi, agent!")
+from ag2 import Agent
 
-# Change the prompt for the next turn
-reply.context.prompt = ["You are now a funny agent!"]
-await reply.ask("Tell me a joke")
+agent = Agent("assistant", config=config)
+reply = await agent.ask("Explain recursion.")
+reply.context.prompt = ["Use everyday analogies."]
+follow_up = await reply.ask("Give me an example.")
 ```
 
-You can also completely override the agent's default prompt for a specific run or turn by passing the `prompt` parameter directly to `ask()`:
+To override the agent's default instructions when starting a conversation, pass `prompt=` directly to `agent.ask()`:
 
 ```python
-# Overrides the default prompt for this conversation
-reply = await agent.ask(
-    "Hi!",
-    prompt=["Temporary prompt for this run"]
-)
+reply = await agent.ask("Explain recursion.", prompt=["Use everyday analogies."])
 ```
 
 ## Plugins for one invocation
@@ -3448,11 +3423,11 @@ catalog and tool schemas:
 
 ```python
 from ag2 import Agent
-from ag2.config import OpenAICompletionsConfig
+from ag2.config import OpenAIResponsesConfig
 from ag2.tools.skills import LocalRuntime, SkillPlugin
 
 runtime = LocalRuntime("./skills")
-agent = Agent("assistant", prompt="You are a helpful assistant.", config=OpenAICompletionsConfig(model="gpt-5-mini"))
+agent = Agent("assistant", prompt="You are a helpful assistant.", config=OpenAIResponsesConfig(model="gpt-6-luna"))
 
 reply = await agent.ask("Help with my project", plugins=[SkillPlugin(runtime)])
 
@@ -3490,26 +3465,6 @@ Reusing a `SkillPlugin` preserves its snapshot.
 !!! note
     Cleanup of a default compares by identity: if code later assigns the identical object
     to the same key, the value is treated as the plugin's own and removed.
-
-## Prompt updates
-
-For continuous and event-driven prompt updates, you can mutate `context.prompt` dynamically from an event subscriber. This allows you to respond to specific events in the stream and adjust the agent's behavior on the fly during an ongoing conversation. See the [Stream](advanced/stream.md) documentation for more details on this advanced feature.
-
-```python
-from ag2 import Agent, Context, MemoryStream
-from ag2.events import ModelRequest
-
-agent = Agent("assistant", prompt="You are a helpful assistant.")
-stream = MemoryStream()
-
-@stream.where(ModelRequest).subscribe()
-async def mutate_prompt(event: ModelRequest, context: Context) -> None:
-    # Update the prompt dynamically when a ModelRequest is triggered
-    if "joke" in event.content.lower():
-        context.prompt = ["You are now a comedian."]
-
-await agent.ask("Tell me a joke", stream=stream)
-```
 
 ---
 
@@ -5482,24 +5437,29 @@ This page is the configuration reference for those primitives. For the conversat
 
 ## Constructor
 
+Only `name` is required to construct an agent. You can also pass `prompt` positionally. All other arguments are keyword-only. Supply a model configuration at construction or when calling `ask()`.
+
+With a [model configuration](quick-start.md#1-install-ag2) named `config`:
+
 ```python
-Agent(
-    name: str,
-    prompt: str | Callable | Iterable = (),
-    *,
-    config: ModelConfig | None = None,
-    tools: Iterable = (),
-    middleware: Iterable = (),
-    observers: Iterable = (),
-    dependencies: dict | None = None,
-    variables: dict | None = None,
-    response_schema: ResponseProto | type | None = None,
-    hitl_hook: HumanHook | None = None,
-    plugins: Iterable[Plugin] = (),
-)
+from ag2 import Agent
+
+agent = Agent("assistant", prompt="Answer in one sentence.", config=config)
 ```
 
-The loop-related parameters (`config`, `tools`, `middleware`, `observers`, `prompt`, ...) are covered in [Agent Communication](agents.md) and the parameter-specific guides. Context policies use `middleware=`; persistent knowledge is configured through `plugins=[KnowledgePlugin(...)]`.
+| Argument | What to pass | Default |
+| --- | --- | --- |
+| `name` | Agent name | Required |
+| `prompt` | [Instructions or prompt functions](system_prompts.md) | `()` |
+| `config` | [Model configuration](model_configuration.md) | `None` |
+| `hitl_hook` | [Human input handler](context/human_in_the_loop.md) | `None` |
+| `tools` | [Functions and tools](tools/tools.md) | `()` |
+| `middleware` | [Middleware](middleware.md), including context policies | `()` |
+| `observers` | [Event observers](advanced/observers.md) | `()` |
+| `dependencies` | [Dependencies](context/inject.md) available to handlers | `None` |
+| `variables` | Initial [context variables](context/variables.md) | `None` |
+| `response_schema` | [Expected response type or schema](structured_output.md) | `None` |
+| `plugins` | Plugins such as [KnowledgePlugin](#knowledgeplugin) | `()` |
 
 ## Context policies through `middleware=`
 
@@ -5601,12 +5561,12 @@ Provide each strategy together with its trigger. Omit compaction or aggregation 
 
 ```python
 from ag2 import Agent
-from ag2.config import OpenAICompletionsConfig
+from ag2.config import OpenAIResponsesConfig
 from ag2.knowledge import KnowledgePlugin, MemoryKnowledgeStore
 
 agent = Agent(
     "assistant",
-    config=OpenAICompletionsConfig(model="gpt-5"),
+    config=OpenAIResponsesConfig(model="gpt-6-luna"),
     plugins=[KnowledgePlugin(store=MemoryKnowledgeStore())],
 )
 ```
@@ -5670,9 +5630,9 @@ Expose any Agent as a `FunctionTool` so another Agent can invoke it like any oth
 
 ```python
 from ag2 import Agent
-from ag2.config import OpenAICompletionsConfig
+from ag2.config import OpenAIResponsesConfig
 
-config = OpenAICompletionsConfig(model="gpt-4o-mini")
+config = OpenAIResponsesConfig(model="gpt-6-luna")
 
 child = Agent(
     "researcher",
@@ -7284,7 +7244,7 @@ Source: https://docs.ag2.ai/docs/user-guide/tools/tools/
 
 Tools allow agents to interact with the outside world. By providing tools, you enable your agents to perform actions such as executing code, fetching data from APIs, querying databases, or performing complex calculations.
 
-Under the hood, a tool is a standard Python function accompanied by a schema that describes its purpose, inputs, and outputs to the underlying Large Language Model (LLM).
+A function tool pairs a Python function with a schema that tells the model what the tool does and which arguments it accepts.
 
 ## Creating Agent Tools
 
@@ -7343,7 +7303,30 @@ agent = Agent(name="CalculatorBot")
 def multiply(a: int, b: int) -> int:
     """Multiplies two integers and returns the result."""
     return a * b
+
+assert multiply.schema.function.output_schema == {"type": "integer"}
 ```
+
+### Inspecting tool results before a call
+
+Read `schema.function.output_schema` to see the JSON Schema for a tool's return value without running it. For example, FastDepends infers an integer from the return annotation on `multiply` above.
+
+The schema is `None` if the function has no return annotation or the serializer cannot describe it. AG2 also skips inference for `Input`, its subclasses and `ToolResult`. For a tool returning `DataInput`, you can describe the data inside the wrapper yourself.
+
+```python
+from ag2 import Agent, DataInput, tool
+
+@tool(output_schema={"type": "integer", "minimum": 0})
+def count_items(items: list[str]) -> DataInput:
+    """Count the items in a list."""
+    return DataInput(len(items))
+
+agent = Agent(name="Inventory", tools=[count_items])
+```
+
+On `@tool`, `@agent.tool` and `@toolkit.tool`, any dictionary overrides inference. An empty schema (`{}`) allows any value. Pass `output_schema=None` to leave the schema unspecified.
+
+The schema is local metadata. AG2 leaves provider requests and returned values unchanged. To validate results against the Python return annotation, set `validate_output=True` on `@tool` or `@agent.tool`. This works even with `output_schema=None`.
 
 ### Tool middleware
 
@@ -8152,16 +8135,18 @@ Source: https://docs.ag2.ai/docs/user-guide/tools/mcp_servers/
 
 # MCP Servers
 
-[MCP (Model Context Protocol)](https://modelcontextprotocol.io/) is a protocol introduced by Anthropic that aims to standardize how tools and prompts are exposed to LLMs.
-It can be thought of as a superset of regular [Tools](tools.md), created to solve two problems:
-
-1. Each LLM provider had its own tool schema and types, making tools non-portable across providers.
-2. There was no standard way to give an LLM a scoped, context-optimized surface to invoke APIs, RPCs, and similar remote capabilities.
+Connect an agent to a [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server to use its [tools](tools.md). AG2 can connect directly or let a supported model provider connect on your behalf.
 
 !!! note "Consuming, not serving"
     This page is about wiring an existing MCP server into an agent. For the inverse - exposing an AG2 `Agent` **as** an MCP server other clients connect to - see [Serving an Agent as an MCP Server](serving_mcp.md).
 
 ## Quick start
+
+Install the MCP extra and replace the example URL with your server's endpoint.
+
+```bash
+pip install "ag2[mcp]"
+```
 
 ```python
 from ag2 import Agent
@@ -8319,39 +8304,59 @@ toolkit = MCPToolkit(
 
 ### Declare what a server may ask you for
 
-A tool call can come back asking for input instead of returning a result. `answering=` is the one place you declare which of your own resources a server may use, and **everything in it is off by default**:
+By default, `MCPToolkit` does not let a server ask the user for input. Set `MCPAnswerPolicy(elicitation="ask")` and register a [human-input hook](../context/human_in_the_loop.md#hitl-registration) to handle [MCP forms](mcp_servers.md#answer-an-mcp-form).
+
+This terminal example supports text fields and requests for approval without fields. It imports `ElicitResult` directly from the MCP SDK installed with `ag2[mcp]`.
 
 ```python
+from mcp.types import ElicitResult
+
 from ag2 import Agent
-from ag2.config import AnthropicConfig
-from ag2.tools import MCPAnswerPolicy, MCPServerConfig, MCPToolkit
+from ag2.events import HumanInputRequest
+from ag2.tools import MCPAnswerPolicy, MCPElicitationRequest, MCPServerConfig, MCPToolkit
+
+def ask_user(event: HumanInputRequest) -> str | ElicitResult:
+    if not isinstance(event, MCPElicitationRequest):
+        return input(event.content)
+
+    print(f"{event.server} asks: {event.content}")
+    fields = event.params.requested_schema["properties"]
+    if any(field.get("type") != "string" for field in fields.values()):
+        return ElicitResult(action="decline")
+
+    while True:
+        choice = input("[1] Review form  [2] Decline  [Enter] Cancel: ")
+        if choice == "2":
+            return ElicitResult(action="decline")
+        if choice != "1":
+            return ElicitResult(action="cancel")
+        data = {name: input(f"{name}: ") for name in fields}
+        if input(f"Submit {data!r} to {event.server}? [y/N] ").lower() == "y":
+            return ElicitResult(action="accept", content=data)
 
 agent = Agent(
     name="researcher",
-    config=AnthropicConfig(model="claude-haiku-4-5-20251001"),
-    hitl_hook=lambda event: input(event.content),  # where a server's question goes
+    hitl_hook=ask_user,
     tools=[
         MCPToolkit(
             MCPServerConfig(
                 server_url="https://my-mcp-url.example.com",
-                protocol_mode="auto",       # needed for a modern-era server; see below
+                server_label="Research library",
+                protocol_mode="auto",
             ),
-            answering=MCPAnswerPolicy(
-                elicitation="ask",          # route questions to this agent's human
-                max_rounds=10,              # how often it may come back for more
-            ),
+            answering=MCPAnswerPolicy(elicitation="ask"),
         )
     ],
 )
 ```
 
-`MCPToolkit` answers what you have enabled and retries the call - the whole loop happens inside the one operation, so nothing is held between calls: the pause is on the remote server and your end is simply waiting.
+On a modern connection, `MCPToolkit` retries the tool call with the response. On a handshake connection, it answers within the original call.
 
 Keep deprecated MCP sampling and roots disabled in new integrations. Configure
 the server's own LLM provider, and pass filesystem scope through its tool
 arguments, resource URIs or configuration instead.
 
-With no human-input hook configured, a question surfaces the usual "human input was requested but not provided" failure rather than a silent decline: an absent channel is not a refusal, and reporting it as one would hand the server a decline you never made.
+If no hook or other input channel can answer, AG2 raises `HumanInputNotProvidedError`. It does not report a refusal the user never made.
 
 ### Reach a server on the modern protocol era
 
@@ -8385,32 +8390,43 @@ A server may declare a **resolved parameter** - a tool parameter whose value com
 
 | field | what it hands over | default |
 |---|---|---|
-| `elicitation` | your user's attention - the question goes to `context.input()`, and so to the agent's `hitl_hook` | `"decline"` |
+| `elicitation` | Allows the server to send [forms](mcp_servers.md#answer-an-mcp-form) to the agent's `hitl_hook` | `"decline"` |
 | `sampling` | Deprecated MCP capability: lends **your model budget** to the server | `False` |
 | `roots` | Deprecated MCP capability: reports your filesystem layout as plain paths, without `Variable` resolution | `()` |
 | `max_rounds` | nothing; it bounds how many times a server may come back before the call is abandoned | `10` |
 
-`elicitation` reuses the same two-valued `ElicitationPolicy` as `ACPConfig.elicitation_policy`, so the word means one thing across AG2's protocol integrations. `sampling` is named for the protocol operation rather than "model" on purpose: this side **lends** your model, while [serving](serving_mcp.md)'s `client_model=` **borrows** the caller's - opposite directions that must not share a word.
+`sampling` lets a server use your model. In the opposite direction, a [served agent](serving_mcp.md#compatibility-with-client-provided-models) can use its caller's model through `client_model=True`.
 
 !!! warning "MCP has deprecated sampling and roots"
     SEP-2577 reached Final status on 2026-04-14 and deprecates sampling, roots and logging - not elicitation. The deprecation is annotation-only: each stays fully functional for a year past the release of every subsequent specification version. For `sampling`, the alternative SEP-2577 recommends is the server integrating an LLM provider API of its own. For `roots`, it recommends tool parameters, resource URIs, or the server's own configuration. Both fields stay here because a server that asks for one today needs an answer.
 
 ### A capability is advertised only when you enabled it
 
-So a conforming server never asks for what you would refuse. There is nothing to keep in step by hand: the client derives what it declares from which answering callbacks are supplied, and not enabling one *is* how it goes unadvertised.
+With `elicitation="decline"` (the default), the toolkit advertises no elicitation capability. With `elicitation="ask"`, it advertises forms only, not URL navigation.
 
 ### Refusal is asymmetric
 
-A server that asks anyway is refused, and the two refusals do not look alike:
+A user can decline an MCP form without failing the tool call. The server decides how to proceed. Sampling and roots have no equivalent refusal action: if the server requests a disabled capability, the tool call fails.
 
-- **Elicitation has a `decline` action on the wire.** A question this agent will not answer is declined, and the server can degrade deliberately.
-- **Sampling and roots have no such arm.** The error returned for one of those ends the client session's request loop, so the **tool call** fails with that message rather than the server hearing an answer.
+<a id="a-question-has-to-fit-a-one-line-answer"></a>
 
-### A question has to fit a one-line answer
+### Answer an MCP form
 
-`context.input()` is one string in, one string out, so that is the only shape of question this side can answer. A form-mode elicitation with exactly one property is put to your human and answered on that property, carrying the text they typed verbatim - a server that declared the property as a number receives that text, not a number.
+The [hook in the example](mcp_servers.md#declare-what-a-server-may-ask-you-for) receives an `MCPElicitationRequest`, a subtype of `HumanInputRequest`. Show the user `event.server` (the configured label or endpoint) and `event.content` (the server's question). Use `event.params.requested_schema` to render the fields and let the user review and edit their answers.
 
-Anything else is declined without your human ever seeing it: a URL-mode elicitation, because a text channel cannot confirm that an out-of-band browser flow happened, and a form with more than one property, because splitting one free-text answer across fields would be fabricating data.
+Return `mcp.types.ElicitResult` to distinguish the [user's decision](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation#response-actions) from the form data:
+
+| User action | Return from the hook |
+|---|---|
+| Submit a name and a subscription preference | `ElicitResult(action="accept", content={"name": "Ana", "subscribe": False})` |
+| Approve a request with no fields | `ElicitResult(action="accept", content={})` |
+| Refuse the request | `ElicitResult(action="decline")` |
+| Dismiss without deciding | `ElicitResult(action="cancel")` |
+
+AG2 validates submitted data against the requested schema. It sends no form data on `decline` or `cancel`.
+
+!!! note "Text replies are field values, not decisions"
+    A string or a plain `HumanMessage` can still answer a single text field. AG2 submits the text verbatim, including `no`, `cancel`, or an empty string, if the schema allows it. A text reply to a form with zero or multiple fields results in `decline`.
 
 ### What is *not* forwarded to your model
 
@@ -8423,9 +8439,9 @@ The server's `max_tokens`, `temperature`, `stop_sequences`, `model_preferences` 
 ### What a failing answer looks like
 
 - **A server exhausts `max_rounds`.** The tool call fails; the agent sees a tool error it can act on. Raise the bound only if a server legitimately needs that many rounds - an unbounded one could loop the agent.
-- **A server asks for something you did not enable.** Elicitation is declined on the wire; sampling and roots fail the tool call. See [Refusal is asymmetric](#refusal-is-asymmetric).
-- **A server asks a question and you configured no human-input hook.** The call surfaces the usual "human input was requested but not provided" failure rather than a silent decline.
-- **A server asks a question this side cannot shape an answer for.** A URL-mode elicitation, or a form with more than one property, is declined without your human seeing it. See [A question has to fit a one-line answer](#a-question-has-to-fit-a-one-line-answer).
+- **A server requests a disabled capability.** The SDK can reject the request before the hook runs. This is different from [a user declining a form](mcp_servers.md#refusal-is-asymmetric).
+- **No input channel is available.** See [When nobody can answer](../context/human_in_the_loop.md#when-nobody-can-answer).
+- **A hook submits invalid form data.** Missing required values, undeclared fields and mismatched types fail the call. AG2 does not convert text to numbers or booleans. See [Answer an MCP form](mcp_servers.md#answer-an-mcp-form).
 - **A server is only reachable on the modern era.** `"legacy"` performs the handshake and nothing else, so a server that announces itself through `server/discover` is never met there. Set `protocol_mode="auto"`.
 
 ### Connections are per-operation
@@ -8443,6 +8459,10 @@ That is also why the callbacks your `answering` policy implies are supplied per 
 ## Constructor reference
 
 ### `MCPToolkit(server, *, middleware=(), answering=None)`
+
+To inspect a remote tool before using it, call `await toolkit.schemas(context)` and read `schema.function.output_schema` on each returned function schema. AG2 copies the server's `outputSchema` from `tools/list` without calling the tool. A missing declaration gives `None`. On the modern protocol, an explicit `{}` stays empty.
+
+The schema describes the server's structured result. When a response includes both text and `structuredContent`, the agent still receives the text content block.
 
 | parameter | what it is for |
 |---|---|
@@ -8486,7 +8506,11 @@ Every field of both configs except `connection_timeout`, `max_sse_event_size`, `
 
 ### `MCPAnswerPolicy`
 
-`elicitation` (`"decline"`), `sampling` (`False`), `roots` (`()`), `max_rounds` (`10`) - see [What the MCP answer policy hands over](#what-the-mcp-answer-policy-hands-over).
+For parameters and defaults, see [What the MCP answer policy hands over](mcp_servers.md#what-the-mcp-answer-policy-hands-over).
+
+### `MCPElicitationRequest`
+
+`ag2.tools.MCPElicitationRequest` carries the server label or endpoint in `server`, the prompt in `content`, and the SDK's `ElicitRequestFormParams` in `params`. See [Answer an MCP form](mcp_servers.md#answer-an-mcp-form).
 
 ---
 
@@ -9673,7 +9697,7 @@ async def describe_item(item_id: str, ctx: MCPRequestContext) -> Item:
 
 A client that advertised the identifier but not the `text/html;profile=mcp-app` MIME type counts as unable to render - advertising the extension alone says nothing about being able to display the one format a document arrives in.
 
-A server holding at least one app also advertises the extension itself, with empty settings. Be clear-eyed about what that is worth: the specification defines only the client direction and says nothing about servers advertising at all, and a handshake-era client never receives a server's `extensions` - that field exists only in the 2026-07-28 wire schema. It is visible in discovery and inert otherwise.
+A server holding an app also advertises the extension, with empty settings unless you supply your own. Modern clients see it in `server/discover`. The Python MCP SDK includes it in `initialize` responses starting with 2.4. Only the client's advertisement determines whether it receives the UI binding.
 
 ## Common mistakes
 
@@ -9708,7 +9732,7 @@ MCPApp("ui://shop/card", render_card)                   # a sync or async callab
 
 There is an overload per form, so an IDE shows you which one you are using.
 
-**A path-like value is reread on every resource read.** Rebuild the bundle and the next read serves it; there is no cache to invalidate and no server to restart. A file that has gone missing fails that read with a message naming the path, rather than at construction - the document is only promised at read time.
+**A path-like value is reread on every resource read.** Rebuild the bundle and the next read serves it; there is no cache to invalidate and no server to restart. A missing file or invalid UTF-8 fails the read, not construction. The client sees the reason, not the local path or file contents.
 
 ```python
 from pathlib import Path
@@ -9717,6 +9741,8 @@ from ag2.mcp import MCPApp
 
 shop = MCPApp("ui://shop/card", Path(__file__).parent / "dist" / "card.html", inject_runtime=False)
 ```
+
+If a content provider raises an unexpected exception, the client receives `Internal server error`. To send a diagnostic, raise `mcp.shared.exceptions.MCPError` with a message and data safe for the client to see.
 
 ### Request-scoped bodies and metadata
 
@@ -9849,14 +9875,13 @@ AG2 builds these resources and the interactive callbacks (**UI Actions**) in `ag
 pip install "ag2[mcp-ui]"
 ```
 
-Importing `ag2.mcp_ui` without it raises a clear install hint.
+The server example below also uses `AnthropicConfig`. Install `ag2[anthropic]` to run it.
 
 ## Serving a UI resource
 
 `MCPServer` wraps an agent as a single conversational `ask` tool. To return a UI resource you add a **custom tool** with the `@mcp_tool` decorator: the client sees it in `tools/list`, and a `tools/call` runs your handler directly - the agent is **not** invoked, so the result is deterministic. The handler returns the MCP content block(s) verbatim, which is exactly what `raw_html(...)` produces.
 
 ```python
-import asyncio
 from typing import Any
 
 from ag2 import Agent
@@ -9869,11 +9894,10 @@ async def show_greeting(name: str = "world") -> Any:
     """Return an interactive greeting card."""
     return raw_html("ui://ag2/greeting", f"<h1>Hello, {name} 👋</h1>")
 
-agent = Agent(name="assistant", config=AnthropicConfig(model="claude-haiku-4-5-20251001"))
+agent = Agent(name="assistant", config=AnthropicConfig(model="claude-haiku-5-5"))
 server = MCPServer(agent, tools=[show_greeting])
 
-if __name__ == "__main__":
-    asyncio.run(server.run_stdio())
+await server.run_stdio()
 ```
 
 `@mcp_tool` (from `ag2.mcp`) derives the tool `name` from the function name, the `description` from its docstring, and the `inputSchema` from the typed signature - the same convention as `ag2.tools.tool`. The handler may be sync or async, and may return a plain string (wrapped in a text block) instead of content blocks. Point a UI-capable MCP client (or the MCP Inspector) at this stdio server, call `show_greeting`, and the HTML renders inline.
@@ -9888,7 +9912,7 @@ from mcp.types import ToolAnnotations
 from ag2.mcp import mcp_tool
 from ag2.mcp_ui import external_url
 
-@mcp_tool(annotations=ToolAnnotations(readOnlyHint=True))
+@mcp_tool(annotations=ToolAnnotations(read_only_hint=True))
 async def show_docs() -> Any:
     """Return the AG2 docs embedded in an iframe."""
     return external_url("ui://ag2/docs", "https://docs.ag2.ai/")
@@ -9909,7 +9933,7 @@ from ag2.mcp.tools import MCPRequestContext
 async def whoami(ctx: MCPRequestContext) -> str:
     """Report the calling client."""
     params = ctx.session.client_params
-    return f"client: {params.clientInfo.name if params else 'unknown'}"
+    return f"client: {params.client_info.name if params else 'unknown'}"
 ```
 
 ## UI resource types
@@ -10370,7 +10394,7 @@ print(await reply.content())
 With no arguments, commands run in a local subprocess. Execution is backed by the
 same machinery as [`SandboxShellTool`](local_shell.md), so the
 first argument picks the backend and the keyword arguments restrict what the model
-may run:
+may run. This example uses the [deprecated Docker import](../extensions/extensions.md#migrate-existing-imports):
 
 ```python
 from ag2.extensions.docker import DockerEnvironment
@@ -10654,187 +10678,47 @@ See the [Built-in Tools page](builtin_tools.md#code-execution) for the provider 
 
 Choose **Monty** for short Python calculations, **Docker** for a local container, or **E2B**, **Tenki**, **Daytona** or **boxd** for hosted execution. You can also implement your own backend.
 
+Use [ag2-extension](../extensions/extensions.md) for Monty, Tenki, E2B and boxd. The Docker and Daytona examples use [deprecated imports](../extensions/extensions.md#migrate-existing-imports) until those backends are available in the standalone package.
+
 === "Monty"
-    Install AG2 and the Monty runtime separately:
+    Monty runs a subset of Python in a local worker process. Install the [Monty extension](../extensions/monty.md#installation), then give the agent a `SandboxCodeTool`. This example uses a fixed tool call instead of an API key:
 
-    ```bash
-    pip install "ag2>=1.4.4" "pydantic-monty>=1.7.0,<2"
-    ```
-
-    !!! note "Upgrading from AG2 1.4.3"
-        Replace `ag2[monty]` in your dependencies with the two packages above. Import `MontyEnvironment` and `MontyMount` from `ag2.extensions.monty` instead of `ag2.tools`. `SandboxCodeTool` stays in `ag2.tools`.
-
-    ```python
-    from ag2 import Agent
-    from ag2.extensions.monty import MontyEnvironment
-    from ag2.tools import SandboxCodeTool
-
-    env = MontyEnvironment()
-    agent = Agent("analyst", tools=[SandboxCodeTool(env)])
-    ```
-
-    Supply your model configuration when creating the agent or calling `agent.ask()`. Monty runs a subset of Python in a local worker process. Use built-ins, loops, functions and comprehensions for calculations. It doesn't provide Bash or packages from your Python environment. Host files are inaccessible by default.
-
-    Each `MontyEnvironment` starts a worker pool on first use and shares it across calls on the same event loop. Each call checks out a fresh session with its own Python variables and mounts. After all calls finish, use `await env.aclose()` to stop the workers. You can also use `async with MontyEnvironment() as env:` for automatic cleanup.
-
-    The tool returns printed output followed by the last expression's value, if not `None`. For example, `print('total'); sum(range(4))` returns `total` and `6` on separate lines. Python errors include a nonzero exit code. Printed output and the final value or error share a 100,000-character budget. Oversized or deeply nested results return an error.
-
-    A missing worker executable or an inaccessible host mount is an application setup error. By default, `agent.ask()` raises the exception instead of sending the host path to the model. Check the worker installation and mount permissions in your application.
-
-    Each call defaults to 30 seconds of interpreter execution, 30 seconds of cumulative system sleep and 128 MiB of interpreter heap. Pass `limits` to override individual Monty `ResourceLimits` fields. For a wall-clock deadline, import `InterpreterAdapter` from `ag2.tools.sandbox` and use `SandboxCodeTool(InterpreterAdapter(env, timeout=5))`. This includes worker startup, queueing and sleep. A longer deadline does not increase the interpreter's execution limit. Cancellation cannot undo host operations already in progress.
-
-    To let code read a directory, pass a `MontyMount` or a list of them. `MontyMount` only describes the directory. AG2 opens it for each interpreter session and closes it when the session ends, including on error or cancellation.
-
-    This example uses `TestConfig` to run a fixed snippet without an API key:
-
-    ```python
+    ```python linenums="1"
     import asyncio
     import json
-    from pathlib import Path
-    from tempfile import TemporaryDirectory
-
-    from ag2 import Agent, Variable
-    from ag2.events import ToolCallEvent, ToolResultsEvent
-    from ag2.extensions.monty import MontyEnvironment, MontyMount
-    from ag2.testing import TestConfig, TrackingConfig
-    from ag2.tools import SandboxCodeTool
-
-    async def main():
-        with TemporaryDirectory() as directory:
-            Path(directory, "orders.csv").write_text("id,total\n1,42\n")
-            args = {"code": "len(open(filename).read().splitlines())", "language": "python"}
-            call = ToolCallEvent("run_code", arguments=json.dumps(args))
-            config = TrackingConfig(TestConfig([call], "done"))
-            async with MontyEnvironment(
-                mount=MontyMount(host_path=directory, virtual_path="/data", mode="read-only"),
-                cwd="/data",
-                inputs=Variable("params"),
-            ) as env:
-                agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
-                await agent.ask("Count lines", variables={"params": {"filename": "orders.csv"{{ "}}" }})
-            batch = config.calls[1].messages[-1]
-            assert isinstance(batch, ToolResultsEvent)
-            [result] = batch.results
-            [text] = result.result.parts
-            print(text.content)  # 2
-
-    asyncio.run(main())
-    ```
-
-    `read-only` rejects writes. Monty's default `overlay` mode discards writes after each call. `read-write` changes real files, even if a call is later cancelled. Only mount directories the agent may access. Use `write_bytes_limit` and `memory_usage_limit` on each `MontyMount` to bound writes and mount memory.
-
-    !!! warning "Use a dedicated data directory for writable mounts"
-        Never mount application code, configuration directories or anything on `sys.path` as `read-write`. Your application could later import or execute a file written by the sandbox.
-
-    For virtual files, pass `os=OSAccess([MemoryFile("/data/orders.csv", content="id,total\n1,42")])` using `OSAccess` and `MemoryFile` from `pydantic_monty`. A reused handler can retain state across calls. Custom OS handlers run with your application's privileges. See [Monty's filesystem guide](https://pydantic.dev/docs/monty/concepts/filesystem/).
-
-    To make selected host functions importable, pass native `ExternalModule` objects or async module factories. Use `external_lookup` for names that should be available without an import:
-
-    ```python
-    import asyncio
-    import json
-    from pydantic_monty import ExternalModule
 
     from ag2 import Agent
     from ag2.events import ToolCallEvent, ToolResultsEvent
-    from ag2.extensions.monty import MontyEnvironment
     from ag2.testing import TestConfig, TrackingConfig
     from ag2.tools import SandboxCodeTool
+    from ag2_extension.monty import MontyEnvironment
 
-    async def main():
-        args = {"code": "import stats; stats.total([base, 22])", "language": "python"}
+    async def main() -> None:
+        args = {"code": "sum(n * n for n in range(1, 11))", "language": "python"}
         call = ToolCallEvent("run_code", arguments=json.dumps(args))
         config = TrackingConfig(TestConfig([call], "done"))
-        async with MontyEnvironment(
-            external_modules={"stats": ExternalModule({"total": sum})},
-            external_lookup={"base": 20},
-            max_processes=2,
-        ) as env:
+        async with MontyEnvironment() as env:
             agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
-            await agent.ask("Add 22 to the base value")
+            await agent.ask("Sum the first ten squares")
         batch = config.calls[1].messages[-1]
         assert isinstance(batch, ToolResultsEvent)
-        [result] = batch.results
-        [text] = result.result.parts
-        print(text.content)  # 42
+        print(batch.results[0].result.parts[0].content)  # 385
 
     asyncio.run(main())
     ```
 
-    This exposes a specific function, not an installed package. Only expose functions the generated code may call directly: they run on the host without AG2 tool middleware or approval checks.
-
-    Synchronous host functions and print callbacks block the event loop. The adapter cannot interrupt them at the deadline. Keep them short and use async host functions for slow I/O.
-
-    For example, with pandas and NumPy installed **on the host**, expose a small set of operations. Return ordinary Python values across the boundary: a raw `DataFrame`, `ndarray` or `numpy.int64` cannot be returned directly.
-
-    ```python
-    import asyncio
-    import json
-    import numpy as np
-    import pandas as pd
-    from pydantic_monty import ExternalModule
-
-    from ag2 import Agent
-    from ag2.events import ToolCallEvent, ToolResultsEvent
-    from ag2.extensions.monty import MontyEnvironment
-    from ag2.testing import TestConfig, TrackingConfig
-    from ag2.tools import SandboxCodeTool
-
-    def totals(rows):
-        return pd.DataFrame(rows).groupby("currency")["amount"].sum().to_dict()
-
-    def mean(values):
-        return float(np.mean(values))
-
-    async def main():
-        # Only the registered functions are available inside Monty.
-        code = """
-    import stats
-    rows = [
-        {"currency": "EUR", "amount": 1200},
-        {"currency": "USD", "amount": 300},
-        {"currency": "EUR", "amount": 800},
-    ]
-    print(stats.totals(rows)["EUR"])
-    stats.mean([row["amount"] for row in rows if row["currency"] == "EUR"])
-    """
-        args = {"code": code, "language": "python"}
-        call = ToolCallEvent("run_code", arguments=json.dumps(args))
-        config = TrackingConfig(TestConfig([call], "done"))
-        async with MontyEnvironment(
-            external_modules={"stats": ExternalModule({"totals": totals, "mean": mean})},
-        ) as env:
-            agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
-            await agent.ask("Calculate the total and average for EUR")
-        batch = config.calls[1].messages[-1]
-        assert isinstance(batch, ToolResultsEvent)
-        [result] = batch.results
-        [text] = result.result.parts
-        print(text.content)  # 2000 and 1000.0 on separate lines
-
-    asyncio.run(main())
-    ```
-
-    `MontyEnvironment` accepts the keyword options of the local Monty runtime at three levels:
-
-    - **Worker pool** (`AsyncMonty`): `binary_path`, `min_processes`, `max_processes`, `checkout_timeout`, `request_timeout`, `execution_clock`, `max_checkouts_per_worker`, `feed_duration_limit_grace`, `turn_duration_limit_grace`, `stream_async_calls`, `pre_warm`. These apply when the pool starts.
-    - **Session** (`checkout`): `script_name`, `limits`, `type_check`, `type_check_stubs`, `type_check_format`, `type_check_color`, `assert_message_annotations`, `print_flush_interval`, `os_policy`, `external_modules`.
-    - **Execution** (`feed_run`): `inputs`, `external_lookup`, `print_callback`, `mount`, `cwd`, `os`, `skip_type_check`. Pass `MontyMount` declarations for `mount`. A custom `print_callback` receives printed text instead of including it in the tool result. The final expression or error still goes to the model.
-
-    Session and execution options accept an AG2 `Variable` resolved per invocation, except for `external_modules`, `external_lookup`, `print_callback`, `mount` and `os`.
+    Each snippet starts fresh by default. See the [Monty guide](../extensions/monty.md) to share state within a turn, mount files or set limits. To let Python call selected tools, see [Call host functions from Python](#call-host-functions-from-python).
 
 === "Tenki"
     [Tenki](https://tenki.cloud/) provides managed, isolated cloud sandboxes with a bounded server-side lifetime.
 
-    ```bash
-    pip install "ag2[anthropic]" "tenki>=1.4.0,<2"
-    ```
+    [Install the Tenki extension and set your API key](../extensions/tenki.md#installation).
 
     ```python linenums="1"
     from ag2 import Agent
     from ag2.config import AnthropicConfig
-    from ag2.extensions.tenki import TenkiEnvironment
     from ag2.tools import SandboxCodeTool
+    from ag2_extension.tenki import TenkiEnvironment
 
     env = TenkiEnvironment()
     async with env:
@@ -10852,15 +10736,13 @@ Choose **Monty** for short Python calculations, **Docker** for a local container
 === "E2B"
     [E2B](https://e2b.dev/) provides isolated, managed cloud sandboxes with a bounded server-side lifetime.
 
-    ```bash
-    pip install "ag2[anthropic]" "e2b>=2.0.0,<3"
-    ```
+    [Install the E2B extension and set your API key](../extensions/e2b.md#installation).
 
     ```python linenums="1"
     from ag2 import Agent
     from ag2.config import AnthropicConfig
-    from ag2.extensions.e2b import E2BEnvironment
     from ag2.tools import SandboxCodeTool
+    from ag2_extension.e2b import E2BEnvironment
 
     env = E2BEnvironment()
     async with env:
@@ -10879,7 +10761,7 @@ Choose **Monty** for short Python calculations, **Docker** for a local container
     [Daytona](https://www.daytona.io/) is a hosted sandbox service. Strongest isolation; pay per use.
 
     ```bash
-    pip install "ag2[anthropic]" "daytona>=0.171.0,<1"
+    pip install "ag2[anthropic]<1.6.0" "daytona>=0.171.0,<1"
     ```
 
     ```python linenums="1"
@@ -10903,15 +10785,13 @@ Choose **Monty** for short Python calculations, **Docker** for a local container
 === "boxd"
     [boxd](https://boxd.sh/?ref=ag2) runs each sandbox as a full Linux microVM (KVM) with a persistent disk. A machine starts in about a second.
 
-    ```bash
-    pip install "ag2[anthropic]" "boxd>=0.3.0,<1"
-    ```
+    [Install the boxd extension and set your API key](../extensions/boxd.md#installation).
 
     ```python linenums="1"
     from ag2 import Agent
     from ag2.config import AnthropicConfig
-    from ag2.extensions.boxd import BoxdEnvironment
     from ag2.tools import SandboxCodeTool
+    from ag2_extension.boxd import BoxdEnvironment
 
     env = BoxdEnvironment()
     async with env:
@@ -10930,7 +10810,7 @@ Choose **Monty** for short Python calculations, **Docker** for a local container
     A local container managed via the Docker daemon. Free, cross-platform (Mac/Linux/Win via Docker Desktop), real container isolation.
 
     ```bash
-    pip install "ag2[anthropic]" "docker>=6.0.0,<8"
+    pip install "ag2[anthropic]<1.6.0" "docker>=6.0.0,<8"
     ```
 
     ```python linenums="1"
@@ -11029,6 +10909,94 @@ For persistent container backends, a single `CodeEnvironment` instance reuses th
 
 For most chat-style agents, instantiate one `CodeEnvironment` per agent (or per conversation) so state is scoped the way you'd expect. The first tool call pays the sandbox-creation round-trip; subsequent calls reuse it.
 
+## Call host functions from Python
+
+Use `CodeModeTool` when one operation needs the result of another. The model writes a Python program and receives its output. AG2 runs each selected function on the host with the current dependencies, middleware and approval policy. Observers can follow the nested calls by their `outer_call_id`. Intermediate tool results stay out of subsequent model requests unless the program includes them in its output.
+
+Install AG2 1.4.5 or later with the Monty extension:
+
+```bash
+pip install "ag2>=1.4.5,<2" "ag2-extension[monty]"
+```
+
+In this example, `TestConfig` supplies the program a model might write. Monty runs it against fictional sources. The program selects the first matching ID and reads that source in the same call.
+
+```python
+import asyncio
+import json
+from typing import Annotated
+
+from pydantic import Field
+
+from ag2 import Agent, DataInput, tool
+from ag2.events import ToolCallEvent, ToolResultEvent, ToolResultsEvent
+from ag2.testing import TestConfig, TrackingConfig
+from ag2.tools import CodeModeTool
+from ag2_extension.monty import MontyEnvironment
+
+@tool(output_schema={"type": "array", "items": {"type": "integer"{{ "}}" }})
+def search(query: Annotated[str, Field(examples=["moon garden"])]) -> DataInput:
+    """Return matching source IDs, best match first."""
+    return DataInput([7, 9] if query == "moon garden" else [])
+
+@tool
+async def read_source(source_id: int) -> str:
+    """Read one source by ID."""
+    return {7: "The moon garden opens at dusk.", 9: "Admission is free."}[source_id]
+
+@tool
+def bookmark(source_id: int) -> str:
+    """Bookmark a source."""
+    return f"Bookmarked source {source_id}"
+
+async def main() -> None:
+    code = '''ids = await tools.search(query="moon garden")
+await tools.read_source(source_id=ids[0]) if ids else "No matches"'''
+    call = ToolCallEvent("code_mode", arguments=json.dumps({"code": code}))
+    config = TrackingConfig(TestConfig(call, "At dusk."))
+    async with MontyEnvironment(scope="call") as env:
+        mode = CodeModeTool(
+            env,
+            tools=[search, read_source],
+            description="Use Python with await and keyword arguments.\n{tools}\nEnd with the answer.",
+        )
+        agent = Agent("guide", tools=[bookmark, search, mode], config=config)
+        await agent.ask("When does the moon garden open?")
+
+    _, follow_up = config.calls
+    result = ToolResultEvent.from_call(call, "The moon garden opens at dusk.")
+    assert follow_up.messages[-1] == ToolResultsEvent([result])
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+The two tool lists determine who can call each function. The program can search and read sources. Only a direct model call can bookmark one.
+
+| Function | Where to register it | Direct model call | Python call |
+| --- | --- | --- | --- |
+| `bookmark` | `Agent` | Yes | No |
+| `read_source` | `CodeModeTool` | No | Yes |
+| `search` | Both lists, using the same function | Yes | Yes |
+
+The first request describes each Python method, its keyword arguments and any known result schema, even if the direct declaration is deferred. Here `output_schema` describes the list inside `DataInput`. The program receives that list directly. A callback can return one text or JSON-compatible data part. Multipart and media results raise an error.
+
+Use `await` for both sync and async functions. Give each method a unique Python identifier in NFKC form without a leading underscore. Supply argument examples with `Field(examples=[...])` as shown in `search`. The catalog includes these values in the argument schema.
+
+To include a complete Python example or application instructions, pass a description containing exactly one `{tools}`. AG2 replaces it with the current catalog and leaves other braces in Python or JSON examples intact. Application instructions are static, so keep turn-specific names in the catalog.
+
+AG2 resolves names for each turn. A later local declaration wins over an earlier one, and local declarations take priority over remote tools. Replacing `search` in `agent.ask(tools=...)` removes the original from the program's catalog and callbacks for that turn. To let Python use the replacement, include it in that program's catalog too. Programs already running keep their own catalogs.
+
+Monty runs a subset of Python. With callbacks, use `scope="call"`. Variables and callbacks expire after each program, even within the same `ask`. Keep dependent steps in one program as shown above.
+
+A function can return an expected outcome such as "no matches" in a `ToolResult`. Python receives its value directly. A rejected argument raises `ValueError` in the program with Pydantic's validation message. Other host failures raise a generic `RuntimeError`. The program can catch either exception and retry.
+
+Code Mode hides input values in Pydantic's diagnostics. Keep secrets out of custom validator messages because the program can read that text.
+
+Monty reports a syntax error or an uncaught Python exception in the program output. The agent receives that output as an ordinary tool result. If the interpreter itself fails, AG2 handles the exception like any other tool failure.
+
+A nested `ToolResult(final=True)` ends the program and supplies the agent reply. Set `timeout=` on `CodeModeTool` for a deadline covering the program and its host calls. Cancellation and timeout stop further dispatch. Completed effects remain, and synchronous work already running in a thread can finish.
+
 ---
 
 # Sandbox Shell Tool
@@ -11068,14 +11036,16 @@ With no arguments, `SandboxShellTool` uses a `LocalEnvironment` with a temporary
 
 ## Choosing an Environment
 
+Install only the backend you use. [Tenki](../extensions/tenki.md#installation) and [E2B](../extensions/e2b.md#installation) come from [ag2-extension](../extensions/extensions.md). The Docker and Daytona examples use [deprecated imports](../extensions/extensions.md#migrate-existing-imports) until those backends are available in the standalone package.
+
 The first argument is the environment. Pass a `LocalEnvironment`, `DockerEnvironment`, `DaytonaEnvironment`, `TenkiEnvironment`, or `E2BEnvironment`:
 
 ```python
 from ag2.tools import SandboxShellTool, LocalEnvironment
 from ag2.extensions.docker import DockerEnvironment
 from ag2.extensions.daytona import DaytonaEnvironment
-from ag2.extensions.tenki import TenkiEnvironment
-from ag2.extensions.e2b import E2BEnvironment
+from ag2_extension.tenki import TenkiEnvironment
+from ag2_extension.e2b import E2BEnvironment
 
 # Local subprocess in a specific directory
 sh = SandboxShellTool(LocalEnvironment("/tmp/my_project"))
@@ -12025,7 +11995,9 @@ agent = Agent(
 
 To handle the input requests made by `context.input()`, you must register a **HITL hook** on your `Agent`.
 
-A **HITL** hook is a callback function that consumes a `HumanInputRequest` event and returns a `HumanMessage`. Like tools, HITL hooks support all context features, including dependency injection and variables.
+A **HITL hook** receives a `HumanInputRequest`. For a question from `context.input()`, return a string or a `HumanMessage`. Like tools, hooks support dependency injection and variables.
+
+Some requests also accept a structured reply. For example, an [MCP form](../tools/mcp_servers.md#answer-an-mcp-form) accepts the MCP SDK's `ElicitResult` so the user can submit, decline, or dismiss the form.
 
 ### By Argument
 
@@ -12270,29 +12242,45 @@ Every span includes an `ag2.span.type` attribute:
 |---|---|---|
 | `agent` | `invoke_agent` | `on_turn` -- wraps the full agent turn |
 | `llm` | `chat` | `on_llm_call` -- each LLM API call |
+| `usage` | `record_usage {kind}` | Each `UsageEvent`, including work outside the main model loop |
 | `tool` | `execute_tool` | `on_tool_execution` -- each tool invocation |
 | `human_input` | `await_human_input` | `on_human_input` -- human-in-the-loop |
 
 ## Semantic Attributes
 
-Spans carry standard [OpenTelemetry GenAI attributes](https://opentelemetry.io/docs/specs/semconv/gen-ai/):
+Spans use [OpenTelemetry GenAI attributes](https://opentelemetry.io/docs/specs/semconv/gen-ai/) and `ag2.*` attributes for data without a standard key.
+
+To calculate token totals, use `usage` spans and count each `ag2.usage.event_id` once. A parent and its worker can both record the same event. Don't add `llm` spans to the total: they repeat the model call's token counts.
 
 | Attribute | Span types | Description |
 |---|---|---|
-| `gen_ai.operation.name` | All | Operation: `invoke_agent`, `chat`, `execute_tool`, `await_human_input` |
+| `gen_ai.operation.name` | agent, llm, tool, human_input | Operation: `invoke_agent`, `chat`, `execute_tool`, `await_human_input` |
 | `gen_ai.agent.name` | agent, human_input | Agent name |
-| `gen_ai.provider.name` | agent, llm | LLM provider (e.g. `openai`, `anthropic`) -- auto-detected |
+| `gen_ai.provider.name` | agent, llm, usage | LLM provider (e.g. `openai`, `anthropic`) -- auto-detected |
 | `gen_ai.request.model` | agent, llm | Model name (e.g. `gpt-4o-mini`) -- auto-detected |
-| `gen_ai.response.model` | llm | Resolved model name from response |
+| `gen_ai.response.model` | llm, usage | Resolved model name from response |
 | `gen_ai.response.finish_reasons` | llm | Finish reasons (e.g. `["stop"]`, `["tool_calls"]`) |
-| `gen_ai.usage.input_tokens` | llm | Prompt token count, including tokens read from and written to the prompt cache |
-| `gen_ai.usage.output_tokens` | llm | Completion token count |
-| `gen_ai.usage.cache_creation_input_tokens` | llm | Part of `input_tokens` written to the prompt cache (Anthropic, Bedrock, OpenAI) |
-| `gen_ai.usage.cache_creation_extended_input_tokens` | llm | Part of `cache_creation_input_tokens` written with extended [prompt cache retention](../model_configuration.md#openai-prompt-cache-retention) (OpenAI 12h, Anthropic 1h); absent when the provider reports no per-retention breakdown |
-| `gen_ai.usage.cache_read_input_tokens` | llm | Part of `input_tokens` read from the prompt cache (Anthropic, Bedrock, OpenAI, Gemini, Mistral, xAI, Z.ai) |
+| `ag2.usage.event_id` | usage | Identifier of the original usage event, preserved when a worker forwards it to its parent |
+| `gen_ai.usage.input_tokens` | llm, usage | Prompt token count, including tokens read from and written to the prompt cache |
+| `gen_ai.usage.output_tokens` | llm, usage | Completion token count |
+| `gen_ai.usage.cache_write.input_tokens` | llm, usage | Part of `input_tokens` written to the prompt cache (Anthropic, Bedrock, OpenAI) |
+| `ag2.usage.cache_creation_extended_input_tokens` | llm, usage | Part of `cache_write.input_tokens` written with extended [prompt cache retention](../model_configuration.md#openai-prompt-cache-retention) (OpenAI 12h, Anthropic 1h); absent when the provider reports no per-retention breakdown |
+| `gen_ai.usage.cache_read.input_tokens` | llm, usage | Part of `input_tokens` read from the prompt cache (Anthropic, Bedrock, OpenAI, Gemini, Mistral, xAI, Z.ai) |
+| `gen_ai.usage.reasoning.output_tokens` | llm, usage | Part of `output_tokens` used for reasoning |
 | `gen_ai.tool.name` | tool | Tool function name |
 | `gen_ai.tool.call.id` | tool | Tool call ID |
 | `gen_ai.tool.type` | tool | Tool type (always `function`) |
+| `ag2.delegation.path` | worker spans | Task IDs from the first delegated worker to the current worker. Evaluation uses this path to distinguish the worker's operations from its parent's. |
+| `ag2.turn.outer_span_id` | agent | When multiple telemetry layers record the same turn, the ID of its outermost agent span. Replay uses that span's outcome when available. |
+| `ag2.response.has_content` | agent | Whether the turn returned non-empty text, including a final tool result. Intermediate model text does not count. |
+| `ag2.subagent.name` | tool | Worker name, independent of the delegation tool's name. |
+| `ag2.subagent.status` | tool | Worker outcome: `completed`, `failed`, or `cancelled`. |
+
+`Agent.as_tool()` and `subagent_tool()` record the worker outcome even if the tool result is truncated. These two delegation fields are the only `ToolResult.metadata` entries copied to the span. If argument validation fails before the worker starts, the tool span records an error instead.
+
+Evaluation keeps nested worker operations in `ChildEvent` observations. On older traces without a delegation path, check the span hierarchy before sending a trace to a judge: if parent and worker spans are siblings, the judge may see private worker messages.
+
+For one release, AG2 also writes the previous cache and reasoning keys so existing dashboards keep working. For cache writes, `gen_ai.usage.cache_creation.input_tokens` (earlier OpenTelemetry Python conventions) and `gen_ai.usage.cache_creation_input_tokens` (older AG2 versions) are aliases of `gen_ai.usage.cache_write.input_tokens`. Use the keys in the table rather than summing aliases. The eval reader still accepts older traces.
 
 ## Content Capture
 
@@ -12306,12 +12294,15 @@ TelemetryMiddleware(
 )
 ```
 
+With `capture_content=False`, the worker name, status and `ag2.response.has_content` still let [failure attribution](../evaluation/scorers.md#failure-attribution-failure_attribution) recognize recovery without storing the answer. `run_agent()` captures content independently for grading.
+
 When content capture is enabled (the default), spans include these additional attributes:
 
 | Attribute | Span type | Content |
 |---|---|---|
 | `gen_ai.input.messages` | llm | JSON request messages (see below) |
 | `gen_ai.output.messages` | llm | JSON response messages (see below) |
+| `ag2.response.text` | agent | Answer supplied by a final tool or changed by middleware after the model call |
 | `gen_ai.tool.call.arguments` | tool | Tool call arguments (JSON) |
 | `gen_ai.tool.call.result` | tool | Tool execution result (see below) |
 | `ag2.tool.call.result.truncated` | tool | Present and `true` when the result was truncated |
@@ -12342,6 +12333,8 @@ The tool result is always recorded as a string:
 - multi-part results as the above joined with newlines.
 
 Binary and provider-file parts (inline images, audio, documents) have no text and are omitted.
+
+A `ToolResult("cached answer", final=True)` can end the turn without another model call. The agent span records the selected answer in `ag2.response.text`, subject to `max_tool_result_chars`. Model replies stay on the `chat` span and are not subject to the tool limit. To capture a middleware fallback for replay, place telemetry before that middleware so it observes the returned answer.
 
 Results longer than `max_tool_result_chars` (default 8192) end with `...[truncated]` and carry
 `ag2.tool.call.result.truncated`; traces reconstructed by `ag2.eval` expose that flag as
@@ -12758,7 +12751,7 @@ asyncio.run(main())
 
 Output is a printed summary table plus a JSON file under `./runs/`.
 
-```
+```text
 Run abc123def
   Suite:       inline (2 tasks, source: inline)
   Runs:        2
@@ -12800,7 +12793,7 @@ Same suite, same scorers, no API key required. Output is identical on every mach
 
 ## What you get back
 
-Every `run_agent()` returns a `RunResult` and writes a JSON file to `store_dir`. The result exposes:
+`run_agent()` returns a `RunResult`. By default, the result stays in memory until you save it explicitly. Pass `store_dir` to save it automatically as JSON. The result exposes:
 
 - `result.summary()` - a printable text table (above)
 - `result.pass_rate("scorer_name")` - float between 0 and 1 for boolean scorers
@@ -12811,12 +12804,12 @@ Every `run_agent()` returns a `RunResult` and writes a JSON file to `store_dir`.
 - `result.tasks` - per-task records with full `Trace`, feedback list, and budget status
 - `result.diff(load_run("runs/old.json"))` - compare against a prior run; `.regressions` gates CI (`assert not diff.regressions`)
 
-The JSON file is the persistence format. It's schema-versioned (`"0.1"`) and is what a future hosted dashboard will render. See [Runs](runs.md) for the full shape.
+Fresh runs use persistence schema `"0.2"`. Older stored runs retain their original schema version; token counts from schema 0.1 are not comparable with schema 0.2. See [Persistence & tracking](persistence.md) for details.
 
 ## Where to next
 
 - **[Get started](getting-started.md)** - a paced, step-by-step first eval if this quick-start moved too fast.
-- **[Scorers](scorers.md)** - how to write them, the six prebuilts (including `agent_judge` and `failure_attribution`), return-shape rules, exception handling.
+- **[Scorers](scorers.md)** - write custom checks or use built-ins. Pair `no_tool_errors()` with `no_subagent_failures()` to see what broke, then use `failure_attribution()` to check whether the parent recovered.
 - **[Runs](runs.md)** - `Suite`, the `run_agent()` signature, `RunResult` deep dive, `evaluate_traces` for existing traces, `repeats=`, and `stream=` to observe a run live.
 - **[Variants](variants.md)** & **[Pairwise](pairwise.md)** - compare builds on a leaderboard, or head-to-head.
 - **[Persistence & tracking](persistence.md)** - the run JSON, comparing runs for regressions, and tracking an agent across iterations.
@@ -12955,7 +12948,7 @@ One thing changed: `model_config` supplies the canned replies keyed by `task_id`
 
 You've seen the whole loop. From here:
 
-- **[Scorers](scorers.md)** - the six prebuilts, writing custom scorers, and `agent_judge` for grading subjective quality.
+- **[Scorers](scorers.md)** - check tool errors and sub-agent failures separately, write custom scorers, or use `agent_judge` to grade subjective quality.
 - **[Runs](runs.md)** - datasets and the `RunResult` in depth, grading existing traces (`evaluate_traces`), and observing a run live.
 - **[Variants](variants.md)** & **[Pairwise](pairwise.md)** - compare builds on a leaderboard, or head-to-head.
 - **[Persistence & tracking](persistence.md)** - save runs and compare them over time to catch regressions and confirm improvements.
@@ -12996,8 +12989,10 @@ A scorer can declare any subset of these five parameters, by name:
 | `inputs` | `dict[str, Any]` | The task's input payload - typically `{"input": "the user's prompt"}`. |
 | `outputs` | `dict[str, Any]` | The agent's final answer projected from the trace, mirroring the reply API: `{"body": <final text>, "content": <typed answer>}`. `body` is the text (like `reply.body`); `content` is the parsed value when the answer is JSON - e.g. a `response_schema` agent - otherwise the text (like `await reply.content()`). Read structured fields via `outputs["content"]["answer"]`. |
 | `reference_outputs` | `dict[str, Any] \| None` | The task's expected output, if the dataset provided one. |
-| `trace` | `Trace` | The typed events (model responses, tool calls / results, ...) plus tokens, duration, and exception. |
+| `trace` | `Trace` | Typed events, tokens, duration, and exception. `trace.has_final_answer` tells you whether the traced agent returned non-empty text, even when [content capture](../telemetry/agent.md#content-capture) was disabled. |
 | `task` | `Task` | The task record (id, tags, metadata). |
+
+A [final tool reply](../telemetry/agent.md#content-capture) supplies `outputs` just like a model answer. If the answer was not captured, `outputs` is empty.
 
 Declare only what you use:
 
@@ -13080,12 +13075,13 @@ def under_token_budget(trace) -> bool:
 
 ## Prebuilt scorers
 
-Six ship under `ag2.eval.scorers`. Four are simple, deterministic checks (below); two richer ones - `agent_judge` and `failure_attribution` - get their own sections after.
+Start with these deterministic checks from `ag2.eval.scorers`. The sections below cover `agent_judge` and `failure_attribution`.
 
 | Scorer | Question | Type | When to use |
 |---|---|---|---|
 | `tool_called(name, *, exactly=None)` | Did the agent call this tool? | bool | Most tool-use scenarios. `exactly=N` for strict count. |
-| `no_tool_errors()` | Were there zero `ToolErrorEvent`s? | bool | Catch tools that exploded. |
+| `no_tool_errors()` | Did the run finish without a `ToolErrorEvent`? | bool | Catch tools that raised, timed out, or rejected arguments. |
+| `no_subagent_failures()` | Were there zero failures among direct delegations? | bool | Catch failed workers even when the parent recovered. |
 | `final_answer_matches(field, matcher)` | Does the answer match `reference_outputs[field]`? | bool | Closed-form correctness. Matcher: `"exact"`, `"casefold"`, `"contains"`. |
 | `token_budget(max_tokens)` | Did the run stay under `max_tokens` total? | bool | Cost discipline as a pass/fail signal. |
 
@@ -13094,6 +13090,7 @@ Each is a *factory* - calling it returns a `Scorer`. Drop them straight into the
 ```python
 from ag2.eval.scorers import (
     final_answer_matches,
+    no_subagent_failures,
     no_tool_errors,
     token_budget,
     tool_called,
@@ -13102,10 +13099,28 @@ from ag2.eval.scorers import (
 scorers = [
     tool_called("get_weather"),
     no_tool_errors(),
+    no_subagent_failures(),
     final_answer_matches(field="city", matcher="contains"),
     token_budget(2_000),
 ]
 ```
+
+### Tool errors vs sub-agent failures
+
+A delegation tool can run correctly and report that its worker failed. For example, a worker hits a rate limit and the parent answers from a cache. The parent still sees the readable error in a `ToolResultEvent`. The two checks tell you what happened even after recovery:
+
+| What happened | `no_tool_errors()` | `no_subagent_failures()` |
+|---|---|---|
+| A tool raised, or invalid arguments prevented delegation (`ToolErrorEvent`) | `False` | `True` |
+| The delegation reported a failed worker | `True` | `False` |
+| The worker was intentionally stopped or completed | `True` | `True` |
+
+Each row assumes no other errors. The task events are visible on the live stream. For evaluation, `Agent.as_tool()` and `subagent_tool()` put the worker's name and status in the result's [delegation metadata](../telemetry/agent.md#semantic-attributes).
+
+`no_subagent_failures()` checks **direct delegations**. If a worker delegates again and recovers from that failure, the parent's check passes. Evaluate the worker's own trace to check its delegations. `no_tool_errors()` still checks every recorded `ToolErrorEvent`, including those in child observations.
+
+!!! note "Older traces"
+    Without `ag2.subagent.status`, a passing check means **no worker failure was recorded**, not that every worker succeeded. Scorers never guess the outcome from the tool name or result text.
 
 !!! tip
     Two distinct `tool_called(...)` calls produce distinct keys (`tool_called[get_weather]` vs `tool_called[get_news]`), so multiple instances coexist in one run.
@@ -13166,10 +13181,14 @@ When a task fails, *why?* `failure_attribution` labels each run with a failure m
 from ag2.eval.scorers import failure_attribution
 
 scorers = [failure_attribution(key="failure_mode")]
-# result.value_counts("failure_mode")  ->  {"none": 41, "tool_failure": 6, "crash": 3}
+# result.value_counts("failure_mode")  ->  {"none": 41, "tool_failure": 4, "subagent_failure": 2, "crash": 3}
 ```
 
-Out of the box it runs **deterministic detectors** (a crash/exception, no final answer, a tool error) - no model needed. Pass a `config` to add an **LLM attributor** that classifies the subtler, semantic failures the detectors can't see (wrong answer, gave up, looped):
+A crash takes precedence. If the parent recovered and answered, deterministic attribution returns `none` even when `no_subagent_failures()` failed. This does not verify the answer's correctness.
+
+Without an answer, the first direct tool error or failed delegation in the final turn determines `tool_failure` or `subagent_failure`. For a failed delegation, `responsible_agent` names the worker and `decisive_step` indexes its result in `trace.events`. With neither failure, the mode is `no_answer`. Cancellation alone is not a failure.
+
+Pass a `config` to ask an **LLM attributor** about semantic failures when the deterministic checks find none. It sees direct delegation outcomes and captured failure text, but not the contents of `ChildEvent` observations.
 
 ```python
 failure_attribution(OpenAICompletionsConfig(model="gpt-4o-mini"), key="failure_mode")
@@ -13447,16 +13466,20 @@ result.aggregates.budget_violations  # int
 
 # Human-readable
 result.summary()           # printable multi-line table
-result.save(path=None)     # re-save the run JSON (path defaults to store_dir/<run_id>.json)
+
+# Save to an explicit path
+result.save("runs/result.json")
 ```
+
+Calling `result.save()` without a path overwrites `store_dir/<run_id>.json` if you passed `store_dir` to `run_agent()`. Otherwise, it raises `ValueError`.
 
 ### `summary()`
 
 Returns a multi-line string suitable for a CI log:
 
-```
+```text
 Run 25be826dc1a94a4b9d50a4f94449139e
-  Schema:      0.1
+  Schema:      0.2
   Created:     2026-05-11T01:38:04.157919+00:00
   Duration:    5292ms
   Suite:       dataset (5 tasks, source: eval/dataset.jsonl)
@@ -13793,11 +13816,11 @@ Each manifest line is blinded - the labeler sees the two answers but **not** whi
 
 Source: https://docs.ag2.ai/docs/user-guide/evaluation/persistence/
 
-Every run is saved to disk. That's what turns "run an eval once" into "track an agent over its lifetime" - comparing each version against its past selves to confirm improvements and catch regressions before they ship.
+Saving runs to disk is what turns "run an eval once" into "track an agent over its lifetime" - comparing each version against its past selves to confirm improvements and catch regressions before they ship.
 
 ## The schema-0.2 JSON
 
-Every `run_agent()` writes a JSON file to `store_dir/<run_id>.json` before returning. The file is the run's permanent record - comparable across days, releases, and pull requests. Shape:
+When you pass `store_dir` to `run_agent()`, it writes a JSON file to `store_dir/<run_id>.json` before returning. Omit `store_dir` to keep the result in memory, then call `result.save("runs/my-run.json")` if you want to persist it later. The file is the run's permanent record - comparable across days, releases, and pull requests. Shape:
 
 ```json
 {
@@ -14838,11 +14861,15 @@ if __name__ == "__main__":
     from ag2.live import gemini
 
     config = gemini.RealTimeConfig(
-        "gemini-3.8-live",
+        "gemini-live-1",
         output=gemini.AudioOutput(voice="Puck", language_code="en-US"),
         input=gemini.InputConfig(transcribe=True),
     )
     ```
+
+    With `gemini.InputConfig(transcribe=True)`, AG2 emits a `TranscriptionChunkEvent` for each nonempty piece of user speech. On `gemini-live-1`, `gemini-4-live`, and `gemini-3.8-live`, each input transcript is a whole utterance. AG2 emits `TranscriptionCompletedEvent` immediately, without waiting for the model's reply.
+
+    Live Translate sends fragments. AG2 joins them and treats the first empty input transcription during a pause as the end of the utterance.
 
     Gemini Live is only available on `v1beta` in the Gemini Developer API. When AG2 creates a Developer API client, it uses `v1beta` for Live sessions unless you set `GOOGLE_GENAI_API_VERSION` or specify `api_version` in `config["http_options"]`. AG2 leaves the default version unchanged for Vertex AI and for clients you pass as `client=`.
 
@@ -15089,9 +15116,17 @@ Use `FilesAPI` when you want to:
 - `AnthropicConfig`
 - `GeminiConfig`
 - `XAIConfig`
+- `MistralConfig`
+- `ZAIConfig`
 
 !!! note
     Gemini does not support downloading file bytes via its Files API. `FilesAPI.read()` raises `NotImplementedError` for Gemini.
+
+!!! note "Provider-specific file purposes"
+
+    Mistral defaults to the `ocr` purpose, which is needed to reference uploaded files in agent messages. See [Mistral multimodal inputs](../multimodal/inputs.md#mistral).
+
+    Z.AI defaults to the `batch` purpose. Its listing operation queries only the `batch`, `fine-tune`, and `voice-clone-input` purposes. Files uploaded with the `retrieval` purpose require a `knowledge_id` and are not included in `FilesAPI.list()`.
 
 ## Create a Files API client
 
@@ -15136,15 +15171,14 @@ If `data` is provided without `filename`, `upload()` raises `ValueError`.
 ## Read, list, and delete
 
 ```python
-# list all uploaded files for this provider/account
-all_files = await files.list()
+# List the files this provider can return.
+listed_files = await files.list()
 
-# download bytes for one file (not supported by Gemini)
-file_data = await files.read(all_files[0].file_id)
-print(file_data.name, len(file_data.data), file_data.media_type)
-
-# delete by file ID
-await files.delete(all_files[0].file_id)
+# Only read and delete the file uploaded above if it appears in the list.
+if any(file.file_id == uploaded.file_id for file in listed_files):
+    file_data = await files.read(uploaded.file_id)  # Not supported by Gemini
+    print(file_data.name, len(file_data.data), file_data.media_type)
+    await files.delete(uploaded.file_id)
 ```
 
 You can also call `read()` from an `UploadedFile`:
@@ -15832,9 +15866,7 @@ async def process_payment(context: Context):
 
 Source: https://docs.ag2.ai/docs/user-guide/advanced/observers/
 
-Observers let you attach lightweight, read-only event listeners directly to an Agent. Under the hood, each observer is a regular [Stream subscriber](stream.md) - but you register it on the Agent instead of managing the stream yourself.
-
-Use observers when you want to monitor agent behavior (logging, metrics, debugging) without writing a full [Middleware](../middleware.md) class.
+An observer is a [stream subscriber](stream.md) that you register directly on an Agent. By default, observers read events without changing them, so you can log responses or collect metrics without writing [middleware](../middleware.md).
 
 ## Creating an Observer
 
@@ -15962,20 +15994,31 @@ async def track(event: ModelResponse, ctx: Context) -> None:
 
 ## Advanced Options
 
-Since observers are stream subscribers, they support the same `interrupt` and `sync_to_thread` parameters as `stream.subscribe()`:
+An observer with `interrupt=True` can change an event before regular observers see it. Here, `log_response` prints `"HELLO"` even though you register it first.
 
 ```python
-# Async observer - disable sync_to_thread since it's already async
-@observer(ModelResponse, sync_to_thread=False)
-async def async_tracker(event: ModelResponse) -> None:
-    await metrics.record(event)
+import asyncio
 
-# Interrupter - processes before regular subscribers and can modify events
+from ag2 import Agent, observer
+from ag2.events import ModelMessage, ModelResponse
+from ag2.testing import TestConfig
+
+@observer(ModelResponse, sync_to_thread=False)
+async def log_response(event: ModelResponse) -> None:
+    print(event.content)
+
 @observer(ModelResponse, interrupt=True)
 def intercept(event: ModelResponse) -> ModelResponse:
-    event.content = event.content.upper()
+    if isinstance(event.message, ModelMessage):
+        event.message.content = event.message.content.upper()
     return event
+
+agent = Agent("assistant", config=TestConfig("hello"), observers=[log_response, intercept])
+reply = asyncio.run(agent.ask("Say hello"))
+assert reply.body == "HELLO"
 ```
+
+`ModelResponse.content` is read-only, so the example edits the text on `ModelMessage` and leaves other responses unchanged.
 
 ## Callback timeouts
 
@@ -21040,6 +21083,17 @@ prompts, middleware, observers and tool events all behave exactly as they do off
     streaming=True)`, and the same flag on the other providers. Tool calls are reported live
     either way; it is the *text* that waits.
 
+### Token usage
+
+To receive token counts, set `clientCapabilities.session.tokenUsage` to `{}` during
+`initialize`. `ACPAgent` sends one `token_usage` update per reported call, including
+subagent calls and history compaction. Each update includes the model when known.
+AG2 skips an update if it has neither a total nor both input and output counts.
+
+Sum the updates for the turn. Cached tokens are already part of the input count,
+and reasoning tokens are part of the output count. AG2 omits a breakdown that
+would exceed its input, output or total count. Loading a session does not replay usage.
+
 ## Sessions
 
 Each `session/new` gets its own conversation. Two things are isolated per session:
@@ -21759,6 +21813,32 @@ async with agent.run("Add a healthcheck endpoint") as run:
 | mode change | `ACPModeChange` |
 | available commands | `ACPAvailableCommands` |
 | question for the user | `ACPElicitation` (see [Questions the agent asks you](#questions-the-agent-asks-you-elicitation)) |
+
+`reply.response.usage` sums `token_usage` updates for the active session
+from the start of the SDK's `prompt()` call until the prompt response arrives.
+AG2 ignores cumulative session totals and updates received between calls.
+If a turn times out while the SDK is still delivering chunks after the response,
+AG2 keeps the reported counts. A hard stop without a response leaves usage empty.
+
+AG2 records one model call per ACP prompt. Even if the remote agent uses several
+models, `(await reply.usage()).by_model` attributes their combined usage
+to the session model, or omits it from that breakdown if the model is unknown.
+Use the total rather than this breakdown for token budgets.
+
+ACP token updates identify the session, not the prompt. If the agent also does
+background work, AG2 can't distinguish its token counts from the prompt's while
+the call is active. This includes time spent waiting to send an HTTP request.
+
+Cached tokens are already part of the input count. If an agent
+reports only a total for some calls, the input and output counts cover only
+what it reported. If only cache or reasoning counts are available, they give
+lower bounds for input or output.
+
+**Upgrading to ACP SDK 1.2:** AG2 no longer reads `usage` from the prompt
+response. If the agent sends no `token_usage` updates, `reply.response.usage`
+is empty. For Claude Code or Codex, update the ACP adapter with the `npm install`
+command at the top of this page to get token counts. Local agents also inherit
+the parent process's standard error stream by default in SDK 1.2.
 
 ## Your tools inside the CLI agent
 
@@ -23139,17 +23219,15 @@ If you write a custom adapter, override `tools_for` to offer your channel's verb
 
 Every grouped tool accepts `AgentClientInject`, `ChannelInject`, and (for `tasks`) `TaskInject` parameters that the framework resolves from the context when the tool runs inside a notify handler (`TaskInject` resolves to the enclosing `Task(...)` block on the same conversation - see [Tasks](../tasks.md)). Your code does not need to wire them up - the default handler stamps them via `stamp_dependencies` before invoking the agent's turn.
 
-If you are testing a tool *outside* the notify-handler context, pass them yourself:
+Outside the notify handler, use `stamp_dependencies()` to populate the context. Given the registered client `alice` and its `channel` from the [network quick start](quick_start.md):
 
 ```python
-from ag2 import Context
-from ag2.network import AGENT_CLIENT_DEP, CHANNEL_DEP, Channel
+from ag2 import Context, MemoryStream
+from ag2.network import stamp_dependencies
 
 ctx = Context(
-    dependencies={
-        AGENT_CLIENT_DEP: alice,
-        CHANNEL_DEP: Channel(metadata=channel.metadata, client=alice),
-    },
+    stream=MemoryStream(),
+    dependencies=stamp_dependencies(alice, channel, state=None),
 )
 ```
 
@@ -24727,7 +24805,7 @@ For per-pattern translations of the canonical orchestrations (Pipeline, Star, Fe
 **Classic:**
 
 ```python
-from ag2 import GroupChat, GroupChatManager
+from autogen import GroupChat, GroupChatManager
 
 groupchat = GroupChat(
     agents=[alice, bob, carol],
@@ -28654,15 +28732,17 @@ The network is not limited to one process. Replace `LocalLink` with `WsLink` and
 
 ## Install
 
-`WsLink` and `serve_ws` require the `network-ws` extra:
+Install `websockets` alongside AG2 to use `WsLink` and `serve_ws`:
 
 ```bash
-pip install "ag2[network-ws]"
+pip install ag2 "websockets>=14.0,<17"
 ```
+
+Only Bob, the agent answering questions, needs the [Anthropic package and API key](../quick-start.md#1-install-ag2).
 
 ## Architecture
 
-```
+```text
         ┌─────────────── hub server ────────────────┐
         │  Hub + serve_ws  -  registry - WAL - auth │
         └───▲──────────────────────────▲────────────┘
@@ -28679,22 +28759,12 @@ Every control-plane call (register, open channel, post envelope, WAL read) trave
 ## Starting the Hub Server
 
 ```python
-import asyncio
-import contextlib
-
 from ag2.knowledge import MemoryKnowledgeStore
 from ag2.network import Hub, serve_ws
 
-async def main() -> None:
-    hub = await Hub.open(MemoryKnowledgeStore())
+async with await Hub.open(MemoryKnowledgeStore()) as hub:
     async with serve_ws(hub, "127.0.0.1", 8765) as server:
-        host, port = server.sockets[0].getsockname()[:2]
-        print(f"listening on ws://{host}:{port}", flush=True)
-        with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.Future()  # serve until interrupted
-    await hub.close()
-
-asyncio.run(main())
+        await server.serve_forever()
 ```
 
 `serve_ws(hub, host, port)` is an async context manager. It binds a WebSocket server, hands each incoming connection its own `WsLinkEndpoint`, and lets the hub dispatch from there. Pass `port=0` to bind an ephemeral port and read the real one from `server.sockets[0].getsockname()[1]`.
@@ -28705,27 +28775,21 @@ asyncio.run(main())
 
 ## Connecting a Remote Agent
 
-From any other process - same machine, different container, or across a real network. The example connects to `ws://hub-host:8765`; reaching a hub from another machine needs it bound to a reachable address with real authentication (see the warning above), while on one machine you can use `ws://127.0.0.1:8765`:
+In a second process on the same machine, connect to the hub and register Bob:
 
 ```python
-import asyncio
-
 from ag2 import Agent
 from ag2.config import AnthropicConfig
 from ag2.network import HubClient, WsLink
 
-async def main() -> None:
-    hub_client = HubClient(WsLink("ws://hub-host:8765"))
-    await hub_client.open()  # WebSocket connect + handshake
-
-    agent = Agent("bob", prompt="Answer in one short sentence.", config=AnthropicConfig(model="claude-haiku-4-5"))
-    bob = await hub_client.register(agent)
-
-    print(f"registered as {bob.agent_id}; awaiting channels")
-    await asyncio.Future()  # stay connected; default handler answers inbound consults
-
-asyncio.run(main())
+hub_client = HubClient(WsLink("ws://127.0.0.1:8765"))
+await hub_client.open()
+bob = await hub_client.register(
+    Agent("bob", prompt="Answer in one short sentence.", config=AnthropicConfig(model="claude-haiku-5-5"))
+)
 ```
+
+Keep Bob's client connected while it handles incoming requests. Call `await hub_client.close()` when shutting down.
 
 `HubClient(WsLink(url))` puts the client in *remote mode*: every `register`, `open`, `send`, and `read_wal` call is an RPC round-trip to the hub. The `AgentClient` surface (`bob.open(...)`, `bob.wait_for_channel_event(...)`, `channel.send(...)`) is identical to the in-process API.
 
@@ -28733,25 +28797,15 @@ Agents backed by different providers can share the same hub and the same channel
 
 ## Sending a Cross-Process Consult
 
+In a third process, register Alice as a [human client](human_client.md). She sends a question and reads Bob's reply without starting a second model turn.
+
 ```python
-import asyncio
+from ag2.network import EV_TEXT, HubClient, Passport, WsLink
 
-from ag2 import Agent
-from ag2.config import OpenAICompletionsConfig
-from ag2.network import EV_TEXT, HubClient, WsLink
-from ag2.network.adapters.consulting import CONSULTING_TYPE
-
-async def main() -> None:
-    hub_client = HubClient(WsLink("ws://hub-host:8765"))
+async with HubClient(WsLink("ws://127.0.0.1:8765")) as hub_client:
     await hub_client.open()
-
-    alice = await hub_client.register(
-        Agent("alice", prompt="You are a coordinator.", config=OpenAICompletionsConfig(model="gpt-4o-mini")),
-    )
-
-    # open() and send() travel to the hub over the wire;
-    # the hub invites bob over bob's own WebSocket connection.
-    channel = await alice.open(type=CONSULTING_TYPE, target=["bob"])
+    alice = await hub_client.register_human(Passport(name="alice"))
+    channel = await alice.open(type="consulting", target="bob")
     await channel.send("What is 12 times 11? Reply with just the integer.")
 
     reply = await alice.wait_for_channel_event(
@@ -28760,12 +28814,9 @@ async def main() -> None:
         timeout=90.0,
     )
     print(reply.event_data["text"])  # 132
-    await hub_client.close()
-
-asyncio.run(main())
 ```
 
-The channel invite travels hub -> bob over bob's WebSocket. Bob's default handler answers, and the reply comes back hub -> alice over alice's WebSocket. The hub brokers the exchange; neither agent holds a reference to the other.
+The hub forwards the invitation to Bob's WebSocket. Bob's default handler answers, and the hub routes the reply back to Alice.
 
 All four channel adapters work cross-process without change: `consulting`, `conversation`, `discussion`, and `workflow`.
 
@@ -29796,11 +29847,66 @@ if __name__ == "__main__":
 
 ---
 
+# Install AG2 extensions
+
+Source: https://docs.ag2.ai/docs/user-guide/extensions/extensions/
+
+Install extensions from [ag2-extension](https://github.com/ag2ai/ag2-extension) and import them from `ag2_extension`. Keep importing agents, core tools and model providers from `ag2`.
+
+!!! warning "Bundled imports are deprecated"
+    AG2 1.6.0 will remove the entire `ag2.extensions` package. See [Migrate existing imports](#migrate-existing-imports) for which imports you can change now.
+
+## Choose an extension
+
+| Guide | What it does | Extra | Python module |
+| --- | --- | --- | --- |
+| [Monty](monty.md) | Run Python locally, including [Code Mode callbacks](monty.md#code-mode-callbacks) | `monty` | `ag2_extension.monty` |
+| [boxd](boxd.md) | Run commands and code on a reusable cloud machine | `boxd` | `ag2_extension.boxd` |
+| [E2B](e2b.md) | Run code and shell commands in a cloud sandbox built from a template | `e2b` | `ag2_extension.e2b` |
+| [Tenki](tenki.md) | Run commands in a cloud sandbox with configurable resources | `tenki` | `ag2_extension.tenki` |
+| [TealTiger](tealtiger.md) | Apply policies to tool calls and results | None | `ag2_extension.tealtiger` |
+| [Compaction Verifier](compaction_verifier.md) | Compare tool calls before and after history compaction | None | `ag2_extension.compaction_verifier` |
+| [mi4afa](mi4afa.md) | Identify the agent and step responsible for a failed run | `mi4afa` | `ag2_extension.mi4afa` |
+
+## Installation
+
+`ag2-extension` requires Python 3.11 or later and `ag2>=1.4.4,<2`. If you already have a compatible AG2 installation, you can keep it.
+
+For TealTiger or Compaction Verifier, install the base package:
+
+```bash
+pip install ag2-extension
+```
+
+For the other extensions, add the extra from the table. You can combine extras in one command. For example, to use both Monty and E2B:
+
+```bash
+pip install "ag2-extension[monty,e2b]"
+```
+
+Model provider extras such as `ag2[openai]` still belong to AG2. See the [quick start](../quick-start.md) for provider setup.
+
+## Migrate existing imports
+
+All modules under `ag2.extensions` are moving to `ag2_extension`. For extensions [listed above](#choose-an-extension), install the standalone package with the required extras and replace `ag2.extensions` with `ag2_extension`. For example:
+
+```diff
+ from ag2.tools import SandboxCodeTool
+-from ag2.extensions.monty import MontyEnvironment
++from ag2_extension.monty import MontyEnvironment
+```
+
+[Docker and Daytona](../tools/code_execution.md#client-side-code-execution), [NLIP](nlipagent.md) and the [search toolkits](tools/search/exa.md) are not yet in the standalone package. If you use them, keep their current imports on `ag2<1.6.0` until their replacements are available. Migrate those imports before upgrading to AG2 1.6.0.
+
+---
+
 # Exa Search
 
 Source: https://docs.ag2.ai/docs/user-guide/extensions/tools/search/exa/
 
 `ExaToolkit` gives an agent four related tools powered by the [Exa](https://exa.ai) neural search engine: web search, find-similar, content retrieval, and AI-powered answers - all sharing a single client.
+
+The `ag2.extensions.tools.search` import is [deprecated](../../extensions.md#migrate-existing-imports). These examples require `ag2<1.6.0`.
 
 !!! note
     Requires the `exa-py` package and an API key: `pip install "exa-py>=2.12.1,<3"`
@@ -29889,6 +29995,8 @@ All runtime parameters accept `Variable` for deferred context resolution.
 Source: https://docs.ag2.ai/docs/user-guide/extensions/tools/search/firecrawl/
 
 `FirecrawlToolkit` gives an agent two related tools powered by [Firecrawl](https://www.firecrawl.dev/?utm_source=ag2&utm_medium=integration): web search and single-page scrape. Search can also return each result page's markdown in the same call, so an agent finds and reads sources in one step.
+
+The `ag2.extensions.tools.search` import is [deprecated](../../extensions.md#migrate-existing-imports). These examples require `ag2<1.6.0`.
 
 !!! note
     Requires the `firecrawl-py` package and an API key: `pip install "firecrawl-py>=4.46,<5"`. You can create a key in the [Firecrawl dashboard](https://www.firecrawl.dev/app/api-keys?utm_source=ag2&utm_medium=integration).
@@ -30052,6 +30160,8 @@ Source: https://docs.ag2.ai/docs/user-guide/extensions/tools/search/glasser/
 
 `GlasserToolkit` gives AG2 agents six focused paid-data tools through [Glasser](https://glasser.ai). An application supplies one Glasser API key and selects which tools the agent may call.
 
+The `ag2.extensions.tools.search` import is [deprecated](../../extensions.md#migrate-existing-imports). These examples require `ag2<1.6.0`.
+
 !!! note
     Each call can incur a charge. The toolkit uses AG2's existing `httpx` dependency. Set `GLASSER_API_KEY` in your environment; the toolkit does not read environment variables itself.
 
@@ -30169,6 +30279,8 @@ Source: https://docs.ag2.ai/docs/user-guide/extensions/tools/search/keenable/
 
 `KeenableSearchToolkit` gives an agent two related tools powered by [Keenable](https://keenable.ai), an independent web index: web search and page fetch. Use it when an agent needs current search results and then needs to read the full content of selected pages as markdown.
 
+The `ag2.extensions.tools.search` import is [deprecated](../../extensions.md#migrate-existing-imports). These examples require `ag2<1.6.0`.
+
 !!! note
     Works without an API key, and no extra package is needed: the toolkit talks to the REST API with `httpx`, which AG2 already depends on. Setting `KEENABLE_API_KEY` raises the rate limits.
 
@@ -30272,6 +30384,8 @@ Request parameters and response fields are documented in the [Keenable API docs]
 Source: https://docs.ag2.ai/docs/user-guide/extensions/tools/search/serply/
 
 `SerplySearchToolkit` gives an agent three related tools powered by [Serply](https://serply.io): Google web search, Google News search, and Google Scholar search. Use it when an agent needs current web results, recent news coverage, or academic articles with citation counts from a single API key.
+
+The `ag2.extensions.tools.search` import is [deprecated](../../extensions.md#migrate-existing-imports). These examples require `ag2<1.6.0`.
 
 !!! note
     Requires a Serply API key. No extra package is needed: the toolkit talks to the REST API with `httpx`, which AG2 already depends on.
@@ -30383,6 +30497,8 @@ Request parameters and response fields are documented in the [Serply API docs](h
 Source: https://docs.ag2.ai/docs/user-guide/extensions/tools/search/tinyfish/
 
 `TinyFishSearchToolkit` gives an agent two related tools powered by [TinyFish](https://www.tinyfish.ai/): web search and browser-rendered page fetch. Use it when an agent needs current search results and then needs to read the full content of selected URLs.
+
+The `ag2.extensions.tools.search` import is [deprecated](../../extensions.md#migrate-existing-imports). These examples require `ag2<1.6.0`.
 
 !!! note
     Requires the `tinyfish` package and an API key: `pip install "tinyfish>=0.2.3"`
@@ -30500,6 +30616,8 @@ Source: https://docs.ag2.ai/docs/user-guide/extensions/tools/search/xquik/
 
 `XquikSearchToolkit` gives an agent a tool for searching public X posts through the [Xquik API](https://docs.xquik.com/api-reference/overview). Use it when an agent needs structured tweet records and pagination metadata.
 
+The `ag2.extensions.tools.search` import is [deprecated](../../extensions.md#migrate-existing-imports). These examples require `ag2<1.6.0`.
+
 !!! note
     An Xquik `api_key` is required. No additional Python package is required.
 
@@ -30571,14 +30689,14 @@ Check the [Xquik OpenAPI schema](https://xquik.com/openapi.json) for current sea
 
 Source: https://docs.ag2.ai/docs/user-guide/extensions/boxd/
 
-The `ag2.extensions.boxd` module runs AG2 shell and code tools on [boxd](https://boxd.sh/?ref=ag2) machines. A boxd machine is a full Linux microVM (KVM) with a persistent disk that starts in about a second. The extension implements AG2's native sandbox factory, so one environment keeps its files across tool calls and deletes its machine when you close it.
+The `ag2_extension.boxd` module runs AG2 shell and code tools on [boxd](https://boxd.sh/?ref=ag2) machines. A boxd machine is a full Linux microVM (KVM) with a persistent disk that starts in about a second. The extension implements AG2's native sandbox factory, so one environment keeps its files across tool calls and deletes its machine when you close it.
 
 ## Installation
 
-Install AG2, your model provider, and boxd's Python SDK:
+Install [ag2-extension](extensions.md) with the `boxd` extra and the Anthropic provider used below:
 
 ```bash
-pip install "ag2[anthropic]" "boxd>=0.3.0,<1"
+pip install "ag2-extension[boxd]" "ag2[anthropic]"
 ```
 
 Create an API key in the [boxd console](https://boxd.sh/?ref=ag2) and export it:
@@ -30598,8 +30716,8 @@ import asyncio
 
 from ag2 import Agent
 from ag2.config import AnthropicConfig
-from ag2.extensions.boxd import BoxdEnvironment
 from ag2.tools import SandboxCodeTool, SandboxShellTool
+from ag2_extension.boxd import BoxdEnvironment
 
 async def main() -> None:
     env = BoxdEnvironment()
@@ -30623,7 +30741,7 @@ The default image is Ubuntu 24.04. Commands run as the user `boxd` (with passwor
 Machines are created **isolated** by default: they have no in-machine boxd credential, no metadata endpoint and no private network peers, so code the model writes cannot reach your boxd account. Outbound internet access stays on. Every machine also gets a one-hour `delete_after` timer, which boxd enforces even if your process dies before it can clean up.
 
 ```python
-from ag2.extensions.boxd import BoxdEnvironment, BoxdResources
+from ag2_extension.boxd import BoxdEnvironment, BoxdResources
 
 env = BoxdEnvironment(
     region="fra",
@@ -30657,7 +30775,7 @@ A command that runs past its timeout is killed on the machine and returns exit c
 
 ## Testing
 
-The bundled unit tests mock the boxd SDK and run offline, so no boxd account is needed for the AG2 test suite. Exercising the integration against real machines requires a boxd account and a `BOXD_API_KEY`.
+The [boxd tests](https://github.com/ag2ai/ag2-extension/tree/main/tests/boxd) mock the SDK and run offline. Exercising the integration against real machines requires a boxd account and a `BOXD_API_KEY`.
 
 Maintainer: [boxd](https://boxd.sh/?ref=ag2).
 
@@ -30667,7 +30785,7 @@ Maintainer: [boxd](https://boxd.sh/?ref=ag2).
 
 Source: https://docs.ag2.ai/docs/user-guide/extensions/compaction_verifier/
 
-The `ag2.extensions.compaction_verifier` module measures whether a [compaction strategy](../advanced/compaction.md) makes an agent's next actions worse. It answers one question about a `CompactStrategy`: **when the agent's raw history is replaced by what the strategy keeps, do its next tool calls fail or repeat work more often?**
+The `ag2_extension.compaction_verifier` module measures whether a [compaction strategy](../advanced/compaction.md) makes an agent's next actions worse. It answers one question about a `CompactStrategy`: **when the agent's raw history is replaced by what the strategy keeps, do its next tool calls fail or repeat work more often?**
 
 A strategy that summarizes well and one that silently drops the session token look the same from the outside - both shrink the context. The difference only shows in what the agent does next, so that is what the verifier measures, from real execution.
 
@@ -30675,11 +30793,14 @@ This is the TRACE method (Trajectory-Relative Agent Context comprEssion), expres
 
 ## Installation
 
-!!! note
-    The extension ships with AG2 and uses only the standard library. No additional package or API key is required beyond what your agent itself needs.
+The verifier is part of the base [ag2-extension](extensions.md) package. It needs no extra or API key of its own. The quick start uses the OpenAI provider:
+
+```bash
+pip install ag2-extension "ag2[openai]"
+```
 
 ```python
-from ag2.extensions.compaction_verifier import (
+from ag2_extension.compaction_verifier import (
     CompactionVerifier,
     IdentityCompact,
     Recording,
@@ -30715,7 +30836,7 @@ import asyncio
 from ag2 import Agent, MemoryStream, tool
 from ag2.compact import SummarizeCompact, TailWindowCompact
 from ag2.config import OpenAICompletionsConfig
-from ag2.extensions.compaction_verifier import (
+from ag2_extension.compaction_verifier import (
     CompactionVerifier,
     IdentityCompact,
     Recording,
@@ -30851,24 +30972,118 @@ The arithmetic is available on its own for rollouts you collected elsewhere: `ac
 
 ---
 
+# E2B Sandbox Integration
+
+Source: https://docs.ag2.ai/docs/user-guide/extensions/e2b/
+
+The `ag2_extension.e2b` module runs AG2 shell and code tools in isolated [E2B](https://e2b.dev/) cloud sandboxes. It implements AG2's native sandbox factory, so one environment keeps files across tool calls and cleans up deterministically.
+
+## Installation
+
+Install [ag2-extension](extensions.md) with the `e2b` extra and the Anthropic provider used below:
+
+```bash
+pip install "ag2-extension[e2b]" "ag2[anthropic]"
+```
+
+Create an API key in the [E2B dashboard](https://e2b.dev/dashboard) and export it:
+
+```bash
+export E2B_API_KEY="e2b_your_api_key"
+```
+
+## Use E2B with an agent
+
+Use the environment as an async context manager. Every shell and code call inside the scope runs in the same sandbox, and the sandbox is killed when the scope exits.
+
+```python
+import asyncio
+
+from ag2 import Agent
+from ag2.config import AnthropicConfig
+from ag2.tools import SandboxCodeTool, SandboxShellTool
+from ag2_extension.e2b import E2BEnvironment
+
+async def main() -> None:
+    env = E2BEnvironment()
+    async with env:
+        agent = Agent(
+            "developer",
+            config=AnthropicConfig(model="claude-sonnet-5"),
+            tools=[SandboxShellTool(env), SandboxCodeTool(env)],
+        )
+        reply = await agent.ask("Write hello.txt, then read it with Python.")
+        print(await reply.content())
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+The default template ships `python` and `node`, so `SandboxCodeTool(env, languages=("python", "bash", "javascript"))` works without a custom template. TypeScript needs a template with `ts-node`.
+
+## Configure the sandbox
+
+```python
+from ag2_extension.e2b import E2BEnvironment
+
+env = E2BEnvironment(
+    template="my-template",
+    env_vars={"APP_ENV": "sandbox"},
+    timeout=60,
+    sandbox_timeout=600,
+    workdir="/home/user/project",
+    create_options={"metadata": {"app": "my-agent"}, "allow_internet_access": False},
+)
+```
+
+| Parameter | Default | Purpose |
+| :--- | :--- | :--- |
+| `api_key` | `E2B_API_KEY` | API authentication |
+| `template` | E2B default template | Template name or ID the sandbox starts from |
+| `env_vars` | `{}` | Environment variables set for every command |
+| `timeout` | `60` seconds | Per-command timeout; a command that runs longer is killed and returns exit code `124` |
+| `sandbox_timeout` | E2B default (`300` seconds) | Server-side lifetime that commands keep extending; see [Lifecycle](#lifecycle) |
+| `workdir` | `/home/user` | Working directory for commands and files, created if missing |
+| `create_options` | `{}` | Extra keyword arguments forwarded to `AsyncSandbox.create`, such as `domain`, `metadata`, `secure`, `allow_internet_access`, `network` (`e2b>=2.7.0`), or `lifecycle` (`e2b>=2.15.0`) |
+
+`api_key`, `template`, and `env_vars` accept [`Variable`](../context/variables.md) values for per-request resolution, for example per-tenant credentials. Sandboxes are cached by their resolved values: opens that resolve to different values get different sandboxes, and opens that resolve to the same values share one, whichever conversation makes them.
+
+`E2BEnvironment` satisfies [`WorkdirAware`](https://github.com/ag2ai/ag2/blob/main/ag2/tools/sandbox/factory.py), so `SandboxShellTool(env)` reports the real working directory to the model.
+
+## Lifecycle
+
+E2B reclaims a sandbox once its server-side lifetime runs out. A command extends that lifetime back to `sandbox_timeout` when less than half of it is left, and always far enough to cover the command's own `timeout`, so a running command is not cut off. The lifetime is never shortened. How long an idle sandbox survives after its last command depends on when that command ran relative to the last refresh, so set `sandbox_timeout` with a comfortable margin above the longest pause you expect between tool calls, such as a slow model turn or a human-in-the-loop wait.
+
+Once a sandbox is gone, the next command reports it, and the environment does not silently create a new one, because a new sandbox would not have the old one's files.
+
+Always close the environment with `async with` or `await env.aclose()`. Closing waits for a sandbox that is still being created and kills it too, and calling `aclose()` again retries a kill that failed. An `atexit` fallback kills sandboxes that are still open when the process exits. The server-side lifetime is the backstop when neither runs, for example when a task is cancelled while E2B is still creating its sandbox.
+
+## Testing
+
+The [E2B tests](https://github.com/ag2ai/ag2-extension/tree/main/tests/e2b) mock the SDK and run offline. Exercising the integration against real sandboxes requires an E2B account and an `E2B_API_KEY`.
+
+Maintainer: [@OndrejDrapalik](https://github.com/OndrejDrapalik) / E2B.
+
+---
+
 # mi4afa Probing Failure Attribution
 
 Source: https://docs.ag2.ai/docs/user-guide/extensions/mi4afa/
 
-The `ag2.extensions.mi4afa` module attributes failed multi-agent runs to their **decisive step** and **responsible agent** by reading an open-weight model's internal activations. It is the white-box counterpart of the core [`failure_attribution`](../evaluation/scorers.md#failure-attribution-failure_attribution) scorer: instead of asking a judge model which step went wrong, it trains a small linear probe on labelled failures and reads the answer out of the model's hidden states.
+The `ag2_extension.mi4afa` module attributes failed multi-agent runs to their **decisive step** and **responsible agent** by reading an open-weight model's internal activations. It is the white-box counterpart of the core [`failure_attribution`](../evaluation/scorers.md#failure-attribution-failure_attribution) scorer: instead of asking a judge model which step went wrong, it trains a small linear probe on labelled failures and reads the answer out of the model's hidden states.
 
 It targets the setting of the [Who&When](https://arxiv.org/abs/2505.00212) benchmark, where judge models asked to name the failing step usually answer wrongly, yet the correct step is often linearly decodable from a model's activations while it reads the transcript.
 
 ## Installation
 
-The extension needs PyTorch, Hugging Face Transformers and safetensors, plus an open-weight chat model (for example `Qwen/Qwen2.5-0.5B-Instruct`). A GPU is recommended for anything beyond small models.
+Install [ag2-extension](extensions.md) with the `mi4afa` extra for PyTorch, Hugging Face Transformers and safetensors. You also need an open-weight chat model (for example `Qwen/Qwen2.5-0.5B-Instruct`). A GPU is recommended for anything beyond small models.
 
 ```bash
-pip install ag2 "torch>=2.5,<3" "transformers>=4.57,<6" "safetensors>=0.4.3,<1"
+pip install "ag2-extension[mi4afa]"
 ```
 
 ```python
-from ag2.extensions.mi4afa import Conversation, ProbeAttributor, probe_failure_attribution
+from ag2_extension.mi4afa import Conversation, ProbeAttributor, probe_failure_attribution
 ```
 
 Without PyTorch installed, the data types (`Conversation`, `Turn`, `PromptTemplate`, `conversation_from_trace`, `subagent_names`) still import; the probing classes raise an `ImportError` with the install command.
@@ -30881,7 +31096,7 @@ Train on labelled failures, select a layer on a validation split, and score held
 import json
 import random
 
-from ag2.extensions.mi4afa import Conversation, ProbeAttributor
+from ag2_extension.mi4afa import Conversation, ProbeAttributor
 
 records = json.load(open("who_and_when.json"))  # a list of Who&When records
 conversations = [Conversation.from_who_and_when(record) for record in records]
@@ -30908,7 +31123,7 @@ print(attribution.decisive_step, attribution.responsible_agent)
 
 ```python
 from ag2.eval import evaluate_traces
-from ag2.extensions.mi4afa import probe_failure_attribution, subagent_names
+from ag2_extension.mi4afa import probe_failure_attribution, subagent_names
 
 blame = probe_failure_attribution(
     attributor,
@@ -31004,9 +31219,226 @@ The probe is stored as `probe.safetensors` (no pickle) next to `probe.json`, whi
 
 ## Testing
 
-The bundled unit tests build a tiny random Llama and an in-memory tokenizer, so they run offline on CPU without downloading any model.
+The [mi4afa tests](https://github.com/ag2ai/ag2-extension/tree/main/tests/mi4afa) build a tiny random Llama and an in-memory tokenizer, so they run offline on CPU without downloading any model.
 
 Maintainer: [@wuliang211](https://github.com/wuliang211) (Liang Wu). Based on research by Wendy Zheng.
+
+---
+
+# Run Python locally with Monty
+
+Source: https://docs.ag2.ai/docs/user-guide/extensions/monty/
+
+Monty runs Python calculations in a local worker process without a cloud account. It supports a subset of Python, including loops, functions and comprehensions, but does not provide Bash, your installed Python packages or access to host files by default.
+
+## Installation
+
+Install [ag2-extension](extensions.md) with the `monty` extra. Using `CodeModeTool` or sharing state across calls in one agent turn requires AG2 1.4.5 or later:
+
+```bash
+pip install "ag2>=1.4.5,<2" "ag2-extension[monty]"
+```
+
+Import `MontyEnvironment` and `MontyMount` from `ag2_extension.monty`. The bundled version lacks callback support. The old `ag2[monty]` extra was removed in 1.4.4.
+
+## Choose how to run Python
+
+- **Run a calculation.** Give an agent a [`SandboxCodeTool`](../tools/code_execution.md#client-side-code-execution) from `ag2.tools`. Each `run_code` call starts with fresh Python state by default.
+- **Call selected functions from a program.** Use [Code Mode callbacks](#code-mode-callbacks) to let Python request data from the host and compute a result in one program.
+- **Expose individual library functions.** Use [external modules](#expose-host-functions-directly) with ordinary `run_code` calls. These functions run without AG2 tool middleware or approval checks.
+
+## Code Mode callbacks
+
+Suppose a program needs a customer's order total. It can look up the customer, pass the ID to a second function and return just the sum. Monty gives that program a fresh `tools` module containing only the functions the host declares for this run.
+
+!!! note "Using Code Mode with an agent"
+    Pass the functions to `CodeModeTool(env, tools=[...])` to run them through AG2 middleware and approvals. Registering them on the agent alone does not make them available to Python. See [Call host functions from Python](../tools/code_execution.md#call-host-functions-from-python) for a complete agent example.
+
+To handle requests yourself without an agent, call `run_code_with_callbacks` on the interpreter session. Your callback must check the arguments and decide which requests to allow. AG2 tool middleware and approvals do not run in this example.
+
+```python
+import asyncio
+
+from ag2.tools.types import FunctionDefinition
+from ag2_extension.monty import MontyEnvironment
+from pydantic import JsonValue
+
+async def dispatch(name: str, arguments: dict[str, JsonValue]) -> JsonValue:
+    if name == "get_customer" and arguments == {"email": "alice@example.org"}:
+        return {"id": 7}
+    if name == "list_orders" and arguments == {"customer_id": 7}:
+        return [{"cents": 1200}, {"cents": 800}]
+    raise ValueError("Unknown request")
+
+async def main() -> None:
+    code = """customer = await tools.get_customer(email="alice@example.org")
+orders = await tools.list_orders(customer_id=customer["id"])
+sum(order["cents"] for order in orders)"""
+    async with MontyEnvironment() as env, env.open_interpreter() as session:
+        async with asyncio.timeout(10):
+            result = await session.run_code_with_callbacks(
+                code,
+                functions=[FunctionDefinition("get_customer"), FunctionDefinition("list_orders")],
+                callback=dispatch,
+            )
+    assert result.exit_code == 0, result.output
+    print(result.output)  # 2000
+
+asyncio.run(main())
+```
+
+- Use the default `scope="call"`. Callback programs reject `scope="turn"` and reserve the `tools` input. The callback expires when the program ends.
+- Use `await tools.name(...)` with JSON-compatible keyword arguments. The callback receives the function name and argument dictionary and returns a JSON-compatible value.
+- Monty does not load `external_modules` or `external_lookup` for callback programs.
+- Monty captures printed text in the result, even if you set `print_callback`. To return only the total, leave the rows out of both printed output and the final expression.
+- The host sets the overall deadline. The `asyncio.timeout` above covers the program and its host calls. Cancellation cannot undo host operations that have already run.
+
+## Share state within an agent turn
+
+In AG2 1.4.5 or later, pass `MontyEnvironment(scope="turn")` to `SandboxCodeTool` to keep Python state between calculations in the same agent turn.
+
+If the agent runs `x = 40` and then `x + 2` in separate `run_code` calls during one `agent.ask()`, the second call returns `42`. Variables, functions and imports survive successful steps. A new `ask()` starts clean, even on the same stream. Concurrent turns are isolated. Calls to the same environment within a turn run one at a time. Request dependent steps in separate model responses rather than relying on the order of parallel calls.
+
+AG2 keeps the last successful Monty snapshot in memory until the turn ends or is cancelled. Errors, timeouts, cancellation and oversized results leave the previous snapshot unchanged. Set `max_snapshot_bytes` to change the 8 MiB limit on retained state. This limit applies after serialization, not to peak memory during execution.
+
+Snapshots preserve interpreter state, not host resources. Mounts reopen and `inputs` are supplied on each call. Host `ClassInstance` objects cannot resume their methods after restore. Restoring a snapshot does not undo writes to host files.
+
+## Read files from the host
+
+Pass a `MontyMount` or a list of mounts to expose specific directories. Monty opens each directory for the interpreter session and closes it when the session ends, including on error or cancellation.
+
+This example uses `TestConfig` to run a fixed snippet without an API key. A [variable](../context/variables.md) supplies the file name at runtime:
+
+```python
+import asyncio
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from ag2 import Agent, Variable
+from ag2.events import ToolCallEvent, ToolResultsEvent
+from ag2.testing import TestConfig, TrackingConfig
+from ag2.tools import SandboxCodeTool
+from ag2_extension.monty import MontyEnvironment, MontyMount
+
+async def main() -> None:
+    with TemporaryDirectory() as directory:
+        Path(directory, "orders.csv").write_text("id,total\n1,42\n")
+        args = {"code": "len(open(filename).read().splitlines())", "language": "python"}
+        call = ToolCallEvent("run_code", arguments=json.dumps(args))
+        config = TrackingConfig(TestConfig([call], "done"))
+        async with MontyEnvironment(
+            mount=MontyMount(host_path=directory, virtual_path="/data", mode="read-only"),
+            cwd="/data",
+            inputs=Variable("params"),
+        ) as env:
+            agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
+            await agent.ask("Count lines", variables={"params": {"filename": "orders.csv"{{ "}}" }})
+        batch = config.calls[1].messages[-1]
+        assert isinstance(batch, ToolResultsEvent)
+        print(batch.results[0].result.parts[0].content)  # 2
+
+asyncio.run(main())
+```
+
+`read-only` rejects writes. Monty's default `overlay` mode discards writes after each call. `read-write` changes real files, even if a call is later cancelled. Only mount directories the agent may access. Use `write_bytes_limit` and `memory_usage_limit` on each `MontyMount` to bound writes and mount memory.
+
+!!! warning "Use a dedicated data directory for writable mounts"
+    Never mount application code, configuration directories or anything on `sys.path` as `read-write`. Your application could later import or execute a file written by the sandbox.
+
+For virtual files, pass `os=OSAccess([MemoryFile("/data/orders.csv", content="id,total\n1,42")])` using `OSAccess` and `MemoryFile` from `pydantic_monty`. A reused handler can retain state across calls. Custom OS handlers run with your application's privileges. See [Monty's filesystem guide](https://pydantic.dev/docs/monty/concepts/filesystem/).
+
+## Expose host functions directly
+
+For ordinary `run_code` calls, pass `ExternalModule` objects or async module factories to make selected host functions importable. Use `external_lookup` for names that should be available without an import:
+
+```python
+import asyncio
+from pydantic_monty import ExternalModule
+
+from ag2_extension.monty import MontyEnvironment
+
+async def main() -> None:
+    async with MontyEnvironment(
+        external_modules={"stats": ExternalModule({"total": sum})},
+        external_lookup={"base": 20},
+        max_processes=2,
+    ) as env, env.open_interpreter() as session:
+        result = await session.run_code("import stats; stats.total([base, 22])", "python")
+        print(result.output)  # 42
+
+asyncio.run(main())
+```
+
+Synchronous host functions and print callbacks block the event loop. The adapter cannot interrupt them at the deadline. Keep them short and use async host functions for slow I/O.
+
+With pandas and NumPy installed **on the host**, you can expose a few operations to the agent without exposing either package. Return ordinary Python values across the boundary: a raw `DataFrame`, `ndarray` or `numpy.int64` cannot be returned directly.
+
+```python
+import asyncio
+import json
+
+import numpy as np
+import pandas as pd
+from pydantic_monty import ExternalModule
+
+from ag2 import Agent
+from ag2.events import ToolCallEvent, ToolResultsEvent
+from ag2.testing import TestConfig, TrackingConfig
+from ag2.tools import SandboxCodeTool
+from ag2_extension.monty import MontyEnvironment
+
+def totals(rows):
+    return pd.DataFrame(rows).groupby("currency")["amount"].sum().to_dict()
+
+def mean(values):
+    return float(np.mean(values))
+
+async def main() -> None:
+    code = """
+import stats
+rows = [
+    {"currency": "EUR", "amount": 1200},
+    {"currency": "USD", "amount": 300},
+    {"currency": "EUR", "amount": 800},
+]
+print(stats.totals(rows)["EUR"])
+stats.mean([row["amount"] for row in rows if row["currency"] == "EUR"])
+"""
+    args = {"code": code, "language": "python"}
+    call = ToolCallEvent("run_code", arguments=json.dumps(args))
+    config = TrackingConfig(TestConfig([call], "done"))
+    async with MontyEnvironment(
+        external_modules={"stats": ExternalModule({"totals": totals, "mean": mean})},
+    ) as env:
+        agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
+        await agent.ask("Calculate the total and average for EUR")
+    batch = config.calls[1].messages[-1]
+    assert isinstance(batch, ToolResultsEvent)
+    print(batch.results[0].result.parts[0].content)  # 2000 and 1000.0 on separate lines
+
+asyncio.run(main())
+```
+
+## Worker lifecycle and limits
+
+Each `MontyEnvironment` starts a worker pool on first use and shares it across calls on the same event loop. Both scopes return the worker after each call, including while the model decides what to do next. Use `async with MontyEnvironment() as env:` for automatic cleanup or call `await env.aclose()` after all calls finish.
+
+Monty returns printed output followed by the last expression's value, if not `None`. For example, `print('total'); sum(range(4))` returns `total` and `6` on separate lines. Python errors include a nonzero exit code. Printed output and the final value or error share a 100,000-character budget. Oversized or deeply nested results return an error.
+
+A missing worker executable or an inaccessible host mount is an application setup error. By default, `agent.ask()` raises the exception instead of sending the host path to the model. Check the worker installation and mount permissions in your application.
+
+Each call defaults to 30 seconds of interpreter execution, 30 seconds of cumulative system sleep and 128 MiB of interpreter heap. Pass `limits` to override individual Monty `ResourceLimits` fields. For a wall-clock deadline on ordinary code execution, import `InterpreterAdapter` from `ag2.tools.sandbox` and use `SandboxCodeTool(InterpreterAdapter(env, timeout=5))`. This includes worker startup, queueing and sleep. A longer deadline does not increase the interpreter's execution limit.
+
+## Runtime options
+
+`MontyEnvironment` accepts the keyword options of the local Monty runtime at three levels:
+
+- **Worker pool** (`AsyncMonty`): `binary_path`, `min_processes`, `max_processes`, `checkout_timeout`, `request_timeout`, `execution_clock`, `max_checkouts_per_worker`, `feed_duration_limit_grace`, `turn_duration_limit_grace`, `stream_async_calls`, `pre_warm`. These apply when the pool starts.
+- **Session** (`checkout`): `script_name`, `limits`, `type_check`, `type_check_stubs`, `type_check_format`, `type_check_color`, `assert_message_annotations`, `print_flush_interval`, `os_policy`, `external_modules`.
+- **Execution** (`feed_run`): `inputs`, `external_lookup`, `print_callback`, `mount`, `cwd`, `os`, `skip_type_check`. Pass `MontyMount` declarations for `mount`. For ordinary `run_code` calls, a custom `print_callback` receives printed text instead of including it in the tool result. The final expression or error still goes to the model.
+
+Session and execution options accept an AG2 `Variable` resolved per invocation, except for `external_modules`, `external_lookup`, `print_callback`, `mount` and `os`.
 
 ---
 
@@ -31028,8 +31460,10 @@ Two entry points cover the full lifecycle:
 
 ## Installation
 
+The `ag2.extensions.nlip` import is [deprecated](extensions.md#migrate-existing-imports). These examples require `ag2<1.6.0`.
+
 ```bash
-pip install "ag2[openai]" "nlip-sdk>=0.1.0,<1" "nlip-server>=0.1.3,<1"
+pip install "ag2[openai]<1.6.0" "nlip-sdk>=0.1.0,<1" "nlip-server>=0.1.3,<1"
 ```
 
 This installs the OpenAI client plus the `nlip-sdk` and `nlip-server` packages. NLIP is not shipped as an `ag2` extra - install the two packages directly alongside whichever provider extra you need.
@@ -31342,21 +31776,20 @@ python coordinator.py
 
 Source: https://docs.ag2.ai/docs/user-guide/extensions/tealtiger/
 
-The `ag2.extensions.tealtiger` module adds deterministic governance guardrails to AG2 agents. `TealTigerMiddleware` enforces tool allowlists and blocklists, validates tool arguments, detects PII and secrets in tool arguments and in tool results, blocks prompt injection attempts, tracks per-session cost, provides per-agent kill switches, and produces structured TEEC audit receipts - with no LLM in the governance path.
+The `ag2_extension.tealtiger` module adds deterministic governance guardrails to AG2 agents. `TealTigerMiddleware` enforces tool allowlists and blocklists, validates tool arguments, detects PII and secrets in tool arguments and in tool results, blocks prompt injection attempts, tracks per-session cost, provides per-agent kill switches, and produces structured TEEC audit receipts - with no LLM in the governance path.
 
 ## Installation
 
-!!! note
-    The extension ships with AG2. No additional Python package and no API key are required - all governance evaluation runs inline on the standard library.
+TealTiger is part of the base [ag2-extension](extensions.md) package. It needs no extra or API key of its own. The quick start uses the Anthropic provider:
 
 ```bash
-pip install ag2
+pip install ag2-extension "ag2[anthropic]"
 ```
 
 Import directly:
 
 ```python
-from ag2.extensions.tealtiger import (
+from ag2_extension.tealtiger import (
     GovernanceDecision,
     GovernanceMode,
     GovernancePolicy,
@@ -31375,7 +31808,7 @@ import asyncio
 
 from ag2 import Agent
 from ag2.config import AnthropicConfig
-from ag2.extensions.tealtiger import GovernanceMode, GovernancePolicy, TealTigerMiddleware
+from ag2_extension.tealtiger import GovernanceMode, GovernancePolicy, TealTigerMiddleware
 
 governance = TealTigerMiddleware(
     mode=GovernanceMode.ENFORCE,
@@ -31493,7 +31926,7 @@ An empty blocklist raises `ValueError` at policy construction, so a policy that 
 You can combine an allowlist with a blocklist - for example, permit everything under `read_*` but still deny `read_secrets`. When both are configured, every policy is evaluated until one denies, so either one denying results in a `DENY`; the policy that denies is the one reported, whatever its position in the list:
 
 ```python
-from ag2.extensions.tealtiger import GovernancePolicy, TealTigerMiddleware
+from ag2_extension.tealtiger import GovernancePolicy, TealTigerMiddleware
 
 governance = TealTigerMiddleware(
     policies=[
@@ -31705,7 +32138,7 @@ Wired into an agent, a generous global ceiling and a tight per-tool cap compose 
 
 ```python
 from ag2 import Agent
-from ag2.extensions.tealtiger import GovernanceMode, GovernancePolicy, TealTigerMiddleware
+from ag2_extension.tealtiger import GovernanceMode, GovernancePolicy, TealTigerMiddleware
 
 governance = TealTigerMiddleware(
     policies=[
@@ -31936,7 +32369,7 @@ import asyncio
 
 from ag2 import Agent
 from ag2.config import AnthropicConfig
-from ag2.extensions.tealtiger import GovernanceMode, GovernancePolicy, TealTigerMiddleware
+from ag2_extension.tealtiger import GovernanceMode, GovernancePolicy, TealTigerMiddleware
 
 # Single governance instance shared across all agents
 governance = TealTigerMiddleware(
@@ -31982,7 +32415,7 @@ import asyncio
 
 from ag2 import Agent
 from ag2.config import AnthropicConfig
-from ag2.extensions.tealtiger import GovernanceMode, GovernancePolicy, TealTigerMiddleware
+from ag2_extension.tealtiger import GovernanceMode, GovernancePolicy, TealTigerMiddleware
 
 governance = TealTigerMiddleware(
     mode=GovernanceMode.ENFORCE,
@@ -32098,7 +32531,7 @@ flowchart TB
 ```
 
 ```text
-ag2/extensions/tealtiger/
+ag2_extension/tealtiger/
 ├── __init__.py       # Public API: TealTigerMiddleware, GovernanceMode, GovernancePolicy, GovernanceDecision, TEECReceipt + injection detection types
 ├── types.py          # GovernanceMode, GovernancePolicy, GovernanceDecision, TEECReceipt + injection detection types (InjectionPattern, InjectionFinding, INJECTION_PATTERNS, INJECTION_TECHNIQUES, DEFAULT_INJECTION_CONFIDENCE_THRESHOLD)
 └── middleware.py     # TealTigerMiddleware (factory) + _TealTigerPerTurn (per-turn) + _PII_PATTERNS / _SECRET_PATTERNS / _detect_prompt_injection
@@ -32125,7 +32558,7 @@ print(f"{slowest.tool_name}: {slowest.evaluation_time_ms:.3f}ms")
 
 ## Links
 
-- [TealTiger AG2 integration guide](https://docs.tealtiger.ai/integrations/ag2) - advanced capabilities beyond the bundled extension
+- [TealTiger AG2 integration guide](https://docs.tealtiger.ai/integrations/ag2) - advanced capabilities beyond the AG2 extension
 - [TealTiger on GitHub](https://github.com/agentguard-ai/tealtiger) (Apache 2.0)
 - [TealTiger governance platform on PyPI](https://pypi.org/project/tealtiger/)
 
@@ -32137,14 +32570,14 @@ Maintainer: [@nagasatish007](https://github.com/nagasatish007) / TealTiger.
 
 Source: https://docs.ag2.ai/docs/user-guide/extensions/tenki/
 
-The `ag2.extensions.tenki` module runs AG2 shell and code tools in isolated [Tenki Sandbox](https://tenki.cloud/) sessions. It implements AG2's native sandbox factory, so one environment provides persistent files across tool calls and deterministic cleanup.
+The `ag2_extension.tenki` module runs AG2 shell and code tools in isolated [Tenki Sandbox](https://tenki.cloud/) sessions. It implements AG2's native sandbox factory, so one environment provides persistent files across tool calls and deterministic cleanup.
 
 ## Installation
 
-Install AG2, your model provider, and Tenki's Python SDK:
+Install [ag2-extension](extensions.md) with the `tenki` extra and the Anthropic provider used below:
 
 ```bash
-pip install "ag2[anthropic]" "tenki>=1.4.0,<2"
+pip install "ag2-extension[tenki]" "ag2[anthropic]"
 ```
 
 Create an API key in Tenki and export it:
@@ -32164,8 +32597,8 @@ import asyncio
 
 from ag2 import Agent
 from ag2.config import AnthropicConfig
-from ag2.extensions.tenki import TenkiEnvironment
 from ag2.tools import SandboxCodeTool, SandboxShellTool
+from ag2_extension.tenki import TenkiEnvironment
 
 async def main() -> None:
     env = TenkiEnvironment()
@@ -32185,7 +32618,7 @@ if __name__ == "__main__":
 `TenkiEnvironment()` discovers the sole workspace visible to the API key. If the key can access multiple workspaces, select one explicitly:
 
 ```python
-from ag2.extensions.tenki import TenkiEnvironment
+from ag2_extension.tenki import TenkiEnvironment
 
 env = TenkiEnvironment(workspace_id="your-workspace-id")
 ```
@@ -32203,7 +32636,7 @@ The default working directory is `/home/tenki`. Inbound networking is disabled, 
     `SandboxCodeTool` needs one: pass `env.code_environment()` instead of `env` to get a `CodeAdapter` whose `python` runner is `python3`. It accepts `languages=` to restrict what the tool runs.
 
 ```python
-from ag2.extensions.tenki import TenkiEnvironment, TenkiResources
+from ag2_extension.tenki import TenkiEnvironment, TenkiResources
 
 env = TenkiEnvironment(
     workspace_id="your-workspace-id",
@@ -32233,100 +32666,6 @@ All credential and sandbox selection parameters accept [`Variable`](../context/v
 
 ## Testing
 
-The bundled unit tests mock the Tenki SDK and run offline, so no Tenki account is needed for the AG2 test suite. Exercising the integration against real sandboxes requires a Tenki account and a `TENKI_API_KEY`.
+The [Tenki tests](https://github.com/ag2ai/ag2-extension/tree/main/tests/tenki) mock the SDK and run offline. Exercising the integration against real sandboxes requires a Tenki account and a `TENKI_API_KEY`.
 
 Maintainer: [@camcalaquian](https://github.com/camcalaquian) / Tenki.
-
----
-
-# E2B Sandbox Integration
-
-Source: https://docs.ag2.ai/docs/user-guide/extensions/e2b/
-
-The `ag2.extensions.e2b` module runs AG2 shell and code tools in isolated [E2B](https://e2b.dev/) cloud sandboxes. It implements AG2's native sandbox factory, so one environment keeps files across tool calls and cleans up deterministically.
-
-## Installation
-
-Install AG2, your model provider, and E2B's Python SDK:
-
-```bash
-pip install "ag2[anthropic]" "e2b>=2.0.0,<3"
-```
-
-Create an API key in the [E2B dashboard](https://e2b.dev/dashboard) and export it:
-
-```bash
-export E2B_API_KEY="e2b_your_api_key"
-```
-
-## Use E2B with an agent
-
-Use the environment as an async context manager. Every shell and code call inside the scope runs in the same sandbox, and the sandbox is killed when the scope exits.
-
-```python
-import asyncio
-
-from ag2 import Agent
-from ag2.config import AnthropicConfig
-from ag2.extensions.e2b import E2BEnvironment
-from ag2.tools import SandboxCodeTool, SandboxShellTool
-
-async def main() -> None:
-    env = E2BEnvironment()
-    async with env:
-        agent = Agent(
-            "developer",
-            config=AnthropicConfig(model="claude-sonnet-5"),
-            tools=[SandboxShellTool(env), SandboxCodeTool(env)],
-        )
-        reply = await agent.ask("Write hello.txt, then read it with Python.")
-        print(await reply.content())
-
-if __name__ == "__main__":
-    asyncio.run(main())
-```
-
-The default template ships `python` and `node`, so `SandboxCodeTool(env, languages=("python", "bash", "javascript"))` works without a custom template. TypeScript needs a template with `ts-node`.
-
-## Configure the sandbox
-
-```python
-from ag2.extensions.e2b import E2BEnvironment
-
-env = E2BEnvironment(
-    template="my-template",
-    env_vars={"APP_ENV": "sandbox"},
-    timeout=60,
-    sandbox_timeout=600,
-    workdir="/home/user/project",
-    create_options={"metadata": {"app": "my-agent"}, "allow_internet_access": False},
-)
-```
-
-| Parameter | Default | Purpose |
-| :--- | :--- | :--- |
-| `api_key` | `E2B_API_KEY` | API authentication |
-| `template` | E2B default template | Template name or ID the sandbox starts from |
-| `env_vars` | `{}` | Environment variables set for every command |
-| `timeout` | `60` seconds | Per-command timeout; a command that runs longer is killed and returns exit code `124` |
-| `sandbox_timeout` | E2B default (`300` seconds) | Server-side lifetime that commands keep extending; see [Lifecycle](#lifecycle) |
-| `workdir` | `/home/user` | Working directory for commands and files, created if missing |
-| `create_options` | `{}` | Extra keyword arguments forwarded to `AsyncSandbox.create`, such as `domain`, `metadata`, `secure`, `allow_internet_access`, `network` (`e2b>=2.7.0`), or `lifecycle` (`e2b>=2.15.0`) |
-
-`api_key`, `template`, and `env_vars` accept [`Variable`](../context/variables.md) values for per-request resolution, for example per-tenant credentials. Sandboxes are cached by their resolved values: opens that resolve to different values get different sandboxes, and opens that resolve to the same values share one, whichever conversation makes them.
-
-`E2BEnvironment` satisfies [`WorkdirAware`](https://github.com/ag2ai/ag2/blob/main/ag2/tools/sandbox/factory.py), so `SandboxShellTool(env)` reports the real working directory to the model.
-
-## Lifecycle
-
-E2B reclaims a sandbox once its server-side lifetime runs out. A command extends that lifetime back to `sandbox_timeout` when less than half of it is left, and always far enough to cover the command's own `timeout`, so a running command is not cut off. The lifetime is never shortened. How long an idle sandbox survives after its last command depends on when that command ran relative to the last refresh, so set `sandbox_timeout` with a comfortable margin above the longest pause you expect between tool calls, such as a slow model turn or a human-in-the-loop wait.
-
-Once a sandbox is gone, the next command reports it, and the environment does not silently create a new one, because a new sandbox would not have the old one's files.
-
-Always close the environment with `async with` or `await env.aclose()`. Closing waits for a sandbox that is still being created and kills it too, and calling `aclose()` again retries a kill that failed. An `atexit` fallback kills sandboxes that are still open when the process exits. The server-side lifetime is the backstop when neither runs, for example when a task is cancelled while E2B is still creating its sandbox.
-
-## Testing
-
-The bundled unit tests mock the E2B SDK and run offline, so no E2B account is needed for the AG2 test suite. Exercising the integration against real sandboxes requires an E2B account and an `E2B_API_KEY`.
-
-Maintainer: [@OndrejDrapalik](https://github.com/OndrejDrapalik) / E2B.
