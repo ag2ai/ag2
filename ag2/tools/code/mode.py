@@ -34,6 +34,9 @@ class CodeModeTool(Tool):
     function is advertised for direct model calls. The program can call the
     selected functions using Python keyword arguments, for example
     ``await tools.lookup(email="alice@example.org")``.
+
+    A custom description must contain one literal {tools} for the current
+    catalog. Other braces are copied verbatim.
     """
 
     def __init__(
@@ -42,12 +45,16 @@ class CodeModeTool(Tool):
         *,
         tools: Iterable[FunctionTool | Callable[..., Any]],
         name: str = "code_mode",
+        description: str | None = None,
         timeout: float | None = None,
         middleware: Iterable[ToolMiddleware] = (),
     ) -> None:
         if not callable(getattr(environment, "open_interpreter", None)):
             raise TypeError("CodeModeTool requires an environment that opens a CallbackSandbox")
+        if description is not None and description.count("{tools}") != 1:
+            raise ValueError("Code Mode description must contain exactly one {tools} placeholder")
         self.name = name
+        self._description = description
         self._environment = environment
         self._functions: dict[str, FunctionTool] = {}
         for candidate in tools:
@@ -55,12 +62,7 @@ class CodeModeTool(Tool):
             if not isinstance(function, FunctionTool) or not function._supports_nested:
                 raise TypeError("CodeModeTool requires host function tools")
             method = function.name
-            if (
-                not method.isidentifier()
-                or not is_normalized("NFKC", method)
-                or keyword.iskeyword(method)
-                or method.startswith("_")
-            ):
+            if not _identifier(method) or method.startswith("_"):
                 raise ValueError(f"Invalid Python tool method {method!r}")
             if method == name or method in self._functions:
                 raise ValueError(f"Ambiguous Code Mode tool name {method!r}")
@@ -71,12 +73,15 @@ class CodeModeTool(Tool):
         self._outer = self._make_outer()
 
     def _make_outer(self) -> FunctionTool:
-        lines = ["Run Python. Print output or end with an expression."]
-        if self._functions:
-            lines.append("Call these methods with await tools.method(keyword=value).")
-            lines.extend(_describe(f.schema.function) for f in self._functions.values())
+        catalog = "\n".join(_describe(f.schema.function) for f in self._functions.values())
+        if self._description is not None:
+            description = self._description.replace("{tools}", catalog)
+        else:
+            description = "Run Python. Print output or end with an expression."
+            if self._functions:
+                description += f"\nCall these methods with await tools.method(keyword=value).\n{catalog}"
         outer = tool(
-            self._run, name=self.name, description="\n".join(lines), timeout=self._timeout, middleware=self._middleware
+            self._run, name=self.name, description=description, timeout=self._timeout, middleware=self._middleware
         )
         outer._supports_nested = False
         return outer
@@ -122,23 +127,25 @@ class CodeModeTool(Tool):
             if not isinstance(sandbox, CallbackSandbox):
                 raise TypeError("CodeModeTool requires a CallbackSandbox")
             async with nested_dispatch(context, allowed=self._functions.values()) as dispatch:
+                assert context._tool_scope is not None
+                input_errors: dict[str, str] = {}
+                context._tool_scope.input_errors = input_errors
                 result = await sandbox.run_code_with_callbacks(
-                    code, functions=definitions, callback=partial(_call, dispatch)
+                    code, functions=definitions, callback=partial(_call, dispatch, input_errors)
                 )
-        if result.exit_code:
-            raise RuntimeError(f"Code Mode exited with code {result.exit_code}: {result.output}")
         return result.output
 
 
 async def _call(
     dispatch: Callable[[str, dict[str, Any]], Awaitable[ToolResultEvent]],
+    input_errors: dict[str, str],
     name: str,
     arguments: dict[str, JsonValue],
 ) -> JsonValue:
     event = await dispatch(name, arguments)
     if isinstance(event, ToolErrorEvent):
-        # Validation errors can include the entire input, including injected secrets.
-        # The original exception remains available on the host's ToolErrorEvent.
+        if message := input_errors.pop(event.parent_id, None):
+            raise ValueError(message) from None
         raise RuntimeError(f"Host tool {name!r} failed") from None
     match event.result.parts:
         case [TextInput(content=text)]:
@@ -155,13 +162,17 @@ async def _call(
             raise TypeError(f"Code Mode requires a single text or data part from {name!r}")
 
 
+def _identifier(name: str) -> bool:
+    return name.isidentifier() and is_normalized("NFKC", name) and not keyword.iskeyword(name)
+
+
 def _describe(function: FunctionDefinition) -> str:
     params = function.parameters
     required = params.get("required", ())
     args = []
     variadic = bool(params.get("additionalProperties"))
     for name, field in params.get("properties", {}).items():
-        if not name.isidentifier() or not is_normalized("NFKC", name) or keyword.iskeyword(name):
+        if not _identifier(name):
             variadic = True
             continue
         schema = field if isinstance(field, dict) else {}
