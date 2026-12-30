@@ -9,6 +9,8 @@ The fixture mirrors the real shape returned by Tempo's ``GET /api/traces/{id}``:
 nanosecond times as strings, int attrs as strings, numeric/string status codes.
 """
 
+import json
+
 import httpx
 import pytest
 from dirty_equals import HasAttributes, IsPartialDict
@@ -142,3 +144,54 @@ async def test_reconstructs_trace_via_adapter(trace_id: str) -> None:
         assert "agent failed" in str(trace.exception)
     else:
         assert trace.exception is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_key", ["batches", "resourceSpans"])
+async def test_preserves_structured_tool_parameters(batch_key: str) -> None:
+    parameters = {
+        "kvlistValue": {
+            "values": [
+                {"key": "city", "value": {"stringValue": "Paris"}},
+                {"key": "optional", "value": {}},
+                {
+                    "key": "options",
+                    "value": {
+                        "arrayValue": {
+                            "values": [
+                                {"kvlistValue": {"values": [{"key": "limit", "value": {"intValue": "3"}}]}},
+                                {"kvlistValue": {}},
+                            ]
+                        }
+                    },
+                },
+            ]
+        }
+    }
+    span = {
+        "name": "lookup",
+        "attributes": [
+            {"key": "openinference.span.kind", "value": {"stringValue": "TOOL"}},
+            {"key": "tool.name", "value": {"stringValue": "lookup"}},
+            {"key": "tool.parameters", "value": parameters},
+        ],
+        "events": [{"name": "request", "attributes": [{"key": "parameters", "value": parameters}]}],
+    }
+    document = {batch_key: [{"scopeSpans": [{"spans": [span]}]}]}
+    recorder = RecordingConvention()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=document))
+    ) as client:
+        source = TempoTraceSource("http://tempo", client=client, conventions=[recorder, *DEFAULT_CONVENTIONS])
+        trace = await source.load(TraceRef("structured"))
+
+    expected = {"city": "Paris", "optional": None, "options": [{"limit": 3}, {}]}
+    [call] = trace.events_of(ToolCallEvent)
+    assert call.name == "lookup"
+    assert json.loads(call.arguments) == expected
+    assert recorder.spans == [
+        HasAttributes(
+            attributes=IsPartialDict({"tool.parameters": expected}),
+            events=(HasAttributes(name="request", attributes={"parameters": expected}),),
+        )
+    ]
