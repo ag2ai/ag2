@@ -3,111 +3,84 @@ title: Quick Start
 sidebarTitle: Quick Start
 ---
 
-Get up and running with **AG2** in a few minutes. You'll install the framework, configure a model provider, and build your first agent — then give it a tool.
+Choose a model, start a conversation, and give your agent a tool. Only the model configuration depends on the provider.
 
 ## 1. Install AG2
 
-Install AG2 with the extra for your model provider:
+Choose one provider. Install its extra, set your API key, and use the resulting `#!python config` in the examples below.
 
 <Tabs>
   <Tab title="OpenAI">
 ```bash
 pip install "ag2[openai]"
+export OPENAI_API_KEY="your-api-key"
+```
+
+```python linenums="1"
+from ag2.config import OpenAIResponsesConfig
+
+config = OpenAIResponsesConfig(model="gpt-6-luna")
 ```
   </Tab>
 
   <Tab title="Anthropic">
 ```bash
 pip install "ag2[anthropic]"
+export ANTHROPIC_API_KEY="your-api-key"
+```
+
+```python linenums="1"
+from ag2.config import AnthropicConfig
+
+config = AnthropicConfig(model="claude-haiku-5-5")
 ```
   </Tab>
 
   <Tab title="Gemini">
 ```bash
 pip install "ag2[gemini]"
-```
-  </Tab>
-</Tabs>
-
-Then export your provider's API key:
-
-<Tabs>
-  <Tab title="OpenAI">
-```bash
-export OPENAI_API_KEY="your-api-key"
-```
-  </Tab>
-
-  <Tab title="Anthropic">
-```bash
-export ANTHROPIC_API_KEY="your-api-key"
-```
-  </Tab>
-
-  <Tab title="Gemini">
-```bash
 export GEMINI_API_KEY="your-api-key"
+```
+
+```python linenums="1"
+from ag2.config import GeminiConfig
+
+config = GeminiConfig(model="gemini-3.8-flash")
 ```
   </Tab>
 </Tabs>
 
 ## 2. Build your first agent
 
-AG2 is async throughout, so the example runs inside an `async` function driven by `asyncio.run`. `Agent.ask(...)` starts a turn and returns an `AgentReply`; read the text with `reply.body`.
+Start a conversation with `#!python agent.ask()` and read the answer from `#!python reply.body`. Call `#!python reply.ask()` to continue with the same history.
 
-```python linenums="1" hl_lines="5-9 12 13"
-import asyncio
+```python linenums="1" hl_lines="3 5 8"
 from ag2 import Agent
-from ag2.config import OpenAICompletionsConfig
 
-agent = Agent(
-    "assistant",
-    prompt="You are a helpful assistant.",
-    config=OpenAICompletionsConfig("gpt-4o-mini"),
-)
+agent = Agent("assistant", config=config)
 
-async def main() -> None:
-    reply = await agent.ask("Give me one sentence about AG2.")
-    print(reply.body)
+reply = await agent.ask("Give me one sentence about AG2.")
+print(reply.body)
 
-asyncio.run(main())
-```
-
-To continue the same conversation, call `ask` again on the reply — it preserves context and history:
-
-```python linenums="1" hl_lines="3"
-async def main() -> None:
-    reply = await agent.ask("Give me one sentence about AG2.")
-    follow_up = await reply.ask("Now make it shorter.")
-    print(follow_up.body)
+follow_up = await reply.ask("Now make it shorter.")
+print(follow_up.body)
 ```
 
 ## 3. Give your agent a tool
 
-Decorate a plain Python function with `@tool` and pass it to the agent. AG2 manages the full tool-calling lifecycle — the model decides when to call it, AG2 executes it, and feeds the result back.
+Decorate a Python function with `#!python @tool` and register it with `#!python tools=`. When the model calls the tool, AG2 runs the function and sends its result back to the model.
 
-```python linenums="1" hl_lines="5-8 14"
-import asyncio
+```python linenums="1" hl_lines="3-6 8"
 from ag2 import Agent, tool
-from ag2.config import OpenAICompletionsConfig
 
 @tool
-async def get_weather(city: str) -> str:
+def get_weather(city: str) -> str:
     """Return the current weather for a city."""
     return f"It's sunny in {city}."
 
-agent = Agent(
-    "assistant",
-    prompt="Use tools when helpful.",
-    config=OpenAICompletionsConfig("gpt-4o-mini"),
-    tools=[get_weather],
-)
-
-async def main() -> None:
-    reply = await agent.ask("What's the weather in Paris?")
-    print(reply.body)
-
-asyncio.run(main())
+agent = Agent("assistant", config=config, tools=[get_weather])
+reply = await agent.ask("What's the weather in Paris?")
+print(reply.body)
 ```
 
 ## Next steps
