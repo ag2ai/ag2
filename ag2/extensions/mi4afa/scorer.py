@@ -9,6 +9,8 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
+from typing_extensions import deprecated
+
 from ag2.eval import Feedback, Scorer, Trace
 
 from .attributor import ProbeAttributor
@@ -17,6 +19,7 @@ from .trace import conversation_from_trace
 __all__ = ("probe_failure_attribution",)
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.mi4afa.probe_failure_attribution.", category=None)
 def probe_failure_attribution(
     attributor: ProbeAttributor,
     *,

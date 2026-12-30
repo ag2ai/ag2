@@ -9,6 +9,7 @@ from typing import Any
 
 from nlip_sdk.nlip import NLIP_Message
 from nlip_server.server import NLIP_Application, NLIP_Session, setup_server
+from typing_extensions import deprecated
 
 from ag2.agent import Agent
 
@@ -35,6 +36,10 @@ class _AgentNlipSession(NLIP_Session):
         return await self._executor.execute(msg)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.NlipServer once available.",
+    category=None,
+)
 class NlipServer:
     """Wrap an AG2 ``Agent`` as a NLIP endpoint.
 

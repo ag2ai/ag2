@@ -16,7 +16,6 @@ whoever imports this module next without them having to know why.
 import asyncio
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
-from typing import Any
 
 import pytest
 
@@ -25,6 +24,7 @@ pytest.importorskip("sse_starlette")
 
 import uvicorn
 from sse_starlette.sse import AppStatus
+from starlette.types import ASGIApp
 
 from ag2.a2a.testing import pick_free_port
 
@@ -45,7 +45,7 @@ class _UnsignalledServer(uvicorn.Server):
 
 
 @asynccontextmanager
-async def serve_over_http(build_app: Callable[[str], Any], host: str = "127.0.0.1") -> AsyncGenerator[str]:
+async def serve_over_http(build_app: Callable[[str], ASGIApp], host: str = "127.0.0.1") -> AsyncGenerator[str]:
     """Serve an ASGI app on a real socket, yielding the URL it is reachable at.
 
     Almost every test should prefer ``make_test_client_factory`` — it is

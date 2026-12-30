@@ -5,6 +5,8 @@ sidebarTitle: Serply Search
 
 `SerplySearchToolkit` gives an agent three related tools powered by [Serply](https://serply.io){.external-link target="_blank"}: Google web search, Google News search, and Google Scholar search. Use it when an agent needs current web results, recent news coverage, or academic articles with citation counts from a single API key.
 
+The `ag2.extensions.tools.search` import is [deprecated](/docs/user-guide/extensions/extensions#migrate-existing-imports). These examples require `ag2<1.6.0`.
+
 !!! note
     Requires a Serply API key. No extra package is needed: the toolkit talks to the REST API with `httpx`, which AG2 already depends on.
 

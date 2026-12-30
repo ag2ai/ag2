@@ -13,18 +13,17 @@ from fast_depends import Depends
 
 from ag2 import Context, MemoryStream
 from ag2.events import ModelMessage, ToolCallEvent
+from ag2.testing import Gate
 
 
 class WaitingHandler:
     def __init__(self) -> None:
-        self.started = asyncio.Event()
-        self.release = asyncio.Event()
+        self.gate = Gate()
         self.settled = asyncio.Event()
 
     async def handle(self, event: ModelMessage) -> ModelMessage:
-        self.started.set()
         try:
-            await self.release.wait()
+            await self.gate.pause()
             return event
         finally:
             self.settled.set()
@@ -121,7 +120,7 @@ async def test_timeout_through_subscription_helpers(registration: str, filtered:
     with pytest.raises(TimeoutError):
         await ctx.send(ModelMessage("blocked"))
     assert recorder.events == []
-    assert handler.started.is_set()
+    assert handler.gate.cancelled
     assert handler.settled.is_set()
 
     target.unsubscribe(sub_id)
@@ -141,7 +140,7 @@ async def test_timeout_covers_dependencies_and_cleanup(phase: str) -> None:
     with pytest.raises(TimeoutError):
         await ctx.send(ModelMessage("blocked"))
 
-    assert handler.started.is_set()
+    assert handler.gate.cancelled
     assert handler.settled.is_set()
     assert cleaned_up.is_set()
 
@@ -159,7 +158,7 @@ async def test_each_invocation_gets_its_own_timeout() -> None:
             await ctx.send(ModelMessage("blocked"))
         assert handler.settled.is_set()
 
-    handler.release.set()
+    handler.gate.release()
     await ctx.send(ModelMessage("released"))
 
 
@@ -172,7 +171,7 @@ async def test_caller_cancellation_propagates(timeout: float | None) -> None:
     stream.subscribe(handler.handle, timeout=timeout)
     task = asyncio.create_task(ctx.send(ModelMessage("blocked")))
     try:
-        await handler.started.wait()
+        await handler.gate.wait_until_running()
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

@@ -6,7 +6,6 @@ import locale
 import os
 import sys
 from pathlib import Path, PurePosixPath
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -25,19 +24,23 @@ class TestShellAdapterFiltering:
         adapter = ShellAdapter(sandbox, allowed=["echo"])
         result = await adapter.run("touch file.txt")
         assert "Command not allowed" in result
+        assert not (tmp_path / "file.txt").exists()
 
     async def test_blocked_rejects_matching_command(self, tmp_path: Path) -> None:
         sandbox = LocalSandbox(tmp_path)
         adapter = ShellAdapter(sandbox, blocked=["rm -rf"])
-        result = await adapter.run("rm -rf /workspace")
+        target = tmp_path / "workspace"
+        target.mkdir()
+        result = await adapter.run("rm -rf workspace")
         assert "Command not allowed" in result
+        assert target.is_dir()
 
     async def test_ignore_denies_access_to_matching_path(self, tmp_path: Path) -> None:
         (tmp_path / ".env").write_text("SECRET=1")
         sandbox = LocalSandbox(tmp_path)
         adapter = ShellAdapter(sandbox, ignore=["**/.env"])
         result = await adapter.run("cat .env")
-        assert "Access denied" in result
+        assert result == f"Access denied: {tmp_path.resolve() / '.env'}"
 
     async def test_ignore_applies_on_remote_backend(self) -> None:
         # A remote backend has no host workdir; ignore must still apply by
@@ -52,14 +55,15 @@ class TestShellAdapterFiltering:
         sandbox = RecordingSandbox()
         adapter = ShellAdapter(sandbox, ignore=["**/.env"])
         result = await adapter.run("cat README.md")
-        assert "ok" in result
-        assert len(sandbox.execs) == 1
+        assert result == "ok"
+        assert sandbox.execs == [["cat", "README.md"]]
 
     async def test_readonly_blocks_writes_by_default(self, tmp_path: Path) -> None:
         sandbox = LocalSandbox(tmp_path)
         adapter = ShellAdapter(sandbox, readonly=True)
         result = await adapter.run("touch new.txt")
         assert "Command not allowed" in result
+        assert not (tmp_path / "new.txt").exists()
 
     async def test_readonly_allows_read_commands(self, tmp_path: Path) -> None:
         # Not ``echo``: restricted mode runs it from PATH, and nlip-server ships a broken ``echo`` into the venv.
@@ -67,7 +71,7 @@ class TestShellAdapterFiltering:
         sandbox = LocalSandbox(tmp_path)
         adapter = ShellAdapter(sandbox, readonly=True)
         result = await adapter.run("cat hello.txt")
-        assert "hello" in result
+        assert result == "hello"
 
     @pytest.mark.parametrize(
         ("allowed", "readonly"),
@@ -121,6 +125,10 @@ class TestShellAdapterFiltering:
         adapter = ShellAdapter(LocalSandbox(tmp_path), allowed=["find"])
         await adapter.run(command)
         assert not (tmp_path / "pwned").exists()
+
+        remote = RecordingSandbox()
+        await ShellAdapter(remote, allowed=["find"]).run(command)
+        assert remote.execs == [command.split()]
 
     @pytest.mark.parametrize(
         "command",
@@ -201,6 +209,7 @@ class TestShellAdapterFiltering:
         (tmp_path / ".env").write_text("SECRET")
         adapter = ShellAdapter(LocalSandbox(tmp_path), ignore=[".env"])
         result = await adapter.run(command)
+        assert result.startswith(("Access denied", "Command not allowed"))
         assert "SECRET" not in result
 
     @pytest.mark.parametrize("command", ["cat .en*", "cat .e?v", "cat .en[v]", "cat *"])
@@ -213,8 +222,11 @@ class TestShellAdapterFiltering:
 
     async def test_ignore_allows_a_wildcard_that_matches_nothing_ignored(self, tmp_path: Path) -> None:
         (tmp_path / "a.txt").write_text("fine")
-        adapter = ShellAdapter(LocalSandbox(tmp_path), ignore=[".env"])
-        assert "Access denied" not in await adapter.run("ls *.txt")
+        sandbox = RecordingSandbox()
+        adapter = ShellAdapter(sandbox, ignore=[".env"])
+        assert check_ignore("ls *.txt", tmp_path, [".env"]) is None
+        assert await adapter.run("ls *.txt") == "ok"
+        assert sandbox.execs == [["ls", "*.txt"]]
 
     @pytest.mark.parametrize(
         "command",
@@ -265,9 +277,6 @@ class TestShellAdapterFiltering:
         assert sandbox.execs == [["sh", "-c", "echo a | cat"]]
 
 
-SECRETS = ["**/.env", "*.key", "secrets/**"]
-
-
 @pytest.fixture
 def project(tmp_path: Path) -> Path:
     (tmp_path / ".env").write_text("OPENAI_API_KEY=SECRET-ENV\n")
@@ -284,6 +293,10 @@ def project(tmp_path: Path) -> Path:
 @pytest.mark.asyncio
 class TestIgnoreWithDirectoryReaders:
     """``grep`` and ``diff`` open files inside a directory operand on their own."""
+
+    @pytest.fixture
+    def reader(self, project: Path) -> ShellAdapter:
+        return ShellAdapter(LocalSandbox(project), readonly=True, ignore=["**/.env", "*.key", "secrets/**"])
 
     @pytest.mark.parametrize(
         "command",
@@ -307,11 +320,9 @@ class TestIgnoreWithDirectoryReaders:
         ],
     )
     async def test_readonly_refuses_reading_ignored_files_through_a_directory(
-        self, project: Path, command: str
+        self, reader: ShellAdapter, command: str
     ) -> None:
-        adapter = ShellAdapter(LocalSandbox(project), readonly=True, ignore=SECRETS)
-
-        result = await adapter.run(command)
+        result = await reader.run(command)
 
         assert "Access denied" in result
         assert "SECRET" not in result
@@ -326,35 +337,31 @@ class TestIgnoreWithDirectoryReaders:
         ],
     )
     async def test_readonly_still_reads_directories_without_ignored_files(
-        self, project: Path, command: str, expected: str
+        self, reader: ShellAdapter, command: str, expected: str
     ) -> None:
-        adapter = ShellAdapter(LocalSandbox(project), readonly=True, ignore=SECRETS)
-
-        result = await adapter.run(command)
+        result = await reader.run(command)
 
         assert expected in result
         assert "Access denied" not in result
 
     @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need extra privileges on Windows")
-    async def test_symlink_inside_a_directory_counts_as_its_target(self, project: Path) -> None:
+    async def test_symlink_inside_a_directory_counts_as_its_target(self, project: Path, reader: ShellAdapter) -> None:
         (project / "src" / "settings").symlink_to(project / ".env")
-        adapter = ShellAdapter(LocalSandbox(project), readonly=True, ignore=SECRETS)
 
-        result = await adapter.run("grep -R SECRET src")
+        result = await reader.run("grep -R SECRET src")
 
         assert "Access denied" in result
         assert "SECRET" not in result
 
     @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need extra privileges on Windows")
     async def test_symlink_out_of_the_workdir_inside_a_directory_is_refused(
-        self, project: Path, tmp_path_factory: pytest.TempPathFactory
+        self, project: Path, reader: ShellAdapter, tmp_path_factory: pytest.TempPathFactory
     ) -> None:
         outside = tmp_path_factory.mktemp("outside")
         (outside / "id_rsa").write_text("SECRET-OUTSIDE\n")
         (project / "src" / "home").symlink_to(outside)
-        adapter = ShellAdapter(LocalSandbox(project), readonly=True, ignore=SECRETS)
 
-        result = await adapter.run("grep -R SECRET src")
+        result = await reader.run("grep -R SECRET src")
 
         assert "Access denied" in result
         assert "SECRET" not in result
@@ -362,7 +369,7 @@ class TestIgnoreWithDirectoryReaders:
     async def test_remote_backend_refuses_directory_readers(self) -> None:
         # The contents of a remote directory cannot be checked from the host.
         sandbox = RecordingSandbox()
-        adapter = ShellAdapter(sandbox, readonly=True, ignore=SECRETS)
+        adapter = ShellAdapter(sandbox, readonly=True, ignore=["**/.env", "*.key", "secrets/**"])
 
         result = await adapter.run("grep -r SECRET .")
 
@@ -396,81 +403,60 @@ class TestIgnoreWithDirectoryReaders:
     async def test_symlink_loop_in_a_clean_directory_is_allowed(self, project: Path) -> None:
         (project / "src" / "loop").symlink_to(project / "src")
 
-        assert check_ignore("grep -R hello src", project, SECRETS) is None
+        assert check_ignore("grep -R hello src", project, ["**/.env", "*.key", "secrets/**"]) is None
 
     @pytest.mark.skipif(sys.platform == "win32", reason="directory permissions differ on Windows")
     @pytest.mark.skipif(sys.platform != "win32" and os.geteuid() == 0, reason="root can list any directory")
-    async def test_directory_that_cannot_be_listed_is_refused(self, project: Path) -> None:
+    @pytest.mark.parametrize("command", ["grep -r hello src", "cat src/locked/*.py"])
+    async def test_directory_that_cannot_be_listed_is_refused(
+        self, project: Path, reader: ShellAdapter, command: str
+    ) -> None:
         locked = project / "src" / "locked"
         locked.mkdir()
         locked.chmod(0)
-        adapter = ShellAdapter(LocalSandbox(project), readonly=True, ignore=SECRETS)
         try:
-            result = await adapter.run("grep -r hello src")
+            result = await reader.run(command)
         finally:
             locked.chmod(0o755)
 
         assert "Access denied" in result
 
     @pytest.mark.parametrize("command", ["grep -r SECRET secret*", "diff -N secret? docs"])
-    async def test_wildcard_naming_a_directory_with_ignored_files_is_refused(self, project: Path, command: str) -> None:
+    async def test_wildcard_naming_a_directory_with_ignored_files_is_refused(
+        self, reader: ShellAdapter, command: str
+    ) -> None:
         # Some programs expand wildcards themselves (MSYS tools on Windows).
-        adapter = ShellAdapter(LocalSandbox(project), readonly=True, ignore=SECRETS)
-
-        result = await adapter.run(command)
+        result = await reader.run(command)
 
         assert "Access denied" in result
 
-    async def test_directory_larger_than_the_walk_budget_is_refused(self, project: Path) -> None:
-        for i in range(10):
-            (project / "src" / f"module_{i}.py").write_text("print('hello')\n")
+    @pytest.mark.parametrize("command", ["cat src/**/app.py", "cat app.py 'a\x00b'"])
+    async def test_uncheckable_paths_are_refused(self, reader: ShellAdapter, command: str) -> None:
+        assert "Access denied" in await reader.run(command)
 
-        assert check_ignore("grep -r hello src", project, SECRETS, max_entries=5) is not None
-        assert check_ignore("grep -r hello src", project, SECRETS, max_entries=100) is None
-
-    async def test_wildcard_with_more_matches_than_the_budget_is_refused(self, project: Path) -> None:
-        for i in range(10):
-            (project / "src" / f"module_{i}.py").write_text("print('hello')\n")
-
-        assert check_ignore("cat src/module_*", project, SECRETS, max_entries=5) is not None
-        assert check_ignore("cat src/module_*", project, SECRETS, max_entries=100) is None
-
-    async def test_wildcard_scan_counts_entries_that_do_not_match(self, project: Path) -> None:
-        for i in range(10):
-            (project / "src" / f"module_{i}.py").write_text("print('hello')\n")
-
-        assert check_ignore("cat src/nothing_*", project, SECRETS, max_entries=5) is not None
-        assert check_ignore("cat src/nothing_*", project, SECRETS, max_entries=100) is None
-
-    @pytest.mark.skipif(sys.platform == "win32", reason="directory permissions differ on Windows")
-    @pytest.mark.skipif(sys.platform != "win32" and os.geteuid() == 0, reason="root can list any directory")
-    async def test_wildcard_inside_a_directory_that_cannot_be_listed_is_refused(self, project: Path) -> None:
-        locked = project / "src" / "locked"
-        locked.mkdir()
-        locked.chmod(0)
-        adapter = ShellAdapter(LocalSandbox(project), readonly=True, ignore=SECRETS)
-        try:
-            result = await adapter.run("cat src/locked/*.py")
-        finally:
-            locked.chmod(0o755)
+    @pytest.mark.parametrize("command", ['cat "{project}/.en*"', 'diff -N "{project}/secret?" docs'])
+    async def test_absolute_wildcard_inside_the_workdir_is_checked(
+        self, project: Path, reader: ShellAdapter, command: str
+    ) -> None:
+        result = await reader.run(command.format(project=project.as_posix()))
 
         assert "Access denied" in result
 
-    async def test_recursive_wildcard_is_refused(self, project: Path) -> None:
-        # Its scan is not bounded by the number of matches, so it cannot be checked within the budget.
-        assert check_ignore("cat src/**/app.py", project, SECRETS) is not None
 
-    @pytest.mark.parametrize("command", ["cat {project}/.en*", "diff -N {project}/secret? docs"])
-    async def test_absolute_wildcard_inside_the_workdir_is_checked(self, project: Path, command: str) -> None:
-        adapter = ShellAdapter(LocalSandbox(project), readonly=True, ignore=SECRETS)
+@pytest.mark.parametrize(
+    "command",
+    ["grep -r hello src", "cat src/module_*", "cat src/nothing_*"],
+    ids=["walk", "wildcard-matches", "wildcard-non-matches"],
+)
+def test_ignore_scan_budget_counts_every_entry(project: Path, command: str) -> None:
+    for i in range(10):
+        (project / "src" / f"module_{i}.py").write_text("print('hello')\n")
+    patterns = ["**/.env", "*.key", "secrets/**"]
 
-        # Forward slashes: the shell would strip the unquoted backslashes of a Windows path.
-        result = await adapter.run(command.format(project=project.as_posix()))
-
-        assert "Access denied" in result
-
-    async def test_path_that_cannot_be_resolved_is_refused(self, project: Path) -> None:
-        assert check_ignore("cat app.py 'a\x00b'", project, SECRETS) is not None
+    denial = check_ignore(command, project, patterns, max_entries=5)
+    assert denial is not None
+    assert "more than 5 files" in denial
+    assert check_ignore(command, project, patterns, max_entries=100) is None
 
 
 @pytest.mark.asyncio
@@ -479,13 +465,13 @@ class TestShellAdapterAsync:
         sandbox = LocalSandbox(tmp_path)
         adapter = ShellAdapter(sandbox)
         result = await adapter.run("echo hi")
-        assert "hi" in result
+        assert result == "hi"
 
     async def test_run_includes_exit_code_on_failure(self, tmp_path: Path) -> None:
         sandbox = LocalSandbox(tmp_path)
         adapter = ShellAdapter(sandbox)
         result = await adapter.run("exit 7")
-        assert "exit code: 7" in result
+        assert result == "[exit code: 7]"
 
     async def test_run_keeps_undecodable_output_and_exit_code(self, tmp_path: Path) -> None:
         sandbox = LocalSandbox(tmp_path)
@@ -501,19 +487,27 @@ class TestShellAdapterWithFactory:
         factory = RecordingFactory(LocalSandbox(tmp_path))
         adapter = ShellAdapter(factory)
 
-        await adapter.run("echo a")
-        await adapter.run("echo b")
+        assert await adapter.run("echo a") == "a"
+        assert await adapter.run("echo b") == "b"
+        assert factory.contexts == [None, None]
 
-        assert len(factory.contexts) == 2
-
-    async def test_context_variables_forwarded_to_factory(self, tmp_path: Path) -> None:
+    async def test_context_variables_forwarded_to_factory(self, tmp_path: Path, context: Context) -> None:
         factory = RecordingFactory(LocalSandbox(tmp_path))
         adapter = ShellAdapter(factory)
-        ctx = Context(stream=MagicMock(), variables={"x": "value"})
+        context.variables["x"] = "value"
 
-        await adapter.run("echo a", context=ctx)
+        assert await adapter.run("echo a", context=context) == "a"
 
-        assert factory.contexts == [ctx]
+        [received] = factory.contexts
+        assert received is context
+        assert received.variables["x"] == "value"
+
+    async def test_denial_does_not_open_a_session(self, context: Context) -> None:
+        factory = RecordingFactory(RecordingSandbox())
+        adapter = ShellAdapter(factory, readonly=True)
+
+        assert "Command not allowed" in await adapter.run("touch new.txt", context=context)
+        assert not factory.contexts
 
 
 class TestShellAdapterWorkdir:
@@ -527,7 +521,7 @@ class TestShellAdapterWorkdir:
         assert adapter.workdir == PurePosixPath("/workspace")
 
     def test_workdir_aware_factory_is_reported(self) -> None:
-        factory = WorkdirDeclaringFactory(PurePosixPath("/home/agent"))
+        factory = WorkdirDeclaringFactory(RecordingSandbox())
 
         assert isinstance(factory, WorkdirAware)
         assert ShellAdapter(factory).workdir == PurePosixPath("/home/agent")

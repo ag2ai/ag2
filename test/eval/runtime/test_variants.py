@@ -46,12 +46,12 @@ async def test_runs_each_variant_and_ranks(tmp_path) -> None:
 
     assert board.axis == "config"
     assert set(board.results) == {"right", "wrong"}
-    assert len(board.results["right"].tasks) == 2  # repeats threaded through to each variant
-    assert board.results["right"].label == "caps-eval"  # label threaded through to each variant's run
+    for run in board.results.values():
+        assert len(run.tasks) == 2
+        assert run.label == "caps-eval"
 
     lb = board.leaderboard("final_answer_matches")
-    assert [row.variant for row in lb] == ["right", "wrong"]
-    assert lb[0].score == 1.0
+    assert [(row.variant, row.score) for row in lb] == [("right", 1.0), ("wrong", 0.0)]
     assert board.best("final_answer_matches") == "right"
     assert "ranked by final_answer_matches" in board.summary("final_answer_matches")
 
@@ -71,9 +71,7 @@ async def test_variants_are_agent_instances(tmp_path) -> None:
     )
 
     assert board.axis == "variant"  # default axis label
-    assert set(board.results) == {"a", "b"}
-    assert board.results["a"].pass_rate("got_reply") == 1.0
-    assert board.results["b"].pass_rate("got_reply") == 1.0
+    assert {name: run.pass_rate("got_reply") for name, run in board.results.items()} == {"a": 1.0, "b": 1.0}
 
 
 @pytest.mark.asyncio()
@@ -89,9 +87,8 @@ async def test_errored_variant_does_not_abort_the_sweep(tmp_path) -> None:
         store_dir=tmp_path,
     )
 
-    assert set(board.results) == {"ok", "broken"}
     assert board.best("got_reply") == "ok"
-    assert board.results["broken"].aggregates.errors == 1
+    assert {name: run.aggregates.errors for name, run in board.results.items()} == {"ok": 0, "broken": 1}
 
 
 @pytest.mark.asyncio()

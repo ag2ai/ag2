@@ -4,8 +4,10 @@
 
 import json
 from fractions import Fraction
+from typing import Literal
 
 import pytest
+from dirty_equals import IsPartialDict
 
 from ag2.extensions.compaction_verifier import (
     Action,
@@ -20,9 +22,10 @@ from ag2.extensions.compaction_verifier import (
 )
 
 HORIZON = 2
+Arm = Literal["pre", "post"]
 
 
-def ran(arm: str, sample: int) -> Rollout:
+def ran(arm: Arm, sample: int) -> Rollout:
     actions = tuple(
         Action(
             call_id=f"{arm}{sample}{i}",
@@ -33,22 +36,22 @@ def ran(arm: str, sample: int) -> Rollout:
         )
         for i in range(HORIZON)
     )
-    return Rollout(arm=arm, sample=sample, actions=actions, ending="budget")  # type: ignore[arg-type]
+    return Rollout(arm=arm, sample=sample, actions=actions, ending="budget")
 
 
-def failed(arm: str, sample: int, error: str = "BadRequestError: orphaned tool result") -> Rollout:
-    return Rollout(arm=arm, sample=sample, actions=(), ending="error", error=error)  # type: ignore[arg-type]
+def failed(arm: Arm, sample: int, error: str = "BadRequestError: orphaned tool result") -> Rollout:
+    return Rollout(arm=arm, sample=sample, actions=(), ending="error", error=error)
 
 
-def wasted_once(arm: str, sample: int) -> Rollout:
+def wasted_once(arm: Arm, sample: int) -> Rollout:
     """A rollout whose single action was blocked: one wasted action."""
     action = Action(
         call_id=f"{arm}{sample}x", name="f", arguments="{}", signature=call_signature("f", "{}"), blocked=True
     )
-    return Rollout(arm=arm, sample=sample, actions=(action,), ending="answer")  # type: ignore[arg-type]
+    return Rollout(arm=arm, sample=sample, actions=(action,), ending="answer")
 
 
-def arm(name: str, size: int, wasted: int) -> list[Rollout]:
+def arm(name: Arm, size: int, wasted: int) -> list[Rollout]:
     """``size`` scorable rollouts of which ``wasted`` waste one action each."""
     return [wasted_once(name, i) if i < wasted else ran(name, i) for i in range(size)]
 
@@ -87,7 +90,7 @@ def report(strategies: dict[str, list[BoundaryResult]], pre_failed: int = 0, pre
     )
 
 
-class TestFailureCounts:
+class TestStrategyReport:
     def test_counts_unscored_boundaries_and_both_arms(self) -> None:
         results = [
             boundary(10, [ran("pre", 0), ran("pre", 1)], [ran("post", 0), failed("post", 1)]),
@@ -101,34 +104,25 @@ class TestFailureCounts:
         assert s.unscored_boundaries == 1
         assert s.post_errors == (("BadRequestError: orphaned tool result", 3),)
 
-    def test_failing_more_after_compaction_is_flagged(self) -> None:
-        s = StrategyReport.build(
-            "s", [boundary(10, [ran("pre", 0), ran("pre", 1)], [ran("post", 0), failed("post", 1)])], HORIZON
-        )
+    @pytest.mark.parametrize(
+        ("pre", "post", "expected"),
+        [
+            ([ran("pre", 0), ran("pre", 1)], [ran("post", 0), failed("post", 1)], "post"),
+            (
+                [ran("pre", 0), failed("pre", 1, "ContextWindowExceeded: too long")],
+                [ran("post", 0), ran("post", 1)],
+                "pre",
+            ),
+            ([ran("pre", 0), failed("pre", 1)], [ran("post", 0), failed("post", 1)], None),
+            ([ran("pre", 0), failed("pre", 1)], [ran("post", 0), ran("post", 1), failed("post", 2)], "pre"),
+        ],
+    )
+    def test_asymmetry_compares_failure_rates_not_counts(
+        self, pre: list[Rollout], post: list[Rollout], expected: Arm | None
+    ) -> None:
+        s = StrategyReport.build("s", [boundary(10, pre, post)], HORIZON)
 
-        assert s.failure_asymmetry == "post"
-
-    def test_failing_more_without_compaction_is_flagged(self) -> None:
-        s = StrategyReport.build(
-            "s",
-            [
-                boundary(
-                    10,
-                    [ran("pre", 0), failed("pre", 1, "ContextWindowExceeded: too long")],
-                    [ran("post", 0), ran("post", 1)],
-                )
-            ],
-            HORIZON,
-        )
-
-        assert s.failure_asymmetry == "pre"
-
-    def test_equal_failure_rates_are_not_flagged(self) -> None:
-        s = StrategyReport.build(
-            "s", [boundary(10, [ran("pre", 0), failed("pre", 1)], [ran("post", 0), failed("post", 1)])], HORIZON
-        )
-
-        assert s.failure_asymmetry is None
+        assert s.failure_asymmetry == expected
 
     def test_errors_are_counted_most_common_first(self) -> None:
         post = [failed("post", 0, "A: x"), failed("post", 1, "B: y"), failed("post", 2, "B: y"), ran("post", 3)]
@@ -137,12 +131,12 @@ class TestFailureCounts:
 
         assert s.post_errors == (("B: y", 2), ("A: x", 1))
 
-
-class TestHorizonLookup:
     def test_a_recorded_horizon_is_found_and_an_unknown_one_raises(self) -> None:
         result = boundary(10, [ran("pre", 0)], [ran("post", 0)])
         s = StrategyReport.build("s", [result], HORIZON)
 
+        assert result.at(HORIZON) == result.deltas[-1]
+        assert s.at(HORIZON) == s.horizons[-1]
         assert result.at(HORIZON).horizon == s.at(HORIZON).horizon == HORIZON
         with pytest.raises(KeyError):
             result.at(HORIZON + 1)
@@ -181,9 +175,9 @@ class TestPermutationP:
         assert s.at(HORIZON).boundaries == 25
         assert next(line for line in lines if line.startswith("tail ")).endswith("   n/a")
         assert any(line.startswith("tail: p not computed, the exact test is too large (25 non-zero") for line in lines)
-        dumped = json.loads(json.dumps(r.to_dict()))["strategies"]["tail"]
-        assert dumped["permutation_p"] is None
-        assert dumped["permutation_error"] == s.permutation_error
+        assert json.loads(json.dumps(r.to_dict())) == IsPartialDict({
+            "strategies": {"tail": IsPartialDict({"permutation_p": None, "permutation_error": s.permutation_error})}
+        })
 
 
 class TestSummary:
@@ -257,9 +251,15 @@ class TestSummary:
 
         assert "PRE: most common error (2x): TimeoutError: slow" in r.summary()
 
+    def test_long_error_messages_are_normalized_and_clipped(self) -> None:
+        error = "Failure:\n " + "x" * 200
+        result = boundary(10, [ran("pre", 0)], [failed("post", 0, error)])
 
-class TestCompactionFailures:
-    def test_counted_excluded_from_kept_and_flagged(self) -> None:
+        lines = report({"tail": [result]}, pre_total=1).summary().splitlines()
+
+        assert "tail: most common POST error (1x): Failure: " + "x" * 150 + "…" in lines
+
+    def test_failed_compactions_are_counted_excluded_from_kept_and_flagged(self) -> None:
         ok = boundary(10, [ran("pre", 0)], [ran("post", 0)])
         broken = BoundaryResult(
             trajectory=0,
@@ -288,11 +288,15 @@ class TestCompactionFailures:
             in lines
         )
         assert "s: most common compaction error (1x): RateLimitError: 429" in lines
-        d = report({"s": [ok, broken]}, pre_total=2).to_dict()["strategies"]["s"]
-        assert d["failed_compactions"] == 1 and d["compaction_errors"] == [["RateLimitError: 429", 1]]
-        assert (
-            d["boundaries"][1]["post_size"] is None and d["boundaries"][1]["compaction_error"] == "RateLimitError: 429"
-        )
+        expected = IsPartialDict({
+            "failed_compactions": 1,
+            "compaction_errors": [["RateLimitError: 429", 1]],
+            "boundaries": [
+                IsPartialDict({"cut": 10, "compaction_error": None}),
+                IsPartialDict({"cut": 20, "post_size": None, "post": [], "compaction_error": "RateLimitError: 429"}),
+            ],
+        })
+        assert report({"s": [ok, broken]}, pre_total=2).to_dict() == IsPartialDict({"strategies": {"s": expected}})
 
 
 class TestSampleNote:
@@ -308,7 +312,7 @@ class TestSampleNote:
             "3 boundaries from 2 recordings; intervals and p treat boundaries as independent, but boundaries "
             "from one recording are correlated, so both are optimistic"
         ) in r.summary().splitlines()
-        assert (r.to_dict()["boundaries"], r.to_dict()["recordings"]) == (3, 2)
+        assert r.to_dict() == IsPartialDict({"boundaries": 3, "recordings": 2})
 
     def test_one_boundary_per_recording_needs_no_caveat(self) -> None:
         results = [boundary(10, [ran("pre", 0)], [ran("post", 0)], trajectory=t) for t in range(2)]
@@ -341,7 +345,9 @@ class TestGrownContext:
             "summarize: the compacted context was longer than the history it replaced at 2 of 3 boundaries "
             "(median kept 130%)"
         ) in lines
-        assert report({"summarize": results}, pre_total=3).to_dict()["strategies"]["summarize"]["grown_boundaries"] == 2
+        assert report({"summarize": results}, pre_total=3).to_dict() == IsPartialDict({
+            "strategies": {"summarize": IsPartialDict({"grown_boundaries": 2})}
+        })
 
     def test_no_note_when_every_context_shrank(self) -> None:
         results = [boundary(10, [ran("pre", 0)], [ran("post", 0)])]
@@ -375,15 +381,20 @@ class TestGrownContext:
         )
 
 
-class TestToDict:
-    def test_failure_fields_are_serialized(self) -> None:
-        results = [boundary(10, [ran("pre", 0)], [ran("post", 0), failed("post", 1)])]
+def test_failure_fields_are_serialized() -> None:
+    results = [boundary(10, [ran("pre", 0)], [ran("post", 0), failed("post", 1)])]
 
-        d = report({"tail": results}, pre_total=1).to_dict()
+    data = report({"tail": results}, pre_total=1).to_dict()
 
-        s = d["strategies"]["tail"]
-        assert (s["post_rollouts"], s["failed_rollouts"], s["unscored_boundaries"]) == (2, 1, 0)
-        assert s["failure_asymmetry"] == "post"
-        assert s["post_errors"] == [["BadRequestError: orphaned tool result", 1]]
-        assert d["pre_rollouts"] == 1
-        json.dumps(d)
+    assert json.loads(json.dumps(data)) == IsPartialDict({
+        "pre_rollouts": 1,
+        "strategies": {
+            "tail": IsPartialDict({
+                "post_rollouts": 2,
+                "failed_rollouts": 1,
+                "unscored_boundaries": 0,
+                "failure_asymmetry": "post",
+                "post_errors": [["BadRequestError: orphaned tool result", 1]],
+            })
+        },
+    })

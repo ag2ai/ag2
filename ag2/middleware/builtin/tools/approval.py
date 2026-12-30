@@ -2,9 +2,11 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+
 from ag2.annotations import Context
 from ag2.events import ToolApprovalRequest, ToolCallEvent, ToolResultEvent
-from ag2.middleware.base import ToolExecution, ToolMiddleware, ToolResultType
+from ag2.middleware.base import ToolExecution, ToolResultType
 from ag2.middleware.describe import MiddlewareDescription
 
 _DEFAULT_MESSAGE = (
@@ -64,8 +66,13 @@ class ApprovalRequired:
         # Asked as a request that names the call, so a transport putting the
         # question to a remote human can render it as the approval it is. To
         # everything in between it is an ordinary human-input request.
+        # Rendering a question must not populate the execution cache: later
+        # middleware may still replace raw JSON before it is first decoded.
+        arguments = event.arguments
+        if event.outer_call_id is not None and event._serialized_arguments is not None:
+            arguments = json.dumps(event.serialized_arguments, default=str)
         request = ToolApprovalRequest(
-            self._prompt.format(tool_name=event.name, tool_arguments=event.arguments),
+            self._prompt.format(tool_name=event.name, tool_arguments=arguments),
             tool_call_id=event.id,
             timeout=self._timeout,
         )
@@ -87,7 +94,7 @@ def approval_required(
     *,
     timeout: float | None = None,
     allow_always: bool = True,
-) -> ToolMiddleware:
+) -> ApprovalRequired:
     """Tool middleware that requests human approval before executing a tool call.
 
     Args:

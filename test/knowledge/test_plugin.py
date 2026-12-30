@@ -45,7 +45,7 @@ from ag2.knowledge import (
     SqliteKnowledgeStore,
 )
 from ag2.middleware import BaseMiddleware, Middleware, ToolExecution, ToolResultType, approval_required
-from ag2.testing import TestConfig, TrackingConfig
+from ag2.testing import Gate, TestConfig, TrackingConfig
 from ag2.tools.schemas import ToolSchema
 from ag2.tools.types import Tool
 from test._helpers import ScriptedHuman
@@ -512,13 +512,11 @@ async def test_invocation_plugin_is_scoped_to_its_turn(entry: str) -> None:
 class SlowBootstrap:
     def __init__(self) -> None:
         self.calls = 0
-        self.entered = asyncio.Event()
-        self.release = asyncio.Event()
+        self.gate = Gate()
 
     async def bootstrap(self, store: KnowledgeStore, actor_name: str) -> None:
         self.calls += 1
-        self.entered.set()
-        await self.release.wait()
+        await self.gate.pause()
         await store.write("/custom", actor_name)
 
 
@@ -545,13 +543,13 @@ async def test_concurrent_calls_wait_for_custom_bootstrap_before_schema_resoluti
         plugins=[KnowledgePlugin(configured, bootstrap=bootstrap)],
     )
     assert await store.list("/") == []
-    first = asyncio.create_task(agent.ask("first", stream=MemoryStream(), dependencies=dependencies))
-    await bootstrap.entered.wait()
-    second = asyncio.create_task(agent.ask("second", stream=MemoryStream(), dependencies=dependencies))
-    await asyncio.sleep(0)
-    assert not first.done() and not second.done()
-    bootstrap.release.set()
-    await asyncio.gather(first, second)
+    async with asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(agent.ask("first", stream=MemoryStream(), dependencies=dependencies))
+        await bootstrap.gate.wait_until_running()
+        second = tasks.create_task(agent.ask("second", stream=MemoryStream(), dependencies=dependencies))
+        await asyncio.sleep(0)  # Let the second ask contend for the store before bootstrap finishes.
+        assert not first.done() and not second.done()
+        bootstrap.gate.release()
     await agent.ask("third", dependencies=dependencies)
     assert bootstrap.calls == 1
 

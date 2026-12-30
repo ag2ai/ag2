@@ -35,9 +35,10 @@ async def test_with_max_uses(context: Context) -> None:
 
 
 @pytest.mark.asyncio
-async def test_with_user_location(context: Context) -> None:
+@pytest.mark.parametrize("region", [None, "England"])
+async def test_with_user_location(context: Context, region: str | None) -> None:
     tool = WebSearchTool(
-        user_location=UserLocation(city="London", country="GB", timezone="Europe/London"),
+        user_location=UserLocation(city="London", region=region, country="GB", timezone="Europe/London"),
     )
 
     [schema] = await tool.schemas(context)
@@ -48,6 +49,7 @@ async def test_with_user_location(context: Context) -> None:
         "user_location": {
             "type": "approximate",
             "city": "London",
+            **({"region": region} if region else {}),
             "country": "GB",
             "timezone": "Europe/London",
         },
@@ -81,13 +83,19 @@ async def test_with_blocked_domains(context: Context) -> None:
 
 
 @pytest.mark.asyncio
-async def test_dynamic_version(context: Context) -> None:
-    tool = WebSearchTool(version="web_search_20260209")
+@pytest.mark.parametrize(
+    "tool, version",
+    [
+        (WebSearchTool(version="web_search_20260209"), "web_search_20260209"),
+        (WebSearchTool(version="web_search_20260318"), "web_search_20260318"),
+    ],
+)
+async def test_dynamic_version(context: Context, tool: WebSearchTool, version: str) -> None:
 
     [schema] = await tool.schemas(context)
 
     assert tool_to_api(schema) == {
-        "type": "web_search_20260209",
+        "type": version,
         "name": "web_search",
     }
 

@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import JsonValue
 
-from ag2.events import BaseEvent, DataInput, Input, TextInput, ToolCallEvent, ToolResultEvent
+from ag2.events import BaseEvent, DataInput, Input, TextInput, ToolCallEvent, ToolResultEvent, is_nested_tool_event
 
 from ..channel import (
     ChannelManifest,
@@ -615,6 +615,8 @@ def _resolve_routing(
     calls: list[ToolCallEvent] = []
     results_by_parent: dict[str, ToolResultEvent] = {}
     for ev in events:
+        if is_nested_tool_event(ev):
+            continue
         if isinstance(ev, ToolCallEvent):
             calls.append(ev)
         elif isinstance(ev, ToolResultEvent):

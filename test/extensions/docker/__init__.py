@@ -4,4 +4,4 @@
 
 import pytest
 
-docker = pytest.importorskip("docker")
+pytest.importorskip("docker")

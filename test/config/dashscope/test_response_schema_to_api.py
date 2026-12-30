@@ -2,20 +2,37 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 from dataclasses import dataclass
-from typing import Annotated
+from typing import Annotated, TypeVar
 
 import pytest
 from dirty_equals import IsPartialDict
 from pydantic import BaseModel, Field
 
+from ag2 import Agent
 from ag2.config.dashscope.mappers import response_proto_to_format
-from ag2.response import ResponseSchema
-from ag2.response.schema import RawSchema
+from ag2.response import PromptedSchema, ResponseProto, ResponseSchema
+from test.config.dashscope._helpers import payload, serve
+
+T = TypeVar("T")
 
 
-def _embedded_data_schema(inner: dict) -> dict:  # type: ignore[type-arg]
-    """JSON schema for a primitive/union wrapped in ``{\"data\": ...}`` (default ``embed=True``)."""
+@dataclass
+class User:
+    """The structured response."""
+
+    name: str
+    age: int
+
+
+class Item(BaseModel):
+    name: str
+    price: float
+    quantity: Annotated[int, Field(ge=0, le=100)]
+
+
+def _embedded_data_schema(inner: dict[str, object]) -> dict[str, object]:
     return {
         "properties": {
             "data": {
@@ -25,190 +42,138 @@ def _embedded_data_schema(inner: dict) -> dict:  # type: ignore[type-arg]
             }
         },
         "required": ["data"],
+        "title": "ResponseSchema",
         "type": "object",
     }
+
+
+async def _check_native_schema(
+    schema: ResponseProto[T], raw: str, expected: T, expected_schema: dict[str, object]
+) -> None:
+    async with serve(payload(raw)) as server:
+        agent = Agent("extract", config=server.config(), response_schema=schema)
+        reply = await agent.ask("Extract")
+
+    assert await reply.content() == expected
+    assert server.requests == [
+        {
+            "model": "qwen-vl-max",
+            "input": {"messages": [{"role": "user", "content": "Extract"}]},
+            "parameters": {
+                "result_format": "message",
+                "response_format": {"type": "json_schema", "json_schema": expected_schema},
+            },
+        }
+    ]
+
+
+@pytest.mark.asyncio
+class TestNativeSchema:
+    @pytest.mark.parametrize(
+        ("type_", "name", "kind", "value"),
+        [
+            pytest.param(int, "IntSchema", "integer", 7, id="int"),
+            pytest.param(float, "FloatSchema", "number", 2.5, id="float"),
+            pytest.param(bool, "BoolSchema", "boolean", True, id="bool"),
+        ],
+    )
+    async def test_embedded_primitive(
+        self, type_: type[int | float | bool], name: str, kind: str, value: int | float | bool
+    ) -> None:
+        await _check_native_schema(
+            ResponseSchema(type_, name=name, description="A measurement"),
+            json.dumps({"data": value}),
+            value,
+            {"schema": _embedded_data_schema({"type": kind}), "name": name, "description": "A measurement"},
+        )
+
+    async def test_embedded_union(self) -> None:
+        await _check_native_schema(
+            ResponseSchema(int | str, name="IntOrStr", description="An integer or a string"),
+            '{"data": "code"}',
+            "code",
+            {
+                "name": "IntOrStr",
+                "description": "An integer or a string",
+                "schema": _embedded_data_schema({"anyOf": [{"type": "integer"}, {"type": "string"}]}),
+            },
+        )
+
+    @pytest.mark.parametrize("description", [None, "Custom description"])
+    async def test_dataclass_description(self, description: str | None) -> None:
+        await _check_native_schema(
+            ResponseSchema(User, description=description),
+            '{"name": "Sam", "age": 31}',
+            User(name="Sam", age=31),
+            {
+                "name": "User",
+                "description": description or "The structured response.",
+                "schema": IsPartialDict({
+                    "type": "object",
+                    "properties": {
+                        "name": {"title": "Name", "type": "string"},
+                        "age": {"title": "Age", "type": "integer"},
+                    },
+                    "required": ["name", "age"],
+                }),
+            },
+        )
+
+    async def test_model_preserves_constraints_without_adding_a_description(self) -> None:
+        await _check_native_schema(
+            ResponseSchema(Item),
+            '{"name": "Apple", "price": 1.5, "quantity": 2}',
+            Item(name="Apple", price=1.5, quantity=2),
+            {
+                "name": "Item",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"title": "Name", "type": "string"},
+                        "price": {"title": "Price", "type": "number"},
+                        "quantity": {"title": "Quantity", "type": "integer", "minimum": 0, "maximum": 100},
+                    },
+                    "required": ["name", "price", "quantity"],
+                },
+            },
+        )
+
+
+@pytest.mark.asyncio
+async def test_prompted_schema_appends_instructions_instead_of_response_format() -> None:
+    schema = PromptedSchema(int)
+    async with serve(payload('{"data": 3}')) as server:
+        agent = Agent("extract", config=server.config(), prompt="Be precise.", response_schema=schema)
+        reply = await agent.ask("Count")
+
+    assert await reply.content() == 3
+    assert server.requests == [
+        {
+            "model": "qwen-vl-max",
+            "input": {
+                "messages": [
+                    {"role": "system", "content": "Be precise."},
+                    {"role": "system", "content": schema.system_prompt},
+                    {"role": "user", "content": "Count"},
+                ]
+            },
+            "parameters": {"result_format": "message"},
+        }
+    ]
 
 
 def test_response_proto_to_format_none_returns_none() -> None:
     assert response_proto_to_format(None) is None
 
 
-@pytest.mark.parametrize(
-    ("type_", "name", "expected_inner_schema"),
-    [
-        pytest.param(int, "IntSchema", {"type": "integer"}, id="int"),
-        pytest.param(float, "FloatSchema", {"type": "number"}, id="float"),
-        pytest.param(bool, "BoolSchema", {"type": "boolean"}, id="bool"),
-    ],
-)
-def test_primitive_schemas_primitive_type(
-    type_: type,
-    name: str,
-    expected_inner_schema: dict,  # type: ignore[type-arg]
-) -> None:
-    schema = ResponseSchema(type_, name=name)
-
-    result = response_proto_to_format(schema)
-
-    assert result == {
-        "type": "json_schema",
-        "json_schema": IsPartialDict({
-            "schema": IsPartialDict({
-                **_embedded_data_schema(expected_inner_schema),
-                "title": "ResponseSchema",
-            }),
-            "name": name,
-            "description": type_.__doc__,
-        }),
-    }
-
-
-class TestDataclassSchemas:
-    def test_simple_dataclass(self) -> None:
-        @dataclass
-        class User:
-            name: str
-            age: int
-
-        schema = ResponseSchema(User)
-
-        result = response_proto_to_format(schema)
-
-        assert result == {
-            "type": "json_schema",
-            "json_schema": IsPartialDict({
-                "name": "User",
-                "schema": IsPartialDict({
-                    "type": "object",
-                    "properties": IsPartialDict({
-                        "name": IsPartialDict({"type": "string"}),
-                        "age": IsPartialDict({"type": "integer"}),
-                    }),
-                }),
-            }),
-        }
-
-    def test_dataclass_with_description(self) -> None:
-        @dataclass
-        class Response:
-            """The structured response."""
-
-            value: int
-
-        schema = ResponseSchema(Response, description="Custom desc")
-
-        result = response_proto_to_format(schema)
-
-        assert result == {
-            "type": "json_schema",
-            "json_schema": IsPartialDict({"description": "Custom desc"}),
-        }
-
-
-class TestPydanticModelSchemas:
-    def test_simple_model(self) -> None:
-        class Item(BaseModel):
-            name: str
-            price: float
-
-        schema = ResponseSchema(Item)
-
-        result = response_proto_to_format(schema)
-
-        assert result == {
-            "type": "json_schema",
-            "json_schema": IsPartialDict({
-                "name": "Item",
-                "schema": IsPartialDict({
-                    "type": "object",
-                    "properties": IsPartialDict({
-                        "name": IsPartialDict({"type": "string"}),
-                        "price": IsPartialDict({"type": "number"}),
-                    }),
-                }),
-            }),
-        }
-
-    def test_model_with_field_constraints(self) -> None:
-        class Bounded(BaseModel):
-            value: Annotated[int, Field(ge=0, le=100)]
-
-        schema = ResponseSchema(Bounded)
-
-        result = response_proto_to_format(schema)
-
-        assert result == {
-            "type": "json_schema",
-            "json_schema": IsPartialDict({
-                "schema": IsPartialDict({
-                    "properties": IsPartialDict({
-                        "value": IsPartialDict({"minimum": 0, "maximum": 100}),
-                    }),
-                }),
-            }),
-        }
-
-
-def test_union_schemas_union_type() -> None:
-    schema = ResponseSchema(int | str, name="IntOrStr")
-
-    result = response_proto_to_format(schema)
-
-    assert result == {
-        "type": "json_schema",
-        "json_schema": IsPartialDict({
-            "name": "IntOrStr",
-            "schema": IsPartialDict({
-                **_embedded_data_schema(
-                    {
-                        "anyOf": [
-                            {"type": "integer"},
-                            {"type": "string"},
-                        ],
-                    },
-                ),
-                "title": "ResponseSchema",
-            }),
-        }),
-    }
-
-
-class TestDescriptionHandling:
-    def test_no_description_omitted(self) -> None:
-        class Simple(BaseModel):
-            x: int
-
-        schema = ResponseSchema(Simple, name="NoDesc")
-
-        result = response_proto_to_format(schema)
-
-        assert result is not None
-        assert "description" not in result["json_schema"]
-
-    def test_description_included(self) -> None:
-        schema = ResponseSchema(int, name="WithDesc", description="An integer value")
-
-        result = response_proto_to_format(schema)
-
-        assert result == {
-            "type": "json_schema",
-            "json_schema": IsPartialDict({
-                "name": "WithDesc",
-                "description": "An integer value",
-            }),
-        }
-
-
 def test_raw_schema_from_schema_maps_correctly() -> None:
-    raw = RawSchema(
+    raw = ResponseSchema.from_schema(
         {"type": "object", "properties": {"x": {"type": "integer"}}},
         name="Custom",
         description="A custom schema",
     )
 
-    result = response_proto_to_format(raw)
-
-    assert result == {
+    assert response_proto_to_format(raw) == {
         "type": "json_schema",
         "json_schema": {
             "schema": {"type": "object", "properties": {"x": {"type": "integer"}}},

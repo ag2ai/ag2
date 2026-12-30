@@ -3,11 +3,11 @@ title: "Persistence & tracking"
 sidebarTitle: "Persistence"
 ---
 
-Every run is saved to disk. That's what turns "run an eval once" into "track an agent over its lifetime" — comparing each version against its past selves to confirm improvements and catch regressions before they ship.
+Saving runs to disk is what turns "run an eval once" into "track an agent over its lifetime" — comparing each version against its past selves to confirm improvements and catch regressions before they ship.
 
 ## The schema-0.2 JSON
 
-Every `run_agent()` writes a JSON file to `store_dir/<run_id>.json` before returning. The file is the run's permanent record — comparable across days, releases, and pull requests. Shape:
+When you pass `#!python store_dir` to `#!python run_agent()`, it writes a JSON file to `store_dir/<run_id>.json` before returning. Omit `#!python store_dir` to keep the result in memory, then call `#!python result.save("runs/my-run.json")` if you want to persist it later. The file is the run's permanent record — comparable across days, releases, and pull requests. Shape:
 
 ```json
 {

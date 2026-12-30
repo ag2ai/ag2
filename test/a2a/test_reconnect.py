@@ -5,7 +5,6 @@
 import json
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any
 
 import httpx
 import pytest
@@ -256,7 +255,7 @@ def _client(
     server: _ScriptedServer,
     *,
     max_reconnects: int = 3,
-    tools: Sequence[Callable[..., Any]] = (),
+    tools: Sequence[Callable[[], str]] = (),
     middleware: Sequence[MiddlewareFactory] = (),
 ) -> Agent:
     """Agent whose A2A transport is ``server``, with backoff disabled.

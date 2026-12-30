@@ -863,7 +863,9 @@ class ClientInterrupter:
             id=event.id,
             reason=INPUT_REQUIRED_REASON if approval is None else TOOL_CALL_REASON,
             message=event.content,
-            tool_call_id=None if approval is None else approval.tool_call_id,
+            # Nested calls have no TOOL_CALL_START on the client. Resume is
+            # correlated by the interrupt id, not by a fabricated tool frame.
+            tool_call_id=approval.tool_call_id if approval and approval.outer_call_id is None else None,
             response_schema=ANSWER_SCHEMA if approval is None else approval_schema(approval.choices),
             expires_at=self._turns.deadline(event.timeout, since=since).isoformat(),
             metadata={AG2_METADATA_KEY: {PROOF_KEY: issue_proof()}},

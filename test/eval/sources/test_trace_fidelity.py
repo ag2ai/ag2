@@ -6,11 +6,14 @@
 Trace captured from the in-memory event stream, on what scorers actually read.
 
 Runs a real (mocked-LLM) agent with ``TelemetryMiddleware`` while capturing
-both the live event stream (``EventCapture`` — the runner's substrate) and the
+both the live event stream (via a public observer) and the
 emitted spans. The two Traces are compared on scorer-relevant projections, so
 a divergence between what telemetry emits and what scorers expect surfaces here
 rather than silently scoring a replayed trace incorrectly.
 """
+
+from collections.abc import Sequence
+from copy import copy
 
 import pytest
 from dirty_equals import HasAttributes, IsInstance, IsJson, IsStr
@@ -21,29 +24,49 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from ag2 import Agent
-from ag2.eval import readable_spans_to_trace
-from ag2.eval.runtime._capture import EventCapture
-from ag2.eval.scorers import no_tool_errors, tool_called
+from ag2 import Agent, Context
+from ag2.eval import (
+    Feedback,
+    InMemoryTraceSource,
+    Scorer,
+    TaskResult,
+    TraceRef,
+    evaluate_traces,
+    readable_spans_to_trace,
+    run_agent,
+    scorer,
+)
+from ag2.eval.scorers import failure_attribution, no_subagent_failures, no_tool_errors, tool_called
 from ag2.eval.trace import TokenUsage, Trace
 from ag2.events import (
+    BaseEvent,
     ModelMessage,
     ModelResponse,
     TextInput,
     ToolCallEvent,
+    ToolCallsEvent,
     ToolErrorEvent,
+    ToolResult,
     ToolResultEvent,
     Usage,
     UsageEvent,
 )
+from ag2.middleware import AgentTurn, BaseMiddleware, LLMCall
 from ag2.middleware.builtin.telemetry import TelemetryMiddleware
-from ag2.testing import TestConfig
+from ag2.observers import observer
+from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import tool
 from ag2.usage import UsageReport
 
 
-def _live_trace(capture: EventCapture) -> Trace:
-    return Trace(events=capture.events, exception=None, duration_ms=0)
+async def _live_trace(agent: Agent, prompt: str) -> Trace:
+    events: list[BaseEvent] = []
+
+    async def record(event: BaseEvent) -> None:
+        events.append(event)
+
+    await agent.ask(prompt, observers=[observer(callback=record, sync_to_thread=False)])
+    return Trace(events=events, exception=None, duration_ms=0)
 
 
 @pytest.mark.asyncio
@@ -87,6 +110,283 @@ def otel_provider() -> tuple[InMemorySpanExporter, TracerProvider]:
     return exporter, provider
 
 
+async def _run_and_replay(
+    lead: Agent, exporter: InMemorySpanExporter, *scorers: Scorer
+) -> tuple[TaskResult, TaskResult]:
+    run = await run_agent("Go", agent=lead, scorers=scorers, span_processors=[SimpleSpanProcessor(exporter)])
+    trace = readable_spans_to_trace(exporter.get_finished_spans())
+    source = InMemoryTraceSource([(TraceRef("replay"), trace)])
+    replay = await evaluate_traces(source, scorers=scorers, store_dir=None)
+    [live_task] = run.tasks
+    [replayed_task] = replay.tasks
+    return live_task, replayed_task
+
+
+@scorer
+def answer_text(outputs: dict[str, str]) -> str:
+    return outputs.get("body", "(absent)")
+
+
+@tool
+def cache(repeat: int = 1) -> ToolResult:
+    return ToolResult("cached answer" * repeat, final=True)
+
+
+@tool
+def unavailable() -> str:
+    raise RuntimeError("offline")
+
+
+@tool
+def audit() -> str:
+    return "logged"
+
+
+@observer(ModelResponse)
+async def audit_reply(event: ModelResponse, ctx: Context) -> None:
+    await ctx.send(ToolCallEvent("audit"))
+
+
+@pytest.mark.asyncio
+async def test_observer_tool_does_not_replace_the_model_answer(otel_provider) -> None:
+    exporter, _ = otel_provider
+    agent = Agent("lead", config=TestConfig("done"), tools=[audit], observers=[audit_reply])
+    for task in await _run_and_replay(agent, exporter, tool_called("audit"), answer_text):
+        called, answer = task.feedback
+        assert (called.score, answer.value) == (True, "done")
+
+
+class CopyResponse(BaseMiddleware):
+    async def on_llm_call(self, call_next: LLMCall, events: Sequence[BaseEvent], context: Context) -> ModelResponse:
+        return copy(await call_next(events, context))
+
+
+class DropAnswer(BaseMiddleware):
+    async def on_turn(self, call_next: AgentTurn, event: BaseEvent, context: Context) -> ModelResponse:
+        response = await call_next(event, context)
+        return ModelResponse(None, response_force=response.response_force)
+
+
+class RejectTurn(BaseMiddleware):
+    async def on_turn(self, call_next: AgentTurn, event: BaseEvent, context: Context) -> ModelResponse:
+        await call_next(event, context)
+        raise RuntimeError("rejected by middleware")
+
+
+class Fallback(BaseMiddleware):
+    async def on_turn(self, call_next: AgentTurn, event: BaseEvent, context: Context) -> ModelResponse:
+        try:
+            return await call_next(event, context)
+        except RuntimeError:
+            return ModelResponse(ModelMessage("cached"))
+
+
+@pytest.mark.asyncio
+class TestDelegationReplay:
+    async def test_outer_middleware_recovery_survives_replay(self, otel_provider) -> None:
+        exporter, _ = otel_provider
+        worker = Agent("worker", config=TestConfig(RuntimeError("429")))
+        lead = Agent(
+            "lead",
+            tools=[worker.as_tool(description="Research")],
+            config=TestConfig(ToolCallEvent("task_worker", arguments='{"objective":"go"}'), RuntimeError("offline")),
+            middleware=[Fallback],
+        )
+        for task in await _run_and_replay(lead, exporter, no_subagent_failures(), failure_attribution(), answer_text):
+            workers, failure, answer = task.feedback
+            assert (workers.score, failure.value, answer.value) == (False, "none", "cached")
+
+    @pytest.mark.parametrize("delegate", [False, True])
+    async def test_middleware_can_discard_a_final_tool_answer(self, otel_provider, delegate: bool) -> None:
+        exporter, _ = otel_provider
+        worker = Agent("worker", config=TestConfig(RuntimeError("429")))
+        call = (
+            ToolCallEvent("task_worker", arguments='{"objective":"go"}') if delegate else ToolCallEvent("unavailable")
+        )
+        lead = Agent(
+            "lead",
+            tools=[worker.as_tool(description="Research"), unavailable, cache],
+            config=TestConfig(call, ToolCallEvent("cache"), raise_tool_errors=delegate),
+            middleware=[DropAnswer],
+        )
+        for task in await _run_and_replay(lead, exporter, failure_attribution(), answer_text):
+            failure, answer = task.feedback
+            assert failure.value == ("subagent_failure" if delegate else "tool_failure")
+            assert answer.value == "(absent)"
+
+    @pytest.mark.parametrize("capture", [False, True])
+    @pytest.mark.parametrize("recover", [False, True])
+    async def test_failure_survives_missing_or_truncated_content(
+        self, otel_provider, capture: bool, recover: bool
+    ) -> None:
+        exporter, provider = otel_provider
+        worker = Agent("worker", config=TestConfig(RuntimeError("quota exhausted")))
+        lead = Agent(
+            "lead",
+            tools=[worker.as_tool(description="Research"), cache],
+            config=TestConfig(
+                ToolCallEvent("task_worker", arguments='{"objective":"go"}'),
+                ToolCallEvent("cache") if recover else ModelResponse(None),
+            ),
+            middleware=[
+                TelemetryMiddleware(tracer_provider=provider, capture_content=capture, max_tool_result_chars=20)
+            ],
+        )
+        await lead.ask("Go")
+        spans = exporter.get_finished_spans()
+        trace = readable_spans_to_trace(spans)
+        [result] = trace.events_of(ToolResultEvent, name="task_worker")
+        part = TextInput("Sub-ta...[truncated]", metadata={"truncated": True}) if capture else TextInput("")
+        assert result.result == ToolResult(
+            part, metadata={"ag2.subagent.name": "worker", "ag2.subagent.status": "failed"}
+        )
+        if not capture:
+            assert all("cached answer" not in span.to_json() for span in spans)
+        source = InMemoryTraceSource([(TraceRef("replay"), trace)])
+        run = await evaluate_traces(
+            source, scorers=[no_subagent_failures(), failure_attribution(), answer_text], store_dir=None
+        )
+        [task] = run.tasks
+        workers, failure, answer = task.feedback
+        assert answer.value == ("cached answer" if capture and recover else "(absent)")
+        assert workers.score is False
+        assert failure.value == ("none" if recover else "subagent_failure")
+
+    @pytest.mark.parametrize("answer", ["", "x" * 9000], ids=["empty", "incomplete"])
+    async def test_model_answer_is_not_a_final_tool_result(self, otel_provider, answer: str) -> None:
+        exporter, _ = otel_provider
+        response = ModelResponse(ModelMessage(answer), response_force=True, finish_reason="incomplete")
+        lead = Agent("lead", config=TestConfig(response))
+        for task in await _run_and_replay(lead, exporter, answer_text):
+            [feedback] = task.feedback
+            assert feedback.value == answer
+
+    async def test_final_tool_answer_stays_capped_in_live_and_replayed_outputs(self, otel_provider) -> None:
+        exporter, _ = otel_provider
+        lead = Agent("lead", tools=[cache], config=TestConfig(ToolCallEvent("cache", arguments='{"repeat":1000}')))
+        for task in await _run_and_replay(lead, exporter, answer_text):
+            [feedback] = task.feedback
+            assert feedback.value == IsStr(regex=r".*\.\.\.\[truncated\]$", min_length=8192, max_length=8192)
+
+    @pytest.mark.parametrize("recover", [False, True])
+    async def test_outer_turn_decides_outcome_with_stacked_telemetry(self, otel_provider, recover: bool) -> None:
+        exporter, provider = otel_provider
+        lead = Agent(
+            "lead",
+            config=TestConfig(RuntimeError("offline") if recover else "draft"),
+            middleware=[TelemetryMiddleware(tracer_provider=provider), Fallback if recover else RejectTurn],
+        )
+        for task in await _run_and_replay(lead, exporter, failure_attribution(), answer_text):
+            failure, answer = task.feedback
+            assert failure.value == ("none" if recover else "crash")
+            if recover:
+                assert answer.value == "cached"
+
+    @pytest.mark.parametrize("use_runner", [False, True])
+    async def test_two_recordings_of_one_turn_do_not_hide_the_failure(self, otel_provider, use_runner: bool) -> None:
+        exporter, provider = otel_provider
+        worker = Agent("worker", config=TestConfig(RuntimeError("429")))
+        lead = Agent(
+            "lead",
+            tools=[worker.as_tool(description="Research")],
+            config=TestConfig(ToolCallEvent("task_worker", arguments='{"objective":"go"}'), ModelResponse(None)),
+            middleware=[TelemetryMiddleware(tracer_provider=provider)],
+        )
+        scorers = [no_subagent_failures(), failure_attribution()]
+        tasks: tuple[TaskResult, ...]
+        if use_runner:
+            tasks = await _run_and_replay(lead, exporter, *scorers)
+        else:
+            await lead.ask("Go", middleware=[TelemetryMiddleware(tracer_provider=provider)])
+            trace = readable_spans_to_trace(exporter.get_finished_spans())
+            source = InMemoryTraceSource([(TraceRef("replay"), trace)])
+            tasks = (await evaluate_traces(source, scorers=scorers, store_dir=None)).tasks
+        for task in tasks:
+            workers, failure = task.feedback
+            assert (workers.score, failure.value) == (False, "subagent_failure")
+
+    @pytest.mark.parametrize(
+        ("calls", "nested", "reply"), [(1, False, "ready"), (2, False, "updated"), (2, True, "updated")]
+    )
+    async def test_worker_export_grades_its_own_reply_and_direct_delegations(
+        self, otel_provider, calls: int, nested: bool, reply: str
+    ) -> None:
+        exporter, provider = otel_provider
+        leaf = Agent("leaf", config=TestConfig(RuntimeError("429")))
+        worker = Agent(
+            "worker",
+            tools=[leaf.as_tool(description="Research")],
+            config=TestConfig(
+                ToolCallEvent("task_leaf", arguments='{"objective":"go"}'), "ready", "updated", persistent=True
+            ),
+            middleware=[TelemetryMiddleware(tracer_provider=provider)],
+        )
+        delegate = worker.as_tool(description="Research")
+        if nested:
+            middle = Agent(
+                "middle",
+                tools=[delegate],
+                config=TestConfig(ToolCallEvent("task_worker", arguments='{"objective":"go"}'), "ok"),
+            )
+            delegate = middle.as_tool(description="Research")
+        requests = [ToolCallEvent(delegate.name, arguments='{"objective":"go"}') for _ in range(calls)]
+        lead = Agent("lead", tools=[delegate], config=TestConfig(*requests, "done"))
+        parent_exporter = InMemorySpanExporter()
+        await run_agent("Go", agent=lead, span_processors=[SimpleSpanProcessor(parent_exporter)])
+
+        worker_spans = exporter.get_finished_spans()
+        for spans, expected in (
+            (worker_spans, (False, "none", reply)),
+            (parent_exporter.get_finished_spans() + worker_spans, (True, "none", "done")),
+        ):
+            source = InMemoryTraceSource([(TraceRef("replay"), readable_spans_to_trace(spans))])
+            run = await evaluate_traces(
+                source, scorers=[no_subagent_failures(), failure_attribution(), answer_text], store_dir=None
+            )
+            [task] = run.tasks
+            workers, failure, answer = task.feedback
+            assert (workers.score, failure.value, answer.value) == expected
+
+    async def test_only_direct_delegations_reach_the_parent_judge(self, otel_provider) -> None:
+        exporter, provider = otel_provider
+        leaf = Agent("leaf", config=TestConfig(RuntimeError("private failure")))
+        nested = ToolCallEvent("task_leaf", arguments='{"objective":"private objective"}')
+        worker = Agent(
+            "worker",
+            tools=[leaf.as_tool(description="Research")],
+            config=TestConfig(
+                ModelResponse(ModelMessage("private plan"), tool_calls=ToolCallsEvent([nested])), "ready"
+            ),
+            middleware=[TelemetryMiddleware(tracer_provider=provider)],
+        )
+        answer = "x" * 9000 + "end of model answer"
+        lead = Agent(
+            "lead",
+            tools=[worker.as_tool(description="Research")],
+            config=TestConfig(ToolCallEvent("task_worker", arguments='{"objective":"go"}'), answer),
+            middleware=[CopyResponse, TelemetryMiddleware(tracer_provider=provider)],
+        )
+        # The network envelope makes the two agents siblings rather than nested spans.
+        await lead.ask(
+            "Go", dependencies={"ag2.otel.traceparent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"}
+        )
+        trace = readable_spans_to_trace(exporter.get_finished_spans())
+        assert trace.events_of(ToolCallEvent, name="task_leaf")
+        source = InMemoryTraceSource([(TraceRef("replay"), trace)])
+        judge = TrackingConfig(TestConfig('{"failed":false,"error_mode":"none","decisive_step":-1,"reasoning":"ok"}'))
+        run = await evaluate_traces(
+            source, scorers=[no_subagent_failures(), failure_attribution(judge)], store_dir=None
+        )
+        [task] = run.tasks
+        workers, failure = task.feedback
+        assert (workers.score, failure.value) == (True, "none")
+        [request] = judge.calls
+        [prompt] = request.input_texts
+        assert "private" not in prompt
+        assert "sub-agent 'worker' completed" in prompt
+        assert f"## Final answer\n{answer}" in prompt
+
+
 @pytest.mark.asyncio()
 async def test_llm_only_run_tokens_and_response_match(otel_provider) -> None:
     exporter, provider = otel_provider
@@ -97,18 +397,14 @@ async def test_llm_only_run_tokens_and_response_match(otel_provider) -> None:
         ),
         middleware=[TelemetryMiddleware(tracer_provider=provider, agent_name="assistant", model_name="mock")],
     )
-    capture = EventCapture()
 
-    await agent.ask("Hi", observers=[capture])
-
-    live = _live_trace(capture)
+    live = await _live_trace(agent, "Hi")
     spans = readable_spans_to_trace(exporter.get_finished_spans())
 
-    assert len(spans.events_of(ModelResponse)) == len(live.events_of(ModelResponse))
-    assert spans.tokens == live.tokens
-    assert spans.tokens.input == 11
-    assert spans.tokens.output == 4
-    assert spans.events_of(ModelResponse)[-1].content == live.events_of(ModelResponse)[-1].content
+    assert spans.tokens == live.tokens == TokenUsage(input=11, output=4)
+    [response] = spans.events_of(ModelResponse)
+    [original] = live.events_of(ModelResponse)
+    assert response.content == original.content == "Hello there!"
 
 
 @pytest.mark.asyncio()
@@ -125,11 +421,8 @@ async def test_tool_run_tool_calls_and_results_match(otel_provider) -> None:
         tools=[get_weather],
         middleware=[TelemetryMiddleware(tracer_provider=provider, agent_name="weather", model_name="mock")],
     )
-    capture = EventCapture()
 
-    await agent.ask("Weather in NYC?", observers=[capture])
-
-    live = _live_trace(capture)
+    live = await _live_trace(agent, "Weather in NYC?")
     spans = readable_spans_to_trace(exporter.get_finished_spans())
 
     def calls(trace: Trace) -> list[tuple[str, str]]:
@@ -140,9 +433,14 @@ async def test_tool_run_tool_calls_and_results_match(otel_provider) -> None:
     assert len(spans.events_of(ToolResultEvent)) == len(live.events_of(ToolResultEvent)) == 1
     assert len(spans.events_of(ToolErrorEvent)) == len(live.events_of(ToolErrorEvent)) == 0
 
-    # Prebuilt scorers reach the same verdict on both Traces.
-    assert tool_called("get_weather")._fn(trace=spans) == tool_called("get_weather")._fn(trace=live) is True
-    assert no_tool_errors()._fn(trace=spans) == no_tool_errors()._fn(trace=live) is True
+    source = InMemoryTraceSource([(TraceRef("live"), live), (TraceRef("spans"), spans)])
+    result = await evaluate_traces(source, scorers=[tool_called("get_weather"), no_tool_errors()], store_dir=None)
+    [original, reconstructed] = result.tasks
+    assert original.feedback == reconstructed.feedback
+    assert reconstructed.feedback == (
+        Feedback(key="tool_called[get_weather]", score=True),
+        Feedback(key="no_tool_errors", score=True),
+    )
 
 
 @pytest.mark.asyncio()
@@ -220,11 +518,8 @@ async def test_accounting_events_survive_the_span_round_trip(otel_provider) -> N
         ),
         middleware=[TelemetryMiddleware(tracer_provider=provider, agent_name="assistant", model_name="mock")],
     )
-    capture = EventCapture()
 
-    await agent.ask("Hi", observers=[capture])
-
-    live = _live_trace(capture)
+    live = await _live_trace(agent, "Hi")
     spans = readable_spans_to_trace(exporter.get_finished_spans())
 
     def accounting(trace: Trace) -> list[tuple[str, Usage]]:
@@ -266,9 +561,8 @@ async def test_extended_cache_writes_survive_the_span_round_trip(otel_provider, 
 async def test_delegated_spend_survives_the_span_round_trip(otel_provider) -> None:
     """Sub-agent spend is the majority of a delegating agent's bill.
 
-    The worker is deliberately uninstrumented — the rollup on the parent's
-    stream is what carries its spend, and the parent's telemetry is what
-    records it.
+    The worker is deliberately uninstrumented. Its usage reaches the parent's
+    stream, where the parent's telemetry records it.
     """
     exporter, provider = otel_provider
     worker = Agent(
@@ -289,11 +583,8 @@ async def test_delegated_spend_survives_the_span_round_trip(otel_provider) -> No
         tools=[worker.as_tool(description="Delegate research")],
         middleware=[TelemetryMiddleware(tracer_provider=provider, agent_name="coordinator", model_name="mock")],
     )
-    capture = EventCapture()
 
-    await coordinator.ask("Tell me about X", observers=[capture])
-
-    live = _live_trace(capture)
+    live = await _live_trace(coordinator, "Tell me about X")
     spans = readable_spans_to_trace(exporter.get_finished_spans())
 
     def by_kind(trace: Trace) -> dict[str, int]:
@@ -340,8 +631,7 @@ async def test_public_bridge_reconstructs_a_tool_run_end_to_end(otel_provider) -
     calls = trace.events_of(ToolCallEvent)
     assert [(c.name, c.arguments) for c in calls] == [("lookup_order", '{"order_id": "A-42"}')]
 
-    results = trace.events_of(ToolResultEvent)
-    assert len(results) == 1
-    assert results[0].name == "lookup_order"
-    assert "A-42 shipped" in str(results[0].result)
+    [result] = trace.events_of(ToolResultEvent)
+    assert result.name == "lookup_order"
+    assert "A-42 shipped" in str(result.result)
     assert len(trace.events_of(ToolErrorEvent)) == 0

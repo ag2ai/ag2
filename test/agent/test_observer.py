@@ -3,283 +3,162 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from typing import Annotated
-from unittest.mock import MagicMock
 
 import pytest
 
-from ag2 import Agent, Context, Depends, Inject, Variable, observer
-from ag2.events import BaseEvent, ModelRequest, ModelResponse, ToolCallEvent
+from ag2 import Agent, Context, Depends, Inject, Variable, observer, tool
+from ag2.events import BaseEvent, ModelMessage, ModelRequest, ModelResponse, ToolCallEvent
 from ag2.testing import TestConfig
 
 
-@pytest.fixture()
-def test_config() -> TestConfig:
-    return TestConfig("response")
+def greeting(name: Annotated[str, Inject()]) -> str:
+    return f"Hello {name}"
 
 
-@pytest.mark.asyncio()
-async def test_observer_fires_on_matching_event(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    agent = Agent(
-        "",
-        config=test_config,
-        observers=[observer(ModelResponse, mock)],
-    )
+@pytest.mark.asyncio
+class TestObserverFilters:
+    async def test_each_observer_only_receives_its_event_type(self) -> None:
+        requests: list[ModelRequest] = []
+        responses: list[ModelResponse] = []
+        calls: list[ToolCallEvent] = []
+        agent = Agent(
+            "test",
+            config=TestConfig("response"),
+            observers=[
+                observer(ModelRequest, lambda event: requests.append(event)),
+                observer(ModelResponse, lambda event: responses.append(event)),
+                observer(ToolCallEvent, lambda event: calls.append(event)),
+            ],
+        )
 
-    await agent.ask("Hi!")
+        reply = await agent.ask("Hi!")
 
-    mock.assert_called_once()
-    event = mock.call_args[0][0]
-    assert isinstance(event, ModelResponse)
+        assert requests == [ModelRequest.ensure_request(["Hi!"])]
+        assert responses == [reply.response]
+        assert calls == []
 
+    async def test_inverted_filter_excludes_a_real_tool_call(self) -> None:
+        call = ToolCallEvent(name="ping")
+        seen: list[BaseEvent] = []
+        calls: list[ToolCallEvent] = []
+        agent = Agent(
+            "test",
+            config=TestConfig(call, "done"),
+            tools=[tool(lambda: "pong", name="ping")],
+            observers=[
+                observer(ToolCallEvent, lambda event: calls.append(event)),
+                observer(~ToolCallEvent, lambda event: seen.append(event)),
+            ],
+        )
 
-@pytest.mark.asyncio()
-async def test_observer_does_not_fire_on_non_matching_event(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    agent = Agent(
-        "",
-        config=test_config,
-        observers=[observer(ToolCallEvent, mock)],
-    )
+        reply = await agent.ask("Hi!")
 
-    await agent.ask("Hi!")
+        assert calls == [call]
+        assert not any(isinstance(event, ToolCallEvent) for event in seen)
+        assert reply.response in seen
+        assert ModelRequest.ensure_request(["Hi!"]) in seen
 
-    mock.assert_not_called()
+    async def test_unfiltered_decorators_receive_both_requests_and_responses(self) -> None:
+        standalone: list[BaseEvent] = []
+        attached: list[BaseEvent] = []
 
+        @observer()
+        async def track(event: BaseEvent) -> None:
+            standalone.append(event)
 
-@pytest.mark.asyncio()
-async def test_observer_with_inverted_type(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    agent = Agent(
-        "",
-        config=test_config,
-        observers=[observer(~ToolCallEvent, mock)],
-    )
+        agent = Agent("test", config=TestConfig("response"), observers=[track])
 
-    await agent.ask("Hi!")
+        @agent.observer()
+        def log(event: BaseEvent) -> None:
+            attached.append(event)
 
-    mock.assert_called()
-    for call in mock.call_args_list:
-        assert not isinstance(call[0][0], ToolCallEvent)
+        reply = await agent.ask("Hi!")
 
+        for events in (standalone, attached):
+            assert ModelRequest.ensure_request(["Hi!"]) in events
+            assert reply.response in events
 
-@pytest.mark.asyncio()
-async def test_multiple_observers(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    agent = Agent(
-        "",
-        config=test_config,
-        observers=[
-            observer(ModelRequest, mock.request),
-            observer(ModelResponse, mock.response),
-        ],
-    )
+    async def test_agent_decorator_filters_responses(self) -> None:
+        responses: list[ModelResponse] = []
+        agent = Agent("test", config=TestConfig("response"))
 
-    await agent.ask("Hi!")
+        @agent.observer(ModelResponse)
+        def log(event: ModelResponse) -> None:
+            responses.append(event)
 
-    mock.request.assert_called_once()
-    mock.response.assert_called_once()
+        reply = await agent.ask("Hi!")
 
+        assert responses == [reply.response]
 
-@pytest.mark.asyncio()
-async def test_async_decorated(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    @observer(ModelResponse)
-    async def track_response(event: ModelResponse) -> None:
-        mock(event)
+    async def test_per_call_observer_joins_existing_observer_for_one_turn(self) -> None:
+        persistent: list[ModelResponse] = []
+        temporary: list[ModelResponse] = []
+        agent = Agent(
+            "test",
+            config=TestConfig("first", "second"),
+            observers=[observer(ModelResponse, lambda event: persistent.append(event))],
+        )
 
-    agent = Agent(
-        "",
-        config=test_config,
-        observers=[track_response],
-    )
+        first = await agent.ask("Hi!", observers=[observer(ModelResponse, lambda event: temporary.append(event))])
+        second = await first.ask("Again")
 
-    await agent.ask("Hi!")
-
-    mock.assert_called_once()
-
-
-@pytest.mark.asyncio()
-async def test_decorate_any_event(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    @observer()
-    async def track_response(event: BaseEvent) -> None:
-        mock(event)
-
-    agent = Agent(
-        "",
-        config=test_config,
-        observers=[track_response],
-    )
-
-    await agent.ask("Hi!")
-
-    mock.assert_called()
+        assert persistent == [first.response, second.response]
+        assert temporary == [first.response]
 
 
-@pytest.mark.asyncio()
-async def test_agent_decorator_style(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    agent = Agent(
-        "",
-        config=test_config,
-    )
+@pytest.mark.asyncio
+async def test_interrupter_edits_text_before_regular_observers_see_it() -> None:
+    seen: list[str | None] = []
 
-    @agent.observer(ModelResponse)
-    def log_response(event: ModelResponse) -> None:
-        mock(event)
+    @observer(ModelResponse, sync_to_thread=False)
+    async def log_response(event: ModelResponse) -> None:
+        seen.append(event.content)
 
-    await agent.ask("Hi!")
-
-    mock.assert_called_once()
-
-
-@pytest.mark.asyncio()
-async def test_agent_decorator_style_any_event(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    agent = Agent(
-        "",
-        config=test_config,
-    )
-
-    @agent.observer()
-    def log_response(event: BaseEvent) -> None:
-        mock(event)
-
-    await agent.ask("Hi!")
-
-    mock.assert_called()
-
-
-@pytest.mark.asyncio()
-async def test_per_call_observers(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    agent = Agent(
-        "",
-        config=test_config,
-    )
-
-    await agent.ask("Hi!", observers=[observer(ModelResponse, mock)])
-
-    mock.assert_called_once()
-
-
-@pytest.mark.asyncio()
-async def test_constructor_and_ask_observers_both_fire(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    agent = Agent(
-        "",
-        config=test_config,
-        observers=[observer(ModelResponse, mock.constructor)],
-    )
-
-    await agent.ask("Hi!", observers=[observer(ModelResponse, mock.ask)])
-
-    mock.constructor.assert_called_once()
-    mock.ask.assert_called_once()
-
-
-@pytest.mark.asyncio()
-async def test_observer_with_context_injection(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    @observer(ModelResponse)
-    async def track_with_context(event: ModelResponse, ctx: Context) -> None:
-        mock(event, ctx.stream.id)
+    @observer(ModelResponse, interrupt=True)
+    def intercept(event: ModelResponse) -> ModelResponse:
+        if isinstance(event.message, ModelMessage):
+            event.message.content = event.message.content.upper()
+        return event
 
     agent = Agent(
-        "",
-        config=test_config,
-        observers=[track_with_context],
+        "test",
+        config=TestConfig(ToolCallEvent(name="ping"), "hello"),
+        tools=[tool(lambda: "pong", name="ping")],
+        observers=[log_response, intercept],
     )
+    reply = await agent.ask("Hi!")
 
-    await agent.ask("Hi!")
-
-    mock.assert_called_once()
-    args = mock.call_args[0]
-    assert isinstance(args[0], ModelResponse)
-    assert args[1] is not None
+    assert seen == [None, "HELLO"]
+    assert reply.body == "HELLO"
 
 
-@pytest.mark.asyncio()
-async def test_observer_with_inject(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    @observer(ModelResponse)
-    def track(event: ModelResponse, dep: Annotated[str, Inject()]) -> None:
-        mock(dep)
+@pytest.mark.asyncio
+class TestObserverInjection:
+    async def test_async_observer_receives_the_turn_context(self) -> None:
+        seen: list[tuple[ModelResponse, Context]] = []
 
-    agent = Agent(
-        "",
-        config=test_config,
-        observers=[track],
-    )
+        @observer(ModelResponse)
+        async def track(event: ModelResponse, ctx: Context) -> None:
+            seen.append((event, ctx))
 
-    await agent.ask("Hi!", dependencies={"dep": "injected_value"})
+        agent = Agent("test", config=TestConfig("response"), observers=[track])
+        reply = await agent.ask("Hi!")
 
-    mock.assert_called_once_with("injected_value")
+        assert seen == [(reply.response, reply.context)]
 
+    async def test_inject_depends_and_variable_resolve_from_their_own_sources(self) -> None:
+        seen: list[tuple[str, str, str]] = []
 
-@pytest.mark.asyncio()
-async def test_observer_with_depends(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    def get_dep(dep: Annotated[str, Inject()]) -> str:
-        return dep
+        @observer(ModelResponse)
+        def track(
+            event: ModelResponse,
+            name: Annotated[str, Inject()],
+            message: Annotated[str, Depends(greeting)],
+            alias: Annotated[str, Variable("name")],
+        ) -> None:
+            seen.append((name, message, alias))
 
-    @observer(ModelResponse)
-    def track(event: ModelResponse, dep: Annotated[str, Depends(get_dep)]) -> None:
-        mock(dep)
+        agent = Agent("test", config=TestConfig("response"), observers=[track])
+        await agent.ask("Hi!", dependencies={"name": "Alice"}, variables={"name": "Bob"})
 
-    agent = Agent(
-        "",
-        config=test_config,
-        observers=[track],
-    )
-
-    await agent.ask("Hi!", dependencies={"dep": "depends_value"})
-
-    mock.assert_called_once_with("depends_value")
-
-
-@pytest.mark.asyncio()
-async def test_observer_with_variable(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    @observer(ModelResponse)
-    def track(event: ModelResponse, val: Annotated[str, Variable("myvar")]) -> None:
-        mock(val)
-
-    agent = Agent(
-        "",
-        config=test_config,
-        observers=[track],
-    )
-
-    await agent.ask("Hi!", variables={"myvar": "variable_value"})
-
-    mock.assert_called_once_with("variable_value")
+        assert seen == [("Alice", "Hello Alice", "Bob")]

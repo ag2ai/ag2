@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from fast_depends.use import SerializerCls
+from fast_depends.pydantic import PydanticSerializer
 
 from ag2 import DataInput, ImageInput, TextInput, VideoInput
 from ag2.config.anthropic.mappers import convert_messages
@@ -36,12 +36,12 @@ async def test_status_uses_anthropic_input_parts_and_preserves_tool_links(persis
     ]
     if persist:
         expected.insert(1, expected[-1])
-    assert convert_messages(messages, SerializerCls) == expected
+    assert convert_messages(messages, PydanticSerializer()) == expected
 
 
 @pytest.mark.asyncio
 async def test_dynamic_status_retains_normal_anthropic_unsupported_media_error() -> None:
     messages = await status_model_inputs(VideoInput(data=b"video", media_type="video/mp4"))
 
-    with pytest.raises(UnsupportedInputError):
-        convert_messages(messages, SerializerCls)
+    with pytest.raises(UnsupportedInputError, match="video.*anthropic"):
+        convert_messages(messages, PydanticSerializer())

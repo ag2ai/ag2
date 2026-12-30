@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from ag2.types import SendableMessage
 
-from .base import BaseEvent, Field, truncate_repr
+from .base import BaseEvent, Field, _ToolScopedEvent, truncate_repr
 from .input_events import Input
 
 
@@ -59,7 +59,7 @@ class ToolResultsEvent(BaseEvent):
     results: list["ToolResultEvent"] = Field(kw_only=False)
 
 
-class ToolEvent(BaseEvent):
+class ToolEvent(_ToolScopedEvent):
     """Base class for all tool-related events."""
 
 
@@ -150,6 +150,7 @@ class ClientToolCallEvent(ToolEvent):
     def from_call(cls, call: ToolCallEvent) -> "ClientToolCallEvent":
         return cls(
             id=call.id,
+            outer_call_id=call.outer_call_id,
             name=call.name,
             arguments=call.arguments,
         )
@@ -174,6 +175,7 @@ class ToolResultEvent(ToolEvent):
     def from_call(cls, call: ToolCallEvent, result: Any) -> "ToolResultEvent":
         return cls(
             parent_id=call.id,
+            outer_call_id=call.outer_call_id,
             name=call.name,
             result=ToolResult.ensure_result(result),
         )
@@ -197,6 +199,7 @@ class ToolErrorEvent(ToolResultEvent):
     def from_call(cls, call: ToolCallEvent, error: Exception) -> "ToolErrorEvent":
         return cls(
             parent_id=call.id,
+            outer_call_id=call.outer_call_id,
             name=call.name,
             error=error,
             result=ToolResult(
