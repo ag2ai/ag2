@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import Iterable
+from typing import cast
 
 import redis.asyncio as aioredis
 
@@ -37,6 +38,11 @@ class RedisStorage(Storage):
         self._prefix = prefix
         self._serializer = serializer
 
+    @property
+    def returns_raw_events(self) -> bool:
+        """Whether history reads return opaque records rather than concrete events."""
+        return self._serializer is Serializer.JSON
+
     def _key(self, stream_id: StreamId) -> str:
         return f"{self._prefix}:{stream_id}"
 
@@ -45,7 +51,8 @@ class RedisStorage(Storage):
         await self._redis.rpush(self._key(stream_id), serialize(event, self._serializer))
 
     async def get_history(self, stream_id: StreamId) -> Iterable[BaseEvent]:
-        raw = await self._redis.lrange(self._key(stream_id), 0, -1)
+        # Entries are bytes unless the URL turns on `decode_responses`, which pickle/JSON payloads do not support.
+        raw = cast("list[bytes]", await self._redis.lrange(self._key(stream_id), 0, -1))
         return [deserialize(item, self._serializer) for item in raw]
 
     async def set_history(self, stream_id: StreamId, events: Iterable[BaseEvent]) -> None:

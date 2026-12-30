@@ -2,13 +2,15 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from unittest.mock import MagicMock
+from collections.abc import AsyncGenerator
 
-import pytest
+import pytest_asyncio
+
+from ._helpers import GeminiAPI
 
 
-@pytest.fixture
-def gemini_config() -> MagicMock:
-    config = MagicMock()
-    config.api_key = "test-key"
-    return config
+@pytest_asyncio.fixture
+async def api() -> AsyncGenerator[GeminiAPI]:
+    server = GeminiAPI()
+    async with server.http_client:
+        yield server

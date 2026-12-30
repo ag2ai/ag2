@@ -4,7 +4,7 @@
 
 from fast_depends import Depends
 
-from .agent import Agent, AgentReply, AgentRun, TaskConfig
+from .agent import Agent, AgentReply, AgentRun
 from .annotations import Context, Inject, Variable
 from .events import (
     AudioInput,
@@ -21,6 +21,7 @@ from .middleware import Middleware
 from .observers import observer
 from .plugin import Plugin
 from .response import PromptedSchema, ResponseSchema, response_schema
+from .scopes import Scope, ScopeError, ScopedValue
 from .spec import AgentSpec
 from .stream import MemoryStream
 from .task import Task, TaskInject, TaskSpec
@@ -47,8 +48,10 @@ __all__ = (
     "Plugin",
     "PromptedSchema",
     "ResponseSchema",
+    "Scope",
+    "ScopeError",
+    "ScopedValue",
     "Task",
-    "TaskConfig",
     "TaskInject",
     "TaskSpec",
     "TextInput",

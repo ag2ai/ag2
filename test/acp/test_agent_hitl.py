@@ -5,23 +5,24 @@
 
 from typing import Any
 
-import acp
 import pytest
+from acp import schema
 from acp.exceptions import RequestError
-from dirty_equals import IsPartialDict
+from dirty_equals import IsPartialDict, IsStr
 
 from ag2 import Agent, Context
 from ag2.acp import ACPAgent
-from ag2.acp.executor import CANCELLED_TOOL_RESULT, HUMAN_INPUT_ERROR_CATEGORY
+from ag2.acp.executor import HUMAN_INPUT_ERROR_CATEGORY
 from ag2.acp.testing import connect
 from ag2.events import (
     HumanInputRequest,
     HumanMessage,
     ToolCallEvent,
+    ToolResult,
     ToolResultEvent,
     ToolResultsEvent,
 )
-from ag2.history import HUMAN_INPUT_ABANDONED_TOOL_RESULT
+from ag2.history import CANCELLED_TOOL_RESULT, HUMAN_INPUT_ABANDONED_TOOL_RESULT
 from ag2.hitl import HumanHook
 from ag2.middleware import approval_required
 from ag2.testing import TestConfig
@@ -63,7 +64,9 @@ class TestWithoutAHook:
         async with connect(ACPAgent(agent)) as (conn, _):
             session = await conn.new_session(cwd="/tmp")
             with pytest.raises(RequestError) as caught:
-                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block("go")])
+                await conn.prompt(
+                    session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="go")]
+                )
 
         assert caught.value.data == IsPartialDict({
             "type": "HumanInputUnsupportedError",
@@ -78,9 +81,11 @@ class TestWithoutAHook:
         async with connect(ACPAgent(agent)) as (conn, _):
             session = await conn.new_session(cwd="/tmp")
             with pytest.raises(RequestError) as caught:
-                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block("go")])
+                await conn.prompt(
+                    session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="go")]
+                )
 
-        assert "hitl_hook" in caught.value.data["reason"]  # type: ignore[index]
+        assert caught.value.data == IsPartialDict({"reason": IsStr(regex=r"(?s).*hitl_hook.*")})
 
     async def test_the_served_agents_own_hook_is_not_used(self) -> None:
         """An agent's own hook may read a console — which is the ACP transport.
@@ -94,7 +99,9 @@ class TestWithoutAHook:
         async with connect(ACPAgent(agent)) as (conn, _):
             session = await conn.new_session(cwd="/tmp")
             with pytest.raises(RequestError):
-                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block("go")])
+                await conn.prompt(
+                    session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="go")]
+                )
 
         assert answers == []
 
@@ -109,7 +116,9 @@ class TestWithAHook:
 
         async with connect(ACPAgent(agent, hitl_hook=answer)) as (conn, recorder):
             session = await conn.new_session(cwd="/tmp")
-            response = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block("go")])
+            response = await conn.prompt(
+                session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="go")]
+            )
 
         assert response.stop_reason == "end_turn"
         assert answers == ["blue"]
@@ -124,7 +133,7 @@ class TestWithAHook:
 
         async with connect(ACPAgent(agent, hitl_hook=answer)) as (conn, _):
             session = await conn.new_session(cwd="/tmp")
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block("go")])
+            await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="go")])
 
         assert asked == [QUESTION]
 
@@ -137,7 +146,7 @@ class TestWithAHook:
 
         async with connect(ACPAgent(agent, hitl_hook=answer)) as (conn, _):
             session = await conn.new_session(cwd="/tmp")
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block("go")])
+            await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="go")])
 
         assert answers == ["green"]
 
@@ -150,7 +159,7 @@ class TestWithAHook:
 
         async with connect(ACPAgent(agent, hitl_hook=answer)) as (conn, _):
             session = await conn.new_session(cwd="/tmp")
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block("go")])
+            await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="go")])
 
         assert answers == ["ada"]
 
@@ -165,8 +174,8 @@ class TestWithAHook:
         async with connect(ACPAgent(agent, hitl_hook=answer)) as (conn, _):
             one = await conn.new_session(cwd="/tmp")
             two = await conn.new_session(cwd="/tmp")
-            await conn.prompt(session_id=one.session_id, prompt=[acp.text_block("go")])
-            await conn.prompt(session_id=two.session_id, prompt=[acp.text_block("go")])
+            await conn.prompt(session_id=one.session_id, prompt=[schema.TextContentBlock(type="text", text="go")])
+            await conn.prompt(session_id=two.session_id, prompt=[schema.TextContentBlock(type="text", text="go")])
 
         assert answers == ["first", "second"]
 
@@ -237,7 +246,9 @@ class TestAnUnanswerableQuestionReachesTheClient:
         async with connect(ACPAgent(agent)) as (conn, _):
             session = await conn.new_session(cwd="/tmp")
             with pytest.raises(RequestError) as caught:
-                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block("go")])
+                await conn.prompt(
+                    session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="go")]
+                )
 
         assert caught.value.data == IsPartialDict({"type": "HumanInputUnsupportedError"})
         assert answers == []
@@ -258,7 +269,9 @@ class TestAnUnanswerableQuestionReachesTheClient:
         async with connect(ACPAgent(agent, hitl_hook=unreachable)) as (conn, _):
             session = await conn.new_session(cwd="/tmp")
             with pytest.raises(RequestError) as caught:
-                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block("go")])
+                await conn.prompt(
+                    session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="go")]
+                )
 
         assert caught.value.data == IsPartialDict({
             "type": "HumanInputFailedError",
@@ -283,8 +296,11 @@ class TestAnUnanswerableQuestionReachesTheClient:
         async with connect(ACPAgent(agent)) as (conn, _):
             session = await conn.new_session(cwd="/tmp")
             with pytest.raises(RequestError) as caught:
-                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block("go")])
+                await conn.prompt(
+                    session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="go")]
+                )
 
+        assert isinstance(caught.value.data, dict)
         assert "category" not in caught.value.data
 
     async def test_the_session_survives_the_failed_turn(self) -> None:
@@ -299,7 +315,9 @@ class TestAnUnanswerableQuestionReachesTheClient:
         async with connect(acp_agent) as (conn, _):
             session = await conn.new_session(cwd="/tmp")
             with pytest.raises(RequestError):
-                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block("go")])
+                await conn.prompt(
+                    session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="go")]
+                )
 
             stored = await acp_agent.sessions.get(session.session_id)
             history = list(await acp_agent.sessions.stream(stored).history.get_events())
@@ -313,6 +331,6 @@ class TestAnUnanswerableQuestionReachesTheClient:
         # Repaired at the turn boundary, where the reason is still known, so the
         # transcript says the question went unanswered rather than claiming a
         # cancellation the Client never asked for.
-        stand_ins = [result.result.parts[0].content for result in results]
-        assert stand_ins == [HUMAN_INPUT_ABANDONED_TOOL_RESULT]
-        assert CANCELLED_TOOL_RESULT not in stand_ins
+        [result] = [event.result for event in results]
+        assert result == ToolResult(HUMAN_INPUT_ABANDONED_TOOL_RESULT)
+        assert result != ToolResult(CANCELLED_TOOL_RESULT)

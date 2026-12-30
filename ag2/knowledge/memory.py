@@ -5,6 +5,7 @@
 import asyncio
 import contextlib
 
+from ._mutation import KnowledgeMutationScope
 from .base import ChangeCallback, ChangeSubscription, _normalize
 
 
@@ -15,8 +16,12 @@ class _MemoryChangeSubscription:
         self._subscribers = subscribers
         self._key = key
         self._callback = callback
+        self._closed = False
 
     async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         bucket = self._subscribers.get(self._key)
         if not bucket:
             return
@@ -46,6 +51,10 @@ class MemoryKnowledgeStore:
         self._data[normalized] = content
         await self._notify(normalized)
 
+    async def write_scoped(self, path: str, content: str, *, scope: KnowledgeMutationScope) -> None:
+        """Write content at the checked in-memory key."""
+        await self.write(scope.check_path(path), content)
+
     async def list(self, path: str = "/") -> list[str]:
         prefix = _normalize(path).rstrip("/") + "/"
 
@@ -72,6 +81,10 @@ class MemoryKnowledgeStore:
             affected.append(key)
         for key in affected:
             await self._notify(key)
+
+    async def delete_scoped(self, path: str, *, scope: KnowledgeMutationScope) -> None:
+        """Delete an in-memory subtree after checking the scope."""
+        await self.delete(scope.check_path(path, recursive=True))
 
     async def exists(self, path: str) -> bool:
         normalized = _normalize(path)

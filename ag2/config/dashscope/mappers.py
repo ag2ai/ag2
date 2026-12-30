@@ -6,6 +6,7 @@ import base64
 from collections.abc import Iterable
 from typing import Any
 
+from dashscope.legacy_1x.api_entities.dashscope_response import MultiModalConversationUsage
 from fast_depends.library.serializer import SerializerProto
 
 from ag2.compact import CompactionSummary
@@ -16,9 +17,11 @@ from ag2.events import (
     DataInput,
     ModelRequest,
     ModelResponse,
+    MultipartModelMessage,
     TextInput,
     ToolResultsEvent,
     UrlInput,
+    Usage,
 )
 from ag2.exceptions import UnsupportedInputError, UnsupportedToolError
 from ag2.response import ResponseProto
@@ -97,7 +100,16 @@ def convert_messages(
             result.append({"role": "user", "content": f"[Summary of earlier conversation]\n{message.summary}"})
 
         elif isinstance(message, ModelResponse):
-            result.append(message.to_api())
+            if isinstance(message.message, MultipartModelMessage):
+                assistant: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": [{"text": part} for part in message.message.parts],
+                }
+                if message.tool_calls:
+                    assistant["tool_calls"] = message.tool_calls.to_api()
+                result.append(assistant)
+            else:
+                result.append(message.to_api())
 
         elif isinstance(message, ToolResultsEvent):
             for r in message.results:
@@ -125,3 +137,16 @@ def convert_messages(
                 result.append({"role": "tool", "tool_call_id": r.parent_id, "content": content})
 
     return result
+
+
+def normalize_usage(raw: MultiModalConversationUsage | None) -> Usage:
+    if not raw:
+        return Usage()
+
+    prompt_tokens = float(raw.input_tokens)
+    completion_tokens = float(raw.output_tokens)
+    return Usage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=max(prompt_tokens + completion_tokens, float(raw.get("total_tokens", 0))),
+    )

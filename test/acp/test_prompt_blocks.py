@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from collections.abc import Sequence
+from itertools import repeat
 from typing import Any
 
 import acp
@@ -9,51 +11,52 @@ import pytest
 from acp import schema
 
 from ag2 import Agent
-from ag2.acp.testing import duplex_acp_config
+from ag2.acp.testing import ACPTurn, FakeACPConfig, FakeACPConnection, duplex_acp_config
+from ag2.acp.types import ContentBlock
 from ag2.events import AudioInput, DocumentInput, ImageInput, TextInput
 from ag2.stream import MemoryStream
 
 
-class RecordingAgent:
-    def __init__(self, prompts: list[list[Any]], capabilities: schema.PromptCapabilities | None = None) -> None:
+def _text(text: str) -> schema.TextContentBlock:
+    return schema.TextContentBlock(type="text", text=text)
+
+
+class RecordingAgent(FakeACPConnection):
+    """Keep the original media blocks, not just the joined text in prompt_calls."""
+
+    def __init__(
+        self, conn: acp.Client, prompts: list[list[ContentBlock]], capabilities: schema.PromptCapabilities | None
+    ) -> None:
+        agent_caps = schema.AgentCapabilities(prompt_capabilities=capabilities) if capabilities else None
+        super().__init__(conn, repeat(ACPTurn()), agent_capabilities=agent_caps)
         self.prompts = prompts
-        self._capabilities = capabilities
 
-    async def initialize(self, **kwargs: Any) -> schema.InitializeResponse:
-        agent_capabilities = (
-            schema.AgentCapabilities(prompt_capabilities=self._capabilities) if self._capabilities else None
-        )
-        return schema.InitializeResponse(protocol_version=acp.PROTOCOL_VERSION, agent_capabilities=agent_capabilities)
+    async def prompt(
+        self, *, session_id: str, prompt: Sequence[ContentBlock] = (), **kwargs: Any
+    ) -> schema.PromptResponse:
+        self.prompts.append(list(prompt))
+        return await super().prompt(session_id=session_id, prompt=prompt, **kwargs)
 
-    async def new_session(self, **kwargs: Any) -> schema.NewSessionResponse:
-        return schema.NewSessionResponse(session_id="recording-session")
 
-    async def prompt(self, *, prompt: list[Any], **kwargs: Any) -> schema.PromptResponse:
-        self.prompts.append(prompt)
-        return schema.PromptResponse(stop_reason="end_turn")
+def _recording_config(
+    prompts: list[list[ContentBlock]], capabilities: schema.PromptCapabilities | None = None
+) -> FakeACPConfig:
+    return duplex_acp_config(lambda conn: RecordingAgent(conn, prompts, capabilities))
 
 
 @pytest.mark.asyncio
 async def test_the_parts_of_one_message_arrive_as_separate_blocks() -> None:
-    prompts: list[list[Any]] = []
-    cfg = duplex_acp_config(lambda _conn: RecordingAgent(prompts))
-
-    try:
+    prompts: list[list[ContentBlock]] = []
+    async with _recording_config(prompts) as cfg:
         await Agent("acp", config=cfg).ask(TextInput("first"), TextInput("second"))
-    finally:
-        await cfg.aclose()
 
-    assert prompts == [[acp.text_block("first"), acp.text_block("second")]]
+    assert prompts == [[_text("first"), _text("second")]]
 
 
-async def _prompt_sent(capabilities: schema.PromptCapabilities | None, *inputs: Any) -> list[Any]:
-    prompts: list[list[Any]] = []
-    cfg = duplex_acp_config(lambda _conn: RecordingAgent(prompts, capabilities))
-
-    try:
+async def _prompt_sent(capabilities: schema.PromptCapabilities | None, *inputs: Any) -> list[ContentBlock]:
+    prompts: list[list[ContentBlock]] = []
+    async with _recording_config(prompts, capabilities) as cfg:
         await Agent("acp", config=cfg).ask(*inputs)
-    finally:
-        await cfg.aclose()
 
     [prompt] = prompts
     return prompt
@@ -75,11 +78,12 @@ async def test_media_the_agent_accepts_is_sent_as_its_own_block(all_capabilities
     )
 
     assert prompt == [
-        acp.text_block("look"),
-        acp.image_block("aW1n", "image/png"),
-        acp.audio_block("YXVk", "audio/wav"),
-        acp.resource_block(
-            schema.BlobResourceContents(blob="ZG9j", mime_type="application/pdf", uri="attachment:document")
+        _text("look"),
+        schema.ImageContentBlock(type="image", data="aW1n", mime_type="image/png"),
+        schema.AudioContentBlock(type="audio", data="YXVk", mime_type="audio/wav"),
+        schema.EmbeddedResourceContentBlock(
+            type="resource",
+            resource=schema.BlobResourceContents(blob="ZG9j", mime_type="application/pdf", uri="attachment:document"),
         ),
     ]
 
@@ -93,7 +97,7 @@ async def test_media_the_agent_does_not_accept_is_named_not_dropped() -> None:
         DocumentInput(data=b"doc", media_type="application/pdf"),
     )
 
-    assert prompt == [acp.text_block("[image]"), acp.text_block("[audio]"), acp.text_block("[document]")]
+    assert prompt == [_text("[image]"), _text("[audio]"), _text("[document]")]
 
 
 @pytest.mark.asyncio
@@ -102,25 +106,21 @@ async def test_a_url_goes_as_a_resource_link_whatever_the_agent_advertises() -> 
 
     prompt = await _prompt_sent(None, ImageInput(url))
 
-    assert prompt == [acp.resource_link_block(name=url, uri=url)]
+    assert prompt == [schema.ResourceContentBlock(type="resource_link", name=url, uri=url)]
 
 
 @pytest.mark.asyncio
 async def test_a_later_turn_sends_only_the_input_not_yet_sent() -> None:
-    prompts: list[list[Any]] = []
-    cfg = duplex_acp_config(lambda _conn: RecordingAgent(prompts))
-    agent = Agent("acp", config=cfg)
-    stream = MemoryStream()
-
-    try:
+    prompts: list[list[ContentBlock]] = []
+    async with _recording_config(prompts) as cfg:
+        agent = Agent("acp", config=cfg)
+        stream = MemoryStream()
         await agent.ask("first", stream=stream)
         await agent.ask("second", stream=stream)
-    finally:
-        await cfg.aclose()
 
-    assert prompts == [[acp.text_block("first")], [acp.text_block("second")]]
+    assert prompts == [[_text("first")], [_text("second")]]
 
 
 @pytest.mark.asyncio
 async def test_a_turn_with_no_input_still_sends_an_empty_text_block() -> None:
-    assert await _prompt_sent(None) == [acp.text_block("")]
+    assert await _prompt_sent(None) == [_text("")]

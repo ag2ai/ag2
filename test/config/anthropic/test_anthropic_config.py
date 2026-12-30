@@ -2,12 +2,28 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import Literal
+
+import pytest
+
 from ag2.config import AnthropicConfig
 from ag2.config.anthropic import AnthropicClient
+from ag2.config.config import ModelProvider
+
+
+def test_defaults_and_client_creation() -> None:
+    config = AnthropicConfig(model="claude-sonnet-5", api_key="test")
+
+    assert config.provider is ModelProvider.ANTHROPIC
+    assert config.max_tokens == 4096
+    assert config.speed is None
+    assert config.extra_body is None
+    assert config.open_telemetry is None
+    assert isinstance(config.create(), AnthropicClient)
 
 
 def test_copy_without_overrides_returns_new_equal_instance() -> None:
-    config = AnthropicConfig(model="claude-sonnet-5", temperature=0.2, streaming=True)
+    config = AnthropicConfig(model="claude-sonnet-5", max_tokens=2048, streaming=True)
 
     copied = config.copy()
 
@@ -15,65 +31,27 @@ def test_copy_without_overrides_returns_new_equal_instance() -> None:
     assert copied is not config
 
 
-def test_copy_applies_overrides_without_mutating_original() -> None:
-    config = AnthropicConfig(model="claude-sonnet-5", api_key="key", temperature=0.2, streaming=False)
-
-    copied = config.copy(model="claude-haiku-4-5-20251001", temperature=0.8, streaming=True, api_key=None)
-
-    assert copied.model == "claude-haiku-4-5-20251001"
-    assert copied.temperature == 0.8
-    assert copied.streaming is True
-    assert copied.api_key is None
-
-    assert config.model == "claude-sonnet-5"
-    assert config.temperature == 0.2
-    assert config.streaming is False
-    assert config.api_key == "key"  # pragma: allowlist secret
-
-
-def test_create_returns_anthropic_client() -> None:
-    config = AnthropicConfig(model="claude-sonnet-5", api_key="test-key")
-    client = config.create()
-
-    assert isinstance(client, AnthropicClient)
-
-
-def test_max_tokens_defaults_to_4096() -> None:
-    config = AnthropicConfig(model="claude-sonnet-5")
-    assert config.max_tokens == 4096
-
-
-def test_max_tokens_can_be_overridden() -> None:
-    config = AnthropicConfig(model="claude-sonnet-5", max_tokens=8192)
-    assert config.max_tokens == 8192
-
-
-def test_extra_body_defaults_to_none() -> None:
-    config = AnthropicConfig(model="claude-sonnet-5")
-    assert config.extra_body is None
-
-
-def test_extra_body_can_be_set() -> None:
-    extra = {"tool_choice": {"type": "auto", "disable_parallel_tool_use": True}}
-    config = AnthropicConfig(model="claude-sonnet-5", extra_body=extra)
-
-    assert config.extra_body == extra
-
-
-def test_extra_body_passed_to_client() -> None:
-    extra = {"tool_choice": {"type": "auto", "disable_parallel_tool_use": True}}
-    config = AnthropicConfig(model="claude-sonnet-5", api_key="test-key", extra_body=extra)
-
-    client = config.create()
-
-    assert client._extra_body == extra
-
-
-def test_copy_with_extra_body() -> None:
-    base = AnthropicConfig(model="claude-sonnet-5")
+@pytest.mark.parametrize("speed", ["standard", "fast", None])
+def test_copy_applies_overrides_without_mutating_original(speed: Literal["standard", "fast"] | None) -> None:
+    config = AnthropicConfig(model="claude-sonnet-5", api_key="test", max_tokens=2048, speed="fast")
     extra = {"thinking": {"type": "enabled", "budget_tokens": 5000}}
 
-    copied = base.copy(extra_body=extra)
+    copied = config.copy(
+        model="claude-haiku-4-5",
+        max_tokens=8192,
+        streaming=True,
+        api_key=None,
+        speed=speed,
+        extra_body=extra,
+        open_telemetry=False,
+    )
 
-    assert copied.extra_body == extra
-    assert base.extra_body is None
+    assert copied == AnthropicConfig(
+        model="claude-haiku-4-5",
+        max_tokens=8192,
+        streaming=True,
+        speed=speed,
+        extra_body=extra,
+        open_telemetry=False,
+    )
+    assert config == AnthropicConfig(model="claude-sonnet-5", api_key="test", max_tokens=2048, speed="fast")

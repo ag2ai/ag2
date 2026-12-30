@@ -4,15 +4,14 @@
 
 import json
 from contextlib import ExitStack
-from unittest.mock import MagicMock
 
 import pytest
 
-from ag2 import Agent, Context, MemoryStream, tool
-from ag2.events import ClientToolCallEvent, ToolCallEvent, ToolCallsEvent
+from ag2 import Agent, Context, tool
+from ag2.events import ClientToolCallEvent, ClientToolHandoff, ToolCallEvent, ToolCallsEvent
 from ag2.middleware import BaseMiddleware, Middleware, ToolExecution, ToolResultType
 from ag2.testing import TestConfig
-from ag2.tools.final.client_tool import ClientTool
+from ag2.tools.types import ClientTool
 
 
 class ProviderToolCallEvent(ToolCallEvent):
@@ -59,6 +58,7 @@ async def test_client_response_preserves_effective_call_and_provider_fields(
         vendor_metadata=original.vendor_metadata,
         signature=original.signature,
     )
+    assert isinstance(reply.response, ClientToolHandoff)
     assert reply.response.tool_calls == ToolCallsEvent([expected])
     assert reply.response.tool_calls.to_api() == ToolCallsEvent([expected]).to_api()
     assert original.name == "my_client_tool"
@@ -74,65 +74,39 @@ def client_tool() -> ClientTool:
 def test_client_tool_condition() -> None:
     condition = ClientToolCallEvent.id == "1"
     assert condition(ClientToolCallEvent(id="1", name="test"))
+    assert not condition(ClientToolCallEvent(id="2", name="test"))
     assert not condition(ToolCallEvent(id="1", name="test"))
 
 
 @pytest.mark.asyncio
-async def test_client_tool_call_returns_client_tool_call(client_tool: ClientTool, mock: MagicMock) -> None:
-    """ClientTool.__call__ must return a ClientToolCallEvent wrapping the original call."""
-    call = ToolCallEvent(name="my_client_tool", arguments="{}")
-    result = await client_tool(call, mock())
+async def test_client_tool_call_returns_client_tool_call(client_tool: ClientTool, context: Context) -> None:
+    call = ToolCallEvent("my_client_tool", arguments='{"path":"/requested"}')
 
-    assert isinstance(result, ClientToolCallEvent)
-    assert result.name == "my_client_tool"
-    assert result.id == call.id
+    result = await client_tool(call, context)
+
+    assert result == ClientToolCallEvent(id=call.id, name=call.name, arguments=call.arguments)
 
 
 @pytest.mark.asyncio
-async def test_client_tool_register_execute_sends_to_stream(client_tool: ClientTool) -> None:
-    """The execute closure inside register() must send ClientToolCallEvent to the stream.
-
-    Regression: the original code did `return await execution(...)` without
-    `await context.send(result)`, so ToolExecutor.execute_tools() would block
-    forever waiting for a ClientToolCallEvent that was never sent to the stream.
-    """
-    stream = MemoryStream()
-    context = Context(stream=stream)
-
+@pytest.mark.parametrize("constrain", [False, True])
+async def test_registration_publishes_only_matching_client_calls(
+    client_tool: ClientTool, context: Context, constrain: bool
+) -> None:
+    call = ToolCallEvent("my_client_tool", arguments='{"path":"/requested"}')
     with ExitStack() as stack:
-        client_tool.register(stack, context)
-        call = ToolCallEvent(name="my_client_tool", arguments="{}")
+        client_tool.register(stack, context, middleware=[ConstrainClientCall(call, context)] if constrain else [])
+        await context.send(ToolCallEvent("other_tool"))
         await context.send(call)
 
-    events = await stream.history.get_events()
+    await context.send(ToolCallEvent("my_client_tool"))
 
-    assert isinstance(events[-1], ClientToolCallEvent)
-    assert events[-1].id == call.id
-    assert events[-1].name == call.name
-
-
-@pytest.mark.asyncio
-async def test_client_tool_register_with_middleware(client_tool: ClientTool) -> None:
-    """execute closure must propagate through middleware before sending."""
-    stream = MemoryStream()
-    context = Context(stream=stream)
-
-    class TagMiddleware:
-        async def on_tool_execution(self, call_next: object, event: object, context: object) -> object:
-            result = await call_next(event, context)  # type: ignore[misc]
-            result._tag = "middleware_ran"  # type: ignore[attr-defined]
-            return result
-
-    with ExitStack() as stack:
-        client_tool.register(stack, context, middleware=[TagMiddleware()])
-
-        call = ToolCallEvent(name="my_client_tool", arguments="{}")
-        await context.send(call)
-
-    events = await stream.history.get_events()
-
-    assert isinstance(events[-1], ClientToolCallEvent)
-    assert getattr(events[-1], "_tag", None) == "middleware_ran"
+    assert await context.stream.history.where(ClientToolCallEvent).all() == [
+        ClientToolCallEvent(
+            id=call.id,
+            name="approved_tool" if constrain else call.name,
+            arguments='{"path":"/allowed"}' if constrain else call.arguments,
+        )
+    ]
 
 
 @pytest.mark.asyncio()
@@ -164,14 +138,13 @@ async def test_function_tool_with_middleware_preserves_existing() -> None:
 
     wrapped = add.with_middleware(second_mw)
 
-    assert len(add._middleware) == 1
-    assert len(wrapped._middleware) == 2
-
     config = TestConfig(
         ToolCallEvent(name="add", arguments=json.dumps({"a": 1, "b": 2})),
         "done",
     )
-    agent = Agent("", config=config, tools=[wrapped])
-    await agent.ask("Hi!")
-
+    await Agent("wrapped", config=config, tools=[wrapped]).ask("Add the numbers")
     assert call_order == ["second", "first", "tool"]
+
+    call_order.clear()
+    await Agent("original", config=config, tools=[add]).ask("Add the numbers")
+    assert call_order == ["first", "tool"]

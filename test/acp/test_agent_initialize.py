@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import acp
 import pytest
+from acp import schema
 from acp.exceptions import RequestError
 
 from ag2 import Agent
@@ -38,13 +39,13 @@ class TestHandshake:
         async with connect(server, initialize=False) as (conn, _):
             response = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
 
-        assert (response.agent_info.name, response.agent_info.version) == ("custom", "9.9.9")
-        assert response.agent_info.title == "Custom Agent"
+        assert response.agent_info == schema.Implementation(name="custom", version="9.9.9", title="Custom Agent")
 
     async def test_name_defaults_to_the_agent_name(self) -> None:
         async with connect(ACPAgent(_agent()), initialize=False) as (conn, _):
             response = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
 
+        assert response.agent_info is not None
         assert response.agent_info.name == "workie"
 
 
@@ -57,35 +58,32 @@ class TestCapabilitiesAreTruthful:
         async with connect(ACPAgent(_agent()), initialize=False) as (conn, _):
             response = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
 
+        assert response.agent_capabilities is not None
         assert response.agent_capabilities.load_session is True
 
     async def test_does_not_advertise_mcp_support(self) -> None:
         async with connect(ACPAgent(_agent()), initialize=False) as (conn, _):
             response = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
 
-        mcp = response.agent_capabilities.mcp_capabilities
-        assert (mcp.http, mcp.sse, mcp.acp) == (False, False, False)
+        assert response.agent_capabilities is not None
+        assert response.agent_capabilities.mcp_capabilities == schema.McpCapabilities(http=False, sse=False, acp=False)
 
     async def test_advertises_no_session_operations_beyond_new_prompt_cancel(self) -> None:
         async with connect(ACPAgent(_agent()), initialize=False) as (conn, _):
             response = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
 
-        sessions = response.agent_capabilities.session_capabilities
-        assert (sessions.list, sessions.delete, sessions.fork, sessions.resume, sessions.close) == (
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
+        assert response.agent_capabilities is not None
+        assert response.agent_capabilities.session_capabilities == schema.SessionCapabilities()
 
     async def test_advertises_only_the_prompt_content_it_was_told_to(self) -> None:
         """See :class:`TestPromptContentIsDeclared` for why audio is not assumed."""
         async with connect(ACPAgent(_agent()), initialize=False) as (conn, _):
             response = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
 
-        prompt = response.agent_capabilities.prompt_capabilities
-        assert (prompt.image, prompt.audio, prompt.embedded_context) == (True, False, True)
+        assert response.agent_capabilities is not None
+        assert response.agent_capabilities.prompt_capabilities == schema.PromptCapabilities(
+            image=True, audio=False, embedded_context=True
+        )
 
     async def test_loading_an_unknown_session_is_not_found(self) -> None:
         """A well-formed id nobody issued: the session does not exist, and that is the answer."""
@@ -123,6 +121,7 @@ class TestAuthentication:
         async with connect(server, initialize=False) as (conn, _):
             response = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
 
+        assert response.auth_methods is not None
         assert [m.id for m in response.auth_methods] == ["token"]
 
     async def test_sessions_are_gated_until_authenticated(self) -> None:
@@ -172,7 +171,7 @@ class TestConnectionScope:
 
         async with connect(server) as (conn, _):
             with pytest.raises(RequestError):
-                await conn.prompt(session_id=leaked, prompt=[acp.text_block("hi")])
+                await conn.prompt(session_id=leaked, prompt=[schema.TextContentBlock(type="text", text="hi")])
 
     async def test_re_initializing_one_connection_keeps_its_sessions(self) -> None:
         """A Client may call initialize again; that must not wipe its own work."""
@@ -182,7 +181,9 @@ class TestConnectionScope:
             session = await conn.new_session(cwd="/tmp")
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
 
-            response = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block("hi")])
+            response = await conn.prompt(
+                session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="hi")]
+            )
 
         assert response.stop_reason == "end_turn"
 
@@ -196,13 +197,17 @@ class TestPromptContentIsDeclared:
         async with connect(ACPAgent(_agent()), initialize=False) as (conn, _):
             response = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
 
+        assert response.agent_capabilities is not None
+        assert response.agent_capabilities.prompt_capabilities is not None
         assert response.agent_capabilities.prompt_capabilities.audio is False
 
     async def test_image_and_documents_are_on_by_default(self) -> None:
         async with connect(ACPAgent(_agent()), initialize=False) as (conn, _):
             response = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
 
+        assert response.agent_capabilities is not None
         prompt = response.agent_capabilities.prompt_capabilities
+        assert prompt is not None
         assert (prompt.image, prompt.embedded_context) == (True, True)
 
     async def test_a_deployment_can_declare_what_its_model_accepts(self) -> None:
@@ -211,8 +216,10 @@ class TestPromptContentIsDeclared:
         async with connect(server, initialize=False) as (conn, _):
             response = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
 
-        prompt = response.agent_capabilities.prompt_capabilities
-        assert (prompt.image, prompt.audio, prompt.embedded_context) == (False, True, False)
+        assert response.agent_capabilities is not None
+        assert response.agent_capabilities.prompt_capabilities == schema.PromptCapabilities(
+            image=False, audio=True, embedded_context=False
+        )
 
 
 @pytest.mark.asyncio
@@ -247,7 +254,7 @@ class TestInitializeIsRequired:
             with pytest.raises(RequestError):
                 await conn.new_session(cwd="/tmp")
             with pytest.raises(RequestError):
-                await conn.prompt(session_id=leaked, prompt=[acp.text_block("hi")])
+                await conn.prompt(session_id=leaked, prompt=[schema.TextContentBlock(type="text", text="hi")])
 
     async def test_initializing_then_authenticating_works(self) -> None:
         server = ACPAgent(_agent(), auth=StaticTokenAuth("s3cret"))
@@ -287,14 +294,14 @@ class TestConcurrentConnectionsAreIsolated:
 
             await first.authenticate(method_id="token", token="s3cret")
             with pytest.raises(RequestError):
-                await first.prompt(session_id=theirs, prompt=[acp.text_block("hi")])
+                await first.prompt(session_id=theirs, prompt=[schema.TextContentBlock(type="text", text="hi")])
 
     async def test_updates_go_only_to_the_connection_that_prompted(self) -> None:
         server = ACPAgent(_agent("ok", "ok"))
 
         async with connect(server) as (first, watcher), connect(server) as (second, owner):
             session = await second.new_session(cwd="/tmp")
-            await second.prompt(session_id=session.session_id, prompt=[acp.text_block("hi")])
+            await second.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="hi")])
 
             assert owner.updates
             assert watcher.updates == []
@@ -309,6 +316,6 @@ class TestConcurrentConnectionsAreIsolated:
 
                 assert mine != theirs
                 # The older connection still owns its own session.
-                response = await first.prompt(session_id=mine, prompt=[acp.text_block("hi")])
+                response = await first.prompt(session_id=mine, prompt=[schema.TextContentBlock(type="text", text="hi")])
 
         assert response.stop_reason == "end_turn"

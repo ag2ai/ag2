@@ -11,6 +11,8 @@ Task-subagent lifecycle events live in ``ag2.events``
 (``TaskStarted`` / ``TaskProgress`` / ``TaskCompleted`` / ``TaskFailed``).
 """
 
+from typing import Any
+
 from .base import BaseEvent, Field
 
 
@@ -56,7 +58,7 @@ class CompactionCompleted(BaseEvent):
     events_before: int
     events_after: int
     llm_calls: int = 0
-    usage: dict = Field(default_factory=dict)
+    usage: dict[str, Any] = Field(default_factory=dict)
 
 
 class CompactionFailed(BaseEvent):
@@ -73,6 +75,15 @@ class CompactionFailed(BaseEvent):
     strategy: str
     error_type: str
     error: str
+
+
+class AggregationCheckpoint(BaseEvent):
+    """Retained work-event baseline for a suspended client tool round."""
+
+    __conversational__ = False
+
+    pending_call_ids: list[str]
+    work_events_before: int
 
 
 class AggregationStarted(BaseEvent):
@@ -99,7 +110,7 @@ class AggregationCompleted(BaseEvent):
     strategy: str
     event_count: int
     llm_calls: int = 0
-    usage: dict = Field(default_factory=dict)
+    usage: dict[str, Any] = Field(default_factory=dict)
 
 
 class AggregationFailed(BaseEvent):
@@ -134,10 +145,9 @@ class EventLogFailed(BaseEvent):
 
 
 class UnknownEvent(BaseEvent):
-    """Placeholder for events whose type cannot be resolved during deserialization.
+    """A raw event record, preserving its original type label and fields."""
 
-    Preserves the raw data so nothing is lost.
-    """
+    __conversational__ = False
 
     type_name: str
-    data: dict = Field(default_factory=dict)
+    data: dict[str, Any] = Field(default_factory=dict)

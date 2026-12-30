@@ -5,7 +5,9 @@
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import AsyncExitStack
 from functools import partial
-from typing import Literal, TypeAlias
+from typing import Any, Literal, TypeAlias
+
+from pydantic import BaseModel
 
 from .annotations import Context
 from .events import HumanInputRequest, HumanMessage
@@ -13,12 +15,9 @@ from .exceptions import HumanInputNotProvidedError
 from .middleware.base import BaseMiddleware, HumanInputHook
 from .utils import CONTEXT_OPTION_NAME, build_model
 
-HumanHook: TypeAlias = (
-    Callable[..., HumanMessage]
-    | Callable[..., Awaitable[HumanMessage]]
-    | Callable[..., str]
-    | Callable[..., Awaitable[str]]
-)
+# Each request's reply() decides which structured answers it accepts.
+_HookAnswer: TypeAlias = str | HumanMessage | BaseModel
+HumanHook: TypeAlias = Callable[..., _HookAnswer | Awaitable[_HookAnswer]]
 
 HitlExecution: TypeAlias = Callable[[HumanInputRequest, Context], Awaitable[None]]
 HitlFactory: TypeAlias = Callable[[Iterable["BaseMiddleware"]], HitlExecution]
@@ -46,16 +45,19 @@ def wrap_hitl(
         # Nothing is caught here: a hook that raises is the channel failing, and
         # ``Context.input`` — the only way in — turns that into a
         # ``HumanInputError`` on the way back out.
+        # `asolve` annotates each positional as a tuple and each keyword as a dict; the values are arbitrary.
+        args: tuple[Any, ...] = (event,)
+        options: dict[str, Any] = {CONTEXT_OPTION_NAME: context}
         async with AsyncExitStack() as stack:
             result = await call_model.asolve(
-                event,
+                *args,
                 stack=stack,
                 cache_dependencies={},
                 dependency_provider=context.dependency_provider,
-                **{CONTEXT_OPTION_NAME: context},
+                **options,
             )
 
-        return HumanMessage.ensure_message(result, parent_id=event.id)
+        return event.reply(result)
 
     def make_hook(middlewares: Iterable["BaseMiddleware"]) -> HitlExecution:
         ask_user: HumanInputHook = _call_model
@@ -63,8 +65,8 @@ def wrap_hitl(
             ask_user = partial(middleware.on_human_input, ask_user)
 
         async def wrapper(event: HumanInputRequest, context: Context) -> None:
-            event = await ask_user(event, context)
-            await context.send(event)
+            reply = await ask_user(event, context)
+            await context.send(reply)
 
         return wrapper
 

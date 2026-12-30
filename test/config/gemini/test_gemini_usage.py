@@ -2,95 +2,96 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for Gemini client usage normalization."""
+import pytest
+from google.genai import types
+from google.genai.types import GenerateContentResponseUsageMetadata as Metadata
 
-from unittest.mock import MagicMock
-
+from ag2 import Agent
 from ag2.config.gemini.mappers import normalize_usage
-from ag2.events import Usage
+from ag2.events import ModelMessage, ModelResponse, Usage
+
+from ._helpers import GeminiAPI, candidate
 
 
-def _make_metadata(prompt=100, candidates=20, total=120, cached=None, thoughts=None, tool_use=None):
-    m = MagicMock()
-    m.prompt_token_count = prompt
-    m.candidates_token_count = candidates
-    m.total_token_count = total
-    m.cached_content_token_count = cached
-    m.thoughts_token_count = thoughts
-    m.tool_use_prompt_token_count = tool_use
-    return m
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        (Metadata(), Usage()),
+        (Metadata(prompt_token_count=50), Usage(prompt_tokens=50)),
+        (Metadata(tool_use_prompt_token_count=40), Usage(prompt_tokens=40)),
+        (
+            Metadata(
+                prompt_token_count=100, candidates_token_count=20, total_token_count=160, tool_use_prompt_token_count=40
+            ),
+            Usage(prompt_tokens=140, completion_tokens=20, total_tokens=160),
+        ),
+        (
+            Metadata(
+                prompt_token_count=10,
+                candidates_token_count=5,
+                thoughts_token_count=40,
+                total_token_count=62,
+                tool_use_prompt_token_count=7,
+                cached_content_token_count=8,
+            ),
+            Usage(
+                prompt_tokens=17, completion_tokens=45, total_tokens=62, thinking_tokens=40, cache_read_input_tokens=8
+            ),
+        ),
+    ],
+    ids=["empty", "partial", "tool-only", "tool-and-prompt", "cache-tools-and-thinking"],
+)
+def test_normalize_usage(metadata: Metadata, expected: Usage) -> None:
+    assert normalize_usage(metadata) == expected
 
 
-class TestNormalizeUsage:
-    def test_normalizes_to_standard_keys(self):
-        result = normalize_usage(_make_metadata())
-        assert result == Usage(prompt_tokens=100, completion_tokens=20, total_tokens=120)
+@pytest.mark.parametrize(("cached", "expected"), [(None, None), (0, None), (50, 50)])
+def test_cache_is_a_breakdown_of_prompt_tokens(cached: int | None, expected: int | None) -> None:
+    metadata = Metadata(
+        prompt_token_count=100, candidates_token_count=20, total_token_count=120, cached_content_token_count=cached
+    )
+    assert normalize_usage(metadata) == Usage(
+        prompt_tokens=100, completion_tokens=20, total_tokens=120, cache_read_input_tokens=expected
+    )
 
-    def test_includes_cache_read_tokens(self):
-        result = normalize_usage(_make_metadata(cached=500))
-        assert result == Usage(
-            prompt_tokens=100,
-            completion_tokens=20,
-            total_tokens=120,
-            cache_read_input_tokens=500,
-        )
 
-    def test_no_cache_key_when_none(self):
-        result = normalize_usage(_make_metadata(cached=None))
-        assert result.cache_read_input_tokens is None
+@pytest.mark.parametrize(
+    ("candidates", "thoughts", "completion"),
+    [
+        (5, 40, 45),
+        (None, 40, 40),
+        (0, 40, 40),
+        (5, None, 5),
+        (5, 0, 5),
+        (0, 0, 0),
+        (None, 0, None),
+        (None, None, None),
+    ],
+)
+def test_completion_includes_thinking(candidates: int | None, thoughts: int | None, completion: int | None) -> None:
+    metadata = Metadata(
+        prompt_token_count=10, candidates_token_count=candidates, thoughts_token_count=thoughts, total_token_count=55
+    )
+    assert normalize_usage(metadata) == Usage(
+        prompt_tokens=10, completion_tokens=completion, total_tokens=55, thinking_tokens=thoughts or None
+    )
 
-    def test_no_cache_key_when_zero(self):
-        result = normalize_usage(_make_metadata(cached=0))
-        assert result.cache_read_input_tokens is None
 
-    def test_handles_none_token_counts_on_streaming_chunks(self):
-        """Vertex streaming emits UsageMetadata with None fields before the
-        final chunk. Those fields must not crash ``float(...)``."""
-        result = normalize_usage(_make_metadata(prompt=None, candidates=None, total=None))
-        assert result == Usage()
-        assert bool(result) is False
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_agent_usage_counts_thinking_as_completion(api: GeminiAPI, streaming: bool) -> None:
+    final = candidate(types.Part(text="done"))
+    final.usage_metadata = Metadata(
+        prompt_token_count=10, candidates_token_count=5, thoughts_token_count=40, total_token_count=55
+    )
+    if streaming:
+        api.reply(types.GenerateContentResponse(usage_metadata=Metadata(prompt_token_count=10)), final, streaming=True)
+    else:
+        api.reply(final)
+    agent = Agent("test_agent", config=api.config.copy(streaming=streaming))
 
-    def test_handles_partial_token_counts(self):
-        result = normalize_usage(_make_metadata(prompt=50, candidates=None, total=None))
-        assert result == Usage(prompt_tokens=50)
+    reply = await agent.ask("Hello")
 
-    def test_counts_tool_use_prompt_tokens_as_prompt(self):
-        # Grounding and code-execution output enters the prompt, is billed as
-        # prompt, and sits inside the total beside the prompt count.
-        result = normalize_usage(_make_metadata(tool_use=40, total=160))
-        assert result == Usage(prompt_tokens=140, completion_tokens=20, total_tokens=160)
-
-    def test_tool_use_prompt_tokens_without_a_prompt_count(self):
-        result = normalize_usage(_make_metadata(prompt=None, tool_use=40))
-        assert result.prompt_tokens == 40
-
-    def test_includes_thinking_tokens(self):
-        # Gemini counts thoughts beside the candidates, and both inside the total.
-        result = normalize_usage(_make_metadata(thoughts=296, total=416))
-        assert result == Usage(
-            prompt_tokens=100,
-            completion_tokens=20,
-            total_tokens=416,
-            thinking_tokens=296,
-        )
-
-    def test_no_thinking_key_when_none(self):
-        result = normalize_usage(_make_metadata(thoughts=None))
-        assert result.thinking_tokens is None
-
-    def test_no_thinking_key_when_zero(self):
-        result = normalize_usage(_make_metadata(thoughts=0))
-        assert result.thinking_tokens is None
-
-    def test_handles_metadata_without_thoughts_field(self):
-        """Older google-genai versions may not expose ``thoughts_token_count``."""
-        m = MagicMock(
-            spec=["prompt_token_count", "candidates_token_count", "total_token_count", "cached_content_token_count"]
-        )
-        m.prompt_token_count = 100
-        m.candidates_token_count = 20
-        m.total_token_count = 120
-        m.cached_content_token_count = None
-
-        result = normalize_usage(m)
-        assert result.thinking_tokens is None
+    expected = Usage(prompt_tokens=10, completion_tokens=45, total_tokens=55, thinking_tokens=40)
+    assert reply.response == ModelResponse(ModelMessage("done"), usage=expected)
+    assert (await reply.usage()).total == expected

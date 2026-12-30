@@ -3,383 +3,269 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from ag2 import Agent, Context, tool
-from ag2.events import ToolCallEvent
-from ag2.exceptions import ToolConflictError
-from ag2.middleware import ToolExecution, ToolResultType
-from ag2.testing import TestConfig
+from ag2 import Agent, Context, ToolResult, tool
+from ag2.events import ToolCallEvent, ToolNotFoundEvent, ToolResultEvent
+from ag2.exceptions import ToolConflictError, ToolNotFoundError
+from ag2.middleware import ToolExecution, ToolMiddleware, ToolResultType
+from ag2.testing import TestConfig, TrackingConfig
 from ag2.tools import Toolkit
+from ag2.tools.types import FunctionToolSchema
+
+
+def add(a: int, b: int) -> int:
+    """Add two numbers."""
+    return a + b
+
+
+def multiply(a: int, b: int) -> int:
+    """Multiply two numbers."""
+    return a * b
 
 
 @pytest.mark.asyncio
-async def test_toolkit_schemas(async_mock: AsyncMock) -> None:
-    @tool
-    def add(a: int, b: int) -> int:
-        """Add two numbers."""
-        return a + b
-
-    @tool
-    def multiply(a: int, b: int) -> int:
-        """Multiply two numbers."""
-        return a * b
-
-    toolkit = Toolkit(add, multiply)
-    schemas = list(await toolkit.schemas(Context(async_mock)))
-
-    assert len(schemas) == 2
-    assert schemas[0].function.name == "add"
-    assert schemas[1].function.name == "multiply"
-
-
-@pytest.mark.asyncio()
-async def test_toolkit_executes_tool(mock: MagicMock) -> None:
-    @tool
-    def add(a: int, b: int) -> int:
-        """Add two numbers."""
-        mock(a=a, b=b)
-        return a + b
-
-    toolkit = Toolkit(add)
-
-    config = TestConfig(
-        ToolCallEvent(name="add", arguments=json.dumps({"a": 2, "b": 3})),
-        "done",
-    )
-    agent = Agent("", config=config, tools=[toolkit])
-    result = await agent.ask("Hi!")
-
-    mock.assert_called_once_with(a=2, b=3)
-    assert result.body == "done"
-
-
-@pytest.mark.asyncio()
-async def test_toolkit_multiple_tools(mock: MagicMock) -> None:
-    @tool
-    def add(a: int, b: int) -> int:
-        """Add two numbers."""
-        mock.add(a=a, b=b)
-        return a + b
-
-    @tool
-    def multiply(a: int, b: int) -> int:
-        """Multiply two numbers."""
-        mock.multiply(a=a, b=b)
-        return a * b
-
-    toolkit = Toolkit(add, multiply)
-
-    config = TestConfig(
-        ToolCallEvent(name="multiply", arguments=json.dumps({"a": 4, "b": 5})),
-        "done",
-    )
-    agent = Agent("", config=config, tools=[toolkit])
-    await agent.ask("Hi!")
-
-    mock.add.assert_not_called()
-    mock.multiply.assert_called_once_with(a=4, b=5)
-
-
-@pytest.mark.asyncio()
-async def test_toolkit_mixed_with_standalone_tool(mock: MagicMock) -> None:
-    @tool
-    def bundled(a: str) -> str:
-        """Bundled tool."""
-        mock.bundled(a)
-        return a
-
-    @tool
-    def standalone(b: str) -> str:
-        """Standalone tool."""
-        mock.standalone(b)
-        return b
-
-    toolkit = Toolkit(bundled)
-
-    config = TestConfig(
-        ToolCallEvent(name="standalone", arguments=json.dumps({"b": "hello"})),
-        "done",
-    )
-    agent = Agent("", config=config, tools=[toolkit, standalone])
-    await agent.ask("Hi!")
-
-    mock.bundled.assert_not_called()
-    mock.standalone.assert_called_once_with("hello")
-
-
-@pytest.mark.asyncio()
-async def test_toolkit_with_context(mock: MagicMock) -> None:
-    from ag2 import Context
-
-    @tool
-    def greet(name: str, ctx: Context) -> str:
-        """Greet someone."""
-        mock(ctx.dependencies["lang"])
-        return f"hello {name}"
+class TestToolkit:
+    async def test_schemas(self, context: Context) -> None:
+        toolkit = Toolkit(tool(add), tool(multiply))
 
-    toolkit = Toolkit(greet)
+        [addition, product] = await toolkit.schemas(context)
 
-    config = TestConfig(
-        ToolCallEvent(name="greet", arguments=json.dumps({"name": "world"})),
-        "done",
-    )
-    agent = Agent("", config=config, tools=[toolkit], dependencies={"lang": "en"})
-    await agent.ask("Hi!")
+        assert isinstance(addition, FunctionToolSchema)
+        assert isinstance(product, FunctionToolSchema)
+        assert (addition.function.name, product.function.name) == ("add", "multiply")
 
-    mock.assert_called_once_with("en")
+    @pytest.mark.parametrize(("decorated", "a", "b"), [(True, 2, 3), (False, 1, 2)], ids=["tool", "plain"])
+    async def test_executes_tool(self, decorated: bool, a: int, b: int) -> None:
+        calls: list[tuple[int, int]] = []
 
+        def add(a: int, b: int) -> int:
+            calls.append((a, b))
+            return a + b
 
-@pytest.mark.asyncio()
-async def test_toolkit_with_plain_functions(mock: MagicMock) -> None:
-    def add(a: int, b: int) -> int:
-        """Add two numbers."""
-        mock(a=a, b=b)
-        return a + b
+        toolkit = Toolkit(tool(add) if decorated else add)
+        call = ToolCallEvent("add", arguments=json.dumps({"a": a, "b": b}))
+        config = TrackingConfig(TestConfig(call, "done"))
+        agent = Agent("math", config=config, tools=[toolkit])
 
-    toolkit = Toolkit(add)
+        reply = await agent.ask("Add two numbers")
 
-    config = TestConfig(
-        ToolCallEvent(name="add", arguments=json.dumps({"a": 1, "b": 2})),
-        "done",
-    )
-    agent = Agent("", config=config, tools=[toolkit])
-    await agent.ask("Hi!")
+        assert calls == [(a, b)]
+        assert ToolResultEvent.from_call(call, a + b) in config.calls[-1].messages
+        assert reply.body == "done"
 
-    mock.assert_called_once_with(a=1, b=2)
-
-
-@pytest.mark.asyncio()
-async def test_toolkit_mixed_functions_and_tools(mock: MagicMock) -> None:
-    @tool
-    def decorated(a: str) -> str:
-        """Decorated tool."""
-        mock.decorated(a)
-        return a
-
-    def plain(b: str) -> str:
-        """Plain function."""
-        mock.plain(b)
-        return b
-
-    toolkit = Toolkit(decorated, plain)
-
-    config = TestConfig(
-        ToolCallEvent(name="plain", arguments=json.dumps({"b": "hi"})),
-        "done",
-    )
-    agent = Agent("", config=config, tools=[toolkit])
-    await agent.ask("Hi!")
-
-    mock.decorated.assert_not_called()
-    mock.plain.assert_called_once_with("hi")
-
-
-@pytest.mark.asyncio()
-async def test_toolkit_tool_decorator(mock: MagicMock) -> None:
-    toolkit = Toolkit()
-
-    @toolkit.tool
-    def greet(name: str) -> str:
-        """Greet someone."""
-        mock(name)
-        return f"hello {name}"
-
-    config = TestConfig(
-        ToolCallEvent(name="greet", arguments=json.dumps({"name": "world"})),
-        "done",
-    )
-    agent = Agent("", config=config, tools=[toolkit])
-    await agent.ask("Hi!")
-
-    mock.assert_called_once_with("world")
-
-
-@pytest.mark.asyncio()
-async def test_toolkit_tool_decorator_with_options(mock: MagicMock) -> None:
-    toolkit = Toolkit()
-
-    @toolkit.tool(name="say_hi", description="Custom greeting.")
-    def greet(name: str) -> str:
-        """Greet someone."""
-        mock(name)
-        return f"hello {name}"
-
-    config = TestConfig(
-        ToolCallEvent(name="say_hi", arguments=json.dumps({"name": "world"})),
-        "done",
-    )
-    agent = Agent("", config=config, tools=[toolkit])
-    await agent.ask("Hi!")
-
-    mock.assert_called_once_with("world")
-
-
-@pytest.mark.asyncio()
-async def test_toolkit_empty() -> None:
-    toolkit = Toolkit()
-
-    config = TestConfig("done")
-    agent = Agent("", config=config, tools=[toolkit])
-    result = await agent.ask("Hi!")
-
-    assert result.body == "done"
-
-
-@pytest.mark.asyncio()
-async def test_toolkit_middleware_applied_to_all_tools(mock: MagicMock) -> None:
-    """Toolkit middleware wraps every tool in the set."""
-
-    async def logging_middleware(
-        call_next: ToolExecution,
-        event: ToolCallEvent,
-        context: Context,
-    ) -> ToolResultType:
-        mock.before(event.name)
-        result = await call_next(event, context)
-        mock.after(event.name)
-        return result
-
-    @tool
-    def add(a: int, b: int) -> int:
-        """Add two numbers."""
-        return a + b
-
-    @tool
-    def multiply(a: int, b: int) -> int:
-        """Multiply two numbers."""
-        return a * b
-
-    toolkit = Toolkit(add, multiply, middleware=[logging_middleware])
-
-    config = TestConfig(
-        ToolCallEvent(name="add", arguments=json.dumps({"a": 1, "b": 2})),
-        ToolCallEvent(name="multiply", arguments=json.dumps({"a": 3, "b": 4})),
-        "done",
-    )
-    agent = Agent("", config=config, tools=[toolkit])
-    await agent.ask("Hi!")
-
-    assert mock.before.call_count == 2
-    mock.before.assert_any_call("add")
-    mock.before.assert_any_call("multiply")
-    assert mock.after.call_count == 2
-
-
-@pytest.mark.asyncio()
-async def test_toolkit_middleware_wraps_subagent_tool(mock: MagicMock) -> None:
-    async def logging_middleware(
-        call_next: ToolExecution,
-        event: ToolCallEvent,
-        context: Context,
-    ) -> ToolResultType:
-        mock(event.name)
-        return await call_next(event, context)
-
-    child = Agent("child", config=TestConfig("child answer"))
-    toolkit = Toolkit(child.as_tool(description="Delegate work"), middleware=[logging_middleware])
-    parent = Agent(
-        "parent",
-        config=TestConfig(
-            ToolCallEvent(name="task_child", arguments=json.dumps({"objective": "work"})),
-            "done",
-        ),
-        tools=[toolkit],
-    )
-
-    assert (await parent.ask("Hi!")).body == "done"
-    mock.assert_called_once_with("task_child")
-
-
-@pytest.mark.asyncio()
-async def test_toolkit_middleware_applied_to_decorator_tools(mock: MagicMock) -> None:
-    """Toolkit middleware also wraps tools added via the .tool() decorator."""
-
-    async def logging_middleware(
-        call_next: ToolExecution,
-        event: ToolCallEvent,
-        context: Context,
-    ) -> ToolResultType:
-        mock.before(event.name)
-        result = await call_next(event, context)
-        mock.after(event.name)
-        return result
-
-    toolkit = Toolkit(middleware=[logging_middleware])
-
-    @toolkit.tool
-    def greet(name: str) -> str:
-        """Greet someone."""
-        return f"hello {name}"
-
-    config = TestConfig(
-        ToolCallEvent(name="greet", arguments=json.dumps({"name": "world"})),
-        "done",
-    )
-    agent = Agent("", config=config, tools=[toolkit])
-    await agent.ask("Hi!")
-
-    mock.before.assert_called_once_with("greet")
-    mock.after.assert_called_once_with("greet")
-
-
-@pytest.mark.asyncio()
-async def test_toolkit_middleware_ordering() -> None:
-    """Per-tool middleware runs before toolkit middleware."""
-    call_order: list[str] = []
-
-    async def tool_mw(
-        call_next: ToolExecution,
-        event: ToolCallEvent,
-        context: Context,
-    ) -> ToolResultType:
-        call_order.append("tool_mw")
-        return await call_next(event, context)
-
-    async def toolkit_mw(
-        call_next: ToolExecution,
-        event: ToolCallEvent,
-        context: Context,
-    ) -> ToolResultType:
-        call_order.append("toolkit_mw")
-        return await call_next(event, context)
-
-    @tool(middleware=[tool_mw])
-    def add(a: int, b: int) -> int:
-        """Add two numbers."""
-        call_order.append("tool")
-        return a + b
-
-    toolkit = Toolkit(add, middleware=[toolkit_mw])
-
-    config = TestConfig(
-        ToolCallEvent(name="add", arguments=json.dumps({"a": 1, "b": 2})),
-        "done",
-    )
-    agent = Agent("", config=config, tools=[toolkit])
-    await agent.ask("Hi!")
-
-    assert call_order == ["toolkit_mw", "tool_mw", "tool"]
+    async def test_only_the_requested_tool_runs(self) -> None:
+        calls: list[tuple[str, int, int]] = []
+
+        @tool
+        def add(a: int, b: int) -> int:
+            calls.append(("add", a, b))
+            return a + b
+
+        @tool
+        def multiply(a: int, b: int) -> int:
+            calls.append(("multiply", a, b))
+            return a * b
+
+        call = ToolCallEvent("multiply", arguments='{"a": 4, "b": 5}')
+        config = TrackingConfig(TestConfig(call, "done"))
+        agent = Agent("math", config=config, tools=[Toolkit(add, multiply)])
+
+        await agent.ask("Multiply 4 by 5")
+
+        assert calls == [("multiply", 4, 5)]
+        assert ToolResultEvent.from_call(call, 20) in config.calls[-1].messages
+
+    @pytest.mark.parametrize("standalone", [True, False], ids=["standalone_tool", "bundled_plain_function"])
+    async def test_mixed_registration(self, standalone: bool) -> None:
+        calls: list[tuple[str, str]] = []
+
+        @tool
+        def bundled(a: str) -> str:
+            calls.append(("bundled", a))
+            return a
+
+        def echo(b: str) -> str:
+            calls.append(("echo", b))
+            return b
+
+        call = ToolCallEvent("echo", arguments='{"b": "hello"}')
+        config = TrackingConfig(TestConfig(call, "done"))
+        agent = Agent(
+            "echo",
+            config=config,
+            tools=[Toolkit(bundled), tool(echo)] if standalone else [Toolkit(bundled, echo)],
+        )
+
+        await agent.ask("Repeat hello")
+
+        assert calls == [("echo", "hello")]
+        assert ToolResultEvent.from_call(call, "hello") in config.calls[-1].messages
+
+    async def test_tool_receives_agent_context(self) -> None:
+        @tool
+        def greet(name: str, ctx: Context) -> str:
+            return f"{ctx.dependencies['greeting']} {name}"
+
+        call = ToolCallEvent("greet", arguments='{"name": "world"}')
+        config = TrackingConfig(TestConfig(call, "done"))
+        agent = Agent("greeter", config=config, tools=[Toolkit(greet)], dependencies={"greeting": "Hello"})
+
+        await agent.ask("Greet the world")
+
+        [_, final] = config.calls
+        assert [event for event in final.messages if isinstance(event, ToolResultEvent)] == [
+            ToolResultEvent.from_call(call, "Hello world")
+        ]
+
+    async def test_tool_decorator(self) -> None:
+        toolkit = Toolkit()
+
+        @toolkit.tool
+        def greet(name: str) -> str:
+            return f"hello {name}"
+
+        call = ToolCallEvent("greet", arguments='{"name": "world"}')
+        config = TrackingConfig(TestConfig(call, "done"))
+        agent = Agent("greeter", config=config, tools=[toolkit])
+
+        await agent.ask("Greet the world")
+
+        [_, final] = config.calls
+        assert [event for event in final.messages if isinstance(event, ToolResultEvent)] == [
+            ToolResultEvent.from_call(call, "hello world")
+        ]
+
+    async def test_tool_decorator_only_registers_the_overridden_name(self) -> None:
+        toolkit = Toolkit()
+
+        @toolkit.tool(name="say_hi", description="Custom greeting.")
+        def greet(name: str) -> str:
+            """Greet someone."""
+            return f"hello {name}"
+
+        original = ToolCallEvent("greet", arguments='{"name": "world"}')
+        renamed = ToolCallEvent("say_hi", arguments=original.arguments)
+        config = TrackingConfig(TestConfig(original, renamed, "done", raise_tool_errors=False))
+        agent = Agent("greeter", config=config, tools=[toolkit])
+
+        await agent.ask("Greet the world")
+
+        [initial, retry, final] = config.calls
+        [schema] = initial.tools
+        assert isinstance(schema, FunctionToolSchema)
+        assert (schema.function.name, schema.function.description) == ("say_hi", "Custom greeting.")
+        [failure] = [message for message in retry.messages if isinstance(message, ToolNotFoundEvent)]
+        assert failure.parent_id == original.id
+        assert isinstance(failure.error, ToolNotFoundError)
+        results = [
+            event for event in final.messages if isinstance(event, ToolResultEvent) and event.parent_id == renamed.id
+        ]
+        assert results == [ToolResultEvent.from_call(renamed, "hello world")]
+
+    async def test_empty_toolkit_advertises_no_tools(self) -> None:
+        config = TrackingConfig(TestConfig("done"))
+        agent = Agent("test", config=config, tools=[Toolkit()])
+
+        reply = await agent.ask("Hi!")
+
+        [request] = config.calls
+        assert request.tools == ()
+        assert reply.body == "done"
 
 
 def test_tool_name_conflict() -> None:
-    def add(a: int, b: int) -> int:
-        pass
-
     with pytest.raises(ToolConflictError, match="add"):
         Toolkit(add, add)
 
     toolkit = Toolkit(add)
     with pytest.raises(ToolConflictError, match="add"):
         toolkit.tool(add)
+    assert [member.name for member in toolkit.tools] == ["add"]
+
+
+def trace(scope: str) -> ToolMiddleware:
+    async def record(call_next: ToolExecution, event: ToolCallEvent, context: Context) -> ToolResultType:
+        context.dependencies["calls"].append(f"enter {scope}:{event.name}")
+        result = await call_next(event, context)
+        context.dependencies["calls"].append(f"exit {scope}:{event.name}")
+        return result
+
+    return record
+
+
+@pytest.mark.asyncio
+class TestToolkitMiddleware:
+    async def test_applied_to_all_tools(self) -> None:
+        calls: list[str] = []
+        toolkit = Toolkit(tool(add), tool(multiply), middleware=[trace("kit")])
+        addition = ToolCallEvent("add", arguments='{"a": 1, "b": 2}')
+        product = ToolCallEvent("multiply", arguments='{"a": 3, "b": 4}')
+        config = TrackingConfig(TestConfig(addition, product, "done"))
+        agent = Agent("math", config=config, tools=[toolkit], dependencies={"calls": calls})
+
+        await agent.ask("Add and multiply")
+
+        assert calls == ["enter kit:add", "exit kit:add", "enter kit:multiply", "exit kit:multiply"]
+        [_, second, final] = config.calls
+        assert ToolResultEvent.from_call(addition, 3) in second.messages
+        assert ToolResultEvent.from_call(product, 12) in final.messages
+
+    async def test_wraps_subagent_tool(self) -> None:
+        calls: list[str] = []
+        child = Agent("child", config=TestConfig("child answer"))
+        toolkit = Toolkit(child.as_tool(description="Delegate work"), middleware=[trace("kit")])
+        delegate = ToolCallEvent("task_child", arguments='{"objective": "work"}')
+        config = TrackingConfig(TestConfig(delegate, "done"))
+        parent = Agent("parent", config=config, tools=[toolkit], dependencies={"calls": calls})
+
+        reply = await parent.ask("Delegate the work")
+
+        assert reply.body == "done"
+        assert calls == ["enter kit:task_child", "exit kit:task_child"]
+        expected = ToolResult(
+            "child answer", metadata={"ag2.subagent.name": "child", "ag2.subagent.status": "completed"}
+        )
+        assert ToolResultEvent.from_call(delegate, expected) in config.calls[-1].messages
+
+    async def test_wraps_decorator_tools(self) -> None:
+        calls: list[str] = []
+        toolkit = Toolkit(middleware=[trace("kit")])
+
+        @toolkit.tool
+        def greet(name: str) -> str:
+            calls.append(f"greet {name}")
+            return f"hello {name}"
+
+        config = TestConfig(ToolCallEvent("greet", arguments='{"name": "world"}'), "done")
+        agent = Agent("greeter", config=config, tools=[toolkit], dependencies={"calls": calls})
+
+        await agent.ask("Greet the world")
+
+        assert calls == ["enter kit:greet", "greet world", "exit kit:greet"]
+
+    async def test_toolkit_middleware_wraps_per_tool_middleware(self) -> None:
+        calls: list[str] = []
+
+        @tool(middleware=[trace("tool")])
+        def add(a: int, b: int) -> int:
+            calls.append("body")
+            return a + b
+
+        toolkit = Toolkit(add, middleware=[trace("kit")])
+        config = TestConfig(ToolCallEvent("add", arguments='{"a": 1, "b": 2}'), "done")
+        agent = Agent("math", config=config, tools=[toolkit], dependencies={"calls": calls})
+
+        await agent.ask("Add 1 and 2")
+
+        assert calls == ["enter kit:add", "enter tool:add", "body", "exit tool:add", "exit kit:add"]
 
 
 class TestMerger:
     def test_merge_toolkits(self) -> None:
-        left = Toolkit(first_tool)
-        right = Toolkit(second_tool)
+        left = Toolkit(add)
+        right = Toolkit(multiply)
         members = (*left.tools, *right.tools)
 
         merged = left | right
@@ -387,15 +273,9 @@ class TestMerger:
         assert merged.tools == members
 
     def test_merge_toolkit_and_tool(self) -> None:
-        def add1(a: int, b: int) -> int:
-            pass
+        merged = Toolkit(add) | multiply
 
-        def add2(a: int, b: int) -> int:
-            pass
-
-        toolkit = Toolkit(add1) | add2
-
-        assert [t.name for t in toolkit.tools] == ["add1", "add2"]
+        assert [member.name for member in merged.tools] == ["add", "multiply"]
 
 
 async def first_tool(context: Context) -> str:
@@ -413,33 +293,13 @@ async def third_tool(context: Context) -> str:
     return "third"
 
 
-async def left_middleware(call_next: ToolExecution, event: ToolCallEvent, context: Context) -> ToolResultType:
-    context.dependencies["calls"].append(f"left:{event.name}")
-    return await call_next(event, context)
-
-
-async def right_middleware(call_next: ToolExecution, event: ToolCallEvent, context: Context) -> ToolResultType:
-    context.dependencies["calls"].append(f"right:{event.name}")
-    return await call_next(event, context)
-
-
-async def tool_middleware(call_next: ToolExecution, event: ToolCallEvent, context: Context) -> ToolResultType:
-    context.dependencies["calls"].append(f"tool:{event.name}")
-    return await call_next(event, context)
-
-
-async def old_tool_middleware(call_next: ToolExecution, event: ToolCallEvent, context: Context) -> ToolResultType:
-    context.dependencies["calls"].append(f"old:{event.name}")
-    return await call_next(event, context)
-
-
 async def run_toolkit(toolkit: Toolkit, tool_name: str) -> list[str]:
     calls: list[str] = []
     agent = Agent(
         "test",
         tools=[toolkit],
         dependencies={"calls": calls},
-        config=TestConfig(ToolCallEvent(name=tool_name), "done"),
+        config=TestConfig(ToolCallEvent(tool_name), "done"),
     )
     await agent.ask("Run the tools")
     return calls
@@ -448,39 +308,49 @@ async def run_toolkit(toolkit: Toolkit, tool_name: str) -> list[str]:
 @pytest.mark.asyncio
 class TestMergeMiddleware:
     async def test_repeated_merges_do_not_repeat_retained_middleware(self) -> None:
-        left = Toolkit(first_tool, middleware=[left_middleware])
-        right = Toolkit(second_tool, middleware=[right_middleware])
+        left = Toolkit(first_tool, middleware=[trace("left")])
+        right = Toolkit(second_tool, middleware=[trace("right")])
 
         merged = (left | right) | third_tool
 
-        assert await run_toolkit(merged, "first_tool") == ["left:first_tool", "body:first"]
+        assert await run_toolkit(merged, "first_tool") == [
+            "enter left:first_tool",
+            "body:first",
+            "exit left:first_tool",
+        ]
 
     async def test_incoming_tool_keeps_its_own_middleware(self) -> None:
-        left = Toolkit(middleware=[left_middleware])
-        right = Toolkit(tool(second_tool, middleware=[tool_middleware]), middleware=[right_middleware])
+        left = Toolkit(middleware=[trace("left")])
+        right = Toolkit(tool(second_tool, middleware=[trace("tool")]), middleware=[trace("right")])
 
         merged = left | right
 
         assert await run_toolkit(merged, "second_tool") == [
-            "right:second_tool",
-            "tool:second_tool",
+            "enter right:second_tool",
+            "enter tool:second_tool",
             "body:second",
+            "exit tool:second_tool",
+            "exit right:second_tool",
         ]
 
     async def test_merge_leaves_source_toolkits_unchanged(self) -> None:
-        left = Toolkit(first_tool, middleware=[left_middleware])
-        right = Toolkit(second_tool, middleware=[right_middleware])
+        left = Toolkit(first_tool, middleware=[trace("left")])
+        right = Toolkit(second_tool, middleware=[trace("right")])
 
         merged = left | right
         merged.tool(third_tool)
 
-        assert [t.name for t in left.tools] == ["first_tool"]
-        assert [t.name for t in right.tools] == ["second_tool"]
-        assert await run_toolkit(left, "first_tool") == ["left:first_tool", "body:first"]
-        assert await run_toolkit(right, "second_tool") == ["right:second_tool", "body:second"]
+        assert [member.name for member in left.tools] == ["first_tool"]
+        assert [member.name for member in right.tools] == ["second_tool"]
+        assert await run_toolkit(left, "first_tool") == ["enter left:first_tool", "body:first", "exit left:first_tool"]
+        assert await run_toolkit(right, "second_tool") == [
+            "enter right:second_tool",
+            "body:second",
+            "exit right:second_tool",
+        ]
 
     async def test_tool_added_after_merge_does_not_inherit_source_middleware(self) -> None:
-        left = Toolkit(middleware=[left_middleware])
+        left = Toolkit(middleware=[trace("left")])
         merged = left | second_tool
 
         merged.tool()(third_tool)
@@ -488,10 +358,10 @@ class TestMergeMiddleware:
         assert await run_toolkit(merged, "third_tool") == ["body:third"]
 
     async def test_tool_replaces_same_named_tool_and_its_hooks(self) -> None:
-        old = tool(first_tool, name="shared", middleware=[old_tool_middleware])
+        old = tool(first_tool, name="shared", middleware=[trace("old")])
         left = Toolkit(old)
-        right = tool(second_tool, name="shared", middleware=[tool_middleware])
+        right = tool(second_tool, name="shared", middleware=[trace("tool")])
 
         merged = left | right
 
-        assert await run_toolkit(merged, "shared") == ["tool:shared", "body:second"]
+        assert await run_toolkit(merged, "shared") == ["enter tool:shared", "body:second", "exit tool:shared"]

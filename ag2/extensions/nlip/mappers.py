@@ -7,9 +7,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from nlip_sdk.nlip import NLIP_Factory, NLIP_Message
+from typing_extensions import deprecated
 
 from ag2.events import (
     BaseEvent,
+    ClientToolHandoff,
+    Input,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -43,6 +46,10 @@ _KIND_AGENT_MESSAGE = "agent_message"
 _KIND_MODEL_RESPONSE = "model_response"
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.mappers.ParsedNlipRequest once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class ParsedNlipRequest:
     """Decoded inbound NLIP request, normalized into AG2-shaped buckets."""
@@ -54,6 +61,10 @@ class ParsedNlipRequest:
     tool_results: list[ToolResultEvent] = field(default_factory=list)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.mappers.build_request_message once available.",
+    category=None,
+)
 def build_request_message(
     text: str,
     *,
@@ -81,6 +92,10 @@ def build_request_message(
     return msg
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.mappers.parse_request_message once available.",
+    category=None,
+)
 def parse_request_message(msg: NLIP_Message) -> ParsedNlipRequest:
     """Decode an incoming NLIP request into AG2-shaped buckets.
 
@@ -111,6 +126,10 @@ def parse_request_message(msg: NLIP_Message) -> ParsedNlipRequest:
     return parsed
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.mappers.build_response_message once available.",
+    category=None,
+)
 def build_response_message(
     text: str,
     *,
@@ -138,6 +157,10 @@ def build_response_message(
     return msg
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.mappers.ParsedNlipResponse once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class ParsedNlipResponse:
     """Decoded NLIP response, as seen by an AG2 client calling a remote server."""
@@ -148,6 +171,10 @@ class ParsedNlipResponse:
     input_required: str | None = None
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.mappers.parse_response_message once available.",
+    category=None,
+)
 def parse_response_message(msg: NLIP_Message) -> ParsedNlipResponse:
     """Decode a NLIP response received from a remote server."""
     parsed = ParsedNlipResponse(text=msg.extract_text() or "")
@@ -253,6 +280,10 @@ def payload_to_results(payload: Mapping[str, Any]) -> list[ToolResultEvent]:
 # --- chat history (de)serialization -----------------------------------------
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.mappers.events_to_payload once available.",
+    category=None,
+)
 def events_to_payload(events: Sequence[BaseEvent]) -> dict[str, Any]:
     """Serialize AG2 events into the ``ag2_chat_history`` wire shape.
 
@@ -269,6 +300,10 @@ def events_to_payload(events: Sequence[BaseEvent]) -> dict[str, Any]:
     return {"events": out}
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.mappers.payload_to_events once available.",
+    category=None,
+)
 def payload_to_events(payload: Mapping[str, Any]) -> list[BaseEvent]:
     """Reconstruct AG2 events from an ``ag2_chat_history`` payload."""
     raw = payload.get("events") or []
@@ -283,6 +318,8 @@ def payload_to_events(payload: Mapping[str, Any]) -> list[BaseEvent]:
 
 
 def _event_to_dict(ev: BaseEvent) -> dict[str, Any] | None:
+    if isinstance(ev, ClientToolHandoff):
+        return None
     if isinstance(ev, ModelRequest):
         return {"kind": _KIND_USER_INPUT, "parts": [_input_to_dict(p) for p in ev.parts]}
     if isinstance(ev, ToolResultsEvent):
@@ -310,7 +347,7 @@ def _dict_to_event(entry: Mapping[str, Any]) -> BaseEvent | None:
     kind = entry.get("kind")
     if kind == _KIND_USER_INPUT:
         parts = entry.get("parts") or []
-        inputs = [TextInput(str(p.get("text", ""))) for p in parts if isinstance(p, Mapping)]
+        inputs: list[Input] = [TextInput(str(p.get("text", ""))) for p in parts if isinstance(p, Mapping)]
         return ModelRequest(inputs)
     if kind == _KIND_TOOL_CALL:
         return payload_to_call(entry)

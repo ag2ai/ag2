@@ -27,11 +27,12 @@ class AnthropicFilesClient:
             max_retries=config.max_retries,
             default_headers=config.default_headers,
             http_client=config.http_client,
+            open_telemetry=config.open_telemetry,
         )
 
     async def upload(self, data: bytes, filename: str, purpose: str | None = None) -> UploadedFile:
         mime_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
-        result = await self._client.beta.files.upload(
+        result = await self._client.files.upload(
             file=(filename, BytesIO(data), mime_type),
         )
         return UploadedFile(
@@ -44,8 +45,8 @@ class AnthropicFilesClient:
         )
 
     async def read(self, file_id: str) -> FileContent:
-        response = await self._client.beta.files.download(file_id)
-        metadata = await self._client.beta.files.retrieve_metadata(file_id)
+        response = await self._client.files.download(file_id)
+        metadata = await self._client.files.retrieve_metadata(file_id)
         return FileContent(
             name=metadata.filename,
             data=await response.read(),
@@ -53,7 +54,7 @@ class AnthropicFilesClient:
         )
 
     async def list(self) -> list[UploadedFile]:
-        result = await self._client.beta.files.list()
+        result = await self._client.files.list()
         return [
             UploadedFile(
                 file_id=f.id,
@@ -63,8 +64,8 @@ class AnthropicFilesClient:
                 purpose=None,
                 created_at=_created_at_to_float(f.created_at),
             )
-            for f in result.data
+            async for f in result
         ]
 
     async def delete(self, file_id: str) -> None:
-        await self._client.beta.files.delete(file_id)
+        await self._client.files.delete(file_id)

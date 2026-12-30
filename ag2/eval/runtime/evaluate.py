@@ -26,13 +26,12 @@ import logging
 import os
 import time
 from collections.abc import Awaitable, Callable, Iterable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import partial
 from typing import Any, Literal
 from uuid import uuid4
 
 from ag2.context import ConversationContext
-from ag2.events import ModelResponse
 from ag2.stream import Stream
 
 from .._types import Feedback, MissingTraceError
@@ -56,7 +55,7 @@ async def evaluate_traces(
     source: TraceSource,
     *,
     scorers: Iterable[Scorer],
-    store_dir: str | os.PathLike[str],
+    store_dir: str | os.PathLike[str] | None,
     suite: Suite | None = None,
     budgets: BudgetThresholds | None = None,
     concurrency: int = 4,
@@ -70,7 +69,8 @@ async def evaluate_traces(
     Args:
         source: Where the traces come from (in-memory, disk, or cloud).
         scorers: Scorer instances; each runs once per trace.
-        store_dir: Directory the run JSON is written to as ``<run_id>.json``.
+        store_dir: Directory the run JSON is written to as ``<run_id>.json``;
+            ``None`` grades without persisting.
         suite: Optional dataset to join traces to by ``TraceRef.task_id`` for
             reference-based scorers. When omitted, a suite is synthesized from
             the traces and scoring is reference-free.
@@ -146,7 +146,7 @@ async def _grade(
     semaphore = asyncio.Semaphore(max(1, concurrency))
 
     actual_run_id = run_id if run_id is not None else uuid4().hex
-    created_at = datetime.now(timezone.utc).isoformat()
+    created_at = datetime.now(UTC).isoformat()
 
     if stream is not None:
         eval_ctx = ConversationContext(stream=stream) if stream is not None else None
@@ -322,10 +322,9 @@ def _outputs_from_trace(trace: Trace) -> dict[str, Any]:
     itself. A ``response_schema`` agent emits its answer as JSON, so a scorer reads its
     structured fields via ``outputs["content"]["answer"]``.
     """
-    responses = trace.events_of(ModelResponse)
-    if not responses or responses[-1].content is None:
+    text = trace._final_text
+    if text is None:
         return {}
-    text = responses[-1].content
     try:
         content = json.loads(text)
     except (ValueError, TypeError):

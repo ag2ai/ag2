@@ -2,8 +2,19 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import Literal
+
 import pytest
 
+from ag2.a2ui._types import (
+    A2UIWireVersion,
+    CallRendererFunctionCall,
+    CreateSurfaceContent,
+    CreateSurfaceMessage,
+    JsonObject,
+    ServerToClientMessage,
+    UpdateComponentsMessage,
+)
 from ag2.a2ui.parser import (
     A2UIParseResult,
     A2UIResponseParser,
@@ -11,6 +22,33 @@ from ag2.a2ui.parser import (
     strip_markdown_fences,
 )
 from ag2.a2ui.schema_manager import A2UISchemaManager
+
+from ._helpers import validate_wire_message, validating_parser
+
+
+def _text_with_nested_format_string(depth: int, leaf: JsonObject | str) -> UpdateComponentsMessage:
+    value: JsonObject | str = leaf
+    for _ in range(depth):
+        value = {"@call": "formatString", "args": {"value": value}}
+    return {
+        "version": "1.0",
+        "updateComponents": {"surfaceId": "s", "components": [{"id": "root", "component": "Text", "text": value}]},
+    }
+
+
+def _parser_with_functions(functions: JsonObject) -> A2UIResponseParser:
+    return validating_parser("v1.0", {"$id": "https://mycompany.com/cat.json", "functions": functions})
+
+
+def _create_surface_with_extension(key: str) -> CreateSurfaceMessage:
+    return {
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "s",
+            "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+            "metadata": {"extensions": {key: {}}},
+        },
+    }
 
 
 class TestA2UIResponseParser:
@@ -160,7 +198,7 @@ class TestA2UIResponseParserValidation:
         )
 
     def test_validate_valid_create_surface(self, parser_with_schema: A2UIResponseParser) -> None:
-        ops = [
+        result = parser_with_schema.validate([
             {
                 "version": "v0.9",
                 "createSurface": {
@@ -168,51 +206,42 @@ class TestA2UIResponseParserValidation:
                     "catalogId": "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json",
                 },
             }
-        ]
-        result = parser_with_schema.validate(ops)
+        ])
         assert result.is_valid is True
         assert result.errors == []
 
     def test_validate_valid_delete_surface(self, parser_with_schema: A2UIResponseParser) -> None:
-        ops = [{"version": "v0.9", "deleteSurface": {"surfaceId": "s1"}}]
-        result = parser_with_schema.validate(ops)
+        result = parser_with_schema.validate([{"version": "v0.9", "deleteSurface": {"surfaceId": "s1"}}])
         assert result.is_valid is True
 
     def test_validate_missing_version(self, parser_with_schema: A2UIResponseParser) -> None:
-        ops = [{"createSurface": {"surfaceId": "s1", "catalogId": "test"}}]
-        result = parser_with_schema.validate(ops)
+        result = parser_with_schema.validate([{"createSurface": {"surfaceId": "s1", "catalogId": "test"}}])
         assert result.is_valid is False
         assert len(result.errors) == 1
 
     def test_validate_missing_required_field(self, parser_with_schema: A2UIResponseParser) -> None:
-        ops = [{"version": "v0.9", "createSurface": {"surfaceId": "s1"}}]
-        result = parser_with_schema.validate(ops)
+        result = parser_with_schema.validate([{"version": "v0.9", "createSurface": {"surfaceId": "s1"}}])
         assert result.is_valid is False
 
     def test_validate_no_schema_always_valid(self) -> None:
         parser = A2UIResponseParser(version_string="v0.9", server_to_client_schema=None)
-        result = parser.validate([{"anything": "goes"}])
+        result = parser.validate([{"anything": "goes"}])  # type: ignore[list-item]  # Deliberately not an A2UI envelope.
         assert result.is_valid is True
 
     def test_validate_multiple_ops_one_invalid(self, parser_with_schema: A2UIResponseParser) -> None:
-        ops = [
-            {
-                "version": "v0.9",
-                "createSurface": {"surfaceId": "s1", "catalogId": "test"},
-            },
+        result = parser_with_schema.validate([
+            {"version": "v0.9", "createSurface": {"surfaceId": "s1", "catalogId": "test"}},
             {"version": "v0.9", "createSurface": {"surfaceId": "s2"}},
-        ]
-        result = parser_with_schema.validate(ops)
+        ])
         assert result.is_valid is False
 
     def test_validate_non_dict_operation_does_not_raise(self, parser_with_schema: A2UIResponseParser) -> None:
         # A non-iterable, non-dict operation (e.g. a bare number) must not crash
         # validation with a TypeError — it is reported as invalid instead.
-        ops = [
+        result = parser_with_schema.validate([
             {"version": "v0.9", "createSurface": {"surfaceId": "s1", "catalogId": "test"}},
-            123,
-        ]
-        result = parser_with_schema.validate(ops)  # type: ignore[arg-type]
+            123,  # type: ignore[list-item]  # Deliberately not an object.
+        ])
         assert result.is_valid is False
         assert result.errors
         assert len(result.errors) == 1
@@ -222,122 +251,566 @@ class TestA2UIResponseParserValidation:
         # An ``updateComponents`` whose value is not an object (e.g. a bare
         # string) passes the membership check but must not crash the 'root'-node
         # scan with an AttributeError — it is reported as invalid instead.
-        ops = [{"version": "v0.9", "updateComponents": "not-an-object"}]
-        result = parser_with_schema.validate(ops)
+        result = validate_wire_message(parser_with_schema, {"version": "v0.9", "updateComponents": "not-an-object"})
         assert result.is_valid is False
         assert result.errors
 
 
-class TestA2UIResponseParserV091Validation:
-    @pytest.fixture()
-    def parser_v091(self) -> A2UIResponseParser:
-        manager = A2UISchemaManager(protocol_version="v0.9.1")
-        return A2UIResponseParser(
-            version_string=manager.version_string,
-            server_to_client_schema=manager.server_to_client_schema,
-            schema_registry=manager.build_schema_registry(),
-            component_schemas=manager.get_component_schemas(),
-            catalog_id=manager.catalog_id,
-        )
-
-    def test_accepts_v0_9_1_version_string(self, parser_v091: A2UIResponseParser) -> None:
-        ops = [{"version": "v0.9.1", "deleteSurface": {"surfaceId": "s1"}}]
-        assert parser_v091.validate(ops).is_valid is True
-
-    def test_also_accepts_v0_9_version_string(self, parser_v091: A2UIResponseParser) -> None:
-        # v0.9.1's version field is the enum ["v0.9", "v0.9.1"] — both are valid.
-        ops = [{"version": "v0.9", "deleteSurface": {"surfaceId": "s1"}}]
-        assert parser_v091.validate(ops).is_valid is True
+@pytest.mark.parametrize("version", ["v0.9.1", "v0.9"])
+def test_v0_9_1_accepts_both_wire_versions(version: A2UIWireVersion) -> None:
+    parser = validating_parser("v0.9.1")
+    assert parser.validate([{"version": version, "deleteSurface": {"surfaceId": "s1"}}]).is_valid is True
 
 
 class TestA2UIResponseParserV1Validation:
     @pytest.fixture()
     def parser_v1(self) -> A2UIResponseParser:
-        manager = A2UISchemaManager(protocol_version="v1.0")
-        return A2UIResponseParser(
-            version_string=manager.version_string,
-            server_to_client_schema=manager.server_to_client_schema,
-            schema_registry=manager.build_schema_registry(),
-            component_schemas=manager.get_component_schemas(),
-            catalog_id=manager.catalog_id,
-        )
+        return validating_parser("v1.0")
 
-    def test_validate_call_function(self, parser_v1: A2UIResponseParser) -> None:
-        # 'openUrl' is a function defined in the v1.0 basic catalog.
-        ops = [
+    @pytest.fixture()
+    def parser_v1_agent_function(self) -> A2UIResponseParser:
+        return _parser_with_functions({
+            "lookup": {
+                "type": "object",
+                "returnType": "string",
+                "allowedCallers": "agentOnly",
+                "properties": {"@call": {"const": "lookup"}},
+                "required": ["@call"],
+            },
+        })
+
+    def test_call_renderer_function_accepts_a_function_the_agent_may_call(
+        self, parser_v1_agent_function: A2UIResponseParser
+    ) -> None:
+        result = parser_v1_agent_function.validate([
             {
-                "version": "v1.0",
-                "functionCallId": "fc-1",
-                "callFunction": {"call": "openUrl", "args": {"url": "https://example.com"}},
+                "version": "1.0",
+                "callRendererFunction": {
+                    "functionCallId": "fc-1",
+                    "callFunction": {"@call": "lookup", "catalogId": "https://mycompany.com/cat.json"},
+                },
             }
-        ]
-        result = parser_v1.validate(ops)
-        assert result.is_valid is True
-        assert result.errors == []
-
-    def test_validate_action_response_value(self, parser_v1: A2UIResponseParser) -> None:
-        ops = [{"version": "v1.0", "actionId": "act-1", "actionResponse": {"value": 42}}]
-        result = parser_v1.validate(ops)
-        assert result.is_valid is True
-
-    def test_validate_action_response_error(self, parser_v1: A2UIResponseParser) -> None:
-        ops = [
-            {
-                "version": "v1.0",
-                "actionId": "act-1",
-                "actionResponse": {"error": {"code": "NOT_FOUND", "message": "missing"}},
-            }
-        ]
-        result = parser_v1.validate(ops)
+        ])
         assert result.is_valid is True
 
-    def test_action_response_rejects_value_and_error_together(self, parser_v1: A2UIResponseParser) -> None:
-        # Spec: actionResponse carries exactly one of value | error (oneOf).
-        ops = [
-            {
-                "version": "v1.0",
-                "actionId": "act-1",
-                "actionResponse": {"value": 1, "error": {"code": "c", "message": "m"}},
-            }
+    @pytest.mark.parametrize("message_key", ["createSurface", "updateComponents"])
+    def test_unknown_component_property_is_reported_on_its_component(
+        self, parser_v1: A2UIResponseParser, message_key: str
+    ) -> None:
+        # The envelope's ``oneOf`` alone only says "no branch matched"; the LLM needs the property.
+        slider: JsonObject = {
+            "id": "root",
+            "component": "Slider",
+            "min": 1,
+            "max": 3,
+            "step": 1,
+            "value": {"@path": "/n"},
+        }
+        message: JsonObject = {"version": "1.0", message_key: {"surfaceId": "s", "components": [slider]}}
+
+        result = validate_wire_message(parser_v1, message)
+
+        assert result.errors == [
+            "Operation 0: Component 'root' (Slider): Unevaluated properties are not allowed ('step' was unexpected)"
         ]
-        result = parser_v1.validate(ops)
+
+    def test_call_renderer_function_rejects_a_renderer_only_function(self, parser_v1: A2UIResponseParser) -> None:
+        # 'openUrl' is in the v1.0 basic catalog, which leaves allowedCallers at its
+        # default (rendererOnly): the renderer would reject the agent's call.
+        result = parser_v1.validate([
+            {
+                "version": "1.0",
+                "callRendererFunction": {
+                    "functionCallId": "fc-1",
+                    "callFunction": {
+                        "@call": "openUrl",
+                        "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+                        "args": {"url": "https://example.com"},
+                    },
+                },
+            }
+        ])
+        assert result.is_valid is False
+        assert len(result.errors) == 1
+        [error] = result.errors
+        assert "openUrl" in error
+
+    def test_agent_function_response_is_not_generated_by_the_llm(self, parser_v1: A2UIResponseParser) -> None:
+        result = parser_v1.validate([
+            {"version": "1.0", "agentFunctionResponse": {"functionCallId": "fc-1", "value": 42}}
+        ])
+        assert result.is_valid is False
+        assert any("do not emit it" in error for error in result.errors)
+
+    @pytest.mark.parametrize("key", ["a\u0301", "_private", "x2", "дом"])
+    def test_extension_keys_follow_uax31_identifiers(self, parser_v1: A2UIResponseParser, key: str) -> None:
+        # A letter plus a combining mark is a valid identifier (XID_Continue covers marks).
+        assert parser_v1.validate([_create_surface_with_extension(key)]).is_valid is True
+
+    @pytest.mark.parametrize("key", ["\u00b2", "1x", "a-b", ""])
+    def test_extension_keys_reject_non_identifiers(self, parser_v1: A2UIResponseParser, key: str) -> None:
+        # "²" is \w-class but cannot start an identifier; digits and dashes never can.
+        assert parser_v1.validate([_create_surface_with_extension(key)]).is_valid is False
+
+    def test_function_response_rejects_value_and_error_together(self, parser_v1: A2UIResponseParser) -> None:
+        # Spec: a FunctionResponse carries exactly one of value | error (oneOf).
+        result = parser_v1.validate([
+            {
+                "version": "1.0",
+                "agentFunctionResponse": {
+                    "functionCallId": "fc-1",
+                    "value": 1,
+                    "error": {"code": "c", "message": "m"},
+                },
+            }
+        ])
         assert result.is_valid is False
 
-    def test_call_function_requires_function_call_id(self, parser_v1: A2UIResponseParser) -> None:
-        ops = [{"version": "v1.0", "callFunction": {"call": "openUrl"}}]
-        result = parser_v1.validate(ops)
+    def test_call_renderer_function_requires_function_call_id(self, parser_v1: A2UIResponseParser) -> None:
+        result = parser_v1.validate([
+            {"version": "1.0", "callRendererFunction": {"callFunction": {"@call": "openUrl"}}}
+        ])
         assert result.is_valid is False
+
+    @pytest.mark.parametrize(
+        "legacy",
+        [
+            {"functionCallId": "fc-1", "callFunction": {"call": "openUrl"}},
+            {"actionId": "act-1", "actionResponse": {"value": 42}},
+        ],
+    )
+    def test_pre_rc_function_messages_are_rejected(self, parser_v1: A2UIResponseParser, legacy: JsonObject) -> None:
+        # ``callFunction`` / ``actionResponse`` were replaced by the RC's role-based messages.
+        operation: JsonObject = {"version": "1.0", **legacy}
+        assert parser_v1.validate([operation]).is_valid is False  # type: ignore[list-item]  # Pre-RC envelope.
+
+    def test_create_surface_carries_initial_components_and_data_model(self, parser_v1: A2UIResponseParser) -> None:
+        result = parser_v1.validate([
+            {
+                "version": "1.0",
+                "createSurface": {
+                    "surfaceId": "s1",
+                    "components": [{"id": "root", "component": "Text", "text": {"@path": "/greeting"}}],
+                    "dataModel": {"greeting": "hi"},
+                    "metadata": {"extensions": {"a2ui_trace": "t-1"}},
+                },
+            }
+        ])
+        assert result.is_valid is True
+
+    def test_create_surface_inline_components_need_a_root(self, parser_v1: A2UIResponseParser) -> None:
+        result = parser_v1.validate([
+            {
+                "version": "1.0",
+                "createSurface": {"surfaceId": "s1", "components": [{"id": "a", "component": "Text", "text": "hi"}]},
+            }
+        ])
+        assert result.is_valid is False
+        assert any("root" in error for error in result.errors)
+
+    def test_create_surface_inline_component_errors_are_drilled_into(self, parser_v1: A2UIResponseParser) -> None:
+        result = parser_v1.validate([
+            {
+                "version": "1.0",
+                "createSurface": {"surfaceId": "s1", "components": [{"id": "root", "component": "Text", "text": 5}]},
+            }
+        ])
+        assert result.is_valid is False
+        assert any(error.startswith("Operation 0: Component 'root' (Text)") for error in result.errors)
+
+    def test_create_surface_rejects_the_removed_theme(self, parser_v1: A2UIResponseParser) -> None:
+        result = parser_v1.validate([
+            {"version": "1.0", "createSurface": {"surfaceId": "s1", "theme": {"primaryColor": "#fff"}}}
+        ])
+        assert result.is_valid is False
+
+    def test_create_surface_rejects_malformed_extension_keys(self, parser_v1: A2UIResponseParser) -> None:
+        result = parser_v1.validate([
+            {"version": "1.0", "createSurface": {"surfaceId": "s1", "metadata": {"extensions": {"@x": 1}}}}
+        ])
+        assert result.is_valid is False
+
+    def test_update_data_model_requires_value(self, parser_v1: A2UIResponseParser) -> None:
+        missing = parser_v1.validate([{"version": "1.0", "updateDataModel": {"surfaceId": "s1", "path": "/a"}}])
+        deleting = parser_v1.validate([
+            {"version": "1.0", "updateDataModel": {"surfaceId": "s1", "path": "/a", "value": None}}
+        ])
+        assert missing.is_valid is False
+        assert deleting.is_valid is True
 
     def test_create_surface_valid_in_v1(self, parser_v1: A2UIResponseParser) -> None:
         # createSurface is shared across versions; the v1.0 parser accepts it
         # with the v1.0 version string and catalog id.
-        ops = [
+        result = parser_v1.validate([
             {
-                "version": "v1.0",
+                "version": "1.0",
                 "createSurface": {
                     "surfaceId": "s1",
                     "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
                 },
             }
-        ]
-        result = parser_v1.validate(ops)
+        ])
         assert result.is_valid is True
+
+    def test_deeply_nested_function_calls_validate(self, parser_v1: A2UIResponseParser) -> None:
+        # Validation cost used to multiply with every level of nested calls; this never finished.
+        assert parser_v1.validate([_text_with_nested_format_string(8, "hi")]).is_valid is True
+
+    def test_deeply_nested_agent_only_function_is_rejected(self, parser_v1_agent_function: A2UIResponseParser) -> None:
+        result = parser_v1_agent_function.validate([_text_with_nested_format_string(8, {"@call": "lookup"})])
+        assert result.is_valid is False
+
+    @pytest.mark.parametrize(
+        ("call", "valid"),
+        [
+            ({"@call": "formatString", "args": {"value": "x"}}, True),
+            (
+                {
+                    "@call": "formatString",
+                    "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+                    "args": {"value": "x"},
+                },
+                True,
+            ),
+            ({"@call": "formatString", "args": {"value": "x"}, "bogus": 1}, False),
+            ({"@call": "formatString", "args": {"value": "x", "bogus": 1}}, False),
+            ({"@call": "formatString", "args": {}}, False),
+            ({"@call": "noSuchFunction"}, False),
+        ],
+    )
+    def test_function_call_keeps_its_property_set_closed(
+        self, parser_v1: A2UIResponseParser, call: JsonObject, valid: bool
+    ) -> None:
+        assert parser_v1.validate([_text_with_nested_format_string(0, call)]).is_valid is valid
+
+    def test_function_whose_any_of_adds_properties_accepts_them(self) -> None:
+        parser = _parser_with_functions({
+            "pick": {
+                "type": "object",
+                "returnType": "string",
+                "properties": {"@call": {"const": "pick"}},
+                "required": ["@call"],
+                "anyOf": [
+                    {"properties": {"@call": {"const": "pick"}, "a": {}}, "required": ["a"]},
+                    {"properties": {"@call": {"const": "pick"}, "b": {}}, "required": ["b"]},
+                ],
+            }
+        })
+        assert parser.validate([_text_with_nested_format_string(0, {"@call": "pick", "a": 1})]).is_valid is True
+
+    def test_function_without_a_call_const_answers_to_its_catalog_key(self) -> None:
+        parser = _parser_with_functions({
+            "shout": {"type": "object", "returnType": "string", "properties": {"@call": {"type": "string"}}}
+        })
+        assert parser.validate([_text_with_nested_format_string(0, {"@call": "shout"})]).is_valid is True
+        assert parser.validate([_text_with_nested_format_string(0, {"@call": "other"})]).is_valid is False
+
+    def test_custom_catalog_without_functions_leaves_the_basic_ones_working(
+        self, parser_v1: A2UIResponseParser
+    ) -> None:
+        parser = _parser_with_functions({})
+        call: JsonObject = {"@call": "formatString", "args": {"value": "x"}}
+        assert parser.validate([_text_with_nested_format_string(1, call)]).is_valid is True
+        assert parser_v1.validate([_text_with_nested_format_string(1, call)]).is_valid is True
+
+    def test_custom_function_overriding_a_basic_one_is_checked_by_its_own_definition(self) -> None:
+        parser = _parser_with_functions({
+            "formatString": {
+                "type": "object",
+                "returnType": "string",
+                "properties": {"@call": {"const": "formatString"}, "args": {"type": "object", "required": ["only"]}},
+                "required": ["@call"],
+            }
+        })
+        assert parser.validate([
+            _text_with_nested_format_string(0, {"@call": "formatString", "args": {"only": 1}})
+        ]).is_valid
+
+    def test_agent_only_function_in_an_action_is_reported_by_name(
+        self, parser_v1_agent_function: A2UIResponseParser
+    ) -> None:
+        components: list[JsonObject] = [
+            {"id": "root", "component": "Button", "child": "label", "action": {"functionCall": {"@call": "lookup"}}},
+            {"id": "label", "component": "Text", "text": "Go"},
+        ]
+        result = parser_v1_agent_function.validate([
+            {"version": "1.0", "createSurface": {"surfaceId": "s", "components": components}}
+        ])
+        assert result.errors == ["Operation 0: Component 'root' (Button): unknown @call 'lookup'"]
+
+
+@pytest.fixture()
+def catalogs() -> dict[str, str]:
+    return {
+        "basic": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+        "custom": "https://example.com/catalog.json",
+        "unknown": "https://unknown.example/catalog.json",
+    }
+
+
+def _surface_messages(
+    message_key: Literal["createSurface", "updateComponents"], catalog_id: str, components: list[JsonObject]
+) -> list[ServerToClientMessage]:
+    """Send components inline or in an update to the same surface."""
+    create: CreateSurfaceContent = {"surfaceId": "s", "catalogId": catalog_id}
+    if message_key == "createSurface":
+        create["components"] = components
+        return [{"version": "1.0", "createSurface": create}]
+    return [
+        {"version": "1.0", "createSurface": create},
+        {"version": "1.0", "updateComponents": {"surfaceId": "s", "components": components}},
+    ]
+
+
+def _open_url_components(*, call_catalog: str | None = None, component_catalog: str | None = None) -> list[JsonObject]:
+    call: JsonObject = {"@call": "openUrl", "args": {"url": "https://example.com"}}
+    if call_catalog is not None:
+        call["catalogId"] = call_catalog
+    button: JsonObject = {"id": "root", "component": "Button", "child": "label", "action": {"functionCall": call}}
+    if component_catalog is not None:
+        button["catalogId"] = component_catalog
+    return [button, {"id": "label", "component": "Text", "text": "Open"}]
+
+
+class TestSurfaceCatalogValidation:
+    @pytest.fixture()
+    def parser(self, catalogs: dict[str, str]) -> A2UIResponseParser:
+        return validating_parser(
+            "v1.0",
+            custom_catalog={
+                "$id": catalogs["custom"],
+                "functions": {
+                    "openUrl": {
+                        "type": "object",
+                        "returnType": "void",
+                        "allowedCallers": "agentOnly",
+                        "properties": {
+                            "@call": {"const": "openUrl"},
+                            "args": {
+                                "type": "object",
+                                "properties": {"url": {"type": "string"}},
+                                "required": ["url"],
+                            },
+                        },
+                        "required": ["@call", "args"],
+                    },
+                },
+            },
+        )
+
+    @pytest.mark.parametrize("message_key", ["createSurface", "updateComponents"])
+    @pytest.mark.parametrize("surface_catalog", ["basic", "custom"])
+    @pytest.mark.parametrize("call_catalog", [None, "basic", "custom"])
+    def test_function_inherits_the_surface_catalog_unless_explicitly_overridden(
+        self,
+        parser: A2UIResponseParser,
+        message_key: Literal["createSurface", "updateComponents"],
+        surface_catalog: str,
+        call_catalog: str | None,
+        catalogs: dict[str, str],
+    ) -> None:
+        components = _open_url_components(call_catalog=catalogs[call_catalog] if call_catalog is not None else None)
+        result = parser.validate(_surface_messages(message_key, catalogs[surface_catalog], components))
+
+        # The basic function is rendererOnly; the custom override is agentOnly.
+        assert result.is_valid is ((call_catalog or surface_catalog) == "basic"), result.errors
+
+    @pytest.mark.parametrize("call_catalog", [None, "basic", "custom"])
+    def test_an_earlier_responses_surface_uses_only_the_available_catalog_context(
+        self, parser: A2UIResponseParser, call_catalog: str | None, catalogs: dict[str, str]
+    ) -> None:
+        # A parser is shared by clients: this earlier response must not establish
+        # a persistent binding for another validation call's identical surface id.
+        assert parser.validate([
+            {"version": "1.0", "createSurface": {"surfaceId": "s", "catalogId": catalogs["custom"]}}
+        ]).is_valid
+        components = _open_url_components(call_catalog=catalogs[call_catalog] if call_catalog is not None else None)
+        result = parser.validate([{"version": "1.0", "updateComponents": {"surfaceId": "s", "components": components}}])
+
+        # With no binding available, the implicit call has a valid interpretation
+        # in the basic catalog. An explicit custom call remains forbidden.
+        assert result.is_valid is (call_catalog != "custom"), result.errors
+
+    def test_surface_catalogs_are_kept_separate_within_a_response(
+        self, parser: A2UIResponseParser, catalogs: dict[str, str]
+    ) -> None:
+        result = parser.validate([
+            {"version": "1.0", "createSurface": {"surfaceId": "basic", "catalogId": catalogs["basic"]}},
+            {"version": "1.0", "createSurface": {"surfaceId": "custom", "catalogId": catalogs["custom"]}},
+            {"version": "1.0", "updateComponents": {"surfaceId": "basic", "components": _open_url_components()}},
+        ])
+
+        assert result.is_valid, result.errors
+
+    @pytest.mark.parametrize("surface_catalog", ["basic", "custom"])
+    def test_component_catalog_does_not_override_its_functions_surface_default(
+        self, parser: A2UIResponseParser, surface_catalog: str, catalogs: dict[str, str]
+    ) -> None:
+        other_catalog = "custom" if surface_catalog == "basic" else "basic"
+        components = _open_url_components(component_catalog=catalogs[other_catalog])
+        result = parser.validate(_surface_messages("createSurface", catalogs[surface_catalog], components))
+
+        assert result.is_valid is (surface_catalog == "basic"), result.errors
+
+
+class TestComponentCatalogValidation:
+    @pytest.fixture()
+    def parser(self, catalogs: dict[str, str]) -> A2UIResponseParser:
+        return validating_parser(
+            "v1.0",
+            custom_catalog={
+                "$id": catalogs["custom"],
+                "components": {
+                    "Text": {
+                        "type": "object",
+                        "properties": {"component": {"const": "Text"}, "customText": {"type": "string"}},
+                        "required": ["component", "customText"],
+                    },
+                },
+            },
+        )
+
+    def test_component_can_select_basic_catalog_over_custom_surface(
+        self, parser: A2UIResponseParser, catalogs: dict[str, str]
+    ) -> None:
+        component: JsonObject = {"id": "root", "component": "Text", "catalogId": catalogs["basic"], "text": "Hello"}
+        result = parser.validate(_surface_messages("createSurface", catalogs["custom"], [component]))
+
+        assert result.is_valid, result.errors
+
+    @pytest.mark.parametrize("message_key", ["createSurface", "updateComponents"])
+    @pytest.mark.parametrize("surface_catalog", ["basic", "custom"])
+    @pytest.mark.parametrize("component_catalog", [None, "basic", "custom", "unknown"])
+    @pytest.mark.parametrize("text_field", ["text", "customText"])
+    def test_components_use_the_selected_catalog_definition(
+        self,
+        parser: A2UIResponseParser,
+        message_key: Literal["createSurface", "updateComponents"],
+        surface_catalog: str,
+        component_catalog: str | None,
+        text_field: str,
+        catalogs: dict[str, str],
+    ) -> None:
+        component: JsonObject = {"id": "root", "component": "Text", text_field: "Hello"}
+        if component_catalog is not None:
+            component["catalogId"] = catalogs[component_catalog]
+
+        result = parser.validate(_surface_messages(message_key, catalogs[surface_catalog], [component]))
+
+        selected = component_catalog or surface_catalog
+        expected = (selected == "basic" and text_field == "text") or (
+            selected == "custom" and text_field == "customText"
+        )
+        assert result.is_valid is expected, result.errors
+
+    def test_component_catalog_defaults_are_isolated_between_responses(
+        self, parser: A2UIResponseParser, catalogs: dict[str, str]
+    ) -> None:
+        assert parser.validate([
+            {"version": "1.0", "createSurface": {"surfaceId": "s", "catalogId": catalogs["custom"]}}
+        ]).is_valid
+
+        result = parser.validate([
+            {
+                "version": "1.0",
+                "updateComponents": {
+                    "surfaceId": "s",
+                    "components": [{"id": "root", "component": "Text", "text": "Hello"}],
+                },
+            },
+        ])
+
+        assert result.is_valid, result.errors
+
+
+class TestCatalogFunctionDefinitions:
+    @pytest.fixture()
+    def function_schema(self) -> JsonObject:
+        return {
+            "type": "object",
+            "returnType": "string",
+            "requiresUserActivation": False,
+            "properties": {
+                "@call": {"const": "lookup"},
+                "args": {
+                    "type": "object",
+                    "properties": {"id": {"type": "string"}},
+                    "required": ["id"],
+                },
+            },
+            "required": ["@call", "args"],
+        }
+
+    @pytest.mark.parametrize("call_kind", ["rpc", "binding"])
+    @pytest.mark.parametrize("allowed_callers", [None, "rendererOnly", "agentOnly", "rendererOrAgent"])
+    def test_callers_use_function_definitions_independently_of_schema_keys(
+        self, function_schema: JsonObject, call_kind: str, allowed_callers: str | None
+    ) -> None:
+        if allowed_callers is not None:
+            function_schema["allowedCallers"] = allowed_callers
+        catalog_id = "https://example.com/catalog.json"
+        parser = validating_parser("v1.0", {"$id": catalog_id, "functions": {"lookup/~definition": function_schema}})
+        call: JsonObject = {"@call": "lookup", "catalogId": catalog_id, "args": {"id": "x"}}
+        operation: JsonObject
+        if call_kind == "rpc":
+            operation = {"version": "1.0", "callRendererFunction": {"functionCallId": "fc", "callFunction": call}}
+        else:
+            operation = {
+                "version": "1.0",
+                "createSurface": {
+                    "surfaceId": "s",
+                    "components": [
+                        {"id": "root", "component": "Button", "child": "label", "action": {"functionCall": call}},
+                        {"id": "label", "component": "Text", "text": "Lookup"},
+                    ],
+                },
+            }
+
+        result = validate_wire_message(parser, operation)
+
+        expected = (
+            allowed_callers in ("agentOnly", "rendererOrAgent")
+            if call_kind == "rpc"
+            else allowed_callers != "agentOnly"
+        )
+        assert result.is_valid is expected, result.errors
+
+    @pytest.mark.parametrize(
+        ("call", "expected_error"),
+        [
+            ({"@call": "missing", "args": {"id": "x"}}, "unknown @call 'missing'"),
+            ({"@call": "lookup", "args": {}}, "'id' is a required property"),
+        ],
+    )
+    def test_definition_keys_do_not_obscure_function_validation_errors(
+        self, function_schema: JsonObject, call: CallRendererFunctionCall, expected_error: str
+    ) -> None:
+        function_schema["allowedCallers"] = "agentOnly"
+        catalog_id = "https://example.com/catalog.json"
+        parser = validating_parser("v1.0", {"$id": catalog_id, "functions": {"lookupDefinition": function_schema}})
+        result = parser.validate([
+            {
+                "version": "1.0",
+                "callRendererFunction": {
+                    "functionCallId": "fc",
+                    "callFunction": {**call, "catalogId": catalog_id},
+                },
+            }
+        ])
+
+        assert not result.is_valid
+        assert len(result.errors) == 1
+        [error] = result.errors
+        assert expected_error in error
 
 
 class TestPerComponentValidation:
     @pytest.fixture()
     def parser_with_components(self) -> A2UIResponseParser:
-        manager = A2UISchemaManager()
-        return A2UIResponseParser(
-            version_string="v0.9",
-            server_to_client_schema=manager.server_to_client_schema,
-            schema_registry=manager.build_schema_registry(),
-            component_schemas=manager.get_component_schemas(),
-            catalog_id=manager.catalog_id,
-        )
+        return validating_parser("v0.9")
 
     def test_button_missing_child_gives_actionable_error(self, parser_with_components: A2UIResponseParser) -> None:
-        ops = [
+        result = parser_with_components.validate([
             {
                 "version": "v0.9",
                 "updateComponents": {
@@ -352,13 +825,12 @@ class TestPerComponentValidation:
                     ],
                 },
             }
-        ]
-        result = parser_with_components.validate(ops)
+        ])
         assert result.is_valid is False
         assert any("btn1" in e and "Button" in e for e in result.errors)
 
     def test_valid_button_with_child_passes(self, parser_with_components: A2UIResponseParser) -> None:
-        ops = [
+        result = parser_with_components.validate([
             {
                 "version": "v0.9",
                 "updateComponents": {
@@ -375,12 +847,11 @@ class TestPerComponentValidation:
                     ],
                 },
             }
-        ]
-        result = parser_with_components.validate(ops)
+        ])
         assert result.is_valid is True
 
     def test_update_components_without_root_fails(self, parser_with_components: A2UIResponseParser) -> None:
-        ops = [
+        result = parser_with_components.validate([
             {
                 "version": "v0.9",
                 "updateComponents": {
@@ -390,13 +861,12 @@ class TestPerComponentValidation:
                     ],
                 },
             }
-        ]
-        result = parser_with_components.validate(ops)
+        ])
         assert result.is_valid is False
         assert any("'root'" in e for e in result.errors)
 
     def test_multiple_component_errors(self, parser_with_components: A2UIResponseParser) -> None:
-        ops = [
+        result = parser_with_components.validate([
             {
                 "version": "v0.9",
                 "updateComponents": {
@@ -412,8 +882,7 @@ class TestPerComponentValidation:
                     ],
                 },
             }
-        ]
-        result = parser_with_components.validate(ops)
+        ])
         assert result.is_valid is False
         assert len(result.errors) >= 2
         assert any("btn1" in e for e in result.errors)
@@ -421,15 +890,8 @@ class TestPerComponentValidation:
 
 
 def test_per_component_validation_works_without_catalog_id() -> None:
-    manager = A2UISchemaManager()
-    parser = A2UIResponseParser(
-        version_string="v0.9",
-        server_to_client_schema=manager.server_to_client_schema,
-        schema_registry=manager.build_schema_registry(),
-        component_schemas=manager.get_component_schemas(),
-        # catalog_id intentionally omitted — should still drill into components.
-    )
-    ops = [
+    parser = validating_parser("v0.9")
+    result = parser.validate([
         {
             "version": "v0.9",
             "updateComponents": {
@@ -445,8 +907,7 @@ def test_per_component_validation_works_without_catalog_id() -> None:
                 ],
             },
         }
-    ]
-    result = parser.validate(ops)
+    ])
     assert result.is_valid is False
     assert any("btn1" in e and "Button" in e for e in result.errors)
 
@@ -480,6 +941,13 @@ class TestFormatValidationError:
         feedback = parser.format_validation_error(parse_result, validation_result)
         assert "v0.9" in feedback
 
+    def test_tells_the_llm_not_to_address_the_correction_to_the_user(self) -> None:
+        parser = A2UIResponseParser(version_string="v0.9")
+        parse_result = A2UIParseResult(text="", operations=[], has_a2ui=True)
+        validation_result = A2UIValidationResult(is_valid=False, errors=["missing version"])
+        feedback = parser.format_validation_error(parse_result, validation_result)
+        assert "do not mention the errors" in feedback
+
 
 class TestStripMarkdownFences:
     def test_no_fences(self) -> None:
@@ -496,6 +964,29 @@ class TestStripMarkdownFences:
 
     def test_single_line_fence_with_language_tag(self) -> None:
         assert strip_markdown_fences('```json {"key": "value"}```') == '{"key": "value"}'
+
+    def test_single_line_fence_with_language_tag_and_standalone_closing_fence(self) -> None:
+        # A payload written on the opening line may still be followed by a
+        # closing fence on its own line. It must not be silently discarded.
+        assert strip_markdown_fences('```json {"key": "value"}\n```') == '{"key": "value"}'
+        assert strip_markdown_fences("```json[1, 2]\n```") == "[1, 2]"
+        assert strip_markdown_fences('```JSON {"a": 1}\r\n```') == '{"a": 1}'
+
+    def test_single_line_fence_without_language_tag_and_standalone_closing_fence(self) -> None:
+        assert strip_markdown_fences('```{"key": "value"}\n```') == '{"key": "value"}'
+        assert strip_markdown_fences("```[1, 2]\r\n```") == "[1, 2]"
+
+    def test_info_string_attributes_before_empty_block_are_not_payload(self) -> None:
+        assert strip_markdown_fences("```json title=x\n```") == ""
+
+    def test_info_string_with_trailing_whitespace_before_multi_line_payload(self) -> None:
+        assert strip_markdown_fences("```json \n[1, 2]\n```") == "[1, 2]"
+
+    def test_info_string_attributes_before_multi_line_payload(self) -> None:
+        assert strip_markdown_fences("```json title=x\n[1, 2]\n```") == "[1, 2]"
+
+    def test_multi_line_payload_starting_on_opening_line(self) -> None:
+        assert strip_markdown_fences('```json [\n  {"a": 1}\n]\n```') == '[\n  {"a": 1}\n]'
 
     def test_single_line_fence_with_language_tag_before_array(self) -> None:
         assert strip_markdown_fences("```json[1, 2]```") == "[1, 2]"
@@ -540,6 +1031,18 @@ class TestParseWithMarkdownFences:
         response = (
             "Here is your UI.\n<a2ui-json>\n```json "
             '[{"version": "v0.9", "deleteSurface": {"surfaceId": "s1"}}]```\n</a2ui-json>'
+        )
+        result = parser.parse(response)
+        assert result.has_a2ui is True
+        assert len(result.operations) == 1
+        assert result.parse_error is None
+
+    @pytest.mark.parametrize("opening", ["```json ", "```"])
+    def test_parse_single_line_fence_with_standalone_closing_fence(self, opening: str) -> None:
+        parser = A2UIResponseParser(version_string="v0.9")
+        response = (
+            f"Here is your UI.\n<a2ui-json>\n{opening}"
+            '[{"version": "v0.9", "deleteSurface": {"surfaceId": "s1"}}]\n```\n</a2ui-json>'
         )
         result = parser.parse(response)
         assert result.has_a2ui is True

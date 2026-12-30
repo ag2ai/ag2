@@ -9,29 +9,23 @@ from starlette.testclient import TestClient
 
 from ag2 import Agent
 from ag2.a2ui import A2UIServer, a2ui_action
+from ag2.a2ui._types import UpdateDataModelMessage
 from ag2.a2ui.transports import RestTransport
-from ag2.testing import TestConfig
+from ag2.testing import TestConfig, TrackingConfig
 
-_CATALOG = "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json"
-_A2UI_RESPONSE = (
-    "Here is your UI.\n<a2ui-json>\n"
-    f'[{{"version": "v0.9", "createSurface": {{"surfaceId": "s1", "catalogId": "{_CATALOG}"}}}}]\n'
-    "</a2ui-json>"
-)
+from .._helpers import A2UI_RESPONSE
 
 
 def _server(
-    response: str = _A2UI_RESPONSE,
+    response: str = A2UI_RESPONSE,
     *,
     validate: bool = True,
-    actions=(),
     transport: RestTransport | None = None,
 ) -> A2UIServer:
     agent = Agent(name="t", config=TestConfig(response))
     return A2UIServer(
         agent,
         transport=transport or RestTransport(encoding="sse"),
-        actions=list(actions),
         validate_responses=validate,
     )
 
@@ -83,8 +77,10 @@ class TestJSONLApp:
         assert resp.status_code == 200
         assert resp.headers["content-type"].startswith("application/x-ndjson")
         lines = [json.loads(line) for line in resp.text.splitlines() if line]
-        assert lines[0] == {"text": "Here is your UI."}
-        assert lines[1] == IsPartialDict({"createSurface": IsPartialDict({"surfaceId": "s1"})})
+        assert lines == [
+            {"text": "Here is your UI."},
+            IsPartialDict({"createSurface": IsPartialDict({"surfaceId": "s1"})}),
+        ]
 
     def test_malformed_body_returns_400(self) -> None:
         client = TestClient(_server(transport=RestTransport(encoding="jsonl")))
@@ -99,10 +95,14 @@ def test_action_click_runs_server_action() -> None:
     # not invoked); the handler's surface update is streamed back as the only
     # frame, with no agent prose.
     @a2ui_action(description="Confirm the booking")
-    def confirm() -> dict:
+    def confirm() -> UpdateDataModelMessage:
         return {"updateDataModel": {"surfaceId": "s1", "path": "/confirmed", "value": True}}
 
-    client = TestClient(_server("AGENT SHOULD NOT RUN", validate=False, actions=[confirm]))
+    tracking = TrackingConfig(TestConfig("AGENT SHOULD NOT RUN"))
+    agent = Agent("t", config=tracking)
+    client = TestClient(
+        A2UIServer(agent, transport=RestTransport(encoding="sse"), actions=[confirm], validate_responses=False)
+    )
 
     resp = client.post(
         "/a2ui",
@@ -124,6 +124,7 @@ def test_action_click_runs_server_action() -> None:
     )
 
     assert resp.status_code == 200
+    assert tracking.calls == []
     assert "AGENT SHOULD NOT RUN" not in resp.text
     assert '"updateDataModel"' in resp.text
     assert "/confirmed" in resp.text

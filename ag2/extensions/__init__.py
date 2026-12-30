@@ -2,12 +2,15 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""AG2 Extensions.
+"""Deprecated bundled extensions. All modules move to ``ag2_extension`` in AG2 1.6.0."""
 
-Extensions are first-class components maintained separately to
-the AG2 core classes. See
-https://docs.ag2.ai/docs/contributor-guide/contribution_policy/ for details.
+import warnings
 
-During Phase 1 (until v1.0) extensions live here and ship as part of
-``pip install ag2``. At v1.0 they will move to a dedicated repository.
-"""
+warnings.warn(
+    "ag2.extensions and all its submodules are deprecated and will be removed in AG2 1.6.0. "
+    "Extensions are moving to ag2_extension in the ag2-extension package. "
+    "See https://docs.ag2.ai/latest/docs/user-guide/extensions/extensions/#migrate-existing-imports "
+    "for availability and installation instructions.",
+    DeprecationWarning,
+    stacklevel=2,
+)

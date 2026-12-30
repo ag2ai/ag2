@@ -7,13 +7,13 @@ sidebarTitle: Code Execution
 
 AG2 supports two ways to let an agent run code: have the LLM provider execute it inside their own sandbox, or run it client-side through a sandboxed backend you control. Both produce the same conversational pattern — the model writes code, code runs, results come back — but the trade-offs are different.
 
-| | Built-in Provider | Remote (`SandboxCodeTool`) |
+| | Built-in Provider | Client-side (`SandboxCodeTool`) |
 | :--- | :--- | :--- |
-| **Where it runs** | Provider's sandbox | A `CodeEnvironment` you supply (Tenki, Daytona, Docker, custom) |
+| **Where it runs** | Provider's sandbox | A backend you supply (Monty, E2B, Tenki, Daytona, boxd, Docker, custom) |
 | **Setup** | Add the tool, done | Choose / configure a backend |
-| **Cost** | Bundled in provider tokens | Your sandbox bill (Tenki/Daytona) or free (local Docker) |
-| **Custom packages, images** | No | Yes |
-| **State persistence** | Provider-defined | Per-environment instance |
+| **Cost** | Bundled in provider tokens | Your sandbox bill (E2B/Tenki/Daytona/boxd) or free (local Docker) |
+| **Custom packages, images** | No | Backend-dependent |
+| **State persistence** | Provider-defined | Backend-dependent |
 | **Provider support** | Only providers with native code-exec | Any provider |
 
 ## Built-in Provider Code Execution
@@ -37,31 +37,60 @@ See the [Built-in Tools page](/docs/user-guide/tools/builtin_tools#code-executio
 !!! note "When to use this"
     Cheapest to wire up, no infrastructure to run. The trade-off is no control over the runtime — you can't preinstall packages, persist files between calls, or use this on a provider without native code-execution support.
 
-## Remote Code Execution
+## Client-side Code Execution
 
-`SandboxCodeTool` exposes a `run_code(code, language)` function the agent can call. Because it's a regular function tool, it works on **any** model provider. Where the code actually runs is decided by the [`CodeEnvironment`](https://github.com/ag2ai/ag2/blob/main/ag2/tools/code/environment/base.py){.external-link target="_blank"} you hand it.
+`SandboxCodeTool` exposes a `run_code(code, language)` function the agent can call. Because it's a regular function tool, it works on **any** model provider. The tool wraps an `InterpreterFactory` such as `MontyEnvironment` in an `InterpreterAdapter` for direct execution. It wraps a command-based `SandboxFactory` in a `CodeAdapter`. You can also pass a ready-to-use [`CodeEnvironment`](https://github.com/ag2ai/ag2/blob/main/ag2/tools/code/environment/base.py){.external-link target="_blank"}.
 
 !!! note "`environment` is required"
-    `SandboxCodeTool` has no default backend. Pass `TenkiEnvironment().code_environment()`, `DaytonaEnvironment`, `DockerEnvironment`, or your own `CodeEnvironment` implementation. Tenki needs the `code_environment()` call because its guest image ships `python3` rather than `python`.
+    `SandboxCodeTool` has no default backend. Pass `MontyEnvironment`, `E2BEnvironment`, `TenkiEnvironment().code_environment()`, `DaytonaEnvironment`, `BoxdEnvironment`, `DockerEnvironment`, or your own `CodeEnvironment` implementation. Tenki needs the `code_environment()` call because its guest image ships `python3` rather than `python`.
 
 !!! note "When to use this"
     You need custom packages or images, persistent state across calls, your own infrastructure, or you're working with a provider that doesn't have a native code-execution capability.
 
-Three environments are available: **Tenki** and **Daytona** (hosted), plus **Docker** (local container). You can also implement your own — see the **Custom** tab below.
+Choose **Monty** for short Python calculations, **Docker** for a local container, or **E2B**, **Tenki**, **Daytona** or **boxd** for hosted execution. You can also implement your own backend.
+
+Use [ag2-extension](/docs/user-guide/extensions/extensions) for Monty, Tenki, E2B and boxd. The Docker and Daytona examples use [deprecated imports](/docs/user-guide/extensions/extensions#migrate-existing-imports) until those backends are available in the standalone package.
 
 <Tabs>
+  <Tab title="Monty">
+Monty runs a subset of Python in a local worker process. Install the [Monty extension](/docs/user-guide/extensions/monty#installation), then give the agent a `SandboxCodeTool`. This example uses a fixed tool call instead of an API key:
+
+```python linenums="1"
+import asyncio
+import json
+
+from ag2 import Agent
+from ag2.events import ToolCallEvent, ToolResultsEvent
+from ag2.testing import TestConfig, TrackingConfig
+from ag2.tools import SandboxCodeTool
+from ag2_extension.monty import MontyEnvironment
+
+async def main() -> None:
+    args = {"code": "sum(n * n for n in range(1, 11))", "language": "python"}
+    call = ToolCallEvent("run_code", arguments=json.dumps(args))
+    config = TrackingConfig(TestConfig([call], "done"))
+    async with MontyEnvironment() as env:
+        agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
+        await agent.ask("Sum the first ten squares")
+    batch = config.calls[1].messages[-1]
+    assert isinstance(batch, ToolResultsEvent)
+    print(batch.results[0].result.parts[0].content)  # 385
+
+asyncio.run(main())
+```
+
+Each snippet starts fresh by default. See the [Monty guide](/docs/user-guide/extensions/monty) to share state within a turn, mount files or set limits. To call selected host functions from a Python program, see [Code Mode callbacks](/docs/user-guide/extensions/monty#code-mode-callbacks).
+  </Tab>
   <Tab title="Tenki">
 [Tenki](https://tenki.cloud/){.external-link target="_blank"} provides managed, isolated cloud sandboxes with a bounded server-side lifetime.
 
-```bash
-pip install "ag2[anthropic]" "tenki>=1.4.0,<2"
-```
+[Install the Tenki extension and set your API key](/docs/user-guide/extensions/tenki#installation).
 
 ```python linenums="1"
 from ag2 import Agent
 from ag2.config import AnthropicConfig
-from ag2.extensions.tenki import TenkiEnvironment
 from ag2.tools import SandboxCodeTool
+from ag2_extension.tenki import TenkiEnvironment
 
 env = TenkiEnvironment()
 async with env:
@@ -77,11 +106,36 @@ async with env:
 `TenkiEnvironment` reads `TENKI_API_KEY` and `TENKI_API_URL`. It auto-selects a sole visible workspace; pass `workspace_id` when the key has access to more than one. `code_environment()` supplies a `CodeAdapter` matching the guest image, whose Python interpreter is `python3`. See the [Tenki Sandbox extension guide](/docs/user-guide/extensions/tenki) for lifecycle and resource configuration.
   </Tab>
 
+  <Tab title="E2B">
+[E2B](https://e2b.dev/){.external-link target="_blank"} provides isolated, managed cloud sandboxes with a bounded server-side lifetime.
+
+[Install the E2B extension and set your API key](/docs/user-guide/extensions/e2b#installation).
+
+```python linenums="1"
+from ag2 import Agent
+from ag2.config import AnthropicConfig
+from ag2.tools import SandboxCodeTool
+from ag2_extension.e2b import E2BEnvironment
+
+env = E2BEnvironment()
+async with env:
+    agent = Agent(
+        "analyst",
+        config=AnthropicConfig(model="claude-sonnet-5"),
+        tools=[SandboxCodeTool(env)],
+    )
+    reply = await agent.ask("Compute the 50th Fibonacci number in Python.")
+    print(await reply.content())
+```
+
+`E2BEnvironment` reads `E2B_API_KEY`. The default template ships `python` and `node`, so `python`, `bash`, and `javascript` work out of the box. See the [E2B Sandbox extension guide](/docs/user-guide/extensions/e2b) for templates, lifetime, and networking options.
+  </Tab>
+
   <Tab title="Daytona">
 [Daytona](https://www.daytona.io/){.external-link target="_blank"} is a hosted sandbox service. Strongest isolation; pay per use.
 
 ```bash
-pip install "ag2[anthropic]" "daytona>=0.171.0,<1"
+pip install "ag2[anthropic]<1.6.0" "daytona>=0.171.0,<1"
 ```
 
 ```python linenums="1"
@@ -103,11 +157,36 @@ print(await reply.content())
 `DaytonaEnvironment` reads `DAYTONA_API_KEY`, `DAYTONA_API_URL`, and `DAYTONA_TARGET` from the environment by default. Out-of-the-box supported languages: `python`, `bash`, `javascript`, `typescript`.
   </Tab>
 
+  <Tab title="boxd">
+[boxd](https://boxd.sh/?ref=ag2){.external-link target="_blank"} runs each sandbox as a full Linux microVM (KVM) with a persistent disk. A machine starts in about a second.
+
+[Install the boxd extension and set your API key](/docs/user-guide/extensions/boxd#installation).
+
+```python linenums="1"
+from ag2 import Agent
+from ag2.config import AnthropicConfig
+from ag2.tools import SandboxCodeTool
+from ag2_extension.boxd import BoxdEnvironment
+
+env = BoxdEnvironment()
+async with env:
+    agent = Agent(
+        "analyst",
+        config=AnthropicConfig(model="claude-sonnet-5"),
+        tools=[SandboxCodeTool(env)],
+    )
+    reply = await agent.ask("Compute the 50th Fibonacci number in Python.")
+    print(await reply.content())
+```
+
+`BoxdEnvironment` reads `BOXD_API_KEY`, `BOXD_BASE_URL` and `BOXD_REGION` from the environment by default. The default Ubuntu image ships `python`, `bash` and `node`, so `python`, `bash` and `javascript` run with the default runners; `javascript` still has to be enabled with `SandboxCodeTool(env, languages=("python", "bash", "javascript"))`. See the [boxd extension guide](/docs/user-guide/extensions/boxd) for lifecycle, isolation and machine size.
+  </Tab>
+
   <Tab title="Docker">
 A local container managed via the Docker daemon. Free, cross-platform (Mac/Linux/Win via Docker Desktop), real container isolation.
 
 ```bash
-pip install "ag2[anthropic]" "docker>=6.0.0,<8"
+pip install "ag2[anthropic]<1.6.0" "docker>=6.0.0,<8"
 ```
 
 ```python linenums="1"
@@ -134,7 +213,9 @@ Safety defaults are deliberately strict:
   </Tab>
 
   <Tab title="Custom">
-`SandboxCodeTool` only depends on the `CodeEnvironment` protocol, so any backend that satisfies it works — e2b, an SSH host, an internal CI runner.
+`SandboxCodeTool` accepts an `InterpreterFactory`, a `SandboxFactory` or a `CodeEnvironment`. An `InterpreterFactory` can declare an `interpreter_languages` tuple to restrict the languages enabled by the adapter. The tool requires at least one enabled language and lists each language once in the model schema.
+
+Here is a `CodeEnvironment` for a custom backend such as an SSH host or an internal CI runner.
 
 ```python linenums="1"
 from ag2.tools import SandboxCodeTool
@@ -159,7 +240,7 @@ The `context` argument is the active `ConversationContext`, forwarded so backend
 
 ### Lifecycle
 
-The sandbox / container is created lazily on the first `run_code` call and reused for the lifetime of the environment instance. Cleanup is registered via `atexit` so resources are released even if you forget to close the environment. For tighter scoping, use the environment as an async context manager:
+Monty reuses workers, not interpreter sessions. For environments that reuse a container, the container is created lazily on the first call and reused for the lifetime of the environment instance. Cleanup is registered via `atexit` so resources are released even if you forget to close the environment. For tighter scoping, use the environment as an async context manager:
 
 ```python linenums="1"
 from ag2 import Agent
@@ -177,11 +258,11 @@ async with DaytonaEnvironment(image="python:3.12") as env:
 # sandbox deleted here
 ```
 
-The same pattern works with `TenkiEnvironment`, `DockerEnvironment` (container stopped + removed), and any other backend that implements `__aenter__` / `__aexit__`.
+The same pattern works with `E2BEnvironment`, `TenkiEnvironment`, `BoxdEnvironment`, `DockerEnvironment` (container stopped + removed), and any other backend that implements `__aenter__` / `__aexit__`.
 
 ### Credentials and runtime config
 
-`DaytonaEnvironment` accepts [`Variable`](/docs/user-guide/context/variables) markers for `api_key`, `api_url`, `target`, `image`, `snapshot`, and `env_vars`. `TenkiEnvironment` accepts them for `api_key`, `api_url`, `workspace_id`, `image`, and `env_vars`. `DockerEnvironment` accepts them for `image`, `env_vars`, and `network_mode`. Variables resolve from `context.variables` on the first `run_code` call — useful for multi-tenant setups:
+`DaytonaEnvironment` accepts [`Variable`](/docs/user-guide/context/variables) markers for `api_key`, `api_url`, `target`, `image`, `snapshot`, and `env_vars`. `TenkiEnvironment` accepts them for `api_key`, `api_url`, `workspace_id`, `image`, and `env_vars`. `E2BEnvironment` accepts them for `api_key`, `template`, and `env_vars`. `BoxdEnvironment` accepts them for `api_key`, `base_url`, `region`, `name`, `image`, `env_vars`, and `labels`. `DockerEnvironment` accepts them for `image`, `env_vars`, and `network_mode`. Variables resolve from `context.variables` on the first `run_code` call — useful for multi-tenant setups:
 
 ```python linenums="1"
 from ag2 import Variable
@@ -195,7 +276,7 @@ env = DaytonaEnvironment(
 
 ### State persistence
 
-A single `CodeEnvironment` instance reuses the **same** sandbox / container across every `run_code` call routed through it. Files written in one call are visible in the next, and packages installed once stay installed. Each snippet still runs as a fresh process, so Python globals defined in one call are not visible to the next — persist state on disk.
+For persistent container backends, a single `CodeEnvironment` instance reuses the **same** container across `run_code` calls. Files written in one call are visible in the next, and packages installed once stay installed. Each snippet still runs as a fresh process, so Python globals defined in one call are not visible to the next — persist state on disk.
 
 | Scenario | Same sandbox? |
 | :--- | :---: |

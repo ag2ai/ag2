@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-import json
+import logging
 from collections.abc import Iterable
 from typing import Any, cast
 from urllib.parse import urlparse
@@ -37,6 +37,11 @@ from ag2.tools.final import FunctionToolSchema
 from ag2.tools.schemas import ToolSchema
 
 from .events import GeminiServerToolCallEvent, GeminiServerToolResultEvent, GeminiToolCallEvent
+
+logger = logging.getLogger(__name__)
+
+# Google's documented placeholder for a function call that has no real signature.
+SKIP_THOUGHT_SIGNATURE = b"skip_thought_signature_validator"
 
 
 def response_proto_to_config(response: ResponseProto | None) -> types.GenerateContentConfigDict:
@@ -277,7 +282,7 @@ def convert_messages(
                     function_call=types.FunctionCall(
                         id=call.id,
                         name=call.name,
-                        args=json.loads(call.arguments or "{}"),
+                        args=call.replay_arguments_dict(),
                     ),
                 )
                 if isinstance(call, GeminiToolCallEvent) and call.thought_signature is not None:
@@ -379,27 +384,57 @@ def convert_messages(
             summary = types.Part.from_text(text=f"[Summary of earlier conversation]\n{message.summary}")
             result.append(types.Content(role="user", parts=[summary]))
 
+    _sign_current_turn_calls(result)
     return result
+
+
+def _sign_current_turn_calls(contents: list[types.Content]) -> None:
+    """Give each current-turn model step a signature on its first function call.
+
+    Gemini 3 rejects a request whose current turn (everything after the last user
+    message that is not a function response) has a function call step without a
+    ``thought_signature``. Only the first call of a step carries one.
+    """
+    turn_start = 0
+    for index, content in enumerate(contents):
+        if content.role == "user" and any(part.function_response is None for part in content.parts or ()):
+            turn_start = index + 1
+
+    for content in contents[turn_start:]:
+        if content.role != "model":
+            continue
+        first_call = next((part for part in content.parts or () if part.function_call is not None), None)
+        if first_call is None or first_call.thought_signature is not None:
+            continue
+        call = cast(types.FunctionCall, first_call.function_call)
+        logger.warning(
+            "Gemini function call %r (id=%s) has no thought_signature; sending the skip placeholder",
+            call.name,
+            call.id,
+        )
+        first_call.thought_signature = SKIP_THOUGHT_SIGNATURE
 
 
 def normalize_usage(metadata: types.GenerateContentResponseUsageMetadata) -> Usage:
     """Build usage from Gemini UsageMetadata, normalizing to standard keys."""
 
     cache_read = _to_float(metadata.cached_content_token_count) or None
-    # Read through getattr although the annotation declares the field: test_gemini_usage pins
-    # the behaviour for a google-genai below the declared floor, where it is absent.
-    thinking = _to_float(getattr(metadata, "thoughts_token_count", None)) or None
+    thinking = _to_float(metadata.thoughts_token_count) or None
     # Tokens a tool's output put into the prompt (grounding, code execution) are
     # billed as prompt but counted apart, and the total counts them: leaving
-    # them out would put prompt plus completion below it. Absent before
-    # google-genai added the field, like `thoughts_token_count`.
+    # them out would put prompt plus completion below it.
     prompt = _to_float(metadata.prompt_token_count)
-    tool_use_prompt = _to_float(getattr(metadata, "tool_use_prompt_token_count", None))
+    tool_use_prompt = _to_float(metadata.tool_use_prompt_token_count)
     if tool_use_prompt is not None:
         prompt = (prompt or 0.0) + tool_use_prompt
+    completion = _to_float(metadata.candidates_token_count)
+    # Gemini reports thoughts beside candidates; completion includes both,
+    # with thinking_tokens retained as the reasoning breakdown.
+    if thinking is not None:
+        completion = (completion or 0.0) + thinking
     return Usage(
         prompt_tokens=prompt,
-        completion_tokens=_to_float(metadata.candidates_token_count),
+        completion_tokens=completion,
         total_tokens=_to_float(metadata.total_token_count),
         cache_read_input_tokens=cache_read,
         thinking_tokens=thinking,

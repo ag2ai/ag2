@@ -11,15 +11,16 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from dirty_equals import IsPartialDict
+from dirty_equals import HasAttributes, IsPartialDict
 
 from ag2 import Agent, AgentRun, Context, MemoryStream, observer, tool
-from ag2.events import BaseEvent, HumanMessage, ModelRequest, ModelResponse, ToolCallEvent, ToolResultsEvent
+from ag2.assembly import AssemblerMiddleware
+from ag2.events import BaseEvent, HumanMessage, ModelRequest, ModelResponse, TextInput, ToolCallEvent, ToolResultsEvent
 from ag2.exceptions import ToolNotFoundError
-from ag2.middleware import BaseMiddleware, Middleware
+from ag2.middleware import BaseMiddleware, HaltCheckMiddleware, Middleware
 from ag2.middleware.base import LLMCall
 from ag2.plugin import Plugin
-from ag2.testing import ModelCall, TestConfig, TrackingConfig, Turn
+from ag2.testing import Gate, ModelCall, TestConfig, TrackingConfig, Turn
 from ag2.tools.final import FunctionToolSchema
 from ag2.tools.skills import LocalRuntime, SkillPlugin
 
@@ -41,6 +42,7 @@ def tool_text(config: TrackingConfig) -> str:
     assert isinstance(event, ToolResultsEvent)
     [result] = event.results
     [part] = result.result.parts
+    assert isinstance(part, TextInput)
     return part.content
 
 
@@ -50,30 +52,13 @@ def add_skill(root: Path, name: str, description: str, body: str) -> None:
     (skill / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {description}\n---\n{body}\n")
 
 
-@dataclass
-class Gate:
-    """Hold LLM calls until released; ``release_after`` releases once that many calls have arrived."""
-
-    release_after: int | None = None
-    arrivals: int = 0
-    started: asyncio.Event = field(default_factory=asyncio.Event)
-    released: asyncio.Event = field(default_factory=asyncio.Event)
-
-    async def wait(self) -> None:
-        self.arrivals += 1
-        self.started.set()
-        if self.release_after is not None and self.arrivals >= self.release_after:
-            self.released.set()
-        await self.released.wait()
-
-
 class GateMiddleware(BaseMiddleware):
     def __init__(self, event: BaseEvent, context: Context, *, gate: Gate) -> None:
         super().__init__(event, context)
         self.gate = gate
 
     async def on_llm_call(self, call_next: LLMCall, events: Sequence[BaseEvent], context: Context) -> ModelResponse:
-        await self.gate.wait()
+        await self.gate.pause()
         return await call_next(events, context)
 
 
@@ -265,7 +250,7 @@ class TestCleanup:
             "go", config=tracked("second"), plugins=[plugin], middleware=[Middleware(GateMiddleware, gate=gate)]
         ) as run:
             task = asyncio.create_task(run.result())
-            await gate.started.wait()
+            await gate.wait_until_running()
             reply.context.prompt.append("persistent")
             reply.context.variables["label"] = "updated"
             task.cancel()
@@ -325,8 +310,8 @@ class TestScope:
     async def test_concurrent_calls_do_not_share_plugin_state(self) -> None:
         config = tracked("done")
         agent = Agent("a", prompt="base", config=config)
-        gate = Gate(release_after=2)
-        replies = await asyncio.gather(
+        gate = Gate()
+        calls = asyncio.gather(
             *(
                 agent.ask(
                     label,
@@ -336,6 +321,11 @@ class TestScope:
                 for label in ["one", "two"]
             )
         )
+        try:
+            await gate.wait_until_running(2)
+        finally:
+            gate.release()
+            replies = await calls
         assert set(prompts(config)) == {("base", "dynamic:one:one"), ("base", "dynamic:two:two")}
         assert all(r.context.prompt == ["base"] for r in replies)
         assert dict(agent.dependencies) == {}
@@ -345,7 +335,7 @@ class TestScope:
         config = tracked("done", "again")
         recorder = ResponseRecorder()
         stream = MemoryStream()
-        agent = Agent("a", prompt="base", config=config, assembly=[AppendPolicy("agent-policy")])
+        agent = Agent("a", prompt="base", config=config, plugins=[Plugin().add_policy(AppendPolicy("agent-policy"))])
         plugin = Plugin(
             prompt="plugin",
             variables={"label": "one"},
@@ -373,7 +363,7 @@ class TestScope:
 
     async def test_plugin_policies_preserve_existing_middleware_order(self) -> None:
         config = tracked("done")
-        agent = Agent("a", prompt="base", config=config, assembly=[AppendPolicy("agent-policy")])
+        agent = Agent("a", prompt="base", config=config, plugins=[Plugin().add_policy(AppendPolicy("agent-policy"))])
         agent.add_middleware(Middleware(SuffixMiddleware))
         plugin = Plugin()
         plugin.add_policy(AppendPolicy("plugin-policy"))
@@ -383,6 +373,51 @@ class TestScope:
             ("base", "agent-policy", "middleware"),
             ("base", "agent-policy", "plugin-policy", "middleware"),
         ]
+
+    async def test_plugin_policies_join_a_user_registered_assembler(self) -> None:
+        config = tracked("done")
+        agent = Agent(
+            "a",
+            prompt="base",
+            config=config,
+            middleware=[
+                Middleware(AssemblerMiddleware, policies=[AppendPolicy("agent-policy")]),
+                Middleware(SuffixMiddleware),
+            ],
+        )
+        plugin = Plugin()
+        plugin.add_policy(AppendPolicy("plugin-policy"))
+        await agent.ask("go", plugins=[plugin])
+        # A second assembler would run inside SuffixMiddleware and put
+        # "plugin-policy" after "middleware".
+        assert prompts(config) == [("base", "agent-policy", "plugin-policy", "middleware")]
+
+    async def test_policies_applied_after_construction_reach_a_user_registered_assembler(self) -> None:
+        config = tracked("done")
+        agent = Agent(
+            "a",
+            prompt="base",
+            config=config,
+            middleware=[Middleware(AssemblerMiddleware, policies=[AppendPolicy("agent-policy")])],
+        )
+        # HubClient.register adds NetworkContextPolicy to an already built agent.
+        agent.add_policy(AppendPolicy("late-policy"))
+        await agent.ask("go")
+        assert prompts(config) == [("base", "agent-policy", "late-policy")]
+
+    @pytest.mark.filterwarnings("error::DeprecationWarning")
+    async def test_middleware_registration_does_not_warn(self) -> None:
+        config = tracked("done")
+        agent = Agent(
+            "a",
+            config=config,
+            middleware=[
+                Middleware(AssemblerMiddleware, policies=[AppendPolicy("agent-policy")]),
+                Middleware(HaltCheckMiddleware),
+            ],
+        )
+        await agent.ask("go")
+        assert prompts(config) == [("agent-policy",)]
 
 
 @pytest.mark.asyncio
@@ -476,7 +511,7 @@ class TestContinuations:
                 plugins=[Plugin(prompt="plugin-one", variables={"label": "one"}, dependencies={"source": "one"})],
             )
         )
-        await gate.started.wait()
+        await gate.wait_until_running()
         options: dict[str, Any] = {
             "config": second,
             "prompt": ["override-two"],
@@ -490,18 +525,16 @@ class TestContinuations:
                 )
             ],
         }
-        if entry == "run":
-            two = asyncio.create_task(drive_run(reply.run("two", **options)))
-        else:
-            two = asyncio.create_task(reply.ask("two", **options))
+        continuation = drive_run(reply.run("two", **options)) if entry == "run" else reply.ask("two", **options)
+        two = asyncio.create_task(continuation)
         await asyncio.sleep(0)
         assert reply.context.prompt == ["base", "plugin-one"]
         assert reply.context.variables == {"label": "one"}
         assert reply.context.dependencies == IsPartialDict({"source": "one"})
-        gate.released.set()
+        gate.release()
         await asyncio.gather(one, two)
         assert second.calls == [
-            ModelCall(
+            HasAttributes(
                 prompt=("override-two", "plugin-two", "dynamic:explicit-two:explicit-two"),
                 tools=(),
                 dependencies=IsPartialDict({"source": "explicit-two"}),
@@ -525,7 +558,7 @@ class TestContinuations:
                 plugins=[Plugin(prompt=dynamic_prompt, variables={"label": "one"}, dependencies={"source": "one"})],
             )
         )
-        await gate.started.wait()
+        await gate.wait_until_running()
         two = asyncio.create_task(
             reply.ask(
                 "two",
@@ -533,7 +566,8 @@ class TestContinuations:
                 plugins=[Plugin(prompt=dynamic_prompt, variables={"label": "two"}, dependencies={"source": "two"})],
             )
         )
-        gate.released.set()
+        await asyncio.sleep(0)  # let the second continuation contend for the context
+        gate.release()
         await asyncio.gather(one, two)
         assert prompts(first) == [("base", "dynamic:one:one")]
         assert prompts(second) == [("base", "dynamic:two:two")]

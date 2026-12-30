@@ -36,7 +36,7 @@ response = await agent.ask("Hello!", stream=my_stream)
 You can listen to events flowing through the stream using the `subscribe` method. To filter which events you receive, you can use the `where` method.
 
 !!! note
-    All event subscribers and interrupters support the same powerful execution context capabilities as [Agent Tools](/docs/user-guide/tools).
+    All event subscribers and interrupters support the same powerful execution context capabilities as [Agent Tools](/docs/user-guide/tools/tools).
 
     By type-hinting the `Context` object (or using `Depends`, `Inject`, `Variable`), your subscribers can access injected dependencies, interact with human-in-the-loop flows, or access conversation variables.
 
@@ -128,6 +128,37 @@ with stream.where(ModelMessage).sub_scope(temp_listener):
     pass
 ```
 
+## Subscriber timeouts
+
+Set `#!python timeout` in seconds to limit each invocation of a subscriber or interrupter. The default is `#!python None` (no limit); a configured value must be finite and greater than zero.
+
+```python linenums="1" hl_lines="8"
+import httpx
+
+from ag2 import Agent, MemoryStream
+from ag2.events import ModelResponse
+
+stream = MemoryStream()
+
+@stream.where(ModelResponse).subscribe(timeout=5.0)
+async def report_response(event: ModelResponse) -> None:
+    async with httpx.AsyncClient(timeout=3.0) as client:
+        response = await client.post("https://metrics.example.com/responses", json={"content": event.content})
+        response.raise_for_status()
+
+agent = Agent("assistant")
+reply = await agent.ask("Hello!", stream=stream)
+```
+
+The same parameter works with `#!python stream.subscribe(handler, timeout=5.0)` and `#!python stream.sub_scope(handler, timeout=5.0)`, including filtered streams and `#!python interrupt=True` subscriptions.
+
+The limit starts when delivery reaches that handler and covers dependency resolution, handler execution, and dependency cleanup. Waiting for earlier handlers does not consume it. Calls the handler awaits, including nested event publication, share its limit. It does not limit the subscription's lifetime or detached background tasks.
+
+Expiry raises `TimeoutError` to the event publisher, like other handler exceptions, and stops delivery of that event to subsequent handlers. During an agent turn this can fail the turn. The subscription remains registered for later events until explicitly removed or its scope ends.
+
+!!! warning "Cancellation is cooperative"
+    AG2 requests cancellation and waits for it to finish, so cancellation cleanup can exceed the configured limit. A synchronous callback running in a worker thread may continue after AG2 stops waiting. Configure timeouts on its HTTP client, database driver, or subprocess as well. Blocking code with `#!python sync_to_thread=False` prevents the event loop from enforcing the timeout.
+
 ## Get specific events
 
 To wait for and get the next occurrence of a specific event asynchronously, use the `get` async context manager. This yields a future that resolves to the matched event.
@@ -156,6 +187,292 @@ with stream.where(ToolResultEvent).join(max_events=1) as results:
 
 !!! warning "Do not timeout individual `join()` pulls"
     Consume the iterator with a plain `#!python async for`. Avoid wrapping individual pulls such as `#!python await asyncio.wait_for(events.__anext__(), timeout=...)`: cancelling one `__anext__()` closes the current iterator, so later events will not be yielded by that iterator. For bounded consumption, use `#!python join(max_events=N)` or put one `#!python asyncio.timeout(...)` around the whole loop.
+
+## Observe a Delegation Tree
+
+When an agent delegates through [subagent tools](/docs/user-guide/subagents),
+every descendant event reaches every ancestor's stream. Forwarding includes
+grandchildren and transient chunks; register an
+[observer](/docs/user-guide/advanced/observers) on the root agent to observe the
+whole tree without choosing a persistent child stream.
+
+The event type distinguishes observation from local execution:
+
+| Source event | What an ancestor receives | Observer filter |
+|---|---|---|
+| Model requests/responses, tool events, and other operational events | `#!python ChildEvent` containing the original event | `#!python @observer(ChildEvent)`; inspect `#!python event.source_event` |
+| Transient events such as `#!python ModelMessageChunk` | `#!python TransientChildEvent`, a transient subclass of `#!python ChildEvent` | The same `#!python @observer(ChildEvent)` filter |
+| `#!python UsageEvent` and every `#!python TaskEvent` | The source event type, with delegation provenance; both inherit `#!python InertEvent` | `#!python @observer(UsageEvent)`; lifecycle classes such as `#!python @observer((TaskStarted, TaskCompleted, TaskFailed))` |
+
+A `#!python ChildEvent` is non-conversational: it does not enter the ancestor's
+model transcript or trigger its tools, model loop, or HITL handlers. The original
+author's `#!python task_id`, `#!python agent_name`, and `#!python origin_event_id`
+identify its source. Its `#!python path` contains delegation task IDs from the
+outermost invocation to that author. Forwarding through another ancestor keeps
+the same source rather than nesting another observation envelope.
+
+Type filters match the delivered event itself. A parent subscription to
+`#!python ToolCallEvent` receives local tool calls; inspect
+`#!python ChildEvent.source_event` to find calls authored by descendants.
+`#!python BaseEvent.source_event` returns the event itself for a local event,
+so shared inspection code can use that property on either form.
+
+This example streams a worker's reply through the OpenAI Responses API and
+reports actual token usage across the tree. Install `ag2[openai]` and set
+`OPENAI_API_KEY` as described in the [Quick Start](/docs/user-guide/quick-start).
+
+```python linenums="1"
+import asyncio
+
+from ag2 import Agent, observer
+from ag2.config import OpenAIResponsesConfig
+from ag2.events import ChildEvent, ModelMessageChunk
+
+@observer(ChildEvent)
+def observe_child(event: ChildEvent) -> None:
+    source = event.source_event
+    if isinstance(source, ModelMessageChunk):
+        print(f"{event.agent_name}: {source.content}")
+
+async def main():
+    worker = Agent(
+        "worker",
+        config=OpenAIResponsesConfig(model="gpt-5", streaming=True),
+        prompt="Answer the assigned question in one sentence.",
+    )
+    coordinator = Agent(
+        "coordinator",
+        config=OpenAIResponsesConfig(model="gpt-5", streaming=True),
+        prompt="Delegate the question to task_worker exactly once, then summarize its response.",
+        tools=[worker.as_tool(description="Answer a focused question.")],
+        observers=[observe_child],
+    )
+    reply = await coordinator.ask("Why give each subagent its own conversation history?")
+    print(reply.body)
+    report = await reply.usage()
+    print(f"Total tokens across the tree: {report.total.total_tokens}")
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+Transient observations remain transient, so chunks are delivered live without
+being retained in default history. Normal `#!python persist_all` behavior still
+applies. Forwarding awaits the ancestor's ordinary delivery pipeline: a slow
+subscriber can delay descendants, and subscriber errors follow normal stream
+delivery behavior. Filter broad subscriptions and cadence-based watches when
+they should only process part of the tree.
+
+### Reply to an Event's Author
+
+While the author is executing, `#!python await event.origin.send(reply_event)`
+delivers an event to that exact invocation through its normal event pipeline.
+The handle addresses the original author even when a grandparent observes the
+event or several invocations use the same agent name. There is no name lookup
+or broadcast step.
+
+Use a custom non-conversational event to exchange application guidance without
+starting another model call. In this example, the worker's tool requests guidance,
+the parent responds, and the worker records the response before its tool resumes.
+
+The example uses `#!python OpenAIResponsesConfig`; install `ag2[openai]` and set
+`OPENAI_API_KEY` as described in the [Quick Start](/docs/user-guide/quick-start).
+
+```python linenums="1"
+import asyncio
+
+from ag2 import Agent, Context, observer, tool
+from ag2.config import OpenAIResponsesConfig
+from ag2.events import BaseEvent, ChildEvent
+
+class GuidanceRequested(BaseEvent):
+    __conversational__ = False
+
+class Guidance(BaseEvent):
+    __conversational__ = False
+    text: str
+
+@observer(ChildEvent)
+async def give_guidance(event: ChildEvent) -> None:
+    if isinstance(event.source_event, GuidanceRequested):
+        await event.origin.send(Guidance(text="Focus on whether worker updates are visible to the parent"))
+
+@observer(Guidance)
+def receive_guidance(event: Guidance, context: Context) -> None:
+    context.variables["guidance"] = event.text
+    print(event.text)
+
+@tool
+async def request_guidance(context: Context) -> str:
+    """Ask the coordinator how to continue."""
+    await context.send(GuidanceRequested())
+    return context.variables.get("guidance", "No guidance received; answer directly.")
+
+async def main():
+    worker = Agent(
+        "worker",
+        config=OpenAIResponsesConfig(model="gpt-5"),
+        prompt="Call request_guidance before answering, then follow its guidance and answer in one sentence.",
+        tools=[request_guidance],
+        observers=[receive_guidance],
+    )
+    coordinator = Agent(
+        "coordinator",
+        config=OpenAIResponsesConfig(model="gpt-5"),
+        prompt="Delegate the question to task_worker exactly once, then summarize its response.",
+        tools=[worker.as_tool(description="Work with guidance from the coordinator.")],
+        observers=[give_guidance],
+    )
+    reply = await coordinator.ask("How do copied and shared variables differ?")
+    print(reply.body)
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+The receiving pipeline determines the delivered event's effect. In particular,
+sending a model request can start a reentrant model call; delivery adds no
+scheduling barrier. Each delivery also records a `#!python DownEvent` audit
+(or `#!python TransientDownEvent` for a transient event).
+
+Handles belong to one invocation, expire when it ends, and are not serialized.
+Saved history retains source metadata but has no live `#!python origin`; accessing
+it on a replayed observation or a local inert event raises `#!python RuntimeError`.
+Sending through an expired handle raises `#!python DeliveryError` from
+`#!python ag2.tools.subagents` and publishes `#!python DeliveryFailed` on the
+sender's stream. Even a forwarded terminal lifecycle event no longer has an
+executing recipient.
+
+### Account for Descendant Usage
+
+Ancestors receive each descendant's original `#!python UsageEvent` as it arrives,
+including spend before failure or cancellation. Its `#!python event_id`,
+`#!python kind`, provider, and model stay unchanged through forwarding. Descendant
+records additionally carry `#!python task_id`, `#!python agent_name`, and
+`#!python path`; a local record has no delegation task ID and an empty path.
+
+Use `#!python @observer(UsageEvent)` for both local and descendant spend.
+For local-only usage or lifecycle subscriptions, filter the event's
+`#!python path == ()`; excluding `#!python ChildEvent` alone still includes
+descendant inert events.
+
+`#!python await reply.usage()` includes local and descendant costs and
+deduplicates records by source identity. Custom reports should also count each
+`#!python UsageEvent.event_id` once within their reporting scope. New delegations
+produce no `kind="subtask"` rollup or `parts` summary. `#!python ModelResponse.usage`
+and terminal task usage are snapshots for inspection, not additional additive
+records. Existing archived rollups remain readable.
+
+See [TokenMonitor](/docs/user-guide/advanced/observers#tokenmonitor) for budget
+alerts and [Variable Scopes Across Subagents](/docs/user-guide/context/variables#variable-scopes-across-subagents)
+for the separate rules governing shared application state.
+
+## Query retained history
+
+Use `#!python stream.history.where(...)` to inspect events already stored in a
+conversation. It accepts the same event classes and field conditions as live
+subscriptions. Building a query is synchronous; its `all()`, `first()`, `last()`,
+and `count()` methods are asynchronous and each reads a fresh, finite snapshot.
+
+```python linenums="1"
+import asyncio
+from ag2 import Context, MemoryStream
+from ag2.events import ToolCallEvent
+
+async def main():
+    stream = MemoryStream()
+    context = Context(stream)
+    await context.send(ToolCallEvent(name="lookup", arguments='{"page": 1}'))
+    await context.send(ToolCallEvent(name="lookup", arguments='{"page": 2}'))
+    calls = stream.history.where(ToolCallEvent)
+    lookups = calls.where(ToolCallEvent.name == "lookup")
+    print(await lookups.count())  # 2
+    print(await lookups.first())  # First stored lookup
+    print(await lookups.last())   # Most recent stored lookup
+    print(await lookups.all())    # Both lookups, in publication order
+
+asyncio.run(main())
+```
+
+Chained `where` clauses combine with AND and leave the original query unchanged.
+Class queries include subclasses. `all()` returns a fresh list of the ordinary
+stored event objects; `first()` and `last()` return `None` for an empty selection,
+and `count()` returns zero. Storage errors propagate to the caller.
+
+History queries select top-level stored occurrences. They preserve repeated
+publications and do not expand tool batches, model responses, or child streams.
+A filtered stream shares its parent's History: a live subscription filter does
+not implicitly restrict history queries.
+
+Unlike `stream.get()` or `join()`, these operations never wait for future events.
+They cover retained history only. Events removed by compaction are unavailable,
+so a history count is not a lifetime total.
+
+### Scope to the current user input
+
+`#!python history.since_last_user_input()` selects events after the latest
+retained actual user input and excludes that input itself. It composes with the
+same filters and terminal methods. This example uses the OpenAI Responses API;
+set `OPENAI_API_KEY` before running it, as described in the
+[Quick Start](/docs/user-guide/quick-start):
+
+```python linenums="1" hl_lines="21"
+import asyncio
+
+from ag2 import Agent, tool
+from ag2.config import OpenAIResponsesConfig
+from ag2.events import ToolCallEvent
+
+@tool
+def lookup() -> str:
+    """Look up an item."""
+    return "item"
+
+async def main():
+    agent = Agent(
+        "lookup",
+        tools=[lookup],
+        config=OpenAIResponsesConfig(model="gpt-5"),
+        prompt="Use lookup to find items. Answer acknowledgements directly.",
+    )
+    reply = await agent.ask("Find an item using lookup.")
+    history = reply.context.stream.history
+    calls = history.since_last_user_input().where(ToolCallEvent)
+    print("Calls for this input:", await calls.count())
+    await reply.ask("Thanks")
+    print("Calls for the new input:", await calls.count())
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+The query is lazy, so the same `calls` object counts the second input after
+`#!python reply.ask("Thanks")` starts a new interval.
+
+A new interval starts with:
+
+- `#!python agent.ask()`, `#!python agent.run()`, and their continuations
+  `#!python reply.ask()` and `#!python reply.run()`;
+- a follow-up sent with `#!python run.enqueue(...)`
+  ([feeding the turn while it runs](/docs/user-guide/agents#feeding-the-turn-while-it-runs)),
+  once the running turn consumes it.
+
+Tool results, compaction summaries, and messages queued with
+`#!python context.enqueue(...)` from tools or background tasks do not start a
+new interval, even when they arrive after the model's final response.
+
+Each `ModelRequest` stores this in its `origin` field: `"user"` for input a
+person sent, `"service"` for framework messages. The provider still receives
+both as user-role content. Requests stored before the field existed count as
+`"user"`. Code that forwards a person's message into a running turn, such as a
+chat bridge, marks it explicitly with
+`#!python context.enqueue("Use the March report instead", origin="user")`.
+
+The boundary is found before filters apply, so
+`#!python history.where(ToolCallEvent).since_last_user_input()` selects the same
+events. If compaction or retention has removed the latest user input, the scoped
+query returns an empty selection; it does not recover the boundary from a
+summary.
 
 ## Raise events manually
 
@@ -199,7 +516,7 @@ async def intercept_message(
 
 ## RedisStream — Persistent & Cross-Process Events
 
-`RedisStream` is a drop-in replacement for `MemoryStream` that adds **persistent event history** and **cross-process pub/sub** via Redis. Events are delivered to all subscribers — even across different processes or machines.
+`RedisStream` adds **persistent event history** and **cross-process Pub/Sub** via Redis. With the default JSON format, the stream delivers original event objects locally and raw records across processes.
 
 ```bash
 pip install "ag2[redis]"
@@ -207,26 +524,50 @@ pip install "ag2[redis]"
 
 ### Basic Usage
 
-```python linenums="1" hl_lines="2 5 13"
+Supply `decode_history` to run an agent on JSON Redis history. Your decoder selects the concrete classes for your application's trajectory. Without it, `Agent.ask()` and `Agent.resume()` reject the turn before writing, whether you use `RedisStream` or `MemoryStream(storage=RedisStorage(...))`.
+
+This text-only example decodes requests, responses, and source usage records. The request's `parts` field is declared as `list[Input]`; `field_decoders` selects the `TextInput` schema for this application.
+
+```python linenums="1"
 from ag2 import Agent
+from ag2.compact import CompactionSummary
+from ag2.config import OpenAICompletionsConfig
+from ag2.events import BaseEvent, DrainedModelRequest, ModelRequest, ModelResponse, TextInput, UnknownEvent, UsageEvent
 from ag2.streams.redis import RedisStream
-from ag2.config import OpenAIConfig
 
-stream = RedisStream("redis://localhost:6379")
+def decode_text_parts(parts: list[dict]) -> list[TextInput]:
+    if any(part.get("__event__") != "ag2.events.input_events.TextInput" for part in parts):
+        raise ValueError("This application only accepts text input")
+    return [TextInput.from_dict(part) for part in parts]
 
-agent = Agent(
-    "assistant",
-    prompt="You are a helpful assistant.",
-    config=OpenAIConfig("gpt-4o-mini"),
-)
+def decode_text_history(record: UnknownEvent) -> BaseEvent | None:
+    if record.type_name == "ag2.events.input_events.ModelRequest":
+        return ModelRequest.from_dict(record.data, field_decoders={"parts": decode_text_parts})
+    if record.type_name == "ag2.events.input_events.DrainedModelRequest":
+        return DrainedModelRequest.from_dict(record.data, field_decoders={"parts": decode_text_parts})
+    if record.type_name == "ag2.events.types.ModelResponse":
+        return ModelResponse.from_dict(record.data)
+    if record.type_name == "ag2.events.types.UsageEvent":
+        return UsageEvent.from_dict(record.data)
+    if record.type_name == "ag2.compact.CompactionSummary":
+        return CompactionSummary.from_dict(record.data)
+    return None  # Keep other records raw and out of model replay.
 
+stream = RedisStream("redis://localhost:6379", decode_history=decode_text_history)
+agent = Agent("assistant", config=OpenAICompletionsConfig("gpt-4o-mini"))
 reply = await agent.ask("Hello!", stream=stream)
-
-# History is persisted in Redis and survives restarts
-history = list(await stream.history.get_events())
 ```
 
-All the same subscription patterns (`subscribe`, `where`, `sub_scope`, `get`, interrupters) work exactly as with `MemoryStream`.
+Returning `None` keeps a record as an inert `UnknownEvent`, not a replayable event. Decode all the records your application relies on:
+
+- `DrainedModelRequest` carries queued updates into the next model call, including messages from background sub-agents.
+- `CompactionSummary` carries earlier conversation context after summarization.
+- `UsageEvent` is the source for historical token totals. An undecoded usage record is stored but is not counted.
+- Apps using tools or provider-specific replay state must also decode those events and their nested fields.
+
+Default sub-agent streams inherit the parent's decoder. Reusing only the storage does not carry it: pass `decode_history` explicitly when constructing a `MemoryStream` over JSON Redis storage.
+
+`RedisStorage.get_history()` and the KnowledgeStore event log expose raw records. Reading the decoded view does not change those records, but compaction writes decoded events back through serialization. If a decoder drops fields from an event it reconstructs, those fields are not preserved by that rewrite. With a KnowledgeStore, compaction archives any opaque records it drops.
 
 ### Serialization Format
 
@@ -242,30 +583,38 @@ stream = RedisStream("redis://localhost:6379")
 stream = RedisStream("redis://localhost:6379", serializer=Serializer.PICKLE)
 ```
 
+JSON history and remote Pub/Sub preserve each record as an `UnknownEvent` with its original type label and raw fields. The raw reader does not import modules or construct classes named in the record. Malformed envelopes fail a history read and are skipped in Pub/Sub. A history decoder never changes remote Pub/Sub delivery.
+
 !!! danger "Pickle trusts everything in Redis"
     Deserializing pickle runs arbitrary code. With `Serializer.PICKLE`, anyone who can write to the stream's Redis keys or publish to its Pub/Sub channel can execute code in every process that reads the stream — the same as giving them a shell on those hosts.
 
     Use pickle only when the Redis instance is fully trusted: not reachable from untrusted networks, protected by authentication (and ACLs if it is shared), and written to only by your own processes.
 
-    The default JSON serializer does not make an untrusted Redis safe either: the stream restores whatever it reads, so anyone who can write to it can forge history and messages for your agents. Lock Redis down with either format.
+    JSON does not authenticate records. Anyone who can write to Redis can forge records that your application may consume as history or messages. Protect Redis with either format.
 
 ### Cross-Process Communication
 
-Multiple `RedisStream` instances sharing the same `id` automatically receive each other's events via Redis Pub/Sub:
+Multiple `RedisStream` instances sharing the same `id` can receive each other's events via Redis Pub/Sub. With JSON, use `where(UnknownEvent)` (or an unfiltered subscription) to observe remote records; `where(ConcreteEvent)` matches local instances, not remote raw records. To process remote records as typed data, decode them explicitly in your handler.
 
 ```python linenums="1"
-from uuid import UUID
+import asyncio
+
+from ag2 import Context
+from ag2.events import TextInput, UnknownEvent
 from ag2.streams.redis import RedisStream
 
-STREAM_ID = UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
-
-# Process A
-stream_a = RedisStream("redis://localhost:6379", id=STREAM_ID)
-
-# Process B (separate Python process)
-stream_b = RedisStream("redis://localhost:6379", id=STREAM_ID)
-
-# Events sent on stream_a are received by subscribers on stream_b, and vice versa
+sender = RedisStream("redis://localhost:6379")
+receiver = RedisStream("redis://localhost:6379", id=sender.id)
+try:
+    # The receiver's first send starts its listener and waits for Redis to confirm.
+    await receiver.send(TextInput("Receiver ready"), context=Context(receiver))
+    async with receiver.get(UnknownEvent) as delivery:
+        await sender.send(TextInput("Hello from the sender"), context=Context(sender))
+        record = await asyncio.wait_for(delivery, timeout=5)
+        print(record.type_name, record.data["content"])
+finally:
+    await receiver.close()
+    await sender.close()
 ```
 
 ### Cleanup

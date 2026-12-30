@@ -21,8 +21,9 @@ from the call's arguments. It is a static body registered as a resource; the
 per-call data reaches it as ``structuredContent`` on the result, which the host
 redelivers into the frame as a ``ui/notifications/tool-result`` notification.
 That is the opposite of :mod:`ag2.mcp_ui`, which builds HTML inside the handler
-from the arguments it was given. The two are alternatives; this module does not
-replace that one.
+from the arguments it was given. Prefer this module for new work: MCP-UI's own
+SDK now implements MCP Apps, and :mod:`ag2.mcp_ui` remains for clients that
+only render MCP-UI resources.
 
 Nothing here is a dead end. :attr:`MCPApp.tools` are ordinary
 :class:`~ag2.mcp.MCPFunctionTool`\\ s, :attr:`MCPApp.resource` is an ordinary
@@ -31,42 +32,42 @@ passing those two to ``tools=`` and ``resources=`` by hand.
 """
 
 import json
+import logging
 import os
 import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, overload
 
 from mcp.server.apps import APP_MIME_TYPE, EXTENSION_ID, ResourceCsp, ResourcePermissions, Visibility
 from mcp.server.apps import client_supports_apps as client_supports_apps
-from mcp.types import CallToolResult, ToolAnnotations
+from mcp.shared.exceptions import MCPError
+from mcp.types import INTERNAL_ERROR, ToolAnnotations
 
 from ag2.annotations import ContextField, Variable
 from ag2.tools.builtin._resolve import resolve_variable
 
-from ._async import call_user_fn
+from ._document_scripts import SDK_PACKAGE, read_scripts
 from .errors import MCPAppFrozenError, MCPAppURIError, MCPDuplicateAppURIError
 from .resources import Resource as AG2Resource
 from .tools import (
+    TOOL_META_KEY,
     MCPExecutionContext,
     MCPFunctionTool,
-    ToolContext,
     call_with_context,
     mcp_tool,
     resolve_context_value,
-    to_call_result,
 )
+
+logger = logging.getLogger(__name__)
+
+# A ``str`` body is always literal HTML. One with no markup that ends like an
+# HTML file name was almost certainly meant as a file, so it is warned about.
+_LOOKS_LIKE_HTML_PATH = re.compile(r"^[^<]*\.html?\s*$", re.IGNORECASE)
 
 # The key ``_meta`` reserves for MCP Apps, on a tool and on a resource alike.
 UI_META_KEY = "ui"
-
-# Where the answering tool's name is stamped on a call result, following the
-# existing ``ai.ag2/conversation`` handle key. MCP Apps gives the document no
-# correlation identifier of its own — the notification carrying a result names
-# neither the call nor the tool — so a document serving two tools would not
-# otherwise know which result arrived.
-TOOL_META_KEY = "ai.ag2/tool"
 
 # The revision of the View-to-Host dialect the runtime announces in
 # ``ui/initialize``, which the specification requires it to state. Restated here
@@ -132,8 +133,14 @@ class MCPApp:
     thing in that slot is the binding the decorator itself writes.
 
     ``inject_runtime`` controls injection of the document runtime (see
-    :meth:`runtime_script`). Turn it off for a document that brings its own
-    bundle: the body is then served byte-for-byte as given.
+    :meth:`runtime_script`). A body whose running scripts already perform the
+    ``ui/initialize`` handshake — importing the upstream
+    ``@modelcontextprotocol/ext-apps`` SDK, or a bundle naming that method — is
+    served without it regardless, so the host is not answered twice; one that
+    also calls ``ag2ui`` without defining it still gets it, with a warning.
+    Turn it off for a runtime that builds the method name at run time, or
+    imports the SDK under a specifier that does not name the package: the body
+    is then served byte-for-byte as given.
     """
 
     __slots__ = (
@@ -252,7 +259,7 @@ class MCPApp:
             raise MCPAppURIError(uri)
         self._uri = uri
         self._content = content
-        self._name = name or uri
+        self._name = name
         self._title = title
         self._description = description
         self._listed = listed
@@ -293,7 +300,7 @@ class MCPApp:
         """
         return AG2Resource(
             uri=self._uri,
-            name=self._name,
+            name=self._name or self._uri,
             read=_AppResourceReader(self),
             title=self._title,
             description=self._description,
@@ -305,7 +312,23 @@ class MCPApp:
     async def _read(self, context: MCPExecutionContext) -> str:
         body = await _resolve_content(self._content, context)
         inject_runtime = resolve_context_value(self._inject_runtime, context)
-        return _inject(body, self.runtime_script()) if inject_runtime else body
+        if not inject_runtime:
+            return body
+        scripts = read_scripts(body)
+        if scripts.performs_handshake and not scripts.needs_ag2ui:
+            return body
+        if scripts.performs_handshake:
+            # Calling ``ag2ui`` is the stronger signal: without it every call
+            # throws, while the extra handshake is something the host can survive.
+            logger.warning(
+                "MCP app %s loads %s or names the ui/initialize method, and also uses ag2ui, so ag2ui is "
+                "injected. If the document performs its own handshake too, the host receives two handshakes. "
+                "Use either ag2ui or the %s App.",
+                self._uri,
+                SDK_PACKAGE,
+                SDK_PACKAGE,
+            )
+        return _inject(body, self._script_for(resolve_context_value(self._title, context)))
 
     def runtime_script(self) -> str:
         """The ``<script>`` element performing the MCP Apps handshake, as text.
@@ -322,10 +345,20 @@ class MCPApp:
         ``ag2ui.host.capabilities`` and ``ag2ui.host.context``; an ``ag2ui.ready``
         promise; and automatic size reporting.
 
+        The script introduces the document to the host by an ``appInfo`` whose
+        ``name`` is the explicit ``name``, else the URI without its scheme, and
+        whose ``title``, shown to people, is the document's ``title``. A
+        ``Variable`` title is resolved per read when injecting; here, without a
+        request, it is left out.
+
         This is the same text injection uses, exposed for a document that would
-        rather place it itself (with ``inject_runtime=False``).
+        rather place it itself. Injection skips a body that already performs the
+        handshake, so placing this text yourself needs no ``inject_runtime=False``.
         """
-        return _runtime_script(self._name)
+        return self._script_for(self._title)
+
+    def _script_for(self, title: AppText | None) -> str:
+        return _runtime_script(_app_info(title, self._name, self._uri))
 
     @overload
     def tool(
@@ -427,40 +460,24 @@ class MCPApp:
                     )
                 if f.meta and UI_META_KEY in f.meta and f.meta[UI_META_KEY].get("resourceUri") != self._uri:
                     raise ValueError("Existing MCPFunctionTool is already bound to a different MCP app document.")
-                built = _replace_tool(
-                    f,
-                    title=title if title is not None else f.title,
-                    annotations=annotations if annotations is not None else f.annotations,
-                    meta={**dict(f.meta or {}), **merged},
-                )
+                tool = f
             else:
-                built = mcp_tool(
+                tool = mcp_tool(
                     f,
                     name=name,
                     description=description,
-                    title=title,
-                    annotations=annotations,
                     output_schema=output_schema,
-                    meta=merged,
                     sync_to_thread=sync_to_thread,
                 )
-            stamped = _replace_tool(built, handler=_stamping(built.handler, built.name))
-            self._tools.append(stamped)
-            return stamped
+            bound = tool._bind_to_app(meta=merged, title=title, annotations=annotations)
+            self._tools.append(bound)
+            return bound
 
         return make(function) if function is not None else make
 
     def _freeze(self) -> None:
         """Close the app's tool composition, once a server has read it."""
         self._frozen = True
-
-
-def _replace_tool(tool: MCPFunctionTool, **changes: Any) -> MCPFunctionTool:
-    """Replace public tool fields while retaining private resolver state."""
-    built = replace(tool, **changes)
-    object.__setattr__(built, "_resolved_params", tool._resolved_params)
-    object.__setattr__(built, "_resolver_plans", tool._resolver_plans)
-    return built
 
 
 class _AppResourceReader:
@@ -472,32 +489,6 @@ class _AppResourceReader:
     # Injected by name like any reader's `Context`, not bound to a positional slot.
     async def __call__(self, context: Annotated[MCPExecutionContext, ContextField(cast=False)]) -> str:
         return await self._app._read(context)
-
-
-def _stamping(handler: Callable[..., Any], tool_name: str) -> Callable[[dict[str, Any], ToolContext], Any]:
-    """Wrap ``handler`` so every result names the tool that produced it.
-
-    The stamp is applied at every rung of the result ladder, including a
-    ``CallToolResult`` the author assembled themselves — **the one respect in
-    which such a result is modified**. It is skipped when the author's own
-    ``_meta`` already occupies :data:`TOOL_META_KEY`, so the escape hatch stays
-    open, and every other key they set travels alongside it untouched.
-
-    Mapping the ladder here rather than leaving it to
-    :meth:`~ag2.mcp.MCPFunctionTool.call` is what makes one wrapper enough: the
-    result this returns is already a ``CallToolResult``, which that method
-    passes through untouched.
-    """
-
-    async def stamp(arguments: dict[str, Any], request_context: ToolContext) -> CallToolResult:
-        result = to_call_result(await call_user_fn(handler, arguments, request_context))
-        meta = dict(result.meta or {})
-        if TOOL_META_KEY in meta:
-            return result
-        meta[TOOL_META_KEY] = tool_name
-        return result.model_copy(update={"meta": meta})
-
-    return stamp
 
 
 def visible_meta(meta: "Mapping[str, Any] | None", *, supports_apps: bool) -> "Mapping[str, Any] | None":
@@ -549,18 +540,32 @@ def collect_apps(apps: "Iterable[MCPApp]") -> "tuple[tuple[MCPFunctionTool, ...]
 async def _resolve_content(content: AppContent, context: MCPExecutionContext) -> str:
     resolved = resolve_variable(content, context, param_name="content")
     if isinstance(resolved, str):
+        if _LOOKS_LIKE_HTML_PATH.match(resolved):
+            logger.warning(
+                "MCP app content %r is served as literal HTML text, not read as a file. "
+                "Pass Path(%r) to serve the file's contents.",
+                resolved,
+                resolved.strip(),
+            )
         return resolved
     if isinstance(resolved, os.PathLike):
         try:
-            return Path(resolved).read_text()
-        except OSError as e:
-            raise ValueError(f"Could not read MCP app document from {resolved!s}: {e.strerror or e}") from e
+            return Path(resolved).read_text(encoding="utf-8-sig")
+        except FileNotFoundError as e:
+            raise MCPError(code=INTERNAL_ERROR, message="Could not read MCP app document: file not found.") from e
+        except UnicodeDecodeError as e:
+            raise MCPError(code=INTERNAL_ERROR, message="Could not read MCP app document: not valid UTF-8.") from e
     if callable(resolved):
         value = await call_with_context(resolved, context)
         if isinstance(value, str):
             return value
-        raise TypeError(f"MCP app content provider returned {type(value).__name__}; expected str.")
-    raise TypeError(f"MCP app content resolved to {type(resolved).__name__}; expected str, path-like, or callable.")
+        raise MCPError(
+            code=INTERNAL_ERROR, message=f"MCP app content provider returned {type(value).__name__}; expected str."
+        )
+    raise MCPError(
+        code=INTERNAL_ERROR,
+        message=f"MCP app content resolved to {type(resolved).__name__}; expected str, path-like, or callable.",
+    )
 
 
 def _document_meta(
@@ -610,13 +615,27 @@ def _inject(html: str, script: str) -> str:
     return script + html
 
 
+def _app_info(title: AppText | None, name: str | None, uri: str) -> dict[str, str]:
+    """The ``appInfo`` the document introduces itself to the host by in ``ui/initialize``.
+
+    It is an MCP ``Implementation``: ``name`` is for programmatic use and
+    ``title`` for display. ``name`` is the explicit name, else the URI without its
+    scheme. ``title`` is the document's title; an empty or unresolved
+    ``Variable`` one is left out, and the host then displays ``name``.
+    """
+    info = {"name": name or uri.removeprefix("ui://"), "version": "1"}
+    if isinstance(title, str) and title:
+        info["title"] = title
+    return info
+
+
 def _js(value: object) -> str:
     """``value`` as a JavaScript literal that cannot close the surrounding script."""
     return json.dumps(value).replace("</", "<\\/")
 
 
-def _runtime_script(app_name: str) -> str:
-    """The document runtime, specialised with the app's name for the handshake.
+def _runtime_script(app_info: dict[str, str]) -> str:
+    """The document runtime, specialised with the app's ``appInfo`` for the handshake.
 
     Written to the constraints the specification's own CSP imposes: inline
     script is permitted and is how the ecosystem ships, but ``eval`` and dynamic
@@ -629,7 +648,7 @@ def _runtime_script(app_name: str) -> str:
     """
     return (
         _RUNTIME_TEMPLATE
-        .replace("__AG2_APP_NAME__", _js(app_name))
+        .replace("__AG2_APP_INFO__", _js(app_info))
         .replace("__AG2_TOOL_KEY__", _js(TOOL_META_KEY))
         .replace("__AG2_PROTOCOL_VERSION__", _js(APP_PROTOCOL_VERSION))
     )
@@ -838,7 +857,7 @@ _RUNTIME_TEMPLATE = """<script>
   };
 
   request("ui/initialize", {
-    appInfo: { name: __AG2_APP_NAME__, version: "1" },
+    appInfo: __AG2_APP_INFO__,
     // Every display mode, because a document that reports its own size lays
     // out in any of them. Declaring none is not the safe default it looks
     // like: a host may decline a mode the view never claimed.

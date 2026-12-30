@@ -3,17 +3,20 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import traceback
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from .base import BaseEvent, Field
+import ag2
+
+from .base import Field
+from .delegation import InertEvent
 from .types import Usage
 
-if TYPE_CHECKING:
-    from ag2.context import StreamId
-    from ag2.task import TaskSpec
 
+class TaskEvent(InertEvent):
+    """Task lifecycle; ancestors receive a sub-agent's lifecycle as itself, stamped with its ``path``."""
 
-class TaskEvent(BaseEvent):
+    __conversational__ = False
+
     task_id: str
     agent_name: str
     objective: str
@@ -21,10 +24,9 @@ class TaskEvent(BaseEvent):
 
 class TaskStarted(TaskEvent):
     parent_tool_call_id: str | None = None
-    # Optional ``TaskSpec`` describing what the task is doing. Set by the
-    # framework-core ``Task`` primitive (``ag2.task``); legacy
-    # ``run_task`` callers leave it ``None``.
-    spec: "TaskSpec | None" = Field(default=None)
+    # TaskSpec is populated by standalone Tasks and model-run lifecycle.
+    # None remains readable for archived events without a spec.
+    spec: "ag2.TaskSpec | None" = Field(default=None)
     # Absolute ISO deadline (start + ttl_seconds) if the task was created
     # with a TTL, else ``None``. Carried on the event so the network's
     # ``TaskMirror`` can hand it to the hub, whose TTL sweeper expires
@@ -37,8 +39,7 @@ class TaskProgress(TaskEvent):
 
     Two distinct uses on one event:
 
-    * ``content`` carries streamed sub-agent output (``run_subtask`` /
-      ``subagent_tool``). Marked transient — superseded by the final
+    * ``content`` carries streamed sub-agent output (``subagent_tool``). Marked transient — superseded by the final
       ``TaskCompleted``.
     * ``payload`` carries structured checkpoint data emitted by the task
       owner via ``Task.progress({...})``. Persistent within the parent
@@ -47,7 +48,7 @@ class TaskProgress(TaskEvent):
 
     __transient__ = True
 
-    content: str = Field("")
+    content: str = Field(default="")
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -55,14 +56,14 @@ class TaskCompleted(TaskEvent):
     # Widened from ``str | None`` to ``Any`` so framework-core ``Task``
     # owners can return structured results. ``run_task`` still passes a
     # string, so existing callers are unaffected.
-    result: Any = Field(None)
+    result: Any = Field(default=None)
     # Stream reference for inspection. Resolves against the parent's storage
     # only when the sub-task's stream shares it, as `stream=None` builds it to.
-    task_stream: "StreamId"
+    task_stream: "ag2.context.StreamId"
     # Cumulative snapshot of the sub-task's stream, for a holder of this one
     # event to inspect. Never sum these: on a reused stream each snapshot
     # re-reports everything spent before it. Anything that accumulates reads
-    # the ``UsageEvent`` rollup instead — see
+    # the source ``UsageEvent`` records instead — see
     # ``docs/adr/0014-token-accounting-reads-usageevent.md``.
     usage: Usage = Field(default_factory=Usage)
 
@@ -109,4 +110,4 @@ class TaskCancelled(TaskEvent):
     the cancellation alongside the other terminal events.
     """
 
-    reason: str = Field("")
+    reason: str = Field(default="")

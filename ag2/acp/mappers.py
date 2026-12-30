@@ -9,7 +9,7 @@ against the real SDK types rather than stringly-typed dicts.
 
 Both directions live here:
 
-* **ACP -> AG2** (:func:`map_session_update`, :func:`content_blocks_to_text`, …)
+* **ACP -> AG2** (:func:`map_session_update`, :func:`block_text`, …)
   serves the *client* side — AG2 driving an external CLI agent.
 * **AG2 -> ACP** (:func:`prompt_to_inputs`, :func:`event_to_session_update`,
   :func:`history_to_session_updates`) serves the *serving* side —
@@ -22,7 +22,6 @@ import logging
 from collections.abc import Sequence
 from typing import Any, cast
 
-import acp
 from acp import schema
 
 from ag2.events import (
@@ -43,6 +42,8 @@ from ag2.events import (
     ToolErrorEvent,
     ToolResultEvent,
     ToolResultsEvent,
+    UsageEvent,
+    is_nested_tool_event,
 )
 from ag2.events.input_events import BinaryInput, BinaryType, FileIdInput, UrlInput
 from ag2.events.tool_events import BuiltinToolCallEvent, BuiltinToolResultEvent, ToolResult
@@ -60,48 +61,118 @@ DEFAULT_TOOL_KIND: "schema.ToolKind" = "other"
 
 
 def block_text(block: ContentBlock | None) -> str:
-    """The text of a single content block, or ``""`` if it carries no text."""
-    return block.text if isinstance(block, schema.TextContentBlock) else ""
+    """The text of a single content block, or ``""`` if it carries no text.
+
+    Text, a text resource, a resource link and an image that only names a ``uri``
+    all read as text; media with bytes and blob resources do not (see
+    :func:`block_to_files`).
+    """
+    text = _textual_block_text(block)
+    if text is not None:
+        return text
+    uri = _image_uri(block)
+    return f"[image] {uri}" if uri else ""
+
+
+def _image_uri(block: ContentBlock | None) -> str | None:
+    """The ``uri`` of an image block that carries no bytes, or ``None`` otherwise.
+
+    Such an image is a link, not a file: it is read as text and never fetched.
+    """
+    if isinstance(block, schema.ImageContentBlock) and not block.data:
+        return block.uri or None
+    return None
+
+
+def _textual_block_text(block: ContentBlock | None) -> str | None:
+    """The text a textual block reads as, or ``None`` for a block that is not textual.
+
+    The one place that decides which blocks are text, shared by :func:`block_text`
+    and :func:`block_to_input`. Resource *links* are named, never fetched: a URI
+    named by a Client is context, not authorization to dereference it.
+    """
+    if isinstance(block, schema.TextContentBlock):
+        return block.text
+    if isinstance(block, schema.EmbeddedResourceContentBlock) and isinstance(
+        block.resource, schema.TextResourceContents
+    ):
+        return block.resource.text
+    if isinstance(block, schema.ResourceContentBlock):
+        label = block.name or block.title or block.uri
+        return f"[resource] {label} ({block.uri})"
+    return None
 
 
 def block_to_files(block: ContentBlock | None) -> list[BinaryResult]:
-    """Decode a single ``image``/``audio`` content block into binary results."""
+    """Decode a single ``image``/``audio``/blob-resource content block into binary results.
+
+    An image or audio block with empty ``data`` carries no bytes, so it is not a
+    file; an image that names a ``uri`` reads as text instead (see :func:`block_text`).
+    """
     if isinstance(block, (schema.ImageContentBlock, schema.AudioContentBlock)):
+        if not block.data:
+            return []
         return [BinaryResult(data=base64.b64decode(block.data), metadata={"mimeType": block.mime_type})]
+    blob = _embedded_blob(block)
+    if blob is not None:
+        data, mime_type = blob
+        return [BinaryResult(data=data, metadata={"mimeType": mime_type})]
     return []
 
 
-def content_blocks_to_text(blocks: list[ContentBlock] | None) -> str:
-    """Concatenate the text of any ``text`` content blocks; ignore the rest."""
-    return "".join(block_text(b) for b in (blocks or ()))
+def _embedded_blob(block: ContentBlock | None) -> tuple[bytes, str] | None:
+    """The bytes and MIME type of an embedded blob resource, or ``None`` for any other block."""
+    if isinstance(block, schema.EmbeddedResourceContentBlock) and isinstance(
+        block.resource, schema.BlobResourceContents
+    ):
+        return base64.b64decode(block.resource.blob), block.resource.mime_type or "application/octet-stream"
+    return None
 
 
 def content_blocks_to_files(blocks: list[ContentBlock] | None) -> list[BinaryResult]:
-    """Decode ``image``/``audio`` content blocks into binary results."""
+    """Decode the binary content blocks (image, audio, blob resource) into binary results."""
     files: list[BinaryResult] = []
     for b in blocks or ():
         files.extend(block_to_files(b))
     return files
 
 
-def _tool_content_text(content: list[ToolCallContent] | None) -> str:
-    """Extract text from a tool call's ``content`` list (``ContentToolCallContent``)."""
-    return "".join(
-        block_text(item.content) for item in (content or ()) if isinstance(item, schema.ContentToolCallContent)
-    )
+def _tool_call_result(content: list[ToolCallContent] | None, status: "schema.ToolCallStatus | None") -> ToolResult:
+    """A tool call's ``content`` list as a result, one part per content item.
+
+    Only ``ContentToolCallContent`` items carry content blocks, and an empty text
+    block carries nothing; the status stands in when no item has content. Diffs,
+    terminals and session references (a subagent's session id) are skipped.
+    """
+    parts = [
+        part
+        for item in (content or ())
+        if isinstance(item, schema.ContentToolCallContent)
+        and (part := block_to_input(item.content)) is not None
+        and not (isinstance(part, TextInput) and not part.content)
+    ]
+    return ToolResult(parts=parts) if parts else ToolResult(status or "")
 
 
-def map_usage(usage: schema.Usage | None) -> Usage:
-    """Map an ACP ``Usage`` onto AG2's :class:`Usage` (absent -> empty)."""
-    if usage is None:
-        return Usage()
+def map_usage(usage: schema.Usage) -> Usage:
+    """Map the counts from a ``token_usage`` update onto AG2's :class:`Usage`.
+
+    Since SDK 1.2, ``inputTokens`` includes the cache and ``outputTokens``
+    includes reasoning, as in ADR 0036. Only ``totalTokens`` is required.
+    """
+    # An agent can report just the parts. Count at least those known tokens
+    # before summing calls, so cached input cannot exceed the combined input.
+    cached = (usage.cached_read_tokens or 0) + (usage.cached_write_tokens or 0)
+    prompt = max(usage.input_tokens or 0, cached) if cached else usage.input_tokens
+    thinking = usage.thought_tokens
+    completion = max(usage.output_tokens or 0, thinking) if thinking else usage.output_tokens
     return Usage(
-        prompt_tokens=usage.input_tokens,
-        completion_tokens=usage.output_tokens,
-        total_tokens=usage.total_tokens,
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=max(usage.total_tokens, (prompt or 0) + (completion or 0)),
         cache_read_input_tokens=usage.cached_read_tokens,
         cache_creation_input_tokens=usage.cached_write_tokens,
-        thinking_tokens=usage.thought_tokens,
+        thinking_tokens=thinking,
     )
 
 
@@ -110,8 +181,13 @@ def map_session_update(update: SessionUpdate) -> BaseEvent | None:
 
     Returns ``None`` for variants with no meaningful AG2 representation
     (``user_message_chunk``, ``usage_update``, ``session_info_update``,
-    ``config_option_update``). ``usage_update`` is handled out-of-band by the
-    client via :func:`map_usage`.
+    ``config_option_update``, a ``markdown`` plan update). The client collects
+    ``token_usage`` separately for the turn's model response.
+
+    ``prompt_suggestions_update``, ``cursor_update``, ``subagent_update``,
+    ``session_message`` and ``session_message_chunk`` also return ``None``. An
+    Agent sends them only to a Client that advertised the matching capability,
+    and AG2 advertises none of them.
     """
     if isinstance(update, schema.AgentMessageChunk):
         return ModelMessageChunk(block_text(update.content))
@@ -127,19 +203,18 @@ def map_session_update(update: SessionUpdate) -> BaseEvent | None:
         )
 
     if isinstance(update, schema.ToolCallProgress):
-        text = _tool_content_text(update.content) or (update.status or "")
         return BuiltinToolResultEvent(
             parent_id=update.tool_call_id,
             name=update.title,
-            result=ToolResult(text),
+            result=_tool_call_result(update.content, update.status),
         )
 
     if isinstance(update, schema.AgentPlanUpdate):
         return _plan(update.entries)
 
     # Incremental plan updates: only the ``items`` payload carries plan entries;
-    # ``file``/``markdown`` reference a plan by URI or raw markdown and have no
-    # ACPPlan equivalent, so they fall through to the debug log below.
+    # ``markdown`` carries the plan as raw markdown and has no ACPPlan
+    # equivalent, so it falls through to the debug log below.
     if isinstance(update, schema.AgentPlanContentUpdate) and isinstance(update.plan, schema.PlanUpdateItems):
         return _plan(update.plan.entries)
 
@@ -149,10 +224,8 @@ def map_session_update(update: SessionUpdate) -> BaseEvent | None:
     if isinstance(update, schema.AvailableCommandsUpdate):
         return ACPAvailableCommands(commands=[c.name for c in update.available_commands])
 
-    # ``usage_update`` is consumed out-of-band by map_usage; anything else reaching
-    # here is a session update this version has no event for — say so rather than
-    # dropping it silently, so a protocol addition is visible in a debug log.
-    if not isinstance(update, schema.UsageUpdate):
+    # Neither a session snapshot nor a turn's token counts are standalone events.
+    if not isinstance(update, schema.UsageUpdate | schema.SessionUpdateTokenUsage):
         logger.debug("no AG2 event for ACP session update %r; ignored", getattr(update, "session_update", update))
     return None
 
@@ -171,31 +244,27 @@ def block_to_input(block: ContentBlock) -> Input | None:
     context, not authorization to dereference it. The link is passed through as
     text so the model can see it was referenced.
     """
-    if isinstance(block, schema.TextContentBlock):
-        return TextInput(block.text)
+    text = _textual_block_text(block)
+    if text is not None:
+        return TextInput(text)
 
     if isinstance(block, schema.ImageContentBlock):
         if block.data:
             return ImageInput(data=base64.b64decode(block.data), media_type=cast(Any, block.mime_type))
-        return ImageInput(block.uri) if block.uri else None
+        uri = _image_uri(block)
+        return ImageInput(uri) if uri else None
 
     if isinstance(block, schema.AudioContentBlock):
+        if not block.data:
+            return None
         return AudioInput(data=base64.b64decode(block.data), media_type=cast(Any, block.mime_type))
 
-    if isinstance(block, schema.EmbeddedResourceContentBlock):
-        resource = block.resource
-        if isinstance(resource, schema.TextResourceContents):
-            return TextInput(resource.text)
+    blob = _embedded_blob(block)
+    if blob is not None:
         # A blob the Client inlined — its bytes travelled with the prompt, so
         # using them reads nothing from the host filesystem.
-        return DocumentInput(
-            data=base64.b64decode(resource.blob),
-            media_type=cast(Any, resource.mime_type or "application/octet-stream"),
-        )
-
-    if isinstance(block, schema.ResourceContentBlock):
-        label = block.name or block.title or block.uri
-        return TextInput(f"[resource] {label} ({block.uri})")
+        data, mime_type = blob
+        return DocumentInput(data=data, media_type=cast(Any, mime_type))
 
     return None
 
@@ -232,20 +301,20 @@ def input_to_prompt_block(part: Input, capabilities: "schema.PromptCapabilities 
     """
     caps = capabilities or schema.PromptCapabilities()
     if isinstance(part, BinaryInput):
-        data = base64.b64encode(part.data).decode()
-        if part.kind is BinaryType.IMAGE and caps.image:
-            return acp.image_block(data, str(part.media_type))
-        if part.kind is BinaryType.AUDIO and caps.audio:
-            return acp.audio_block(data, str(part.media_type))
+        if (part.kind is BinaryType.IMAGE and caps.image) or (part.kind is BinaryType.AUDIO and caps.audio):
+            return input_to_block(part)
         if part.kind is BinaryType.DOCUMENT and caps.embedded_context:
             name = str(part.vendor_metadata.get("filename") or "document")
-            return acp.resource_block(
-                schema.BlobResourceContents(blob=data, mime_type=str(part.media_type), uri=f"attachment:{name}")
+            return schema.EmbeddedResourceContentBlock(
+                type="resource",
+                resource=schema.BlobResourceContents(
+                    blob=base64.b64encode(part.data).decode(), mime_type=str(part.media_type), uri=f"attachment:{name}"
+                ),
             )
         logger.warning("ACP agent did not advertise %s prompts; sent a placeholder", part.kind.value)
-        return acp.text_block(f"[{part.kind.value}]")
+        return text_block(f"[{part.kind.value}]")
     if isinstance(part, UrlInput):
-        return acp.resource_link_block(name=part.url, uri=part.url)
+        return schema.ResourceContentBlock(type="resource_link", name=part.url, uri=part.url)
     return input_to_block(part)
 
 
@@ -263,11 +332,18 @@ def event_to_session_update(event: BaseEvent, *, stream_thoughts: bool = False) 
     its text was already delivered chunk by chunk, and re-sending it would show
     the reply twice.
     """
+    # ACP has no parent provenance: a client would replay a host observation
+    # as a new conversational builtin call or result.
+    if is_nested_tool_event(event):
+        return None
+    if isinstance(event, UsageEvent):
+        return _token_usage_update(event)
+
     if isinstance(event, ModelMessageChunk):
-        return acp.update_agent_message_text(event.content)
+        return schema.AgentMessageChunk(content=text_block(event.content))
 
     if isinstance(event, ModelReasoning):
-        return acp.update_agent_thought_text(event.content) if stream_thoughts else None
+        return schema.AgentThoughtChunk(content=text_block(event.content)) if stream_thoughts else None
 
     if isinstance(event, ToolResultEvent):
         return _tool_result_update(event)
@@ -278,9 +354,56 @@ def event_to_session_update(event: BaseEvent, *, stream_thoughts: bool = False) 
     return None
 
 
+def _token_count(value: float | None) -> int | None:
+    # AG2 allows floats; ACP accepts only non-negative whole token counts.
+    if value is None or value < 0 or not float(value).is_integer():
+        return None
+    return int(value)
+
+
+def _token_usage_update(event: UsageEvent) -> schema.SessionUpdateTokenUsage | None:
+    usage = event.usage
+    prompt = _token_count(usage.prompt_tokens)
+    completion = _token_count(usage.completion_tokens)
+    total = _token_count(usage.total_tokens)
+    if total is None:
+        if prompt is None or completion is None:
+            return None  # ACP requires a total. A single part isn't enough to infer one.
+        total = prompt + completion
+
+    total = max(total, (prompt or 0) + (completion or 0))
+    # A breakdown is optional, not evidence of additional spend. Reject only
+    # the inconsistent side when its parent (or the remaining total) is known.
+    read = _token_count(usage.cache_read_input_tokens)
+    write = _token_count(usage.cache_creation_input_tokens)
+    thinking = _token_count(usage.thinking_tokens)
+    if (read or 0) + (write or 0) > (prompt if prompt is not None else total - (completion or 0)):
+        read = write = None
+    if (thinking or 0) > (completion if completion is not None else total - (prompt or 0)):
+        thinking = None
+    if prompt is None and completion is None and (read or 0) + (write or 0) + (thinking or 0) > total:
+        read = write = thinking = None  # Neither breakdown can be trusted over the other.
+
+    # ACP requires the two parts to sum to the total when both are present.
+    if prompt is not None and completion is not None and total > prompt + completion:
+        prompt = completion = None
+
+    return schema.SessionUpdateTokenUsage(
+        model=event.model,
+        usage=schema.Usage(
+            total_tokens=total,
+            input_tokens=prompt,
+            output_tokens=completion,
+            cached_read_tokens=read,
+            cached_write_tokens=write,
+            thought_tokens=thinking,
+        ),
+    )
+
+
 def _tool_call_start(event: ToolCallEvent) -> SessionUpdate:
-    return acp.start_tool_call(
-        event.id,
+    return schema.ToolCallStart(
+        tool_call_id=event.id,
         title=event.name,
         kind=DEFAULT_TOOL_KIND,
         status="in_progress",
@@ -291,18 +414,27 @@ def _tool_call_start(event: ToolCallEvent) -> SessionUpdate:
 def _tool_result_update(event: ToolResultEvent) -> SessionUpdate:
     # ToolErrorEvent subclasses ToolResultEvent, so it must be tested first.
     if isinstance(event, ToolErrorEvent):
-        return acp.update_tool_call(
-            event.parent_id,
+        return schema.ToolCallProgress(
+            tool_call_id=event.parent_id,
             title=event.name,
             status="failed",
-            content=[acp.tool_content(acp.text_block(str(event.error)))],
+            content=[_text_tool_content(str(event.error))],
         )
-    return acp.update_tool_call(
-        event.parent_id,
+    return schema.ToolCallProgress(
+        tool_call_id=event.parent_id,
         title=event.name,
         status="completed",
-        content=[acp.tool_content(acp.text_block(tool_result_text(event.result)))],
+        content=[_text_tool_content(tool_result_text(event.result))],
     )
+
+
+def text_block(text: str) -> schema.TextContentBlock:
+    """A plain ACP text content block."""
+    return schema.TextContentBlock(type="text", text=text)
+
+
+def _text_tool_content(text: str) -> schema.ContentToolCallContent:
+    return schema.ContentToolCallContent(type="content", content=text_block(text))
 
 
 def input_to_block(part: Input) -> ContentBlock:
@@ -314,21 +446,21 @@ def input_to_block(part: Input) -> ContentBlock:
     binary parts: the Client is being reminded what it sent, not re-sent it.
     """
     if isinstance(part, TextInput):
-        return acp.text_block(part.content)
+        return text_block(part.content)
     if isinstance(part, DataInput):
-        return acp.text_block(_render_data(part.data))
+        return text_block(_render_data(part.data))
     if isinstance(part, BinaryInput):
         data = base64.b64encode(part.data).decode()
         if part.kind is BinaryType.IMAGE:
             return schema.ImageContentBlock(type="image", data=data, mime_type=str(part.media_type))
         if part.kind is BinaryType.AUDIO:
             return schema.AudioContentBlock(type="audio", data=data, mime_type=str(part.media_type))
-        return acp.text_block(f"[{part.kind.value}]")
+        return text_block(f"[{part.kind.value}]")
     if isinstance(part, UrlInput):
-        return acp.text_block(f"[{part.kind.value}] {part.url}")
+        return text_block(f"[{part.kind.value}] {part.url}")
     if isinstance(part, FileIdInput):
-        return acp.text_block(f"[file] {part.filename or part.file_id}")
-    return acp.text_block(f"[{getattr(part, 'kind', 'input')}]")
+        return text_block(f"[file] {part.filename or part.file_id}")
+    return text_block(f"[{getattr(part, 'kind', 'input')}]")
 
 
 def history_to_session_updates(events: "Sequence[BaseEvent]", *, session_id: str) -> list[SessionUpdate]:
@@ -377,6 +509,8 @@ def history_to_session_updates(events: "Sequence[BaseEvent]", *, session_id: str
             updates.append(_tool_result_update(result))
 
     for event in events:
+        if is_nested_tool_event(event):
+            continue
         if isinstance(event, ModelRequest):
             user_turns += 1
             message_id = f"{session_id}:u{user_turns}"
@@ -393,7 +527,7 @@ def history_to_session_updates(events: "Sequence[BaseEvent]", *, session_id: str
                     schema.AgentMessageChunk(
                         session_update="agent_message_chunk",
                         message_id=f"{session_id}:a{agent_turns}",
-                        content=acp.text_block(event.message.content),
+                        content=text_block(event.message.content),
                     )
                 )
             for call in event.tool_calls.calls:
@@ -414,7 +548,7 @@ def history_to_session_updates(events: "Sequence[BaseEvent]", *, session_id: str
                 schema.AgentMessageChunk(
                     session_update="agent_message_chunk",
                     message_id=f"{session_id}:a{agent_turns}",
-                    content=acp.text_block(event.content),
+                    content=text_block(event.content),
                 )
             )
         elif isinstance(event, HumanMessage):
@@ -423,7 +557,7 @@ def history_to_session_updates(events: "Sequence[BaseEvent]", *, session_id: str
                 schema.UserMessageChunk(
                     session_update="user_message_chunk",
                     message_id=f"{session_id}:u{user_turns}",
-                    content=acp.text_block(event.content),
+                    content=text_block(event.content),
                 )
             )
     return updates

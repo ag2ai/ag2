@@ -4,12 +4,13 @@
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import TypedDict
+from typing import Self, TypedDict
 
 import httpx
-from typing_extensions import Self, Unpack
+from typing_extensions import Unpack, deprecated
 
-from ag2.config.config import ModelConfig
+from ag2.config.config import ModelConfig, ModelProvider
+from ag2.files.protocol import FilesClient
 
 from .client import NlipClient
 
@@ -22,6 +23,10 @@ class NlipConfigOverrides(TypedDict, total=False):
     httpx_client_factory: Callable[[], httpx.AsyncClient] | None
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.NlipConfig once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class NlipConfig(ModelConfig):
     """Connection config for a remote NLIP agent acting as an LLM provider.
@@ -42,6 +47,17 @@ class NlipConfig(ModelConfig):
     timeout: float | None = 60.0
     max_retries: int = 3
     httpx_client_factory: Callable[[], httpx.AsyncClient] | None = field(default=None, repr=False)
+
+    @property
+    def provider(self) -> ModelProvider:
+        raise NotImplementedError("A remote NLIP agent has no AG2 provider.")
+
+    @property
+    def model(self) -> str:
+        raise NotImplementedError("A remote NLIP agent does not name its model.")
+
+    def create_files_client(self) -> FilesClient:
+        raise NotImplementedError("A remote NLIP agent does not serve files.")
 
     def copy(self, /, **overrides: Unpack[NlipConfigOverrides]) -> Self:
         return replace(self, **overrides)

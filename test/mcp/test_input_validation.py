@@ -2,8 +2,6 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Any
-
 import pytest
 from mcp.types import TextContent
 
@@ -20,7 +18,7 @@ _SCHEMA = {
 }
 
 
-async def _echo_n(args: dict[str, Any], _ctx: ToolContext) -> TextContent:
+async def _echo_n(args: dict[str, object], _ctx: ToolContext) -> TextContent:
     n = args["n"]
     return TextContent(type="text", text=f"{n!r} {type(n).__name__}")
 
@@ -66,7 +64,7 @@ class TestDeclaredSchemaIsEnforced:
     async def test_schemaless_tool_accepts_anything(self) -> None:
         """The default schema is a bare object, so it constrains nothing."""
 
-        async def _any(args: dict[str, Any], _ctx: ToolContext) -> TextContent:
+        async def _any(args: dict[str, object], _ctx: ToolContext) -> TextContent:
             return TextContent(type="text", text=f"got {sorted(args)}")
 
         server = _server(MCPFunctionTool("any", "Anything", _any))
@@ -92,35 +90,22 @@ class TestDeclaredSchemaIsEnforced:
 
 
 @pytest.mark.asyncio
-class TestTypedToolErrorsStayClean:
-    async def test_missing_argument_does_not_leak_the_request_context(self) -> None:
-        """The pydantic layer renders the whole argument dict — including the
-        injected context — into its message, so validation must run before it.
-        """
+async def test_missing_argument_does_not_leak_the_request_context() -> None:
+    @mcp_tool
+    def add(n: int) -> str:
+        return str(n)
 
-        @mcp_tool
-        def add(n: int) -> str:
-            """Add."""
-            return str(n)
+    async with connect(_server(add)) as session:
+        result = await session.call_tool("add", {})
 
-        server = _server(add)
-
-        async with connect(server) as session:
-            result = await session.call_tool("add", {})
-
-        assert result.is_error is True
-        assert text_of(result) == "Input validation error: 'n' is a required property"
-        assert "__ctx__" not in text_of(result)
-        assert "ServerRequest" not in text_of(result)
+    assert result.is_error is True
+    assert text_of(result) == "Input validation error: 'n' is a required property"
 
 
 @pytest.mark.asyncio
-class TestAgentToolIsValidatedToo:
-    async def test_ask_rejects_a_non_string_message(self) -> None:
-        server = _server()
+async def test_ask_rejects_a_non_string_message() -> None:
+    async with connect(_server()) as session:
+        result = await session.call_tool("ask", {"message": 7})
 
-        async with connect(server) as session:
-            result = await session.call_tool("ask", {"message": 7})
-
-        assert result.is_error is True
-        assert text_of(result).startswith("Input validation error:")
+    assert result.is_error is True
+    assert text_of(result).startswith("Input validation error:")

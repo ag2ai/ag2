@@ -4,14 +4,16 @@
 
 import operator
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from copy import copy
 from types import EllipsisType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeAlias, get_args
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, TypeAlias, get_args
 
 from typing_extensions import dataclass_transform
 
-from ._serialization import deserialize_payload, event_to_dict
+import ag2
+
+from ._serialization import deserialize_event_fields, event_to_dict
 from .conditions import Condition, NotCondition, OpCondition, OrCondition, TypeCondition, check_eq
 
 try:
@@ -39,13 +41,33 @@ def truncate_repr(value: Any, max_len: int = _REPR_MAX_LEN) -> str:
     return repr(value)
 
 
+def is_nested_tool_event(event: object) -> bool:
+    """A host operation or its human input, observable but never replayed to the model."""
+    # The dispatcher emits only single events. Reject malformed replay
+    # containers as a whole rather than executing or exposing their children.
+    if isinstance(event, ag2.events.ModelResponse):
+        event = event.tool_calls
+    if isinstance(event, ag2.events.ToolCallsEvent):
+        return any(call.outer_call_id is not None for call in event.calls)
+    if isinstance(event, ag2.events.ToolResultsEvent):
+        return any(result.outer_call_id is not None for result in event.results)
+    if isinstance(event, ag2.events.HumanMessage) and event.outer_call_id is None:
+        # Retention can remove the call as well as the question. The reply
+        # remains private even when its exact outer provenance is unavailable.
+        return event._is_nested_reply
+    return isinstance(event, _ToolScopedEvent) and event.outer_call_id is not None
+
+
 def is_conversational(event: Any) -> bool:
     """True for events that drive history management (compaction, summary input).
 
-    "Conversational" means the durable transcript replayed to the model — model
-    and human turns, tool calls/results, summaries — not transient artifacts
-    (chunks) or persisted telemetry (``UsageEvent``).
+    "Conversational" covers model and human turns, tool calls/results, and
+    summaries, excluding transient artifacts, persisted telemetry, and service
+    observations. Model visibility is independent: retained status observations
+    can be replayed without counting as conversation.
     """
+    if is_nested_tool_event(event):
+        return False
     cls = type(event)
     return not getattr(cls, "__transient__", False) and getattr(cls, "__conversational__", True)
 
@@ -250,14 +272,19 @@ class BaseEvent(metaclass=_ConditionMeta):
     # NOTE: no type annotation — must NOT be processed as an event Field.
     __transient__ = False
 
-    # True = durable transcript replayed to the model (drives history management).
-    # Persisted telemetry sets False (e.g. UsageEvent). No type annotation.
+    # True = conversation that drives history management, independent of model
+    # visibility. Telemetry and status observations set False. No type annotation.
     __conversational__ = True
 
     # Auto-populated Unix timestamp (seconds since epoch) for every event.
     # compare=False: timestamps don't affect equality checks.
     # repr=False: keeps repr() output clean.
     created_at: float = Field(default_factory=time.time, compare=False, repr=False)
+
+    @property
+    def source_event(self) -> "BaseEvent":
+        """The authored event represented by this event or observation."""
+        return self
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         # MRO walk: map positional args and collect defaults.
@@ -324,19 +351,29 @@ class BaseEvent(metaclass=_ConditionMeta):
         return event_to_dict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "BaseEvent":
-        """Reconstruct an event from a serialized dictionary.
+    def from_dict(
+        cls,
+        data: dict[str, Any],
+        *,
+        field_decoders: Mapping[str, Callable[[Any], Any]] | None = None,
+    ) -> Self:
+        """Read declared fields without resolving classes from incoming type names.
 
-        Filters input to only fields known by this class (via MRO Field
-        descriptors), then constructs via ``cls(**filtered)``.
+        Each field decoder receives the original JSON value and overrides annotation-based decoding.
+        Use one when the declaration cannot select a type, such as for subclasses in ``ModelRequest.parts``.
+        If an annotation cannot be resolved at runtime, only that field is left as-is.
         """
-        # Collect known field names across the MRO
-        known_fields: set[str] = set()
-        for klass in cls.__mro__:
-            for name in getattr(klass, "_event_fields_", {}):
-                known_fields.add(name)
+        return cls(**deserialize_event_fields(cls, data, field_decoders))
 
-        # Deserialize nested events/special types, then filter to known fields
-        deserialized = deserialize_payload(data)
-        filtered = {k: v for k, v in deserialized.items() if k in known_fields}
-        return cls(**filtered)
+
+class _ToolScopedEvent(BaseEvent):
+    """A call, result or human exchange that may belong to a nested operation."""
+
+    outer_call_id: str | None = Field(default=None, repr=False)
+    """Host invocation that dispatched this child. Results and replies keep their own parent_id."""
+
+    def to_dict(self) -> dict[str, Any]:
+        data = super().to_dict()
+        if self.outer_call_id is None:
+            data.pop("outer_call_id", None)
+        return data

@@ -18,8 +18,9 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
 import acp
+from acp import schema
 
-from ag2.agent import Agent
+from ag2.agent import Agent, AgentReply
 from ag2.context import ConversationContext
 from ag2.events import (
     BaseEvent,
@@ -30,10 +31,11 @@ from ag2.events import (
     TextInput,
 )
 from ag2.exceptions import HumanInputError
-from ag2.history import close_unanswered_tool_calls
+from ag2.history import CANCELLED_TOOL_RESULT, close_unanswered_tool_calls
+from ag2.usage import usage_event_from
 from ag2.utils import AGENT_CONTEXT_DEPENDENCY_KEY
 
-from .mappers import event_to_session_update, prompt_to_inputs
+from .mappers import event_to_session_update, prompt_to_inputs, text_block
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -58,10 +60,6 @@ STOP_CANCELLED = "cancelled"
 # AG2 OSS never interprets what is inside; a downstream agent that cares (e.g.
 # reading AG2 Space provenance) reads this key, and a generic agent ignores it.
 META_VARIABLE = "acp.meta"
-
-# Stands in for a tool result the Client will never get, because the turn was
-# cancelled while the tool was still running. See :func:`heal_cancelled_turn`.
-CANCELLED_TOOL_RESULT = "The turn was cancelled before this tool finished."
 
 # Put on the ``data`` of the protocol error raised when a turn died because
 # nobody could answer a human-input request. Stable across every reason the
@@ -146,6 +144,7 @@ class AgentExecutor:
         client: acp.Client,
         blocks: "Sequence[ContentBlock]",
         meta: dict[str, Any] | None = None,
+        send_token_usage: bool = False,
     ) -> str:
         """Run one prompt to completion and return its ACP stop reason.
 
@@ -154,7 +153,9 @@ class AgentExecutor:
         already streamed stay in the session's history either way.
         """
         stream = store.stream(session)
-        delivered, subscription = self._forward_updates(stream, client=client, session_id=session.session_id)
+        delivered, subscription = self._forward_updates(
+            stream, client=client, session_id=session.session_id, send_token_usage=send_token_usage
+        )
 
         inputs = prompt_to_inputs(blocks)
         if not inputs:
@@ -174,7 +175,7 @@ class AgentExecutor:
         return STOP_END_TURN
 
     def _forward_updates(
-        self, stream: "MemoryStream", *, client: acp.Client, session_id: str
+        self, stream: "MemoryStream", *, client: acp.Client, session_id: str, send_token_usage: bool
     ) -> "tuple[list[str], SubId]":
         """Project this turn's AG2 events onto ``session/update`` notifications.
 
@@ -189,6 +190,7 @@ class AgentExecutor:
         stream_thoughts = self._stream_thoughts
         current: list[str] = []
         final_call: list[str] = []
+        seen_usage: set[str] = set()
 
         # ``subscribe`` returns the id this binding is released by, so the name
         # holds a ``SubId`` rather than the function.
@@ -202,6 +204,13 @@ class AgentExecutor:
                 final_call[:] = current
                 current.clear()
                 return
+
+            # A delegated call can be observed more than once. Its source ID is stable (ADR 0032).
+            if (usage := usage_event_from(event)) is not None:
+                if not send_token_usage or usage.event_id in seen_usage:
+                    return
+                seen_usage.add(usage.event_id)
+                event = usage
 
             update = event_to_session_update(event, stream_thoughts=stream_thoughts)
             if update is None:
@@ -218,7 +227,7 @@ class AgentExecutor:
 
     async def _send_final_text(
         self,
-        reply: Any,
+        reply: AgentReply[Any, Any],
         delivered: list[str],
         *,
         client: acp.Client,
@@ -240,7 +249,11 @@ class AgentExecutor:
         final = getattr(message, "content", "") or ""
         if not final or final == "".join(delivered):
             return
-        await self._deliver(acp.update_agent_message_text(final), client=client, session_id=session_id)
+        await self._deliver(
+            schema.AgentMessageChunk(content=text_block(final)),
+            client=client,
+            session_id=session_id,
+        )
 
     async def deliver(self, updates: "Iterable[SessionUpdate]", *, client: acp.Client, session_id: str) -> None:
         """Push ``updates`` to the Client in order, stopping at the first that fails.
@@ -253,7 +266,7 @@ class AgentExecutor:
         for update in updates:
             await self._deliver(update, client=client, session_id=session_id)
 
-    async def _deliver(self, update: Any, *, client: acp.Client, session_id: str) -> None:
+    async def _deliver(self, update: "SessionUpdate", *, client: acp.Client, session_id: str) -> None:
         """Push one ``session/update``, letting a delivery failure fail the turn.
 
         Swallowing this would let a turn answer ``stop_reason="end_turn"`` to a
@@ -277,7 +290,7 @@ class AgentExecutor:
         stream: "MemoryStream",
         session: "AgentSession",
         meta: dict[str, Any] | None,
-    ) -> Any:
+    ) -> AgentReply[Any, Any]:
         agent = self._agent
         if agent.config is None:
             raise RuntimeError(f"Agent {agent.name!r} has no config; cannot serve it over ACP.")
@@ -312,6 +325,9 @@ class AgentExecutor:
         # so a served agent would drop the per-request policy those hooks carry,
         # which the same agent applies under ``ask``.
         client = await agent._prepare_turn(initial_event, context, None)
+        # The Client's ``systemPrompt`` (``append`` mode) goes after the agent's
+        # own instructions, so it adds to them and never displaces them.
+        context.prompt.extend(session.system_prompt)
 
         return await agent._execute(
             initial_event,

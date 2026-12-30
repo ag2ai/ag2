@@ -148,9 +148,10 @@ def compute_diff(current: RunResult, baseline: RunResult, *, strict: bool = True
             pass_rate_deltas[key] = (_rate([b for b, _ in bool_pairs]), _rate([c for _, c in bool_pairs]))
 
         num_pairs = [
-            (float(base_fb[t][key].score), float(cur_fb[t][key].score))
+            (base_num, cur_num)
             for t in comparable
-            if _is_num(base_fb[t].get(key)) and _is_num(cur_fb[t].get(key))
+            if (base_num := _num(base_fb[t].get(key))) is not None
+            and (cur_num := _num(cur_fb[t].get(key))) is not None
         ]
         if num_pairs:
             mean_deltas[key] = (_mean([b for b, _ in num_pairs]), _mean([c for _, c in num_pairs]))
@@ -192,8 +193,10 @@ def _bool(fb: Feedback | None) -> bool | None:
     return fb.score if fb is not None and isinstance(fb.score, bool) else None
 
 
-def _is_num(fb: Feedback | None) -> bool:
-    return fb is not None and isinstance(fb.score, (int, float)) and not isinstance(fb.score, bool)
+def _num(fb: Feedback | None) -> float | None:
+    if fb is None or isinstance(fb.score, bool) or not isinstance(fb.score, (int, float)):
+        return None
+    return float(fb.score)
 
 
 def _rate(scores: list[bool]) -> float:

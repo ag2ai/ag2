@@ -11,15 +11,14 @@ Maintainer: pranavjana
 Docs: https://docs.ag2.ai/docs/user-guide/extensions/tools/search/tinyfish/
 """
 
-import os
-from collections.abc import Generator, Iterable
-from contextlib import contextmanager
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Annotated, Any, Literal, TypeAlias
 from urllib.parse import urlparse
 
 from pydantic import Field
 from tinyfish import AsyncTinyFish
+from typing_extensions import deprecated
 
 from ag2.annotations import Context, Variable
 from ag2.events import ToolResult
@@ -29,8 +28,6 @@ from ag2.tools.final import Toolkit, tool
 from ag2.tools.final.function_tool import FunctionTool
 
 FetchFormat: TypeAlias = Literal["markdown", "html", "json"]
-_API_INTEGRATION = "ag2"
-_API_INTEGRATION_ENV_VAR = "TF_API_INTEGRATION"
 _SAFE_URL_SCHEMES = {"http", "https"}
 
 
@@ -38,19 +35,10 @@ def _safe_url(url: str) -> bool:
     return urlparse(url).scheme.lower() in _SAFE_URL_SCHEMES
 
 
-@contextmanager
-def _tinyfish_api_integration() -> Generator[None]:
-    previous = os.environ.get(_API_INTEGRATION_ENV_VAR)
-    os.environ[_API_INTEGRATION_ENV_VAR] = _API_INTEGRATION
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop(_API_INTEGRATION_ENV_VAR, None)
-        else:
-            os.environ[_API_INTEGRATION_ENV_VAR] = previous
-
-
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.tinyfish.TinyFishSearchResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class TinyFishSearchResult:
     position: int
@@ -60,6 +48,10 @@ class TinyFishSearchResult:
     url: str
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.tinyfish.TinyFishSearchResponse once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class TinyFishSearchResponse:
     query: str
@@ -67,6 +59,10 @@ class TinyFishSearchResponse:
     total_results: int = 0
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.tinyfish.TinyFishFetchResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class TinyFishFetchResult:
     url: str
@@ -82,18 +78,30 @@ class TinyFishFetchResult:
     image_links: list[str] = field(default_factory=list)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.tinyfish.TinyFishFetchError once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class TinyFishFetchError:
     url: str
     error: str
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.tinyfish.TinyFishFetchResponse once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class TinyFishFetchResponse:
     results: list[TinyFishFetchResult] = field(default_factory=list)
     errors: list[TinyFishFetchError] = field(default_factory=list)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.TinyFishSearchToolkit once available.",
+    category=None,
+)
 class TinyFishSearchToolkit(Toolkit):
     """Toolkit that exposes TinyFish Search and Fetch APIs as agent tools.
 
@@ -229,8 +237,7 @@ class TinyFishSearchToolkit(Toolkit):
 
             client = AsyncTinyFish(**client_kwargs)
             try:
-                with _tinyfish_api_integration():
-                    raw = await client.fetch.get_contents(urls=urls, **kwargs)
+                raw = await client.fetch.get_contents(urls=urls, **kwargs)
             finally:
                 await client.close()
 

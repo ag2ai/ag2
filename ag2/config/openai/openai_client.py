@@ -4,7 +4,7 @@
 
 from collections.abc import Iterable, Sequence
 from itertools import chain
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, Required, TypedDict
 
 import httpx2
 from fast_depends.library.serializer import SerializerProto
@@ -20,7 +20,6 @@ from openai.types.chat import (
 )
 from openai.types.chat.chat_completion_message_function_tool_call import ChatCompletionMessageFunctionToolCall
 from openai.types.chat.completion_create_params import PromptCacheOptions, WebSearchOptions
-from typing_extensions import Required
 
 from ag2.config.client import LLMClient
 from ag2.context import ConversationContext
@@ -38,7 +37,14 @@ from ag2.exceptions import UnsupportedToolError
 from ag2.response import ResponseProto
 from ag2.tools.schemas import ToolSchema
 
-from .mappers import convert_messages, normalize_usage, response_proto_to_schema, tool_to_api
+from .mappers import (
+    convert_messages,
+    extract_completion_text,
+    extract_reasoning,
+    normalize_usage,
+    response_proto_to_schema,
+    tool_to_api,
+)
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh"]
 Modality = Literal["text", "audio"]
@@ -160,11 +166,11 @@ class OpenAIClient(LLMClient):
             msg = choice.message
             finish_reason = choice.finish_reason
 
-            if r := getattr(msg, "reasoning", None):
+            if r := extract_reasoning(msg):
                 await context.send(ModelReasoning(r))
 
-            if c := msg.content:
-                model_msg = ModelMessage(c)
+            if text := extract_completion_text(msg):
+                model_msg = ModelMessage(text)
                 await context.send(model_msg)
 
             for call in msg.tool_calls or ():
@@ -218,15 +224,19 @@ class OpenAIClient(LLMClient):
                     finish_reason = choice.finish_reason
                 delta = choice.delta
 
-                if r := getattr(delta, "reasoning_content", None):
+                if r := extract_reasoning(delta):
                     await context.send(ModelReasoning(r))
 
-                if c := delta.content:
-                    full_content += c
-                    await context.send(ModelMessageChunk(c))
+                if text := extract_completion_text(delta):
+                    full_content += text
+                    await context.send(ModelMessageChunk(text))
 
                 for tc in delta.tool_calls or []:
                     ix = tc.index
+                    if ix is None:
+                        # Some OpenAI-compatible servers (e.g. Gemini) omit the index:
+                        # a call carrying an id starts a new entry, anything else continues the last.
+                        ix = len(full_tool_calls) if tc.id or not full_tool_calls else len(full_tool_calls) - 1
                     if ix >= len(full_tool_calls):
                         full_tool_calls.extend(
                             {
@@ -255,7 +265,11 @@ class OpenAIClient(LLMClient):
                 name=acc["name"],
                 arguments=acc["arguments"],
             )
+            # An index gap (or a delta carrying only an index) leaves a
+            # placeholder accumulator that was never filled; it is not a
+            # call. Mistral filters the same way.
             for acc in full_tool_calls
+            if acc["id"] and acc["name"]
         ]
 
         return ModelResponse(

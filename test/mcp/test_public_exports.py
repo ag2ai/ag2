@@ -115,16 +115,13 @@ class TestTheDeterministicToolConstructor:
         with pytest.raises(TypeError):
             MCPFunctionTool("paint", "Paint a room.", _handler, **{field_name: {}})  # type: ignore[arg-type]
 
-    def test_the_decorator_still_fills_them(self) -> None:
-        """They left the constructor, not the tool: ``mcp_tool`` is their only producer."""
+    def test_the_decorator_does_not_advertise_resolved_arguments(self) -> None:
 
         @mcp_tool
         def paint(room: str, colour: Annotated[_Colour, Resolve(_pick_colour)]) -> str:
             """Paint a room."""
             return f"painted {room} {colour.answer}"
 
-        assert list(paint._resolved_params) == ["colour"]
-        # A resolved parameter is filled by its resolver, never advertised.
         assert list(paint.input_schema.get("properties") or ()) == ["room"]
 
     def test_direct_construction_stays_positional_across_its_leading_fields(self) -> None:
@@ -152,11 +149,11 @@ class TestTheServerConfigsAreKeywordOnly:
 
     def test_the_remote_config_rejects_positional_construction(self) -> None:
         with pytest.raises(TypeError):
-            MCPServerConfig("https://example.com/mcp")  # type: ignore[misc]
+            MCPServerConfig("https://example.com/mcp")  # type: ignore[call-arg]  # Deliberately positional.
 
     def test_the_stdio_config_rejects_positional_construction(self) -> None:
         with pytest.raises(TypeError):
-            MCPStdioServerConfig("some-mcp-binary")  # type: ignore[misc]
+            MCPStdioServerConfig("some-mcp-binary")  # type: ignore[call-arg]  # Deliberately positional.
 
     def test_by_keyword_they_work_as_before(self) -> None:
         remote = MCPServerConfig(server_url="https://example.com/mcp")

@@ -16,6 +16,7 @@ Filesystem semantics are used because:
 
 from ag2.exceptions import missing_additional_dependency
 
+from ._mutation import KnowledgeMutationScope, ScopedKnowledgeStore
 from .base import (
     ChangeCallback,
     ChangeSubscription,
@@ -27,6 +28,7 @@ from .constants import CONVERSATIONS_PREFIX, LOG_PREFIX, WORKING_MEMORY_PATH
 from .locked import LockedKnowledgeStore
 from .log import EventLogWriter
 from .memory import MemoryKnowledgeStore
+from .plugin import KnowledgePlugin
 from .redis import RedisKnowledgeStore
 from .sqlite import SqliteKnowledgeStore
 
@@ -44,11 +46,14 @@ __all__ = [
     "DefaultBootstrap",
     "DiskKnowledgeStore",
     "EventLogWriter",
+    "KnowledgeMutationScope",
+    "KnowledgePlugin",
     "KnowledgeStore",
     "LockedKnowledgeStore",
     "MemoryKnowledgeStore",
     "NoopChangeSubscription",
     "RedisKnowledgeStore",
+    "ScopedKnowledgeStore",
     "SqliteKnowledgeStore",
     "StoreBootstrap",
 ]

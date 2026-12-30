@@ -40,6 +40,8 @@ from ag_ui.core import (  # noqa: E402
     FileSource,
     FunctionCall,
     ImagePart,
+    MultimodalCapabilities,
+    MultimodalInputCapabilities,
     RunAgentInput,
     RunFinishedEvent,
     RunFinishedSuccessOutcome,
@@ -64,7 +66,7 @@ from ag2.config import (  # noqa: E402
     MistralConfig,
     ModelConfig,
     OllamaConfig,
-    OpenAIConfig,
+    OpenAICompletionsConfig,
     OpenAIResponsesConfig,
     TypeSafeConfig,
     VertexAIConfig,
@@ -79,7 +81,7 @@ from ag2.config.mistral.mappers import convert_messages as mistral_messages  # n
 from ag2.config.ollama.mappers import convert_messages as ollama_messages  # noqa: E402
 from ag2.config.openai.mappers import convert_messages as openai_messages  # noqa: E402
 from ag2.config.openai.mappers import events_to_responses_input as responses_messages  # noqa: E402
-from ag2.config.typesafe.mappers import _parts_content as typesafe_parts  # noqa: E402
+from ag2.config.typesafe.mappers import convert_state as typesafe_state  # noqa: E402
 from ag2.config.xai.mappers import convert_messages as xai_messages  # noqa: E402
 from ag2.config.zai.mappers import convert_messages as zai_messages  # noqa: E402
 from ag2.events import (  # noqa: E402
@@ -122,7 +124,7 @@ _IMAGES_AND_PDF = {"png", "image url", "pdf", "pdf url", "file id"}
 _BEDROCK = {"png", "mp4", "pdf", "webm"}
 _DASHSCOPE = {"png", "image url", "avif"}
 _GEMINI_TOOL_RESULT = {"png", "image url", "pdf", "pdf url", "avif", "zip"}
-_MISTRAL = {"png", "image url", "pdf", "pdf url", "avif", "zip", "file id"}
+_IMAGES_AND_DOCUMENTS = {"png", "image url", "pdf", "pdf url", "avif", "zip", "file id"}
 _OPENAI_COMPLETIONS_USER = {"png", "image url", "wav", "pdf", "avif", "zip", "file id"}
 
 
@@ -146,13 +148,13 @@ _ACCEPTED: dict[str, tuple[Callable[[], ModelConfig], set[str], set[str]]] = {
     "dashscope": (_keyed(DashScopeConfig), _DASHSCOPE, _DASHSCOPE),
     "gemini": (_keyed(GeminiConfig), _EVERYTHING, _GEMINI_TOOL_RESULT),
     "vertexai": (_vertex, _EVERYTHING, _GEMINI_TOOL_RESULT),
-    "mistral": (_keyed(MistralConfig), _MISTRAL, _MISTRAL),
+    "mistral": (_keyed(MistralConfig), _IMAGES_AND_DOCUMENTS, _IMAGES_AND_DOCUMENTS),
     "ollama": (_keyless(OllamaConfig), {"png", "avif"}, _NOTHING),
-    "openai": (_keyed(OpenAIConfig), _OPENAI_COMPLETIONS_USER, _NOTHING),
-    "openai-responses": (_keyed(OpenAIResponsesConfig), _MISTRAL, _MISTRAL),
-    "xai": (_keyed(XAIConfig), _MISTRAL, _NOTHING),
+    "openai": (_keyed(OpenAICompletionsConfig), _OPENAI_COMPLETIONS_USER, _NOTHING),
+    "openai-responses": (_keyed(OpenAIResponsesConfig), _IMAGES_AND_DOCUMENTS | {"wav"}, _IMAGES_AND_DOCUMENTS),
+    "xai": (_keyed(XAIConfig), _IMAGES_AND_DOCUMENTS, _NOTHING),
     "zai": (_keyed(ZAIConfig), _NOTHING, _NOTHING),
-    "typesafe": (_keyed(TypeSafeConfig), _NOTHING, _NOTHING),
+    "typesafe": (_keyed(TypeSafeConfig), {"png", "avif"}, {"png", "avif"}),
 }
 
 _ClientPart = ImagePart | AudioPart | VideoPart | DocumentPart
@@ -231,6 +233,7 @@ _MAPPERS: dict[str, Callable[[list[BaseEvent], SerializerProto], Sized]] = {
     "openai-responses": responses_messages,
     "xai": partial(xai_messages, []),
     "zai": partial(zai_messages, []),
+    "typesafe": typesafe_state,
 }
 
 
@@ -247,6 +250,7 @@ _Wire = TypeVar("_Wire")
 
 
 def _refuses(convert: Callable[[_Wire, SerializerProto], Sized], given: _Wire) -> bool:
+    assert SerializerCls is not None
     try:
         convert(given, SerializerCls)
     except UnsupportedInputError:
@@ -266,18 +270,10 @@ def test_the_table_agrees_with_what_the_provider_mapper_takes(provider: str, pos
     assert rejected is (probe not in (in_user if position == "user" else in_tool))
 
 
-@pytest.mark.parametrize("probe", list(_PROBES))
-def test_typesafe_takes_no_media_and_its_converter_agrees(probe: str) -> None:
-    assert _refuses(typesafe_parts, [_PROBES[probe]]) is True
-
-
 @pytest.mark.asyncio
 async def test_the_capabilities_advertise_what_a_user_message_may_carry() -> None:
     agent = Agent("test_agent", config=OllamaConfig(model="probe"))
 
-    assert AGUIStream(agent).capabilities().multimodal.input.model_dump() == {
-        "image": True,
-        "audio": False,
-        "video": False,
-        "pdf": False,
-    }
+    assert AGUIStream(agent).capabilities().multimodal == MultimodalCapabilities(
+        input=MultimodalInputCapabilities(image=True, audio=False, video=False, pdf=False),
+    )

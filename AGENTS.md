@@ -103,11 +103,12 @@ Cross-cutting and hard-to-reverse design decisions are recorded in `docs/adr/`, 
 | `config/` | LLM provider clients (see [below](#llm-provider-clients)) | `ModelConfig`, `LLMClient`, `AnthropicConfig`, `OpenAIConfig`, `GeminiConfig`, … |
 | `tools/` | Ready-to-use tools | `tool`, `Toolkit`, `ToolResult`, `CodeExecutionTool`, `ShellTool`, `WebSearchTool`, … |
 | `tools/types.py` | Tool abstractions & schema types | `Tool`, `FunctionTool`, `ClientTool`, `Toolkit`, `ToolSchema`, … |
-| `tools/subagents/` | Agent-to-agent delegation | `subagent_tool`, `run_task`, `persistent_stream`, `StreamFactory` |
+| `tools/subagents/` | Agent-to-agent delegation | `subagent_tool`, `persistent_stream`, `StreamFactory`, `StreamHandle`, `DeliveryError` |
 | `eval/` | Offline evaluation framework | `run`, `scorer`, `EvalTarget`, `Suite`, `Task`, `Trace`, `RunResult`, `Feedback`, `BudgetThresholds`, plus prebuilts under `eval.scorers` |
 | `middleware/` | Request/response interception | `BaseMiddleware`, `Middleware`, `LoggingMiddleware`, `RetryMiddleware`, `TokenLimiter`, `HistoryLimiter`, `MiddlewareDescription`, … |
 | `response/` | Structured output validation | `ResponseSchema`, `PromptedSchema`, `ResponseProto`, `response_schema` |
 | `history.py` | Conversation history storage | `History`, `Storage`, `MemoryStorage` |
+| `scopes.py` | Variable scopes across a delegation tree | `ScopedValue`, `Scope`, `ScopeError` |
 | `hitl.py` | Human-in-the-loop hooks | — |
 | `streams/` | Persistent stream backends (e.g. Redis) | — |
 
@@ -139,6 +140,13 @@ All implementations must be re-exported from their public module's `__init__.py`
 - **Extensions** (`ag2/extensions/`) are **not** shipped as extras — declare their third-party packages as **additional dependencies** and fall back via `missing_additional_dependency`, which hints the upstream package directly (e.g. `pip install "daytona>=0.171.0,<1"`).
 
 Either way, add the third-party package to the `optionals` **dependency group** in `pyproject.toml` (PEP 735 — CI-only, never part of `pip install ag2`) so the test workflow installs it. Tests guarded by `pytest.importorskip("<package>")` are silently skipped otherwise, and CI still passes.
+
+### Deprecated: bundled extension imports (removed in 1.6.0)
+
+All of `ag2.extensions` moves to `ag2_extension` in [ag2-extension](https://github.com/ag2ai/ag2-extension). Contribute new extensions there. Only the bundled import paths are deprecated. `ag2/extensions/__init__.py` warns once at the user's first import, an exception to the top-level side-effect rule.
+
+- As each extension becomes available, verify the published module and extras before updating its examples and the [migration guide](website/docs/user-guide/extensions/extensions.mdx).
+- In 1.6.0, remove `ag2/extensions/`, its tests and the deprecation notes. Drop dependencies and CI settings used only by the bundled extensions.
 
 ### Design principles
 
@@ -173,9 +181,26 @@ Builtin tools live in `ag2/tools/builtin/`. Each tool has:
 
 Subagent tools live in `ag2/tools/subagents/` and are imported from `ag2.tools.subagents` (not re-exported from `ag2.tools`).
 
+Application code delegates through `Agent.as_tool()` / `subagent_tool()` and
+addresses an observed event's author through `event.origin.send()`.
+This is the single public addressed-delivery entry point; each handle belongs
+to one invocation. `run_task`, `TaskResult`, and `DelegationRegistry` remain internal;
+framework code and tests import them from their implementation modules, not the
+package's public exports.
+
+Every descendant event reaches every ancestor. Inert events (`InertEvent`:
+`UsageEvent` and every `TaskEvent`) arrive as themselves, so existing
+type-based observer and stream subscriptions receive descendant costs and task
+lifecycle directly. The first forwarding hop stamps their `path` (and
+`task_id` / `agent_name` on `UsageEvent`); later hops keep it, and `UsageEvent`
+keeps its source `event_id`. All other events arrive as inert `ChildEvent`
+observations, which never trigger the ancestor's tools, model loop or HITL.
+Accounting uses no generated rollups. See `docs/design/subagent-eventbus-v2.md`
+and ADRs 0030–0032.
+
 | File | Purpose |
 |------|---------|
-| `run_task.py` | `run_task()`, `TaskResult` — execute an agent as a sub-task |
+| `run_task.py` | Internal `run_task()`, `TaskResult` — execute an agent as a sub-task |
 | `subagent_tool.py` | `subagent_tool()`, `StreamFactory` — wrap an agent as a callable tool |
 | `persistent_stream.py` | `persistent_stream()` — `StreamFactory` that reuses a stream across calls |
 
@@ -183,15 +208,15 @@ Subagent tools live in `ag2/tools/subagents/` and are imported from `ag2.tools.s
 
 `Agent.as_tool(description, name?, stream?, middleware?)` is a convenience method that delegates to `subagent_tool()`. It creates a tool named `task_{agent.name}` with parameters `objective` (required) and `context` (optional).
 
-### Auto-injected `run_subtask` / `run_subtasks`
+Delegation is explicit: build each worker `Agent` with its own `config`, `prompt` and `tools`, then pass `worker.as_tool(...)` to the parent's `tools`. Nothing is inherited from the parent.
 
-Sub-task delegation is **off by default** (`tasks=False`). Pass `tasks=TaskConfig(...)` to opt in, and the `Agent` gains a `run_subtask(task)` and a `run_subtasks(tasks=[...], parallel=True)` tool. Each call spawns a **subtask Agent** that:
+- **Recursion** is bounded only by what you hand the worker: do not give a worker delegate tools unless recursion is intended.
+- **Concurrency**: the LLM fans out by issuing several delegate calls in one response; they run concurrently. To cap them, pass the same tool middleware to every delegate. It must be a function closing over the `asyncio.Semaphore`, not a middleware object: tool middleware is deep-copied on registration, so an object gets one copy per delegate and the cap silently splits.
+- **Ad-hoc workers** composed by the LLM per objective: `dynamic_agent()` (`ag2.tools.dynamic`).
 
-- Inherits the parent's user-supplied tools by default (filterable via `TaskConfig.include_tools` / `exclude_tools`, extendable via `extra_tools`).
-- Is itself constructed with `tasks=False` (the default), so the subtask has **no** `run_subtask` tools — recursive delegation is structurally impossible. No depth limiting required.
-- Runs on its own `MemoryStream`; child events do not leak into the parent's stream beyond `TaskStarted` / `TaskCompleted` / `TaskFailed` lifecycle events.
-
-The LLM is told (via the tool description) that `run_subtask` may be invoked multiple times in parallel within a single response, encouraging the parallel-tool-use pattern Anthropic recommends.
+Each delegation runs on its own stream. Operational events reach ancestors as
+`ChildEvent` observations; usage and lifecycle events reach every ancestor as
+themselves, including events from grandchildren.
 
 ### persistent_stream
 
@@ -207,10 +232,10 @@ agent.as_tool(description="...", stream=persistent_stream())
 
 | What | Behavior | Why |
 |------|----------|-----|
-| Dependencies | Shallow-copied (`dict.copy()`) | Isolated at the top level; mutable values are still shared by reference. Treat dependencies as read-only inside subtasks. |
-| Variables | Copied (new dict); **not** synced back | Concurrent siblings via `asyncio.gather` would race-clobber a shared dict — last-writer-wins is silent data loss. Each subtask's mutations stay scoped to it. |
+| Dependencies | Shallow-copied from the parent. Request values (`ask(dependencies=...)`, set at runtime) override the worker's own; the parent's configuration (constructor, plugin defaults) only fills keys the worker lacks | Isolated at the top level; mutable values are still shared by reference. Configuration vs request is tracked by identity under `CONFIGURED_DEPENDENCIES_CONTEXT_KEY`, published per turn by `_turn_scope`, so a worker's `KnowledgePlugin` store is not replaced by the parent's while a per-request store still reaches it. Treat dependencies as read-only inside subtasks. |
+| Variables | Serializable values: plain/copied values are deep-copied, local values are excluded, and root-declared shared bindings remain shared | Copied values stay branch-local; shared mutations require application-supplied locks in `dependencies`. `ask` copies the caller's mapping, so read results from `reply.context.variables`. |
 | History | Fresh stream per call | Clean context; LLM passes relevant info via `context` parameter |
-| Tool inheritance | Parent's user-supplied tools (filtered by `TaskConfig`) | Subtasks need real capabilities to do work; child has no `run_subtask` tools so recursion is impossible |
+| Tools | The worker's own `tools=`; nothing is inherited from the parent | The worker's capabilities are explicit and reviewable at construction |
 
 ## LLM Provider Clients
 

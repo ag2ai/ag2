@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
-import json
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Literal, TypeVar, cast
 
@@ -16,12 +15,14 @@ from openai.types.chat import (
     ChatCompletionContentPartParam,
     ChatCompletionContentPartTextParam,
     ChatCompletionFunctionToolParam,
+    ChatCompletionMessage,
     ChatCompletionMessageFunctionToolCallParam,
     ChatCompletionMessageParam,
     ChatCompletionSystemMessageParam,
     ChatCompletionToolMessageParam,
     ChatCompletionUserMessageParam,
 )
+from openai.types.chat.chat_completion_chunk import ChoiceDelta
 from openai.types.chat.chat_completion_content_part_image_param import ImageURL
 from openai.types.chat.chat_completion_content_part_param import File
 from openai.types.responses import (
@@ -34,6 +35,7 @@ from openai.types.responses import (
     ResponseFunctionShellToolCall,
     ResponseFunctionToolCallParam,
     ResponseIncludable,
+    ResponseInputAudioURLParam,
     ResponseInputContentParam,
     ResponseInputFileContentParam,
     ResponseInputFileParam,
@@ -42,6 +44,7 @@ from openai.types.responses import (
     ResponseInputItemParam,
     ResponseInputTextContentParam,
     ResponseInputTextParam,
+    ResponseMediaUserMessageParam,
     ResponseTextConfigParam,
     ResponseUsage,
     SkillReferenceParam,
@@ -225,7 +228,7 @@ def events_to_responses_input(
                                 "image_url": f"data:{part.media_type};base64,{b64}",
                             }
                             blocks.append(output_image)
-                        elif part.kind in (BinaryType.DOCUMENT, BinaryType.BINARY):
+                        elif _is_responses_file_data(part):
                             # input_file with file_data *requires* filename.
                             output_file: ResponseInputFileContentParam = {
                                 "type": "input_file",
@@ -322,7 +325,21 @@ def events_to_responses_input(
                         detail = _image_detail(inp, _RESPONSES_IMAGE_DETAILS, "openai-responses")
                         result.append(_user_message(_input_image(f"data:{inp.media_type};base64,{b64}", detail)))
 
-                    elif inp.kind in (BinaryType.DOCUMENT, BinaryType.BINARY):
+                    elif inp.kind == BinaryType.AUDIO:
+                        if inp.media_type not in ("audio/wav", "audio/mpeg"):
+                            raise UnsupportedInputError(f"BinaryInput({inp.media_type})", "openai-responses")
+                        audio: ResponseInputAudioURLParam = {
+                            "type": "input_audio",
+                            "audio_url": f"data:{inp.media_type};base64,{b64}",
+                        }
+                        audio_message: ResponseMediaUserMessageParam = {
+                            "type": "message",
+                            "role": "user",
+                            "content": [audio],
+                        }
+                        result.append(audio_message)
+
+                    elif _is_responses_file_data(inp):
                         # input_file with file_data *requires* filename.
                         file_data_input: ResponseInputFileParam = {
                             "type": "input_file",
@@ -354,6 +371,11 @@ def events_to_responses_input(
             result.append(_user_message(_input_text(text)))
 
     return result
+
+
+def _is_responses_file_data(part: BinaryInput) -> bool:
+    # Generic binary input must not route audio bytes through input_file.
+    return part.kind in (BinaryType.DOCUMENT, BinaryType.BINARY) and not part.media_type.lower().startswith("audio/")
 
 
 def _easy_message(
@@ -441,6 +463,15 @@ def convert_messages(
                         raise UnsupportedInputError(f"UrlInput({_kind_label(inp.kind)})", "openai-completions")
 
                 elif isinstance(inp, FileIdInput):
+                    if (
+                        isinstance(inp, UploadedFile)
+                        and inp.provider is not None
+                        and inp.provider is not FileProvider.OPENAI
+                    ):
+                        raise UnsupportedInputError(
+                            f"file uploaded via '{inp.provider.value}' cannot be used with '{FileProvider.OPENAI.value}'",
+                            "openai-completions",
+                        )
                     file_ref: File = {"type": "file", "file": {"file_id": inp.file_id}}
                     parts.append(file_ref)
 
@@ -509,7 +540,7 @@ def _assistant_message(message: ModelResponse) -> ChatCompletionAssistantMessage
             {
                 "id": call.id,
                 "type": "function",
-                "function": {"arguments": json.dumps(call.serialized_arguments), "name": call.name},
+                "function": {"arguments": call.replay_arguments(), "name": call.name},
             }
             for call in message.tool_calls.calls
         ]
@@ -783,22 +814,49 @@ def responses_api_includes(tools: Iterable[ToolSchema]) -> list[ResponseIncludab
     return includes
 
 
+def extract_completion_text(source: ChatCompletionMessage | ChoiceDelta) -> str | None:
+    """Chat Completions sends a refusal instead of content, including in stream deltas."""
+    return source.content or source.refusal
+
+
+def extract_reasoning(source: ChatCompletionMessage | ChoiceDelta) -> str | None:
+    """Reasoning text of a Chat Completions message or stream delta, if any.
+
+    OpenAI-compatible servers disagree on the field: DeepSeek, SGLang, xAI and
+    DashScope send ``reasoning_content``; vLLM, OpenRouter and Ollama send
+    ``reasoning``. ``reasoning_content`` wins when both are set, so a server
+    sending both yields one reasoning text, not two.
+    """
+    for field in ("reasoning_content", "reasoning"):
+        value = getattr(source, field, None)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
 def normalize_usage(usage: CompletionUsage) -> Usage:
     return Usage(
         prompt_tokens=usage.prompt_tokens,
         completion_tokens=usage.completion_tokens,
         total_tokens=usage.total_tokens,
         cache_read_input_tokens=usage.prompt_tokens_details.cached_tokens if usage.prompt_tokens_details else None,
+        cache_creation_input_tokens=usage.prompt_tokens_details.cache_write_tokens
+        if usage.prompt_tokens_details
+        else None,
         thinking_tokens=usage.completion_tokens_details.reasoning_tokens if usage.completion_tokens_details else None,
     )
 
 
 def normalize_responses_usage(usage: ResponseUsage) -> Usage:
+    write_details = usage.input_tokens_details.cache_write_tokens_details
     return Usage(
         prompt_tokens=usage.input_tokens,
         completion_tokens=usage.output_tokens,
         total_tokens=usage.total_tokens,
         cache_read_input_tokens=usage.input_tokens_details.cached_tokens,
+        cache_creation_input_tokens=usage.input_tokens_details.cache_write_tokens,
+        # Writes made under `prompt_cache_options={"ttl": "12h"}`.
+        cache_creation_extended_input_tokens=write_details.ttl_12h_tokens if write_details else None,
         thinking_tokens=usage.output_tokens_details.reasoning_tokens,
     )
 

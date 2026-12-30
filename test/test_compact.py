@@ -5,13 +5,15 @@
 """Tests for CompactStrategy, CompactTrigger, and built-in strategies."""
 
 import pytest
+from dirty_equals import HasAttributes, IsPartialDict
 
 from ag2 import Agent, Context
-from ag2.agent import KnowledgeConfig
 from ag2.compact import CompactTrigger, CompactionSummary, SummarizeCompact, TailWindowCompact
 from ag2.events import (
+    BaseEvent,
     BuiltinToolCallEvent,
     BuiltinToolResultEvent,
+    ClientToolHandoff,
     CompactionCompleted,
     CompactionFailed,
     CompactionStarted,
@@ -28,9 +30,11 @@ from ag2.events import (
     UsageEvent,
 )
 from ag2.events.base import is_conversational
-from ag2.knowledge import MemoryKnowledgeStore
+from ag2.knowledge import KnowledgePlugin, MemoryKnowledgeStore
 from ag2.stream import MemoryStream
 from ag2.testing import TestConfig, TrackingConfig
+from ag2.tools import tool
+from ag2.tools.types import ClientTool
 from test._helpers import DurableReasoning, lookup
 
 
@@ -38,7 +42,7 @@ class TestTailWindowCompact:
     @pytest.mark.asyncio
     async def test_no_op_below_target(self) -> None:
         compact = TailWindowCompact(target=10)
-        events = [ModelRequest([TextInput(f"msg-{i}")]) for i in range(5)]
+        events: list[BaseEvent] = [ModelRequest([TextInput(f"msg-{i}")]) for i in range(5)]
         ctx = Context(stream=MemoryStream())
         result = await compact.compact(events, ctx, None)
         assert len(result) == 5
@@ -46,17 +50,16 @@ class TestTailWindowCompact:
     @pytest.mark.asyncio
     async def test_truncates_above_target(self) -> None:
         compact = TailWindowCompact(target=3)
-        events = [ModelRequest([TextInput(f"msg-{i}")]) for i in range(10)]
+        events: list[BaseEvent] = [ModelRequest([TextInput(f"msg-{i}")]) for i in range(10)]
         ctx = Context(stream=MemoryStream())
         result = await compact.compact(events, ctx, None)
-        assert len(result) == 3
-        assert result[0].parts[0].content == "msg-7"
+        assert result == events[7:]
 
     @pytest.mark.asyncio
     async def test_persists_dropped_to_store(self) -> None:
         store = MemoryKnowledgeStore()
         compact = TailWindowCompact(target=3)
-        events = [ModelRequest([TextInput(f"msg-{i}")]) for i in range(10)]
+        events: list[BaseEvent] = [ModelRequest([TextInput(f"msg-{i}")]) for i in range(10)]
         stream = MemoryStream()
         ctx = Context(stream=stream)
         result = await compact.compact(events, ctx, store)
@@ -70,7 +73,7 @@ class TestTailWindowCompact:
     @pytest.mark.asyncio
     async def test_no_persist_without_store(self) -> None:
         compact = TailWindowCompact(target=3)
-        events = [ModelRequest([TextInput(f"msg-{i}")]) for i in range(10)]
+        events: list[BaseEvent] = [ModelRequest([TextInput(f"msg-{i}")]) for i in range(10)]
         ctx = Context(stream=MemoryStream())
         result = await compact.compact(events, ctx, None)
         assert len(result) == 3
@@ -82,6 +85,16 @@ def _cycle(cid: str, name: str = "t") -> tuple[ModelResponse, ToolResultsEvent]:
     mr = ModelResponse(tool_calls=ToolCallsEvent(calls=[call]))
     res = ToolResultsEvent(results=[ToolResultEvent(parent_id=cid, name=name, result=ToolResult("ok"))])
     return mr, res
+
+
+def _paused_mixed_batch() -> tuple[list[BaseEvent], ToolResultsEvent]:
+    remote_response, remote_result = _cycle("client-1")
+    local_response, local_result = _cycle("local-1")
+    combined = ModelResponse(
+        tool_calls=ToolCallsEvent([*local_response.tool_calls.calls, *remote_response.tool_calls.calls]),
+    )
+    handoff = ClientToolHandoff(tool_calls=remote_response.tool_calls, response_force=True)
+    return [ModelRequest([TextInput("u0")]), combined, local_result, handoff], remote_result
 
 
 @pytest.mark.asyncio
@@ -115,6 +128,22 @@ class TestTailWindowToolCycleBoundary:
         # target=2 would cut between the second call and its result
         result = await TailWindowCompact(target=2).compact(events, Context(stream=MemoryStream()), None)
         assert result == [events[4]]
+
+    async def test_handoff_does_not_keep_result_after_original_call_is_cut(self) -> None:
+        paused, remote_result = _paused_mixed_batch()
+        answer = ModelResponse(ModelMessage("done"))
+        events = [*paused, remote_result, answer]
+
+        retained = await TailWindowCompact(target=3).compact(events, Context(stream=MemoryStream()), None)
+
+        assert retained == [answer]
+
+    async def test_paused_batch_is_not_replaced_by_handoff_only(self) -> None:
+        events, _ = _paused_mixed_batch()
+
+        retained = await TailWindowCompact(target=1).compact(events, Context(stream=MemoryStream()), None)
+
+        assert retained == events
 
     async def test_split_cycle_persisted_whole(self) -> None:
         store = MemoryKnowledgeStore()
@@ -180,7 +209,7 @@ class TestTelemetryNotConversational:
         result = await TailWindowCompact(target=2).compact(events, Context(stream=MemoryStream()), None)
 
         conv = [e for e in result if isinstance(e, ModelRequest)]
-        assert [e.parts[0].content for e in conv] == ["u1", "u2"]
+        assert [e.parts for e in conv] == [[TextInput("u1")], [TextInput("u2")]]
         # Retained telemetry rides along so UsageReport keeps the window's usage
         assert any(isinstance(e, UsageEvent) for e in result)
 
@@ -214,11 +243,13 @@ class TestTelemetryNotConversational:
         agent = Agent(
             "compactor",
             config=TestConfig(ModelResponse(ModelMessage("a"), usage=Usage(total_tokens=5))),
-            knowledge=KnowledgeConfig(
-                store=MemoryKnowledgeStore(),
-                compact=TailWindowCompact(target=2),
-                compact_trigger=CompactTrigger(max_events=2),
-            ),
+            plugins=[
+                KnowledgePlugin(
+                    store=MemoryKnowledgeStore(),
+                    compact=TailWindowCompact(target=2),
+                    compact_trigger=CompactTrigger(max_events=2),
+                )
+            ],
         )
         await agent.ask("once", stream=stream)
         assert completions == []
@@ -266,13 +297,15 @@ class TestTelemetrySurvivesCompaction:
                 ),
             ),
             tools=[lookup],
-            knowledge=KnowledgeConfig(
-                store=MemoryKnowledgeStore(),
-                compact=SummarizeCompact(target=6, config=summarizer),
-                compact_trigger=CompactTrigger(max_events=2),
-                expose_tool=False,
-                write_event_log=False,
-            ),
+            plugins=[
+                KnowledgePlugin(
+                    store=MemoryKnowledgeStore(),
+                    compact=SummarizeCompact(target=6, config=summarizer),
+                    compact_trigger=CompactTrigger(max_events=2),
+                    expose_tool=False,
+                    write_event_log=False,
+                )
+            ],
         )
 
     async def test_spend_from_before_the_retained_window_survives(self) -> None:
@@ -300,6 +333,15 @@ class TestTelemetrySurvivesCompaction:
             ("model_call", 44),
             ("compaction", 525),
         ]
+
+    async def test_completion_reports_the_summarization_usage_as_a_dict(self) -> None:
+        stream = MemoryStream()
+        completions: list[CompactionCompleted] = []
+        stream.where(CompactionCompleted).subscribe(lambda e: completions.append(e))
+
+        await self._agent().ask("go", stream=stream)
+
+        assert completions == [HasAttributes(llm_calls=1, usage=IsPartialDict({"total_tokens": 525}))]
 
     async def test_carried_records_do_not_advance_the_compaction_trigger(self) -> None:
         # The records ride along in history but are not conversational (`ADR
@@ -374,6 +416,50 @@ class TestCompactionWiredOnAgent:
     on the stream and shrinks history once the trigger threshold is crossed."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("persist_all", [False, True])
+    async def test_compaction_waits_for_client_tool_result(self, persist_all: bool) -> None:
+        @tool(name="local")
+        def local_tool() -> str:
+            return "amber"
+
+        local = ToolCallEvent(name="local")
+        remote = ToolCallEvent(name="remote")
+        response = ModelResponse(tool_calls=ToolCallsEvent([local, remote]))
+        local_result = ToolResultsEvent([ToolResultEvent.from_call(local, "amber")])
+        remote_result = ToolResultsEvent([ToolResultEvent.from_call(remote, "indigo")])
+        client_tool = ClientTool({"function": {"name": "remote", "description": "Remote tool", "parameters": {}}})
+        stream = MemoryStream(persist_all=persist_all)
+        completed: list[CompactionCompleted] = []
+        stream.where(CompactionCompleted).subscribe(lambda event: completed.append(event))
+        tracking = TrackingConfig(TestConfig("done"))
+        agent = Agent(
+            "compactor",
+            config=TestConfig(response),
+            tools=[local_tool, client_tool],
+            plugins=[
+                KnowledgePlugin(
+                    store=MemoryKnowledgeStore(),
+                    compact=TailWindowCompact(target=1),
+                    compact_trigger=CompactTrigger(max_events=2),
+                )
+            ],
+        )
+
+        await agent.ask("Call both tools", stream=stream)
+        history = list(await stream.history.get_events())
+        assert completed == []
+
+        await agent.resume(*history, remote_result, stream=stream, config=tracking)
+
+        [call] = tracking.calls
+        assert [event for event in call.messages if isinstance(event, (ModelResponse, ToolResultsEvent))] == [
+            response,
+            local_result,
+            remote_result,
+        ]
+        assert len(completed) == 1
+
+    @pytest.mark.asyncio
     async def test_fires_when_threshold_crossed(self) -> None:
         store = MemoryKnowledgeStore()
         stream = MemoryStream()
@@ -388,11 +474,13 @@ class TestCompactionWiredOnAgent:
                 ModelResponse(ModelMessage("c")),
                 ModelResponse(ModelMessage("d")),
             ),
-            knowledge=KnowledgeConfig(
-                store=store,
-                compact=TailWindowCompact(target=2),
-                compact_trigger=CompactTrigger(max_events=3),
-            ),
+            plugins=[
+                KnowledgePlugin(
+                    store=store,
+                    compact=TailWindowCompact(target=2),
+                    compact_trigger=CompactTrigger(max_events=3),
+                )
+            ],
         )
 
         # Four turns on the same stream — history grows past max_events=3
@@ -415,11 +503,13 @@ class TestCompactionWiredOnAgent:
         agent = Agent(
             "compactor",
             config=TestConfig(ModelResponse(ModelMessage("hi"))),
-            knowledge=KnowledgeConfig(
-                store=store,
-                compact=TailWindowCompact(target=2),
-                compact_trigger=CompactTrigger(max_events=100),
-            ),
+            plugins=[
+                KnowledgePlugin(
+                    store=store,
+                    compact=TailWindowCompact(target=2),
+                    compact_trigger=CompactTrigger(max_events=100),
+                )
+            ],
         )
         await agent.ask("once", stream=stream)
 
@@ -437,11 +527,13 @@ class TestCompactionWiredOnAgent:
         agent = Agent(
             "compactor",
             config=TestConfig(ModelResponse(ModelMessage("ok"))),
-            knowledge=KnowledgeConfig(
-                store=store,
-                compact=TailWindowCompact(target=1),
-                compact_trigger=CompactTrigger(max_tokens=1000),
-            ),
+            plugins=[
+                KnowledgePlugin(
+                    store=store,
+                    compact=TailWindowCompact(target=1),
+                    compact_trigger=CompactTrigger(max_tokens=1000),
+                )
+            ],
         )
         await agent.ask("x" * 10_000, stream=stream)
 
@@ -476,11 +568,13 @@ class TestCompactionLifecycleEvents:
                 ModelResponse(ModelMessage("c")),
                 ModelResponse(ModelMessage("d")),
             ),
-            knowledge=KnowledgeConfig(
-                store=store,
-                compact=TailWindowCompact(target=2),
-                compact_trigger=CompactTrigger(max_events=3),
-            ),
+            plugins=[
+                KnowledgePlugin(
+                    store=store,
+                    compact=TailWindowCompact(target=2),
+                    compact_trigger=CompactTrigger(max_events=3),
+                )
+            ],
         )
         reply = await agent.ask("turn-1", stream=stream)
         for q in ("turn-2", "turn-3", "turn-4"):
@@ -504,11 +598,13 @@ class TestCompactionLifecycleEvents:
                 ModelResponse(ModelMessage("a")),
                 ModelResponse(ModelMessage("b")),
             ),
-            knowledge=KnowledgeConfig(
-                store=store,
-                compact=_RaisingCompact(),
-                compact_trigger=CompactTrigger(max_events=1),
-            ),
+            plugins=[
+                KnowledgePlugin(
+                    store=store,
+                    compact=_RaisingCompact(),
+                    compact_trigger=CompactTrigger(max_events=1),
+                )
+            ],
         )
         # The turn itself succeeds — only compaction failed.
         await agent.ask("turn-1", stream=stream)

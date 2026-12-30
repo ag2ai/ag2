@@ -3,13 +3,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any
 
 import httpx
 from fast_depends.library.serializer import SerializerProto
 from nlip_sdk.nlip import NLIP_Message
+from typing_extensions import deprecated
 
+from ag2._peer_variables import apply_peer_variables, export_peer_variables
 from ag2.config.client import LLMClient
-from ag2.context import ConversationContext, strip_reserved_variables
+from ag2.context import ConversationContext
 from ag2.events import BaseEvent, ModelMessage, ModelRequest, ModelResponse, TextInput, ToolCallsEvent, Usage
 from ag2.response import ResponseProto
 from ag2.tools.final.function_tool import FunctionToolSchema
@@ -21,6 +24,10 @@ from .mappers import build_request_message, parse_response_message
 _PROVIDER = "nlip"
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.client.NlipClient once available.",
+    category=None,
+)
 class NlipClient(LLMClient):
     """``LLMClient`` that delegates a turn to a remote NLIP endpoint.
 
@@ -52,7 +59,7 @@ class NlipClient(LLMClient):
         context: ConversationContext,
         *,
         tools: Iterable[ToolSchema],
-        response_schema: ResponseProto | None,
+        response_schema: ResponseProto[Any] | None,
         serializer: SerializerProto,
     ) -> ModelResponse:
         if response_schema is not None:
@@ -65,7 +72,7 @@ class NlipClient(LLMClient):
         outgoing = build_request_message(
             text,
             history_events=past_events,
-            context=strip_reserved_variables(context.variables, source="an outgoing NLIP request", warn=False) or None,
+            context=export_peer_variables(context.variables) or None,
             tool_schemas=function_schemas,
         )
 
@@ -75,8 +82,7 @@ class NlipClient(LLMClient):
         if parsed.input_required:
             raise NlipInputRequiredError(parsed.input_required)
 
-        if parsed.context_update:
-            context.variables.update(strip_reserved_variables(parsed.context_update, source="an NLIP peer response"))
+        apply_peer_variables(context.variables, parsed.context_update, source="an NLIP peer response")
 
         message = ModelMessage(parsed.text) if parsed.text else None
         return ModelResponse(

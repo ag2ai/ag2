@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 import pytest
+from dirty_equals import IsPartialDict
 
 from ag2.eval import (
     Aggregates,
@@ -241,8 +242,7 @@ class TestSave:
         assert written == tmp_path / "my-run-id.json"
         assert written.exists()
         data = json.loads(written.read_text(encoding="utf-8"))
-        assert data["run_id"] == "my-run-id"
-        assert data["schema_version"] == "0.2"
+        assert data == IsPartialDict({"run_id": "my-run-id", "schema_version": "0.2"})
 
     def test_save_to_explicit_json_path(self, tmp_path: Path) -> None:
         result = _result(_task_result("t1", (Feedback(key="ok", score=True),)))

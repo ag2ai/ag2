@@ -11,6 +11,8 @@ from google.genai import types
 
 from ag2.files.types import FileContent, FileProvider, UploadedFile, _created_at_to_float
 
+from ._compat import build_http_options
+
 if TYPE_CHECKING:
     from ag2.config.gemini.config import GeminiConfig
 
@@ -32,7 +34,8 @@ class GeminiFilesClient:
     __slots__ = ("_client",)
 
     def __init__(self, config: "GeminiConfig") -> None:
-        self._client = genai.Client(api_key=config.api_key)
+        http_options = build_http_options(config.http_client, config.api_version)
+        self._client = genai.Client(api_key=config.api_key, vertexai=False, http_options=http_options)
 
     async def upload(self, data: bytes, filename: str, purpose: str | None = None) -> UploadedFile:
         mime_type, _ = mimetypes.guess_type(filename)
@@ -76,7 +79,7 @@ class GeminiFilesClient:
                 purpose=None,
                 created_at=_created_at_to_float(f.create_time),
             )
-            for f in pager.page
+            async for f in pager
         ]
 
     async def delete(self, file_id: str) -> None:

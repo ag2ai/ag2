@@ -3,225 +3,93 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from typing import Annotated
-from unittest.mock import MagicMock
 
-import dirty_equals
 import pytest
 from pydantic import ValidationError
 
 from ag2 import Agent, Context, Depends, Inject, Toolkit
-from ag2.events import ToolCallEvent
-from ag2.testing import TestConfig
+from ag2.events import ToolCallEvent, ToolResultEvent, ToolResultsEvent
+from ag2.testing import TestConfig, TrackingConfig
 
 
-@pytest.fixture()
-def test_config() -> TestConfig:
-    return TestConfig(
-        ToolCallEvent(name="my_tool"),
-        "result",
-    )
+def original() -> str:
+    return "original"
 
 
-@pytest.mark.asyncio()
-async def test_call_tool_with_injected_object(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    def my_tool(ctx: Context) -> str:
-        mock(ctx.dependencies["dep"])
-        return ""
-
-    agent = Agent(
-        "",
-        config=test_config,
-        tools=[my_tool],
-    )
-
-    dependency = object()
-
-    await agent.ask("Hi!", dependencies={"dep": dependency})
-
-    mock.assert_called_once_with(dependency)
+def replacement() -> str:
+    return "replacement"
 
 
-@pytest.mark.asyncio()
-async def test_call_tool_with_agent_dependency(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    def my_tool(ctx: Context) -> str:
-        mock(ctx.dependencies["dep"])
-        return ""
-
-    dependency = object()
-
-    agent = Agent(
-        "",
-        config=test_config,
-        tools=[my_tool],
-        dependencies={"dep": dependency},
-    )
-
-    await agent.ask("Hi!")
-
-    mock.assert_called_once_with(dependency)
+def read_dependency(dep: Annotated[str, Depends(original)]) -> str:
+    return dep
 
 
-@pytest.mark.asyncio()
-async def test_call_tool_with_mixed_dependencies(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    def my_tool(ctx: Context) -> str:
-        mock(ctx.dependencies)
-        return ""
+@pytest.mark.asyncio
+class TestToolDependencies:
+    async def test_caller_dependencies_override_and_extend_agent_defaults(self) -> None:
+        seen: list[tuple[object, object, object]] = []
 
-    agent = Agent(
-        "",
-        config=test_config,
-        tools=[my_tool],
-        dependencies={"dep": "1"},
-    )
+        def record(ctx: Context) -> str:
+            deps = ctx.dependencies
+            seen.append((deps["agent"], deps["caller"], deps["shared"]))
+            return "done"
 
-    await agent.ask("Hi!", dependencies={"dep2": "2"})
+        configured, supplied = object(), object()
+        agent = Agent(
+            "test",
+            config=TestConfig(ToolCallEvent(name="record"), "done"),
+            tools=[record],
+            dependencies={"agent": configured, "shared": "default"},
+        )
 
-    mock.assert_called_once_with(dirty_equals.IsPartialDict({"dep": "1", "dep2": "2"}))
+        await agent.ask("Hi!", dependencies={"caller": supplied, "shared": "override"})
 
+        assert seen == [(configured, supplied, "override")]
 
-@pytest.mark.asyncio()
-async def test_inject_alias(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    def my_tool(
-        dep: Annotated[str, Inject()],
-    ) -> str:
-        mock(dep)
-        return ""
+    async def test_inject_by_parameter_name_alias_and_default(self) -> None:
+        seen: list[tuple[object, object, int]] = []
 
-    dependency = object()
+        def record(
+            dep: Annotated[object, Inject()],
+            alias: Annotated[object, Inject("other")],
+            missing: Annotated[int, Inject(default=1)],
+        ) -> str:
+            seen.append((dep, alias, missing))
+            return "done"
 
-    agent = Agent(
-        "",
-        config=test_config,
-        tools=[my_tool],
-        dependencies={"dep": dependency},
-    )
+        first, second = object(), object()
+        agent = Agent(
+            "test",
+            config=TestConfig(ToolCallEvent(name="record"), "done"),
+            tools=[record],
+            dependencies={"dep": first, "other": second},
+        )
 
-    await agent.ask("Hi!")
-    mock.assert_called_once_with(dependency)
-
-
-@pytest.mark.asyncio()
-async def test_inject_by_custom_name(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    def my_tool(
-        d: Annotated[str, Inject("dep")],
-    ) -> str:
-        mock(d)
-        return ""
-
-    dependency = object()
-
-    agent = Agent(
-        "",
-        config=test_config,
-        tools=[my_tool],
-        dependencies={"dep": dependency},
-    )
-
-    await agent.ask("Hi!")
-    mock.assert_called_once_with(dependency)
-
-
-@pytest.mark.asyncio()
-async def test_inject_with_default(
-    mock: MagicMock,
-    test_config: TestConfig,
-) -> None:
-    def my_tool(
-        dep: Annotated[str, Inject(default=1)],
-    ) -> str:
-        mock(dep)
-        return ""
-
-    agent = Agent(
-        "",
-        config=test_config,
-        tools=[my_tool],
-    )
-
-    await agent.ask("Hi!")
-    mock.assert_called_once_with(1)
-
-
-@pytest.mark.asyncio()
-async def test_miss_injection(test_config: TestConfig) -> None:
-    def my_tool(
-        dep: Annotated[str, Inject()],
-    ) -> str:
-        return dep
-
-    agent = Agent(
-        "",
-        config=test_config,
-        tools=[my_tool],
-    )
-
-    with pytest.raises(ValidationError):
         await agent.ask("Hi!")
 
+        assert seen == [(first, second, 1)]
 
-@pytest.mark.asyncio()
-async def test_depends_override(mock: MagicMock, test_config: TestConfig) -> None:
-    def dep1():
-        raise ValueError
+    async def test_missing_required_injection(self) -> None:
+        def required(dep: Annotated[str, Inject()]) -> str:
+            return dep
 
-    def dep2():
-        return "1"
+        agent = Agent("test", config=TestConfig(ToolCallEvent(name="required"), "done"), tools=[required])
 
-    def my_tool(
-        dep: Annotated[str, Depends(dep1)],
-    ) -> str:
-        mock(dep)
-        return dep
+        with pytest.raises(ValidationError, match="dep"):
+            await agent.ask("Hi!")
 
-    agent = Agent(
-        "",
-        config=test_config,
-        tools=[my_tool],
-    )
+    @pytest.mark.parametrize("toolkit", [False, True], ids=["direct", "toolkit"])
+    async def test_depends_override(self, toolkit: bool) -> None:
+        call = ToolCallEvent(name="read_dependency")
+        config = TrackingConfig(TestConfig(call, "done"))
+        if toolkit:
+            agent = Agent("test", config=config)
+            agent.add_tool(Toolkit(read_dependency))
+        else:
+            agent = Agent("test", config=config, tools=[read_dependency])
+        agent.dependency_provider.override(original, replacement)
 
-    agent.dependency_provider.override(dep1, dep2)
+        await agent.ask("Hi!")
 
-    await agent.ask("Hi")
-
-    mock.assert_called_once_with("1")
-
-
-@pytest.mark.asyncio()
-async def test_depends_override_toolkit(mock: MagicMock, test_config: TestConfig) -> None:
-    def dep1():
-        raise ValueError
-
-    def dep2():
-        return "1"
-
-    def my_tool(
-        dep: Annotated[str, Depends(dep1)],
-    ) -> str:
-        mock(dep)
-        return dep
-
-    toolkit = Toolkit(my_tool)
-
-    agent = Agent("", config=test_config)
-    agent.add_tool(toolkit)
-
-    agent.dependency_provider.override(dep1, dep2)
-
-    await agent.ask("Hi")
-
-    mock.assert_called_once_with("1")
+        _, follow_up = config.calls
+        assert follow_up.messages[-1] == ToolResultsEvent([ToolResultEvent.from_call(call, "replacement")])

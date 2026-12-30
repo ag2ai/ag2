@@ -43,8 +43,8 @@ def client_extension(ctx: "ServerRequestContext[Any, Any] | None", identifier: s
     **Reading works in both eras.** A handshake-era client's
     ``capabilities.extensions`` arrives intact and a modern-era request carries
     its own capabilities envelope, so branching on what a client advertised is
-    useful today. Advertising in the other direction is not symmetric — see
-    :class:`~ag2.mcp.MCPServer`'s ``extensions`` parameter.
+    useful today. For server advertisements, see the ``extensions`` parameter
+    of :class:`~ag2.mcp.MCPServer`.
     """
     if ctx is None:
         return None

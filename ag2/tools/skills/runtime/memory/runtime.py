@@ -4,15 +4,14 @@
 
 import json
 from collections.abc import Sequence
-from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
 
+from ag2._invocation import guarded_call
 from ag2.context import ConversationContext
 from ag2.exceptions import SkillError, SkillNotFoundError
 from ag2.tools.final.function_tool import FunctionTool
 from ag2.tools.skills.skill_types import Skill
-from ag2.utils import CONTEXT_OPTION_NAME
 
 from ..protocol import SkillRuntime
 from .skill import MemorySkill
@@ -129,15 +128,8 @@ async def _run_tool(
     toolkit chain's "this runtime does not own the skill" signal, so leaving it
     would report a routing miss instead of the failure the callable hit.
     """
-    call_kwargs: dict[str, Any] = {**args, CONTEXT_OPTION_NAME: context}
     try:
-        async with AsyncExitStack() as stack:
-            return await ft.model.asolve(
-                **call_kwargs,
-                stack=stack,
-                cache_dependencies={},
-                dependency_provider=context.dependency_provider,
-            )
+        return await guarded_call(ft.model, args, context, provider=context.dependency_provider)
     except SkillNotFoundError as exc:
         raise SkillError(f"{part} of skill {skill!r} raised SkillNotFoundError: {exc}") from exc
 

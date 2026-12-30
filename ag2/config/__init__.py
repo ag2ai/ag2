@@ -12,11 +12,13 @@ try:
         ContainerInfo,
         ContainerManager,
         ExpiresAfter,
+        OpenAICompletionsConfig,
         OpenAIConfig,
         OpenAIDecisionsConfig,
         OpenAIResponsesConfig,
     )
 except ImportError as e:
+    OpenAICompletionsConfig = missing_optional_dependency("OpenAICompletionsConfig", "openai", e)  # type: ignore[misc]
     OpenAIConfig = missing_optional_dependency("OpenAIConfig", "openai", e)  # type: ignore[misc]
     OpenAIResponsesConfig = missing_optional_dependency("OpenAIResponsesConfig", "openai", e)  # type: ignore[misc]
     OpenAIDecisionsConfig = missing_optional_dependency("OpenAIDecisionsConfig", "openai", e)  # type: ignore[misc]
@@ -40,9 +42,10 @@ except ImportError as e:
     DashScopeConfig = missing_optional_dependency("DashScopeConfig", "dashscope", e)  # type: ignore[misc]
 
 try:
-    from .gemini import GeminiConfig, VertexAIConfig
+    from .gemini import GeminiConfig, GeminiDecisionsConfig, VertexAIConfig
 except ImportError as e:
     GeminiConfig = missing_optional_dependency("GeminiConfig", "gemini", e)  # type: ignore[misc]
+    GeminiDecisionsConfig = missing_optional_dependency("GeminiDecisionsConfig", "gemini", e)  # type: ignore[misc]
     VertexAIConfig = missing_optional_dependency("VertexAIConfig", "gemini", e)  # type: ignore[misc]
 
 try:
@@ -78,11 +81,13 @@ __all__ = (
     "DashScopeConfig",
     "ExpiresAfter",
     "GeminiConfig",
+    "GeminiDecisionsConfig",
     "LLMClient",
     "MistralConfig",
     "ModelConfig",
     "ModelProvider",
     "OllamaConfig",
+    "OpenAICompletionsConfig",
     "OpenAIConfig",
     "OpenAIDecisionsConfig",
     "OpenAIResponsesConfig",

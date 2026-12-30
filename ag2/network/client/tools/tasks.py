@@ -5,7 +5,7 @@
 """``tasks(action)`` — task lifecycle for the LLM.
 
 Active task actions (resolved via ``TaskInject`` to the agent's
-currently-running ``agent.task(...)`` block):
+currently-running ``Task(...)`` block):
 
 * ``progress`` — emit a ``TaskProgress`` payload on the active task.
 * ``complete`` — terminal: emit ``TaskCompleted``. Usually unnecessary
@@ -22,7 +22,7 @@ Discovery / observation:
 
 ``start`` is intentionally **not** a tool — calling it from the LLM
 would bypass the ``async with`` lifecycle that scopes
-``TaskInject`` correctly. Owners start tasks via ``agent.task(...)``
+``TaskInject`` correctly. Owners start tasks via ``Task(...)``
 in their own code; the LLM uses ``progress`` and ``complete`` once a
 task is active, and ``delegate`` for one-shot remote work.
 """
@@ -30,7 +30,9 @@ task is active, and ``delegate`` for one-shot remote work.
 import asyncio
 from typing import TYPE_CHECKING, Any, Literal
 
+from ag2.task import TaskMetadata
 from ag2.tools import tool
+from ag2.tools.final import FunctionTool
 
 from ...envelope import EV_TASK_CANCEL_REQUEST, Envelope
 from ..inject import AgentClientInject, TaskInject
@@ -42,7 +44,7 @@ if TYPE_CHECKING:
 __all__ = ("make_tasks_tool",)
 
 
-def _task_summary(meta: Any) -> dict[str, Any]:
+def _task_summary(meta: TaskMetadata) -> dict[str, Any]:
     return {
         "task_id": meta.task_id,
         "owner_id": meta.owner_id,
@@ -59,14 +61,14 @@ def _task_summary(meta: Any) -> dict[str, Any]:
     }
 
 
-def make_tasks_tool(agent_client: "AgentClient") -> object:
+def make_tasks_tool(agent_client: "AgentClient") -> FunctionTool:
     """Return a closure-bound ``tasks`` tool."""
 
     @tool
     async def tasks(
         action: Literal["progress", "complete", "list", "status", "wait", "cancel"],
         *,
-        payload: dict | None = None,
+        payload: dict[str, Any] | None = None,
         result: Any | None = None,
         task_id: str | None = None,
         reason: str = "",
@@ -77,10 +79,10 @@ def make_tasks_tool(agent_client: "AgentClient") -> object:
         limit: int = 20,
         client: AgentClientInject = None,
         active_task: TaskInject = None,
-    ) -> dict | list[dict] | str:
+    ) -> dict[str, Any] | list[dict[str, Any]] | str:
         """Task lifecycle.
 
-        Active-task actions (require an open ``agent.task(...)`` block):
+        Active-task actions (require an open ``Task(...)`` block):
             ``progress``  args payload (dict)
             ``complete``  args result?
 
@@ -97,7 +99,7 @@ def make_tasks_tool(agent_client: "AgentClient") -> object:
 
         if action == "progress":
             if active_task is None:
-                return "Error: progress requires an active `agent.task(...)` block"
+                return "Error: progress requires an active `Task(...)` block"
             try:
                 await active_task.progress(payload or {})
             except Exception as exc:
@@ -106,7 +108,7 @@ def make_tasks_tool(agent_client: "AgentClient") -> object:
 
         if action == "complete":
             if active_task is None:
-                return "Error: complete requires an active `agent.task(...)` block"
+                return "Error: complete requires an active `Task(...)` block"
             try:
                 await active_task.complete(result=result)
             except Exception as exc:
@@ -117,7 +119,7 @@ def make_tasks_tool(agent_client: "AgentClient") -> object:
             owner_filter = actual.agent_id if scope == "own" else None
             metas = await hub.list_tasks(agent_id=owner_filter, limit=limit * 4)
             terminal = {"completed", "failed", "expired", "cancelled"}
-            results: list[dict] = []
+            results: list[dict[str, Any]] = []
             for meta in metas:
                 if state == "active" and meta.state.value in terminal:
                     continue

@@ -7,13 +7,14 @@
 import asyncio
 import gc
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from typing import Any
 
 import pytest
 from ag_ui.core import (
     AssistantMessage,
     DataSource,
+    Event,
     ImagePart,
     RunAgentInput,
     RunErrorEvent,
@@ -27,16 +28,19 @@ from ag_ui.core import (
     TextPart,
     ToolCallArgsEvent,
     ToolCallChunkEvent,
+    ToolCallEndEvent,
     ToolCallResultEvent,
+    ToolCallStartEvent,
     ToolMessage,
     UserMessage,
 )
 from dirty_equals import IsInt, IsPartialDict, IsStr
 
-from ag2 import Agent
+from ag2 import Agent, ToolResult
 from ag2.ag_ui import UNSUPPORTED_PROTOCOL_VERSION, AGUIStream
-from ag2.events import ModelMessage, ModelMessageChunk, ModelResponse, ToolCallEvent
-from ag2.testing import TestConfig, TrackingConfig
+from ag2.events import ModelMessage, ModelMessageChunk, ModelResponse, ToolCallEvent, ToolCallsEvent
+from ag2.middleware import Middleware
+from ag2.testing import Gate, TestConfig, TrackingConfig, Turn
 from ag2.tools import tool
 from test.ag_ui.harness import (
     decode_events,
@@ -46,6 +50,7 @@ from test.ag_ui.harness import (
     events_of_failing_run,
     exploding_agent,
     kinds_of,
+    recording_history,
     run_input,
     sole,
     weather_tool,
@@ -216,6 +221,18 @@ class TestClientToolCallsLeftPending:
 
         assert wire(sole(events, RunFinishedEvent))["outcome"] == {"type": "success"}
 
+    async def test_calls_left_for_the_client_send_no_text(self) -> None:
+        """The executor ends such a call with a text-less `ModelResponse`; it must not open a message."""
+        agent = Agent(
+            "test_agent",
+            config=TestConfig(ToolCallEvent(name="get_weather", arguments='{"location":"Paris"}')),
+        )
+        incoming = run_input(UserMessage(id="m1", content="Paris?"), tools=[weather_tool()])
+
+        events = await dispatch_events(AGUIStream(agent), incoming)
+
+        assert kinds_of(events) == [RunStartedEvent, ToolCallChunkEvent, RunFinishedEvent]
+
 
 class TestEmptyModelOutput:
     """The protocol forbids empty deltas, so an empty chunk or message leaves no text frame behind."""
@@ -245,6 +262,177 @@ class TestEmptyModelOutput:
         events = await _events(TestConfig(empty, ModelResponse(empty)))
 
         assert kinds_of(events) == [RunStartedEvent, RunFinishedEvent]
+
+
+@tool
+def escalate(ticket_id: str) -> ToolResult:
+    """Hand the ticket to a person; what it returns is the turn's reply."""
+    return ToolResult(f"Ticket {ticket_id} was escalated.", final=True)
+
+
+@tool
+def forecast() -> str:
+    """Read the forecast."""
+    return "sunny"
+
+
+class TestARepliedTurnNotPublishedAsAModelMessage:
+    """A reply that reaches the turn only inside its `ModelResponse` still goes out as text.
+
+    A provider publishes a `ModelMessage` (or chunks closed by one) for its text, but a final
+    tool result, a middleware answering in the model's place, and a client that only streams
+    chunks produce the `ModelResponse` alone.
+    """
+
+    async def test_a_final_tool_result_is_sent_as_the_reply(self) -> None:
+        call = ToolCallEvent(name="escalate", arguments='{"ticket_id": "42"}')
+        agent = Agent("test_agent", config=TestConfig(call), tools=[escalate])
+
+        events = await dispatch_events(AGUIStream(agent), run_input(UserMessage(id="m1", content="help")))
+
+        assert kinds_of(events) == [
+            RunStartedEvent,
+            ToolCallStartEvent,
+            ToolCallArgsEvent,
+            ToolCallEndEvent,
+            ToolCallResultEvent,
+            TextMessageChunkEvent,
+            RunFinishedEvent,
+        ]
+        assert wire(sole(events, TextMessageChunkEvent)) == {
+            "type": "TEXT_MESSAGE_CHUNK",
+            "messageId": IsStr(),
+            "delta": "Ticket 42 was escalated.",
+        }
+
+    async def test_text_the_model_sent_before_a_final_tool_result_goes_out_once(self) -> None:
+        call = ToolCallEvent(name="escalate", arguments='{"ticket_id": "42"}')
+        said = ModelMessage("Escalating.")
+        agent = Agent(
+            "test_agent",
+            config=TestConfig(said, ModelResponse(said, tool_calls=ToolCallsEvent([call]))),
+            tools=[escalate],
+        )
+
+        events = await dispatch_events(AGUIStream(agent), run_input(UserMessage(id="m1", content="help")))
+
+        assert [event.delta for event in each(events, TextMessageChunkEvent)] == [
+            "Escalating.",
+            "Ticket 42 was escalated.",
+        ]
+
+    async def test_a_middleware_answering_in_the_model_s_place_is_sent_as_the_reply(self) -> None:
+        middleware, _ = recording_history(reply="Answered without the model.")
+
+        events = await dispatch_events(
+            AGUIStream(Agent("test_agent", config=TestConfig("unused"))),
+            run_input(UserMessage(id="m1", content="hi")),
+            middleware=[middleware],
+        )
+
+        assert kinds_of(events) == [RunStartedEvent, TextMessageChunkEvent, RunFinishedEvent]
+        assert wire(sole(events, TextMessageChunkEvent)) == {
+            "type": "TEXT_MESSAGE_CHUNK",
+            "messageId": IsStr(),
+            "delta": "Answered without the model.",
+        }
+
+    async def test_chunks_no_message_closes_end_with_their_model_call(self) -> None:
+        call = ToolCallEvent(name="forecast", arguments="{}")
+        agent = Agent(
+            "test_agent",
+            config=TestConfig(
+                ModelMessageChunk("Checking."),
+                ModelResponse(ModelMessage("Checking."), tool_calls=ToolCallsEvent([call])),
+                ModelMessageChunk("Sunny."),
+                ModelResponse(ModelMessage("Sunny.")),
+            ),
+            tools=[forecast],
+        )
+
+        events = await dispatch_events(AGUIStream(agent), run_input(UserMessage(id="m1", content="weather?")))
+
+        assert kinds_of(events) == [
+            RunStartedEvent,
+            TextMessageStartEvent,
+            TextMessageContentEvent,
+            TextMessageEndEvent,
+            ToolCallStartEvent,
+            ToolCallArgsEvent,
+            ToolCallEndEvent,
+            ToolCallResultEvent,
+            TextMessageStartEvent,
+            TextMessageContentEvent,
+            TextMessageEndEvent,
+            RunFinishedEvent,
+        ]
+        first, second = each(events, TextMessageStartEvent)
+        assert first.message_id != second.message_id
+        assert [event.delta for event in each(events, TextMessageContentEvent)] == ["Checking.", "Sunny."]
+
+
+def _provider_reply() -> tuple[Agent, list[Middleware]]:
+    return Agent("test_agent", config=TestConfig("Hello.")), []
+
+
+def _streamed_provider_reply() -> tuple[Agent, list[Middleware]]:
+    config = TestConfig(ModelMessageChunk("Hello"), ModelMessageChunk(" there."), "Hello there.")
+    return Agent("test_agent", config=config), []
+
+
+def _final_tool_result() -> tuple[Agent, list[Middleware]]:
+    call = ToolCallEvent(name="escalate", arguments='{"ticket_id": "42"}')
+    return Agent("test_agent", config=TestConfig(call), tools=[escalate]), []
+
+
+def _middleware_answer() -> tuple[Agent, list[Middleware]]:
+    middleware, _ = recording_history(reply="Answered without the model.")
+    return Agent("test_agent", config=TestConfig("unused")), [middleware]
+
+
+def _chunks_without_a_closing_message() -> tuple[Agent, list[Middleware]]:
+    config = TestConfig(ModelMessageChunk("Sun"), ModelMessageChunk("ny."), ModelResponse(ModelMessage("Sunny.")))
+    return Agent("test_agent", config=config), []
+
+
+def _text_messages(events: Sequence[Event]) -> list[str]:
+    """Every text message the client can assemble, in order: one whole chunk, or a started message's content."""
+    texts: list[str] = []
+    for event in events:
+        if isinstance(event, TextMessageChunkEvent):
+            texts.append(event.delta or "")
+        elif isinstance(event, TextMessageStartEvent):
+            texts.append("")
+        elif isinstance(event, TextMessageContentEvent):
+            texts[-1] += event.delta
+    return texts
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(_provider_reply, id="provider-message"),
+        pytest.param(_streamed_provider_reply, id="provider-chunks-closed-by-a-message"),
+        pytest.param(_final_tool_result, id="final-tool-result"),
+        pytest.param(_middleware_answer, id="middleware-answering-for-the-model"),
+        pytest.param(_chunks_without_a_closing_message, id="chunks-without-a-closing-message"),
+    ],
+)
+async def test_the_client_receives_the_reply_ask_returns(build: Callable[[], tuple[Agent, list[Middleware]]]) -> None:
+    """However a turn's reply is produced, an AG-UI client sees it once, as its last text message.
+
+    A new way to end a model call that `AGUIStream` does not map shows up here as a missing
+    or duplicated reply, instead of passing every test that only goes through `agent.ask()`.
+    """
+    agent, middleware = build()
+    reply = await agent.ask("hi", middleware=middleware)
+
+    agent, middleware = build()
+    events = await dispatch_events(
+        AGUIStream(agent), run_input(UserMessage(id="m1", content="hi")), middleware=middleware
+    )
+
+    assert _text_messages(events) == [reply.body]
 
 
 class TestAFailingRun:
@@ -289,7 +477,7 @@ class TestAFailingRun:
 
         assert kinds_of(events)[-1] is RunErrorEvent
         [record] = [r for r in caplog.records if r.name.startswith("ag2.ag_ui")]
-        assert record.exc_info is not None
+        assert record.exc_info
         assert (type(record.exc_info[1]), str(record.exc_info[1])) == (RuntimeError, "downstream is down")
 
     @pytest.mark.parametrize(
@@ -322,8 +510,8 @@ async def _drain_until(chunks: AsyncIterator[str], kind: type) -> None:
     raise AssertionError(f"the run ended without emitting {kind.__name__}")
 
 
-def _parked_run(park: Any, *turns: Any) -> tuple[AGUIStream, RunAgentInput]:
-    agent = Agent("test_agent", config=TestConfig(ToolCallEvent(name="park", arguments="{}"), *turns), tools=[park])
+def _parked_run(pause: Callable[[], Awaitable[object]], *turns: Turn) -> tuple[AGUIStream, RunAgentInput]:
+    agent = Agent("test_agent", config=TestConfig(ToolCallEvent(name="pause"), *turns), tools=[pause])
     return AGUIStream(agent), run_input(UserMessage(id="m1", content="go"))
 
 
@@ -335,37 +523,38 @@ class TestATurnOutlivesItsExchange:
     """
 
     async def test_turn_runs_on_past_the_end_of_its_exchange(self) -> None:
-        gate, reached = asyncio.Event(), asyncio.Event()
+        gate = Gate()
+        reached = asyncio.Event()
 
-        @tool
-        async def park() -> str:
+        async def pause() -> str:
             """Wait for the test to let the turn through."""
-            await gate.wait()
+            await gate.pause()
             reached.set()
             return "through"
 
-        stream, incoming = _parked_run(park, "done")
+        stream, incoming = _parked_run(pause, "done")
 
         chunks = stream.dispatch(incoming)
         await _drain_until(chunks, ToolCallArgsEvent)
         await chunks.aclose()
 
-        gate.set()
+        await gate.wait_until_running(timeout=_NEVER)
+        gate.release()
         await asyncio.wait_for(reached.wait(), timeout=_NEVER)
 
         await stream.aclose()
 
     async def test_a_turn_nobody_awaits_does_not_report_an_unretrieved_exception(self) -> None:
-        gate, reached = asyncio.Event(), asyncio.Event()
+        gate = Gate()
+        reached = asyncio.Event()
 
-        @tool
-        async def park() -> str:
+        async def pause() -> str:
             """Fail once the test lets the turn through."""
-            await gate.wait()
+            await gate.pause()
             reached.set()
             raise RuntimeError("nobody is listening")
 
-        stream, incoming = _parked_run(park)
+        stream, incoming = _parked_run(pause)
 
         reported: list[dict[str, Any]] = []
         loop = asyncio.get_running_loop()
@@ -376,7 +565,8 @@ class TestATurnOutlivesItsExchange:
             await _drain_until(chunks, ToolCallArgsEvent)
             await chunks.aclose()
 
-            gate.set()
+            await gate.wait_until_running(timeout=_NEVER)
+            gate.release()
             await asyncio.wait_for(reached.wait(), timeout=_NEVER)
 
             await stream.aclose()
@@ -392,26 +582,14 @@ class TestATurnOutlivesItsExchange:
         assert reported == []
 
     async def test_a_turn_still_running_is_cancelled_on_shutdown(self) -> None:
-        gate, parked, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
-
-        @tool
-        async def park() -> str:
-            """Park until cancelled, and say so on the way out."""
-            parked.set()
-            try:
-                await gate.wait()
-            except asyncio.CancelledError:
-                cancelled.set()
-                raise
-            return "through"
-
-        stream, incoming = _parked_run(park, "done")
+        gate = Gate()
+        stream, incoming = _parked_run(gate.pause, "done")
 
         chunks = stream.dispatch(incoming)
         await _drain_until(chunks, ToolCallArgsEvent)
         await chunks.aclose()
-        await asyncio.wait_for(parked.wait(), timeout=_NEVER)
+        await gate.wait_until_running(timeout=_NEVER)
 
         await stream.aclose()
 
-        await asyncio.wait_for(cancelled.wait(), timeout=_NEVER)
+        assert gate.cancelled

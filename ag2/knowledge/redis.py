@@ -4,15 +4,26 @@
 
 import asyncio
 import contextlib
-from typing import Any
+from typing import Any, cast
 
+from ._mutation import KnowledgeMutationScope
 from .base import ChangeCallback, ChangeSubscription, _normalize
 from .polling import PollingChangeWatcher
 
 try:
-    from redis import asyncio as _aioredis  # type: ignore[import-not-found]
+    from redis import asyncio as _aioredis
 except ImportError:
     _aioredis = None  # type: ignore[assignment]
+
+# Appends the payload and bumps the version/index in one server-side step, so independent
+# connections cannot interleave. KEYS: content, index, version counter. ARGV: payload, path.
+# Returns the content size after the append.
+_APPEND_SCRIPT = """
+local size = redis.call('APPEND', KEYS[1], ARGV[1])
+local version = redis.call('INCR', KEYS[3])
+redis.call('ZADD', KEYS[2], version, ARGV[2])
+return size
+"""
 
 
 class RedisKnowledgeStore:
@@ -23,6 +34,10 @@ class RedisKnowledgeStore:
     ``{prefix}__index`` keeps a (path, version) ranking so
     :meth:`list_versions_under` returns a snapshot in one round trip
     and the polling watcher can diff without per-key ``GET``s.
+
+    :meth:`append` runs as one server-side script over the content, index and
+    version-counter keys, so it is atomic across connections but needs a
+    single Redis node (those keys do not share a Cluster slot).
 
     ``on_change`` uses :class:`PollingChangeWatcher` (no Redis
     keyspace notifications — see §14 Phase 3b "Deferred"). The default
@@ -51,6 +66,8 @@ class RedisKnowledgeStore:
             self._owns_client = False
         self._key_prefix = key_prefix.rstrip(":")
         self._index_key = f"{self._key_prefix}:__index"
+        self._version_key = f"{self._key_prefix}:__version_counter"
+        self._append_script = self._client.register_script(_APPEND_SCRIPT)
         self._poll_interval_s = poll_interval_s
         self._lock = asyncio.Lock()
 
@@ -65,7 +82,11 @@ class RedisKnowledgeStore:
             await self._client.zrem(self._index_key, *normalized_paths)
 
     async def _index_scan(self) -> dict[str, int]:
-        raw = await self._client.zrange(self._index_key, 0, -1, withscores=True)
+        # `withscores=True` yields (member, score) pairs; redis-py's return type
+        # does not narrow on the flag.
+        raw = cast(
+            "list[tuple[bytes | str, float]]", await self._client.zrange(self._index_key, 0, -1, withscores=True)
+        )
         result: dict[str, int] = {}
         for entry in raw:
             path, score = entry
@@ -83,9 +104,13 @@ class RedisKnowledgeStore:
     async def write(self, path: str, content: str) -> None:
         normalized = _normalize(path)
         async with self._lock:
-            version = int(await self._client.incr(f"{self._key_prefix}:__version_counter"))
+            version = int(await self._client.incr(self._version_key))
             await self._client.set(self._key(path), content.encode("utf-8"))
             await self._index_add(normalized, version)
+
+    async def write_scoped(self, path: str, content: str, *, scope: KnowledgeMutationScope) -> None:
+        """Write content at the checked Redis-backed path."""
+        await self.write(scope.check_path(path), content)
 
     async def list(self, path: str = "/") -> list[str]:
         prefix = _normalize(path).rstrip("/") + "/"
@@ -114,6 +139,10 @@ class RedisKnowledgeStore:
             await self._client.delete(*keys)
             await self._index_remove(*to_delete)
 
+    async def delete_scoped(self, path: str, *, scope: KnowledgeMutationScope) -> None:
+        """Delete a Redis-backed subtree after checking the scope."""
+        await self.delete(scope.check_path(path, recursive=True))
+
     async def exists(self, path: str) -> bool:
         normalized = _normalize(path)
         if await self._client.exists(self._key(normalized)):
@@ -123,19 +152,14 @@ class RedisKnowledgeStore:
         return any(p.startswith(prefix) for p in snapshot)
 
     async def append(self, path: str, content: str) -> int:
-        normalized = _normalize(path)
         payload = content.encode("utf-8")
-        async with self._lock:
-            existing = await self._client.get(self._key(path))
-            existing_bytes = (
-                existing if isinstance(existing, bytes) else b"" if existing is None else str(existing).encode("utf-8")
+        size = int(
+            await self._append_script(
+                keys=[self._key(path), self._index_key, self._version_key],
+                args=[payload, _normalize(path)],
             )
-            offset = len(existing_bytes)
-            combined = existing_bytes + payload
-            version = int(await self._client.incr(f"{self._key_prefix}:__version_counter"))
-            await self._client.set(self._key(path), combined)
-            await self._index_add(normalized, version)
-        return offset
+        )
+        return size - len(payload)
 
     async def read_range(self, path: str, start: int, end: int | None = None) -> str:
         existing = await self._client.get(self._key(path))

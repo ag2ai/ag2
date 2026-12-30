@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from .alert import HaltEvent, ObserverAlert, Severity
-from .base import BaseEvent, Field, ProviderReplay, is_conversational
+from .base import BaseEvent, Field, ProviderReplay, is_conversational, is_nested_tool_event
 from .conditions import Condition
+from .delegation import ChildEvent, DeliveryFailed, DownEvent, InertEvent, TransientChildEvent, TransientDownEvent
 from .input_events import (
     AudioInput,
     BinaryInput,
@@ -17,11 +18,13 @@ from .input_events import (
     Input,
     MessageEnqueued,
     ModelRequest,
+    StatusObservation,
     TextInput,
     UrlInput,
     VideoInput,
 )
 from .lifecycle import (
+    AggregationCheckpoint,
     AggregationCompleted,
     AggregationFailed,
     AggregationStarted,
@@ -55,13 +58,17 @@ from .tool_events import (
     ToolResultsEvent,
 )
 from .types import (
+    ApprovalChoice,
+    ApprovalChoiceMessage,
     BinaryResult,
+    ClientToolHandoff,
     HumanInputRequest,
     HumanMessage,
     ModelMessage,
     ModelMessageChunk,
     ModelReasoning,
     ModelResponse,
+    MultipartModelMessage,
     ToolApprovalRequest,
     Usage,
     UsageEvent,
@@ -77,9 +84,12 @@ from .voice import (
 )
 
 __all__ = (
+    "AggregationCheckpoint",
     "AggregationCompleted",
     "AggregationFailed",
     "AggregationStarted",
+    "ApprovalChoice",
+    "ApprovalChoiceMessage",
     "AudioInput",
     "AudioInterruptedEvent",
     "AudioPlaybackCompletedEvent",
@@ -90,13 +100,17 @@ __all__ = (
     "BinaryType",
     "BuiltinToolCallEvent",
     "BuiltinToolResultEvent",
+    "ChildEvent",
     "ClientToolCallEvent",
+    "ClientToolHandoff",
     "CompactionCompleted",
     "CompactionFailed",
     "CompactionStarted",
     "Condition",
     "DataInput",
+    "DeliveryFailed",
     "DocumentInput",
+    "DownEvent",
     "DrainedModelRequest",
     "EventLogFailed",
     "Field",
@@ -105,6 +119,7 @@ __all__ = (
     "HumanInputRequest",
     "HumanMessage",
     "ImageInput",
+    "InertEvent",
     "Input",
     "MessageEnqueued",
     "ModelMessage",
@@ -112,12 +127,14 @@ __all__ = (
     "ModelReasoning",
     "ModelRequest",
     "ModelResponse",
+    "MultipartModelMessage",
     "ObserverAlert",
     "ObserverCompleted",
     "ObserverStarted",
     "ProviderReplay",
     "RecordedAudioEvent",
     "Severity",
+    "StatusObservation",
     "SynthesizedAudioEvent",
     "TaskCancelled",
     "TaskCompleted",
@@ -136,6 +153,8 @@ __all__ = (
     "ToolResultsEvent",
     "TranscriptionChunkEvent",
     "TranscriptionCompletedEvent",
+    "TransientChildEvent",
+    "TransientDownEvent",
     "UnknownEvent",
     "UrlInput",
     "Usage",
@@ -143,5 +162,6 @@ __all__ = (
     "VideoInput",
     "estimated_tokens",
     "is_conversational",
+    "is_nested_tool_event",
     "render_for_prompt",
 )

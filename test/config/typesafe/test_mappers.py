@@ -4,15 +4,26 @@
 
 import json
 from enum import Enum, IntEnum
-from typing import Any
+from typing import TypeVar
 
 import pytest
 from fast_depends.pydantic import PydanticSerializer
-from typesafe_sdk import Choice, ChoiceAnswer, Noul, NoulAnswer, Score, ScoreAnswer
+from typesafe_sdk import (
+    Box,
+    BoxAnswer,
+    BoxCoordinates,
+    Choice,
+    ChoiceAnswer,
+    Noul,
+    NoulAnswer,
+    Score,
+    ScoreAnswer,
+)
 from typesafe_sdk import Usage as TypeSafeUsage
 
 from ag2.compact import CompactionSummary
 from ag2.config.typesafe.mappers import (
+    BoundingBox,
     UnsupportedResponseSchemaError,
     answer_metadata,
     answer_to_content,
@@ -21,6 +32,7 @@ from ag2.config.typesafe.mappers import (
     response_proto_to_question,
 )
 from ag2.events import (
+    BaseEvent,
     DataInput,
     FileIdInput,
     ModelMessage,
@@ -33,7 +45,9 @@ from ag2.events import (
     Usage,
 )
 from ag2.exceptions import UnsupportedInputError
-from ag2.response import PromptedSchema, ResponseSchema
+from ag2.response import PromptedSchema, ResponseProto, ResponseSchema
+
+T = TypeVar("T")
 
 
 class Department(Enum):
@@ -65,32 +79,24 @@ class OneBased(IntEnum):
     """Outage."""
 
 
-def test_bool_maps_to_noul() -> None:
-    question = response_proto_to_question(ResponseSchema(bool), instructions="Is this about billing?")
-
-    assert question == Noul(instructions="Is this about billing?")
-
-
-def test_bool_criteria_override() -> None:
-    question = response_proto_to_question(
-        ResponseSchema(bool), instructions=None, criteria={"true": "Billing issue", "false": "Anything else"}
-    )
-
-    assert question == Noul(criteria={"true": "Billing issue", "false": "Anything else"})
-
-
 @pytest.mark.parametrize(
-    "criteria, expected",
+    "instructions, criteria, expected",
     [
-        ({"true": "Billing issue"}, {"true": "Billing issue", "false": None}),
-        ({"false": "Anything else"}, {"true": None, "false": "Anything else"}),
+        ("Is this about billing?", None, Noul(instructions="Is this about billing?")),
+        (
+            None,
+            {"true": "Billing issue", "false": "Anything else"},
+            Noul(criteria={"true": "Billing issue", "false": "Anything else"}),
+        ),
+        (None, {"true": "Billing issue"}, Noul(criteria={"true": "Billing issue", "false": None})),
+        (None, {"false": "Anything else"}, Noul(criteria={"true": None, "false": "Anything else"})),
+        ("Triage.", {"true": "Billing issue"}, Noul(instructions="Triage.", criteria={"true": "Billing issue"})),
+        ("Triage.", {"false": "Anything else"}, Noul(instructions="Triage.", criteria={"false": "Anything else"})),
     ],
-    ids=["true-only", "false-only"],
+    ids=["prompt", "both", "true-only", "false-only", "prompt-and-true", "prompt-and-false"],
 )
-def test_bool_one_described_outcome_is_enough(criteria: dict[str, str], expected: dict[str, str | None]) -> None:
-    question = response_proto_to_question(ResponseSchema(bool), instructions=None, criteria=criteria)
-
-    assert question.model_dump(mode="json") == {"type": "noul", "criteria": expected}
+def test_bool_maps_to_noul(instructions: str | None, criteria: dict[str, str] | None, expected: Noul) -> None:
+    assert response_proto_to_question(ResponseSchema(bool), instructions=instructions, criteria=criteria) == expected
 
 
 def test_bool_needs_a_question() -> None:
@@ -111,6 +117,7 @@ def test_bool_threshold() -> None:
     answer = NoulAnswer(type="noul", noul=0.6)
 
     assert json.loads(answer_to_content(schema, answer)) == {"data": True}
+    assert json.loads(answer_to_content(schema, answer, boolean_threshold=0.6)) == {"data": True}
     assert json.loads(answer_to_content(schema, answer, boolean_threshold=0.7)) == {"data": False}
 
 
@@ -150,7 +157,6 @@ def test_enum_maps_to_choice(embed: bool, instructions: str | None, expected_ins
         type="choice", choice="technical", confidence=0.9, probabilities={"billing": 0.1, "technical": 0.9}
     )
 
-    # The agent prompt frames the question; the Enum docstring is the question.
     assert response_proto_to_question(schema, instructions=instructions) == Choice(
         instructions=expected_instructions,
         criteria={"billing": "Payments, invoicing, refunds.", "technical": None},
@@ -175,18 +181,20 @@ def test_int_enum_maps_to_score_and_snaps_to_nearest_level() -> None:
 
 
 @pytest.mark.parametrize(
-    "schema",
+    "schema, criteria",
     [
-        pytest.param(ResponseSchema(Undocumented), id="undocumented"),
-        pytest.param(ResponseSchema(OneBased), id="not from zero"),
+        pytest.param(ResponseSchema(Undocumented), None, id="undocumented"),
+        pytest.param(ResponseSchema(OneBased), None, id="not-from-zero"),
         pytest.param(
-            ResponseSchema.from_schema({"enum": list(range(11)), "type": "integer"}, name="big"), id="11 levels"
+            ResponseSchema.from_schema({"enum": list(range(11)), "type": "integer"}, name="big"),
+            {str(i): f"level {i}" for i in range(11)},
+            id="11-levels",
         ),
     ],
 )
-def test_invalid_rubrics_are_rejected(schema: Any) -> None:
+def test_invalid_rubrics_are_rejected(schema: ResponseProto[T], criteria: dict[str, str] | None) -> None:
     with pytest.raises(UnsupportedResponseSchemaError, match="2-10 levels numbered from 0"):
-        response_proto_to_question(schema, instructions=None)
+        response_proto_to_question(schema, instructions=None, criteria=criteria)
 
 
 def test_enum_without_source_has_undescribed_options() -> None:
@@ -215,7 +223,7 @@ def test_undocumented_rubric_accepts_criteria() -> None:
         pytest.param(ResponseSchema.from_schema({"enum": [True], "type": "boolean"}, name="yes"), id="Literal[True]"),
     ],
 )
-def test_non_decision_schemas_are_rejected(schema: Any) -> None:
+def test_non_decision_schemas_are_rejected(schema: ResponseProto[T] | None) -> None:
     with pytest.raises(UnsupportedResponseSchemaError, match="decision-only"):
         response_proto_to_question(schema, instructions=None)
 
@@ -242,6 +250,34 @@ def test_convert_state_serialises_history() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "prompt, description, expected",
+    [
+        ("The dog", None, Box(instructions="The dog")),
+        ("The dog", "Include the leash.", Box(instructions="The dog\n\nInclude the leash.")),
+        (None, None, Box()),
+    ],
+    ids=["prompt", "description-follows-prompt", "ignore-docstring"],
+)
+def test_bounding_box_instructions(prompt: str | None, description: str | None, expected: Box) -> None:
+    schema = ResponseSchema(BoundingBox, description=description)
+
+    assert response_proto_to_question(schema, instructions=prompt) == expected
+
+
+def test_bounding_box_answer_is_the_schema_json() -> None:
+    schema = ResponseSchema(BoundingBox)
+    answer = BoxAnswer(box=BoxCoordinates(top=0.2, bottom=0.66, left=0.19, right=0.68), confidence=0.9)
+
+    content = answer_to_content(schema, answer)
+
+    assert BoundingBox.model_validate_json(content) == BoundingBox(top=0.2, bottom=0.66, left=0.19, right=0.68)
+    assert answer_metadata(answer) == {
+        "box": {"top": 0.2, "bottom": 0.66, "left": 0.19, "right": 0.68},
+        "confidence": 0.9,
+    }
+
+
 def test_convert_state_rejects_files() -> None:
     with pytest.raises(UnsupportedInputError, match="FileIdInput"):
         convert_state([ModelRequest([FileIdInput("file_1")])], PydanticSerializer())
@@ -257,19 +293,34 @@ def test_answer_metadata() -> None:
     }
 
 
-def test_normalize_usage() -> None:
-    assert normalize_usage(TypeSafeUsage(input_tokens=12, output_tokens=0)) == Usage(
-        prompt_tokens=12, completion_tokens=0, total_tokens=12
-    )
-    assert normalize_usage(TypeSafeUsage()) == Usage()
-
-
 @pytest.mark.parametrize(
-    "criteria",
-    [{"true": "Billing issue"}, {"false": "Anything else"}],
-    ids=["true-only", "false-only"],
+    "raw, expected",
+    [
+        (
+            TypeSafeUsage(input_tokens=12, output_tokens=3),
+            Usage(prompt_tokens=12, completion_tokens=3, total_tokens=15),
+        ),
+        (
+            TypeSafeUsage(input_tokens=12, output_tokens=0),
+            Usage(prompt_tokens=12, completion_tokens=0, total_tokens=12),
+        ),
+        (TypeSafeUsage(input_tokens=12), Usage(prompt_tokens=12, total_tokens=12)),
+        (TypeSafeUsage(output_tokens=0), Usage(completion_tokens=0, total_tokens=0)),
+        (TypeSafeUsage(), Usage()),
+    ],
+    ids=["both", "zero-output", "input-only", "zero-only", "unreported"],
 )
-def test_bool_with_instructions_keeps_only_described_outcomes(criteria: dict[str, str]) -> None:
-    question = response_proto_to_question(ResponseSchema(bool), instructions="Triage.", criteria=criteria)
+def test_normalize_usage(raw: TypeSafeUsage, expected: Usage) -> None:
+    assert normalize_usage(raw) == expected
 
-    assert question.model_dump(mode="json") == {"type": "noul", "instructions": "Triage.", "criteria": criteria}
+
+def test_final_tool_history_replays_each_result_once(final_turn_history: list[BaseEvent]) -> None:
+    """A ``final=True`` turn replays both results of its batch exactly once."""
+    assert convert_state(final_turn_history, PydanticSerializer()) == [
+        {"role": "user", "content": "first turn"},
+        {"role": "tool", "content": "sent"},
+        {"role": "tool", "content": "lookup result"},
+        {"role": "assistant", "content": "sent"},
+        {"role": "user", "content": "second turn"},
+        {"role": "assistant", "content": "second reply"},
+    ]

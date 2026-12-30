@@ -74,7 +74,7 @@ def part_to_input(part: Part) -> Input:
     is one of our extension MIME types, the caller (mappers.tools) is
     expected to handle the part *before* falling through to this function.
     """
-    if part.text:
+    if part.HasField("text"):
         return TextInput(part.text)
 
     metadata = struct_to_dict(part.metadata)
@@ -84,7 +84,7 @@ def part_to_input(part: Part) -> Input:
 
     kind = _binary_kind(metadata, part.media_type)
 
-    if part.raw:
+    if part.HasField("raw"):
         return BinaryInput(
             part.raw,
             media_type=part.media_type or "application/octet-stream",
@@ -92,7 +92,11 @@ def part_to_input(part: Part) -> Input:
             kind=kind,
         )
 
-    if part.url:
+    if part.HasField("url"):
+        # UrlInput does not retain the MIME type. Keep audio URLs distinguishable
+        # from generic file URLs even when the audio format is not in ag2.types.
+        if part.media_type.lower().startswith("audio/"):
+            kind = BinaryType.AUDIO
         return UrlInput(part.url, kind=kind)
 
     if part.HasField("data"):
@@ -131,23 +135,23 @@ def tool_result_to_text(result: ToolResult) -> str:
     return "".join(part.content if isinstance(part, TextInput) else str(part) for part in result.parts)
 
 
-def _value_from(value: Any) -> struct_pb2.Value:  # type: ignore[no-any-unimported]
+def _value_from(value: Any) -> struct_pb2.Value:
     target = struct_pb2.Value()
     json_format.Parse(json.dumps(value, default=_json_default), target)
     return target
 
 
-def _value_to_python(v: struct_pb2.Value) -> Any:  # type: ignore[no-any-unimported]
+def _value_to_python(v: struct_pb2.Value) -> Any:
     return json_format.MessageToDict(v, preserving_proto_field_name=True)
 
 
-def struct_from_dict(payload: dict[str, Any]) -> struct_pb2.Struct:  # type: ignore[no-any-unimported]
+def struct_from_dict(payload: dict[str, Any]) -> struct_pb2.Struct:
     s = struct_pb2.Struct()
     json_format.ParseDict(payload, s)
     return s
 
 
-def struct_to_dict(s: struct_pb2.Struct) -> dict[str, Any]:  # type: ignore[no-any-unimported]
+def struct_to_dict(s: struct_pb2.Struct) -> dict[str, Any]:
     if not s or not s.fields:
         return {}
     # Annotated, not cast: the protobuf stubs type the result, an unstubbed install leaves it `Any`.

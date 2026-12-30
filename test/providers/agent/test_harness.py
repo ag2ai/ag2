@@ -9,12 +9,12 @@ aggregation — every opt-in Agent primitive exercised against a real LLM.
 import pytest
 
 from ag2 import Agent
-from ag2.agent import KnowledgeConfig
 from ag2.aggregate import (
     AggregateTrigger,
     ConversationSummaryAggregate,
     WorkingMemoryAggregate,
 )
+from ag2.assembly import AssemblerMiddleware, AssemblyPolicy
 from ag2.compact import (
     CompactTrigger,
     SummarizeCompact,
@@ -28,8 +28,11 @@ from ag2.events import (
 )
 from ag2.knowledge import (
     DefaultBootstrap,
+    KnowledgePlugin,
     MemoryKnowledgeStore,
 )
+from ag2.middleware import HaltCheckMiddleware, Middleware
+from ag2.middleware.base import MiddlewareFactory
 from ag2.policies import (
     ConversationPolicy,
     SlidingWindowPolicy,
@@ -38,6 +41,11 @@ from ag2.policies import (
 from ag2.stream import MemoryStream
 
 pytestmark = pytest.mark.asyncio
+
+
+def assembled(*policies: AssemblyPolicy) -> list[MiddlewareFactory]:
+    """Policies wired the way the removed ``Agent(assembly=...)`` wired them."""
+    return [Middleware(AssemblerMiddleware, policies=list(policies)), Middleware(HaltCheckMiddleware)]
 
 
 async def test_conversation_policy_basic(provider_config) -> None:
@@ -49,7 +57,7 @@ async def test_conversation_policy_basic(provider_config) -> None:
         "conv",
         prompt="Be concise.",
         config=provider_config,
-        assembly=[ConversationPolicy()],
+        middleware=assembled(ConversationPolicy()),
     )
     reply = await agent.ask("Say 'hello'.")
     assert reply.body is not None
@@ -87,7 +95,7 @@ async def test_sliding_window_trims_long_history(provider_config) -> None:
         "sliding",
         prompt="Be concise.",
         config=_CapturingConfig(provider_config),
-        assembly=[ConversationPolicy(), SlidingWindowPolicy(max_events=4)],
+        middleware=assembled(ConversationPolicy(), SlidingWindowPolicy(max_events=4)),
     )
 
     r1 = await agent.ask("Remember the word 'elephant'.")
@@ -117,7 +125,7 @@ async def test_token_budget_policy_clamps_history(provider_config) -> None:
         "budget",
         prompt="One-word answers.",
         config=provider_config,
-        assembly=[ConversationPolicy(), TokenBudgetPolicy(max_tokens=5)],
+        middleware=assembled(ConversationPolicy(), TokenBudgetPolicy(max_tokens=5)),
     )
     r = await agent.ask("Say 'apple'.")
     r = await r.ask("Say 'banana'.")
@@ -140,11 +148,11 @@ async def test_multiple_policies_compose(provider_config) -> None:
         "composed",
         prompt="Brief.",
         config=provider_config,
-        assembly=[
+        middleware=assembled(
             ConversationPolicy(),
             SlidingWindowPolicy(max_events=20),
             TokenBudgetPolicy(max_tokens=2000),
-        ],
+        ),
     )
     reply = await agent.ask("What is 1+1? Number only.")
     assert reply.body is not None
@@ -163,7 +171,7 @@ async def test_knowledge_tool_via_actor(provider_config) -> None:
             "to remember or recall things."
         ),
         config=provider_config,
-        knowledge=KnowledgeConfig(store=store),
+        plugins=[KnowledgePlugin(store=store)],
     )
 
     r1 = await agent.ask(
@@ -192,7 +200,7 @@ async def test_bootstrap_runs_once(provider_config) -> None:
     agent = Agent(
         "bootstrapped",
         config=provider_config,
-        knowledge=KnowledgeConfig(store=store, bootstrap=DefaultBootstrap()),
+        plugins=[KnowledgePlugin(store=store, bootstrap=DefaultBootstrap())],
     )
     await agent.ask("Say 'ok'.")
 
@@ -212,11 +220,13 @@ async def test_tail_window_compact_triggers(provider_config) -> None:
         "compactor",
         prompt="Reply in one short sentence.",
         config=provider_config,
-        knowledge=KnowledgeConfig(
-            store=store,
-            compact=TailWindowCompact(target=3),
-            compact_trigger=CompactTrigger(max_events=4),
-        ),
+        plugins=[
+            KnowledgePlugin(
+                store=store,
+                compact=TailWindowCompact(target=3),
+                compact_trigger=CompactTrigger(max_events=4),
+            )
+        ],
     )
 
     # Burn through enough turns to trigger compaction
@@ -244,11 +254,13 @@ async def test_summarize_compact_uses_llm(provider_config) -> None:
         "summarizer",
         prompt="Very short answers.",
         config=provider_config,
-        knowledge=KnowledgeConfig(
-            store=store,
-            compact=SummarizeCompact(target=2, config=provider_config),
-            compact_trigger=CompactTrigger(max_events=4),
-        ),
+        plugins=[
+            KnowledgePlugin(
+                store=store,
+                compact=SummarizeCompact(target=2, config=provider_config),
+                compact_trigger=CompactTrigger(max_events=4),
+            )
+        ],
     )
 
     r = await agent.ask("Say 'a'.", stream=stream)
@@ -274,11 +286,13 @@ async def test_on_end_aggregation(provider_config) -> None:
         "aggregator",
         prompt="Brief answer.",
         config=provider_config,
-        knowledge=KnowledgeConfig(
-            store=store,
-            aggregate=ConversationSummaryAggregate(config=provider_config),
-            aggregate_trigger=AggregateTrigger(on_end=True),
-        ),
+        plugins=[
+            KnowledgePlugin(
+                store=store,
+                aggregate=ConversationSummaryAggregate(config=provider_config),
+                aggregate_trigger=AggregateTrigger(on_end=True),
+            )
+        ],
     )
 
     await agent.ask("Tell me one fact about the moon.", stream=stream)
@@ -311,11 +325,13 @@ async def test_every_n_turns_aggregation(provider_config) -> None:
         "periodic",
         prompt="One word answers.",
         config=provider_config,
-        knowledge=KnowledgeConfig(
-            store=store,
-            aggregate=WorkingMemoryAggregate(config=provider_config),
-            aggregate_trigger=AggregateTrigger(every_n_turns=2, on_end=False),
-        ),
+        plugins=[
+            KnowledgePlugin(
+                store=store,
+                aggregate=WorkingMemoryAggregate(config=provider_config),
+                aggregate_trigger=AggregateTrigger(every_n_turns=2, on_end=False),
+            )
+        ],
     )
 
     r = await agent.ask("Say 'a'.", stream=stream)  # turn 1
@@ -350,11 +366,13 @@ async def test_every_n_events_aggregation(provider_config) -> None:
         "event-counter",
         prompt="Very short.",
         config=provider_config,
-        knowledge=KnowledgeConfig(
-            store=store,
-            aggregate=WorkingMemoryAggregate(config=provider_config),
-            aggregate_trigger=AggregateTrigger(every_n_events=3, on_end=False),
-        ),
+        plugins=[
+            KnowledgePlugin(
+                store=store,
+                aggregate=WorkingMemoryAggregate(config=provider_config),
+                aggregate_trigger=AggregateTrigger(every_n_events=3, on_end=False),
+            )
+        ],
     )
 
     r = await agent.ask("Say 'w'.", stream=stream)  # 0→2, no crossing

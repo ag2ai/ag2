@@ -4,14 +4,14 @@
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, Self, TypedDict
 
 import httpx
 from a2a.client import ClientCallInterceptor
 from a2a.types import AgentCard
-from typing_extensions import Self, Unpack
+from typing_extensions import Unpack
 
-from ag2.config.config import ModelConfig
+from ag2.config.config import ModelConfig, ModelProvider
 
 from .client import A2AClient, CardVerifier
 from .errors import A2AInvalidCardError
@@ -33,7 +33,7 @@ class A2AConfigOverrides(TypedDict, total=False):
     input_required_timeout: float | None
     httpx_client_factory: Callable[[], httpx.AsyncClient] | None
     interceptors: Sequence[ClientCallInterceptor]
-    grpc_channel_factory: Callable[[str], "grpc.aio.Channel"] | None  # type: ignore[no-any-unimported]
+    grpc_channel_factory: Callable[[str], "grpc.aio.Channel"] | None
     preset_card: AgentCard | None
     card_signature_verifier: CardVerifier | None
     tenant: str | None
@@ -42,7 +42,7 @@ class A2AConfigOverrides(TypedDict, total=False):
 
 
 @dataclass(slots=True)
-class A2AConfig(ModelConfig):  # type: ignore[no-any-unimported]
+class A2AConfig(ModelConfig):
     """Connection config for an A2A agent acting as an LLM provider.
 
     ``card_url`` is the HTTP(S) URL where the agent card is published
@@ -109,14 +109,20 @@ class A2AConfig(ModelConfig):  # type: ignore[no-any-unimported]
     input_required_timeout: float | None = None
     httpx_client_factory: Callable[[], httpx.AsyncClient] | None = field(default=None, repr=False)
     interceptors: Sequence[ClientCallInterceptor] = ()
-    grpc_channel_factory: Callable[[str], "grpc.aio.Channel"] | None = field(  # type: ignore[no-any-unimported]
-        default=None, repr=False
-    )
+    grpc_channel_factory: Callable[[str], "grpc.aio.Channel"] | None = field(default=None, repr=False)
     preset_card: AgentCard | None = field(default=None, repr=False)
     card_signature_verifier: CardVerifier | None = field(default=None, repr=False)
     tenant: str | None = None
     history_length: int | None = None
     extensions: Sequence[str] = ()
+
+    @property
+    def provider(self) -> ModelProvider:
+        raise NotImplementedError("A remote A2A agent has no AG2 provider.")
+
+    @property
+    def model(self) -> str:
+        raise NotImplementedError("A remote A2A agent does not name its model.")
 
     def copy(self, /, **overrides: Unpack[A2AConfigOverrides]) -> Self:
         return replace(self, **overrides)

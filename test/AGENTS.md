@@ -32,9 +32,9 @@ async def test_collects_events_in_window(self) -> None:
 async def test_collects_events_in_window(self) -> None:
     # arrange stream
     stream = MemoryStream()
-    batches: list[BaseEvent] = []
+    batches: list[list[BaseEvent]] = []
 
-    async def callback(events: BaseEvent, ctx: Context) -> None:
+    async def callback(events: list[BaseEvent], ctx: Context) -> None:
         batches.append(events)
 
     watch = CadenceWatch(max_wait=0.01, condition=ToolCallEvent)
@@ -71,7 +71,9 @@ async def test_collects_events_in_window(self) -> None:
 
 ### No monkeypatching internals
 
-Do not use `monkeypatch.setattr`, `setattr` on an instance, or `unittest.mock.patch` to swap out a private function, method, or attribute (anything `_prefixed`). Patching internals pins the test to *how* the code works today, so it keeps passing even after the real behavior breaks.
+Do not use pytest's `monkeypatch` fixture or `pytest.MonkeyPatch`. Test through public configuration, injected collaborators, or a local test server. For tests that exercise environment variables, pass an explicit `env=` to a subprocess.
+
+Do not use `setattr` or `unittest.mock.patch` to swap out a private function, method, or attribute (anything `_prefixed`). Patching internals pins the test to *how* the code works today, so it keeps passing even after the real behavior breaks.
 
 The agent's public seam is `config=`. Script the LLM's turns with `ag2.testing.TestConfig` instead of reaching for the agent's private client — the same test, before and after:
 
@@ -207,7 +209,7 @@ Do **not** instantiate schema classes directly in provider tests — always go t
 
 ### Fixtures
 
-Use the shared `context` pytest fixture from `test/config/conftest.py` (no need to import — pytest discovers it automatically):
+Use the shared `context` pytest fixture from `test/conftest.py` (no need to import — pytest discovers it automatically):
 
 ```python
 async def test_defaults(context: Context) -> None: ...

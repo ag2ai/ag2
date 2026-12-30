@@ -5,9 +5,10 @@
 import json
 import pickle
 from enum import Enum
-from typing import Any
+from typing import Any, cast
 
-from ag2.events._serialization import deserialize_value, serialize_value
+from ag2.events import BaseEvent
+from ag2.events._serialization import read_event_record, serialize_value
 
 
 class Serializer(Enum):
@@ -30,8 +31,12 @@ def serialize(obj: Any, fmt: Serializer) -> bytes:
     return json.dumps(serialize_value(obj)).encode()
 
 
-def deserialize(data: bytes, fmt: Serializer) -> Any:
+def deserialize(data: bytes, fmt: Serializer) -> BaseEvent:
     """Deserialize bytes back to an event using the specified format."""
     if fmt is Serializer.PICKLE:
-        return pickle.loads(data)  # noqa: S301
-    return deserialize_value(json.loads(data))
+        return cast("BaseEvent", pickle.loads(data))  # noqa: S301
+    payload = json.loads(data)
+    if not isinstance(payload, dict):
+        raise ValueError("Redis JSON event must be an object")
+    event_type = payload.pop("__event__", None)
+    return read_event_record(event_type, payload)

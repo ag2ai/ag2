@@ -4,18 +4,29 @@
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, MutableMapping
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, suppress
+from contextvars import ContextVar
+from copy import copy
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast, overload, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, TypeVar, cast, overload, runtime_checkable
 from uuid import UUID
 
 import anyio.from_thread
 from fast_depends import Provider
 
-from ag2.types import ClassInfo, SendableMessage
+from ag2.types import ClassInfo, RequestOrigin, SendableMessage
 
-from .events import BaseEvent, HumanInputRequest, HumanMessage, Input, MessageEnqueued, ModelRequest
+from .events import (
+    BaseEvent,
+    HumanInputRequest,
+    HumanMessage,
+    InertEvent,
+    Input,
+    MessageEnqueued,
+    ModelRequest,
+    ToolCallEvent,
+)
 from .events.conditions import Condition
 from .exceptions import HumanInputError, HumanInputFailedError, HumanInputTimeoutError
 
@@ -27,6 +38,8 @@ logger = logging.getLogger(__name__)
 
 StreamId: TypeAlias = UUID
 SubId: TypeAlias = UUID
+
+_EventT = TypeVar("_EventT", bound=BaseEvent)
 
 
 @runtime_checkable
@@ -49,12 +62,13 @@ class Stream(Protocol):
 
     async def send(self, event: BaseEvent, context: "ConversationContext") -> None: ...
 
-    def enqueue(self, *content: "SendableMessage | Input") -> None:
+    def enqueue(self, *content: "SendableMessage | Input", origin: RequestOrigin = "service") -> None:
         """Append a follow-up turn to this stream's inbox.
 
         Low-level: it only appends and announces nothing. Code that hands a
         running agent input goes through ``ConversationContext.enqueue``,
-        which also publishes ``MessageEnqueued``.
+        which also publishes ``MessageEnqueued``. *origin* is stored on the
+        queued ``ModelRequest``; pass ``"user"`` only for input a person sent.
         """
         ...
 
@@ -63,9 +77,10 @@ class Stream(Protocol):
 
         The task is not awaited by the agent loop. Tasks deliver their results
         via ``self.enqueue(...)`` — anything enqueued while an ``ask`` is live
-        feeds the next model call; anything enqueued after ``ask`` returned
-        sits in ``pending_messages`` and is consumed by the next ``ask`` on
-        the same stream.
+        feeds the next model call; anything enqueued after ``ask`` returned,
+        or while a turn ends without another model call (a ``final`` tool
+        result or a client-tool handoff), sits in ``pending_messages`` and is
+        consumed by the next ``ask`` on the same stream.
         """
         ...
 
@@ -84,6 +99,7 @@ class Stream(Protocol):
         *,
         interrupt: bool = False,
         sync_to_thread: bool = True,
+        timeout: float | None = None,
         condition: Condition | None = None,
     ) -> SubId: ...
 
@@ -94,6 +110,7 @@ class Stream(Protocol):
         *,
         interrupt: bool = False,
         sync_to_thread: bool = True,
+        timeout: float | None = None,
         condition: Condition | None = None,
     ) -> Callable[[Callable[..., Any]], SubId]: ...
 
@@ -103,6 +120,7 @@ class Stream(Protocol):
         *,
         interrupt: bool = False,
         sync_to_thread: bool = True,
+        timeout: float | None = None,
         condition: Condition | None = None,
     ) -> Callable[[Callable[..., Any]], SubId] | SubId: ...
 
@@ -114,12 +132,66 @@ class Stream(Protocol):
         *,
         interrupt: bool = False,
         sync_to_thread: bool = True,
+        timeout: float | None = None,
     ) -> AbstractContextManager[None]: ...
 
+    @overload
+    def get(
+        self,
+        condition: type[_EventT],
+    ) -> AbstractAsyncContextManager[asyncio.Future[_EventT]]: ...
+
+    @overload
     def get(
         self,
         condition: ClassInfo | Condition,
     ) -> AbstractAsyncContextManager[asyncio.Future[BaseEvent]]: ...
+
+
+@dataclass(slots=True)
+class _ToolScope:
+    """One revocable binding shared by all copies of an invocation context."""
+
+    targets: Mapping[str, tuple[object, ...]]
+    # Middleware can ask through its shared turn context. Only the current
+    # task's nested call should affect those questions, not a parallel tool.
+    current_input: ContextVar[str]
+    hosts: dict[str, Callable[[ToolCallEvent, "ConversationContext"], Awaitable[None]]] = field(default_factory=dict)
+    owner: asyncio.Task[Any] | None = None
+    parent: "_ToolScope | None" = None
+
+    def invocation(self) -> "_ToolScope":
+        return _ToolScope(
+            self.targets,
+            self.current_input,
+            self.hosts,
+            asyncio.current_task(),
+            self if self.owner else None,
+        )
+
+    @property
+    def active(self) -> bool:
+        return (
+            self.owner is not None
+            and not self.owner.done()
+            and not self.owner.cancelling()
+            and (self.parent is None or self.parent.active)
+        )
+
+    def close(self) -> None:
+        if self.owner is None:  # The turn owns the registered subscribers.
+            self.hosts.clear()
+        self.owner = self.parent = None
+        self.targets = {}
+
+
+@dataclass(slots=True)
+class _TurnState:
+    # All tool contexts share the holder, including copies retained past exit.
+    resources: dict[object, Any] | None = field(default_factory=dict, repr=False)
+
+    def close(self) -> None:
+        self.resources = None
 
 
 @dataclass(slots=True)
@@ -130,7 +202,7 @@ class ConversationContext:
     # store Context Variables as separated serializable field. Keys under
     # ``RESERVED_VARIABLE_PREFIXES`` are the framework's own control-plane state
     # and are never authored by a remote peer — see ``strip_reserved_variables``.
-    variables: dict[str, Any] = field(default_factory=dict)
+    variables: MutableMapping[str, Any] = field(default_factory=dict)
 
     dependencies: dict[Any, Any] = field(default_factory=dict)
 
@@ -138,6 +210,20 @@ class ConversationContext:
 
     tool_call_id: str | None = field(default=None, repr=False)
     """The tool call this context was handed to, when it is a tool's; `None` for the agent's own."""
+
+    # Tool contexts made with dataclasses.replace share this turn's ephemeral
+    # resources. Unlike dependencies, these must not propagate to subagents.
+    _turn_state: _TurnState | None = field(default=None, kw_only=True, repr=False, compare=False)
+
+    _tool_scope: _ToolScope | None = field(default=None, kw_only=True, repr=False, compare=False)
+    # A delegation inherits HITL provenance, never the dispatch grant.
+    _nested_hitl: str | None = field(default=None, kw_only=True, repr=False, compare=False)
+
+    @property
+    def _input_origin(self) -> str | None:
+        if self._tool_scope is not None:
+            return self._tool_scope.current_input.get(self._nested_hitl)
+        return self._nested_hitl
 
     @property
     def pending_messages(self) -> list[ModelRequest]:
@@ -153,7 +239,7 @@ class ConversationContext:
         """
         return self.stream.spawn_background(coro)
 
-    def enqueue(self, *content: "SendableMessage | Input") -> None:
+    def enqueue(self, *content: "SendableMessage | Input", origin: RequestOrigin = "service") -> None:
         """Append a follow-up turn to the stream's inbox and announce it.
 
         The inbox lives on the stream, so a message enqueued here survives the
@@ -162,10 +248,13 @@ class ConversationContext:
         task, so this stays safe to call from a stream subscriber and from a
         sync tool running in a worker thread. From a thread that is not an
         event-loop worker the message is appended but not announced.
+
+        Framework and tool updates keep the default ``"service"`` origin, so
+        they do not start a new ``History.since_last_user_input()`` interval.
         """
         if not content:
             return
-        self.stream.enqueue(*content)
+        self.stream.enqueue(*content, origin=origin)
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -212,6 +301,21 @@ class ConversationContext:
         Raises:
             HumanInputError: every way this fails to produce an answer.
         """
+        return (await self.ask_message(request)).content
+
+    async def ask_message(self, request: HumanInputRequest) -> HumanMessage:
+        """What :meth:`ask` does, returning the whole reply rather than its text.
+
+        For an asker that tells kinds of answer apart by type, such as an
+        :class:`~ag2.events.ApprovalChoiceMessage` picking one of a
+        :class:`~ag2.events.ToolApprovalRequest`'s choices.
+
+        Raises:
+            HumanInputError: every way this fails to produce an answer.
+        """
+        # Bind the published ID before subscribing, not after an inline hook can reply.
+        if (origin := self._input_origin) is not None:
+            request = request._nested(origin)
         async with self.stream.get(HumanMessage.parent_id == request.id) as response:
             try:
                 # The hook runs inline inside ``send``, so the timeout has to
@@ -219,19 +323,35 @@ class ConversationContext:
                 # ``response`` starts the clock after the hook has already
                 # returned, which makes the timeout unreachable and leaves a
                 # hook that hangs hanging the turn forever.
-                result = await asyncio.wait_for(_ask_human(self, request, response), request.timeout)
+                waiting = self.stream.history._pending_questions
+                waiting[request.id] = request.outer_call_id
+                try:
+                    result = await asyncio.wait_for(_ask_human(self, request, response), request.timeout)
+                finally:
+                    waiting.pop(request.id, None)
 
             except HumanInputError:
                 raise  # classified already, by _ask_human or by the hook itself
 
-            except asyncio.TimeoutError as exc:
+            except TimeoutError as exc:
                 # Only ``wait_for`` can reach this: anything the channel raised,
                 # timeouts included, left _ask_human as a HumanInputError.
                 raise HumanInputTimeoutError(request.timeout) from exc  # type: ignore[arg-type]
 
-        return result.content
+        return result
 
     async def send(self, event: BaseEvent) -> None:
+        if isinstance(event, InertEvent):
+            event = event.as_local()
+        elif isinstance(event, HumanInputRequest) and event.outer_call_id is None:
+            if (origin := self._input_origin) is not None:
+                event = event._nested(origin)
+        elif isinstance(event, HumanMessage):
+            # A responder may have its own context on the asking stream.
+            outer = self.stream.history._pending_questions.get(event.parent_id, event.outer_call_id)
+            if outer != event.outer_call_id:
+                event = copy(event)
+                event.outer_call_id = outer
         await self.stream.send(event, self)
 
 

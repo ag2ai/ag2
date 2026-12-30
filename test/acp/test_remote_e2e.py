@@ -21,16 +21,19 @@ import socket
 from pathlib import Path
 from typing import Any
 
+import httpx2
 from acp import schema
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from ag2 import Agent
 from ag2.acp import ACPRemoteConfig, ACPTransportError, MCPCapabilityError
-from ag2.acp.testing import ACPTurn, fake_acp_config, fake_remote_acp_config
-from ag2.events import BaseEvent, ModelReasoning
+from ag2.acp.testing import ACPTurn, FakeACPConnection, FakeACPRemoteConfig, fake_acp_config, fake_remote_acp_config
+from ag2.events import BaseEvent, ModelReasoning, Usage
 from ag2.events.tool_events import BuiltinToolCallEvent
+from ag2.mcp.testing import tool_result_text
 from ag2.tools.final.function_tool import FunctionTool
+from test.acp._helpers import GatewayToolSnapshots
 
 
 def _text(text: str) -> schema.TextContentBlock:
@@ -65,8 +68,8 @@ async def test_ask_against_a_remote_agent_returns_a_reply() -> None:
                 schema.AgentThoughtChunk(session_update="agent_thought_chunk", content=_text("planning")),
                 _text_update("done"),
                 schema.ToolCallStart(session_update="tool_call", tool_call_id="t1", title="Echo", status="pending"),
+                schema.SessionUpdateTokenUsage(usage=schema.Usage(input_tokens=3, output_tokens=1, total_tokens=4)),
             ],
-            usage=schema.Usage(input_tokens=3, output_tokens=1, total_tokens=4),
         ),
         url="https://box.internal/acp",
         permission_policy="auto",
@@ -83,6 +86,7 @@ async def test_ask_against_a_remote_agent_returns_a_reply() -> None:
         await cfg.aclose()
 
     assert reply.body == "done"
+    assert reply.response.usage == Usage(prompt_tokens=3, completion_tokens=1, total_tokens=4)
     assert any(isinstance(e, ModelReasoning) and e.content == "planning" for e in seen)
     assert any(isinstance(e, BuiltinToolCallEvent) and e.name == "Echo" for e in seen)
 
@@ -172,7 +176,7 @@ async def test_filesystem_and_terminal_capabilities_are_advertised() -> None:
 
     (capabilities,) = advertised
     assert capabilities is not None
-    assert capabilities.fs.read_text_file is True and capabilities.fs.write_text_file is True
+    assert capabilities.fs == schema.FileSystemCapabilities(read_text_file=True, write_text_file=True)
     assert capabilities.terminal is True
 
 
@@ -184,10 +188,11 @@ async def test_mediated_filesystem_access_stays_inside_fs_root(tmp_path: Path) -
     outside.write_text("secret", encoding="utf-8")
 
     observed: dict[str, Any] = {}
-    cfg: Any = None
+    cfg: FakeACPRemoteConfig
 
     async def agent_reads_files() -> None:
         bridge = next(iter(cfg.sessions.values())).bridge
+        assert bridge is not None
         observed["inside"] = (await bridge.read_text_file(path="inside.txt", session_id="s")).content
         await bridge.write_text_file(content="written by the agent", path="new.txt", session_id="s")
         try:
@@ -261,11 +266,12 @@ class TestToolExposure:
 
     async def test_an_advertised_address_lets_the_agent_call_the_tools(self, routable_host: str) -> None:
         observed: dict[str, Any] = {}
-        cfg: Any = None
+        cfg: FakeACPRemoteConfig
 
         async def agent_calls_the_gateway() -> None:
-            session = next(iter(cfg.sessions.values()))
-            (advertised,) = session.conn.new_session_kwargs["mcp_servers"]
+            [conn] = cfg.scripted_connections
+            assert conn.mcp_servers is not None
+            [advertised] = conn.mcp_servers
             observed["url"] = advertised.url
             async with (
                 streamable_http_client(advertised.url) as (read, write),
@@ -273,7 +279,7 @@ class TestToolExposure:
             ):
                 await mcp.initialize()
                 observed["tools"] = sorted(t.name for t in (await mcp.list_tools()).tools)
-                observed["result"] = (await mcp.call_tool("add", {"a": 2, "b": 3})).content[0].text
+                observed["result"] = tool_result_text(await mcp.call_tool("add", {"a": 2, "b": 3}))
 
         host = routable_host
         cfg = fake_remote_acp_config(
@@ -305,6 +311,7 @@ class TestToolExposure:
         try:
             await Agent("acp", config=cfg, tools=[add]).ask("hello")
             gateway = next(iter(cfg.sessions.values())).gateway
+            assert gateway is not None and gateway.url is not None
             assert gateway.url.startswith(f"http://{host}:{port}/")
         finally:
             await cfg.aclose()
@@ -314,41 +321,28 @@ class TestToolExposure:
             """Multiply two integers."""
             return a * b
 
-        observed: dict[str, Any] = {}
-        cfg: Any = None
-
-        def snapshot(key: str) -> Any:
-            async def probe() -> None:
-                session = next(iter(cfg.sessions.values()))
-                async with (
-                    streamable_http_client(session.gateway.url) as (read, write),
-                    ClientSession(read, write) as mcp,
-                ):
-                    await mcp.initialize()
-                    observed[key] = sorted(t.name for t in (await mcp.list_tools()).tools)
-
-            return probe
-
+        snapshots = GatewayToolSnapshots()
         cfg = fake_remote_acp_config(
-            ACPTurn(updates=[_text_update("one")], on_prompt=snapshot("turn1")),
-            ACPTurn(updates=[_text_update("two")], on_prompt=snapshot("turn2")),
+            ACPTurn(updates=[_text_update("one")], on_prompt=snapshots.record),
+            ACPTurn(updates=[_text_update("two")], on_prompt=snapshots.record),
             gateway_address=routable_host,
             permission_policy="auto",
         )
+        snapshots.config = cfg
         try:
             reply = await Agent("acp", config=cfg, tools=[add]).ask("first")
             await reply.ask("second", tools=[FunctionTool.ensure_tool(mul)])
         finally:
             await cfg.aclose()
 
-        assert observed == {"turn1": ["add"], "turn2": ["add", "mul"]}
+        assert snapshots.turns == [["add"], ["add", "mul"]]
 
     async def test_a_local_config_keeps_its_loopback_gateway(self) -> None:
         cfg = fake_acp_config(ACPTurn(updates=[_text_update("hi")]), permission_policy="auto")
         try:
             await Agent("acp", config=cfg, tools=[add]).ask("hello")
             gateway = next(iter(cfg.sessions.values())).gateway
-            assert gateway is not None
+            assert gateway is not None and gateway.url is not None
             assert gateway.address.is_loopback
             assert gateway.url.startswith("http://127.0.0.1:")
         finally:
@@ -367,19 +361,18 @@ class TestLifecycle:
         try:
             async with Agent("acp", config=cfg).run("hang") as run:
                 reply = await run.result()
-            assert reply.body == ""
+            assert reply.body is None
             assert cfg.sessions  # the cancel was honoured, so the session survives
         finally:
             await cfg.aclose()
 
     async def test_an_unresponsive_cancel_closes_the_connection(self) -> None:
         """No process to kill: the hard stop is the connection going away."""
-        opened: list[Any] = []
-        cfg: Any = None
+        opened: list[FakeACPConnection] = []
+        cfg: FakeACPRemoteConfig
 
         async def ignore_the_cancel() -> None:
-            session = next(iter(cfg.sessions.values()))
-            opened.append(session.conn)
+            opened.extend(cfg.scripted_connections)
             await asyncio.Event().wait()  # never returns, and never honours session/cancel
 
         cfg = fake_remote_acp_config(
@@ -391,12 +384,32 @@ class TestLifecycle:
         )
         try:
             reply = await Agent("acp", config=cfg).ask("hang")
-            assert reply.body == ""
+            assert reply.body is None
         finally:
             await cfg.aclose()
 
         (conn,) = opened
         assert conn.closed  # the connection hook was exited — no process was involved
+
+    async def test_an_http_client_failure_mid_turn_is_a_transport_failure(self) -> None:
+        # The SDK's HTTP transport raises its own `httpx2` errors, which are not
+        # `ConnectionError`s; they must still fail the turn as a transport failure.
+        async def drop_the_connection() -> None:
+            raise httpx2.ReadError("peer closed")
+
+        cfg = fake_remote_acp_config(
+            ACPTurn(on_prompt=drop_the_connection),
+            url="http://box.internal/acp",
+            permission_policy="auto",
+            expose_tools=False,
+        )
+        try:
+            with pytest.raises(ACPTransportError) as raised:
+                await Agent("acp", config=cfg).ask("hello")
+        finally:
+            await cfg.aclose()
+
+        assert raised.value.transport == "http"
 
     @pytest.mark.parametrize(
         ("url", "override", "transport"),
@@ -419,11 +432,11 @@ class TestLifecycle:
         # The error is where the chosen transport becomes observable, and it is
         # raised rather than answered with an empty reply: a blank body cannot be
         # told apart from an agent that genuinely had nothing to say.
-        def drop_the_connection() -> Any:
+        async def drop_the_connection() -> None:
             raise ConnectionError("Connection closed")
 
         cfg = fake_remote_acp_config(
-            ACPTurn(on_prompt=drop_the_connection),  # type: ignore[arg-type]
+            ACPTurn(on_prompt=drop_the_connection),
             url=url,
             transport=override,
             permission_policy="auto",
@@ -440,11 +453,11 @@ class TestLifecycle:
 
     async def test_a_transport_failure_takes_the_session_with_it(self) -> None:
         """No reconnect and no resume: the dead connection is not left to be reused."""
-        opened: list[Any] = []
-        cfg: Any = None
+        opened: list[FakeACPConnection] = []
+        cfg: FakeACPRemoteConfig
 
         async def drop_the_connection() -> None:
-            opened.append(next(iter(cfg.sessions.values())).conn)
+            opened.extend(cfg.scripted_connections)
             raise ConnectionError("Connection closed")
 
         cfg = fake_remote_acp_config(
@@ -473,7 +486,7 @@ class TestLifecycle:
 
         (session,) = cfg.sessions.values()
         assert session.proc is None  # nothing to kill
-        conn = session.conn
+        [conn] = cfg.scripted_connections
 
         await cfg.aclose()
 
@@ -491,7 +504,7 @@ class TestLifecycle:
             agent = Agent("acp", config=cfg)
             await agent.ask("first")
             await agent.ask("second")
-            conns = [s.conn for s in cfg.sessions.values()]
+            conns = cfg.scripted_connections
             assert len(conns) == 2  # a separate ask() is a separate stream, so a separate session
 
         assert cfg.sessions == {}

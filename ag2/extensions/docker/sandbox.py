@@ -15,6 +15,7 @@ from typing import Any
 
 import docker
 from docker.errors import APIError, NotFound
+from typing_extensions import deprecated
 
 from ag2.annotations import Variable
 from ag2.tools.sandbox import ExecResult, SandboxBase
@@ -22,6 +23,10 @@ from ag2.tools.sandbox import ExecResult, SandboxBase
 logger = logging.getLogger(__name__)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.docker.sandbox.DockerSandbox once available.",
+    category=None,
+)
 class DockerSandbox(SandboxBase):
     """Sandbox backed by a long-lived Docker container.
 
@@ -127,7 +132,7 @@ class DockerSandbox(SandboxBase):
                 asyncio.to_thread(container.exec_run, argv, **exec_kwargs),
                 timeout=exec_timeout,
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             await self._restart_container()
             return ExecResult(output=f"Execution timed out after {exec_timeout}s", exit_code=124)
         except APIError as e:

@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from ag2.types import SendableMessage
 
-from .base import BaseEvent, Field, truncate_repr
+from .base import BaseEvent, Field, _ToolScopedEvent, truncate_repr
 from .input_events import Input
 
 
@@ -59,7 +59,7 @@ class ToolResultsEvent(BaseEvent):
     results: list["ToolResultEvent"] = Field(kw_only=False)
 
 
-class ToolEvent(BaseEvent):
+class ToolEvent(_ToolScopedEvent):
     """Base class for all tool-related events."""
 
 
@@ -99,6 +99,31 @@ class ToolCallEvent(ToolEvent):
         call.source = source
         return call
 
+    def replay_arguments(self) -> str:
+        """Arguments as a JSON string for replaying this call to a provider.
+
+        If parsing fails, preserve the original string so the call and its
+        error result can still be sent together. Execution uses
+        :attr:`serialized_arguments` instead and reports the parse error.
+        """
+        try:
+            return json.dumps(self.serialized_arguments)
+        except json.JSONDecodeError:
+            return self.arguments
+
+    def replay_arguments_dict(self) -> dict[str, Any]:
+        """Arguments for replay to a provider that requires a JSON object.
+
+        Use the current raw arguments, not a decoded value cached before
+        middleware edited them. Missing, malformed, or non-object arguments
+        replay as an empty object; this fallback is never used for execution.
+        """
+        try:
+            arguments: object = json.loads(self.arguments or "{}")
+        except (ValueError, RecursionError):
+            return {}
+        return arguments if isinstance(arguments, dict) else {}
+
     def __repr__(self) -> str:
         text = f"id={self.id}, name='{self.name}'"
         if c := self.arguments:
@@ -110,7 +135,7 @@ class ToolCallEvent(ToolEvent):
             "id": self.id,
             "type": "function",
             "function": {
-                "arguments": json.dumps(self.serialized_arguments),
+                "arguments": self.replay_arguments(),
                 "name": self.name,
             },
         }
@@ -125,6 +150,7 @@ class ClientToolCallEvent(ToolEvent):
     def from_call(cls, call: ToolCallEvent) -> "ClientToolCallEvent":
         return cls(
             id=call.id,
+            outer_call_id=call.outer_call_id,
             name=call.name,
             arguments=call.arguments,
         )
@@ -149,6 +175,7 @@ class ToolResultEvent(ToolEvent):
     def from_call(cls, call: ToolCallEvent, result: Any) -> "ToolResultEvent":
         return cls(
             parent_id=call.id,
+            outer_call_id=call.outer_call_id,
             name=call.name,
             result=ToolResult.ensure_result(result),
         )
@@ -172,6 +199,7 @@ class ToolErrorEvent(ToolResultEvent):
     def from_call(cls, call: ToolCallEvent, error: Exception) -> "ToolErrorEvent":
         return cls(
             parent_id=call.id,
+            outer_call_id=call.outer_call_id,
             name=call.name,
             error=error,
             result=ToolResult(

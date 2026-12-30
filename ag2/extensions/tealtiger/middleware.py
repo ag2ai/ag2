@@ -17,12 +17,14 @@ import time
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
+from typing_extensions import deprecated
+
 if TYPE_CHECKING:
     from ag2.annotations import Context
     from ag2.events import BaseEvent, ToolCallEvent
-    from ag2.middleware.base import ToolExecution
+    from ag2.middleware.base import AgentTurn, ToolExecution
 
-from ag2.events import ToolErrorEvent, ToolResultEvent
+from ag2.events import ModelMessage, ModelResponse, ToolErrorEvent, ToolResultEvent
 from ag2.events.input_events import DataInput, TextInput
 from ag2.extensions.tealtiger.types import (
     ARG_TYPES_BY_NAME,
@@ -183,6 +185,7 @@ def _scan_unnamed_args(args_str: str, constraints: dict[str, dict[str, Any]]) ->
     return None
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.tealtiger.TealTigerMiddleware.", category=None)
 class TealTigerMiddleware:
     """Deterministic governance middleware factory for AG2.
 
@@ -310,13 +313,13 @@ class _TealTigerPerTurn(BaseMiddleware):
 
     async def on_turn(
         self,
-        call_next: Callable[..., Any],
+        call_next: "AgentTurn",
         event: "BaseEvent",
         context: "Context",
-    ) -> Any:
+    ) -> ModelResponse:
         """Kill switch enforcement at the turn level.
 
-        ENFORCE mode: frozen agent's turn is blocked with ToolErrorEvent.
+        ENFORCE mode: frozen agent's turn is answered with the denial instead of the model.
         MONITOR mode: frozen agent is logged but allowed through.
         OBSERVE mode: no evaluation, pass through.
         """
@@ -341,11 +344,13 @@ class _TealTigerPerTurn(BaseMiddleware):
                 self._factory.on_decision(decision)
 
             if self._factory.mode == GovernanceMode.ENFORCE:
-                return ToolErrorEvent.from_call(
-                    event,
-                    error=Exception(
-                        f"[GOVERNANCE DENIED] Agent '{agent_name}' is frozen (kill switch active). All actions blocked."
-                    ),
+                return ModelResponse(
+                    message=ModelMessage(
+                        content=(
+                            f"[GOVERNANCE DENIED] Agent '{agent_name}' is frozen (kill switch active). "
+                            "All actions blocked."
+                        )
+                    )
                 )
             # MONITOR: record but allow through
 
@@ -396,7 +401,18 @@ class _TealTigerPerTurn(BaseMiddleware):
         # a refusal goes back to the model as a tool error and a looping agent
         # simply calls again, spending a model round-trip per refusal.
         if decision.action != "DENY":
-            await self._apply_rate_limits(decision, tool_name)
+            enforce = self._factory.mode == GovernanceMode.ENFORCE
+            # Charge before waiting, so the other calls of this turn see this one's cost.
+            if enforce:
+                self._factory._cumulative_cost += self._factory.cost_per_call
+            try:
+                await self._apply_rate_limits(decision, tool_name)
+            except BaseException:
+                if enforce:
+                    self._factory._cumulative_cost -= self._factory.cost_per_call
+                raise
+            if enforce and decision.action == "DENY":
+                self._factory._cumulative_cost -= self._factory.cost_per_call
 
         decision.evaluation_time_ms = round((time.perf_counter() - start_time) * 1000, 3)
 
@@ -417,16 +433,14 @@ class _TealTigerPerTurn(BaseMiddleware):
                 ),
             )
 
-        # Track cost for allowed calls
-        self._factory._cumulative_cost += self._factory.cost_per_call
-        decision.cost_tracked = self._factory.cost_per_call
-        decision.cumulative_cost = self._factory._cumulative_cost
-
-        # In ENFORCE the slot was already reserved while the limits were applied.
+        # In ENFORCE the cost was charged before the wait and the slot reserved at its end.
         # Everything that reaches here in MONITOR really runs — including a call
         # whose would-be denial was only recorded — so it counts too.
         if self._factory.mode != GovernanceMode.ENFORCE:
+            self._factory._cumulative_cost += self._factory.cost_per_call
             self._record_rate_limit_calls(tool_name)
+        decision.cost_tracked = self._factory.cost_per_call
+        decision.cumulative_cost = self._factory._cumulative_cost
 
         # Execute the tool
         result = await call_next(event, context)
@@ -549,7 +563,6 @@ class _TealTigerPerTurn(BaseMiddleware):
         error stays an error: a blocked error result is replaced with a sanitized
         governance error, never turned into a success.
         """
-        is_error = isinstance(result, ToolErrorEvent)
         # ToolResultEvent covers both successful results and ToolErrorEvent
         # (a subclass): a tool that raises with an SSN or credential in its
         # message leaks it into model context just as a returned value would,
@@ -618,7 +631,7 @@ class _TealTigerPerTurn(BaseMiddleware):
                 _rewrite_part(part, lambda text: self._redact(text, categories, redact_secrets))
             # An error result also carries the exception itself; `str(error)` reaches
             # the model independently of the parts, so redact it in place too.
-            if is_error:
+            if isinstance(result, ToolErrorEvent):
                 self._redact_error(result, categories, redact_secrets)
 
             # Detection runs over the joined parts, redaction over each part alone, so a

@@ -2,9 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, Self, TypedDict
 
 import httpx2
 from openai import DEFAULT_MAX_RETRIES, Omit, not_given, omit
@@ -16,10 +16,12 @@ from openai.types.chat import (
 from openai.types.chat.completion_create_params import PromptCacheOptions, WebSearchOptions
 from openai.types.responses import ServiceTier as ResponseServiceTier
 from openai.types.responses.response_create_params import PromptCacheOptions as ResponsePromptCacheOptions
-from openai.types.shared_params import Reasoning
+from openai.types.shared_params import DecisionQuestionInputPart, Reasoning
 from typing_extensions import Unpack
 
 from ag2.config.config import ModelConfig, ModelProvider
+from ag2.events import Input
+from ag2.exceptions import FilesAPIUnsupportedError
 
 from .files import OpenAIFilesClient
 from .openai_client import CreateOptions, Modality, OpenAIClient, ReasoningEffort, ServiceTier, Verbosity
@@ -31,7 +33,7 @@ if TYPE_CHECKING:
     from ag2.files.protocol import FilesClient
 
 
-class OpenAIConfigOverrides(TypedDict, total=False):
+class OpenAICompletionsConfigOverrides(TypedDict, total=False):
     model: ChatModel | str
     api_key: str | None
     base_url: str | None
@@ -74,7 +76,9 @@ class OpenAIConfigOverrides(TypedDict, total=False):
 
 
 @dataclass(slots=True)
-class OpenAIConfig(ModelConfig):
+class OpenAICompletionsConfig(ModelConfig):
+    """Configure the OpenAI Chat Completions API, including compatible endpoints."""
+
     model: ChatModel | str
     api_key: str | None = None
     base_url: str | None = None
@@ -126,7 +130,7 @@ class OpenAIConfig(ModelConfig):
     def provider(self) -> ModelProvider:
         return ModelProvider.OPENAI
 
-    def copy(self, /, **overrides: Unpack[OpenAIConfigOverrides]) -> "OpenAIConfig":
+    def copy(self, /, **overrides: Unpack[OpenAICompletionsConfigOverrides]) -> Self:
         return replace(self, **overrides)
 
     def create(self) -> OpenAIClient:
@@ -304,6 +308,10 @@ class OpenAIResponsesConfig(ModelConfig):
         return OpenAIFilesClient(self)
 
 
+OpenAIConfig = OpenAIResponsesConfig
+"""The default OpenAI config: the Responses API. Use `OpenAICompletionsConfig` for Chat Completions."""
+
+
 class OpenAIDecisionsConfigOverrides(TypedDict, total=False):
     model: str
     api_key: str | None
@@ -318,12 +326,16 @@ class OpenAIDecisionsConfigOverrides(TypedDict, total=False):
     safety_identifier: str | None | Omit
     boolean_threshold: float
     descriptions: Mapping[str, str] | None
+    question_instructions: str | Sequence[str | Input | DecisionQuestionInputPart] | None
     extra_body: dict[str, Any] | None
 
 
 @dataclass(slots=True)
 class OpenAIDecisionsConfig(ModelConfig):
-    """OpenAI's Decisions API: one typed question per call, taken from the agent's ``response_schema``."""
+    """OpenAI's Decisions API: typed questions taken from the agent's ``response_schema``, sent in one request.
+
+    A scalar schema is one question; a flat class is one question per field.
+    """
 
     model: str = "gpt-6-luna"
     api_key: str | None = None
@@ -339,8 +351,13 @@ class OpenAIDecisionsConfig(ModelConfig):
     # A ``bool`` schema is ``True`` once the predicate's probability reaches this.
     boolean_threshold: float = 0.5
     # Option descriptions keyed by choice value or score level as a string; they
-    # outrank the docstrings under ``Enum`` members.
+    # outrank the docstrings under ``Enum`` members. Single-question schemas only.
     descriptions: Mapping[str, str] | None = None
+    # What the question carries after the agent prompt: a string, or a sequence of
+    # strings, inputs (``ImageInput``, ``DataInput``, ...) and SDK parts
+    # (``input_text`` / ``input_image`` / ``input_json``) when the question needs to
+    # carry an image or JSON. The schema description is still appended.
+    question_instructions: str | Sequence[str | Input | DecisionQuestionInputPart] | None = None
     extra_body: dict[str, Any] | None = None
 
     @property
@@ -365,9 +382,10 @@ class OpenAIDecisionsConfig(ModelConfig):
             safety_identifier=self.safety_identifier,
             boolean_threshold=self.boolean_threshold,
             descriptions=self.descriptions,
+            question_instructions=self.question_instructions,
             extra_body=self.extra_body,
         )
 
     def create_files_client(self) -> "FilesClient":
         # The endpoint takes inline data URLs only; an uploaded ``file_id`` is rejected.
-        raise NotImplementedError(f"{type(self).__name__} does not support Files API.")
+        raise FilesAPIUnsupportedError(type(self).__name__)

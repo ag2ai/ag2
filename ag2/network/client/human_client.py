@@ -28,8 +28,10 @@ not the input modality.
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING
+
+from pydantic import JsonValue
 
 from ..channel import ChannelMetadata
 from ..envelope import EV_CHANNEL_INVITE, EV_CHANNEL_INVITE_ACK, EV_TEXT, Envelope
@@ -237,7 +239,7 @@ class HumanClient:
         """Block until the next matching envelope arrives.
 
         ``predicate=None`` returns the very next envelope. ``timeout``
-        in seconds; raises ``asyncio.TimeoutError`` if exceeded.
+        in seconds; raises ``TimeoutError`` if exceeded.
         Envelopes that don't match the predicate are discarded — pass
         them via ``on_envelope`` if you want both behaviors at once.
 
@@ -251,7 +253,7 @@ class HumanClient:
             if deadline is not None:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
-                    raise asyncio.TimeoutError()
+                    raise TimeoutError()
                 envelope = await asyncio.wait_for(self._inbox.get(), timeout=remaining)
             else:
                 envelope = await self._inbox.get()
@@ -324,7 +326,7 @@ class HumanClient:
         type: str,
         target: str | list[str],
         ttl: str | int | None = None,
-        knobs: dict[str, object] | None = None,
+        knobs: Mapping[str, JsonValue] | None = None,
         intent: str | None = None,
         labels: dict[str, str] | None = None,
     ) -> Channel:
@@ -402,7 +404,7 @@ class HumanClient:
         while True:
             remaining = deadline - loop.time()
             if remaining <= 0:
-                raise asyncio.TimeoutError()
+                raise TimeoutError()
             envelope = await asyncio.wait_for(inbox.get(), timeout=remaining)
             if envelope is None:
                 inbox.put_nowait(None)
