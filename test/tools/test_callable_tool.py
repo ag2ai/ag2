@@ -81,7 +81,7 @@ async def test_callable_instance_blank_dunder_name_falls_back_to_class_name(
     context: Context,
 ) -> None:
     multiply = Multiplier(3)
-    multiply.__name__ = blank_name
+    setattr(multiply, "__name__", blank_name)
     named = tool(multiply)
     [schema] = await named.schemas(context)
     assert schema.function.name == "Multiplier"
