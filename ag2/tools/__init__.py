@@ -23,7 +23,7 @@ from .builtin import (
     WebSearchTool,
     XSearchTool,
 )
-from .code import SandboxCodeTool
+from .code import CodeModeTool, SandboxCodeTool
 from .final import Toolkit, tool
 from .sandbox import LocalEnvironment
 from .search import DuckDuckSearchTool, PerplexitySearchToolkit, TavilySearchTool
@@ -41,6 +41,7 @@ from .toolkits import (
 __all__ = (
     "AnthropicBashTool",
     "CodeExecutionTool",
+    "CodeModeTool",
     "ContainerAutoEnvironment",
     "ContainerReferenceEnvironment",
     "DuckDuckSearchTool",

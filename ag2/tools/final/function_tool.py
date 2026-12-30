@@ -3,10 +3,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import AsyncExitStack, ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Any, TypeAlias, get_origin, overload
 
 from fast_depends.core import CallModel
@@ -149,16 +150,21 @@ class FunctionTool(Tool):
         *,
         middleware: Iterable["BaseMiddleware"] = (),
     ) -> None:
+        register_host(
+            stack, context, self.schema.function.name, self._handler(middleware), nested=self._supports_nested
+        )
+
+    def _handler(self, middleware: Iterable[BaseMiddleware]) -> Callable[[ToolCallEvent, Context], Awaitable[None]]:
         execution: ToolExecution = self
         for hook in reversed(self._middleware):
             execution = wrap_middleware(hook, execution)
         for mw in middleware:
             execution = wrap_middleware(mw.on_tool_execution, execution)
 
-        async def execute(event: "ToolCallEvent", context: "Context") -> None:
-            await execute_and_publish(context, event, execution, source=self.source)
+        return partial(self._publish, execution)
 
-        register_host(stack, context, self.schema.function.name, execute, nested=self._supports_nested)
+    async def _publish(self, execution: ToolExecution, event: ToolCallEvent, context: Context) -> None:
+        await execute_and_publish(context, event, execution, source=self.source)
 
     async def __call__(self, event: "ToolCallEvent", context: "Context") -> "ToolResultEvent":
         # _execute converts the tool's own TimeoutError into a result, so only
