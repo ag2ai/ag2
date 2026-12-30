@@ -8,6 +8,8 @@ Scripted comparators keep the aggregation math deterministic and independent of
 any LLM; the dual-order swap is unit-tested separately in test_pairwise_judge.
 """
 
+import asyncio
+
 import pytest
 
 from ag2.eval import InMemoryTraceSource, TraceRef, evaluate_pairwise
@@ -25,6 +27,38 @@ def _trace(answer: str) -> Trace:
 
 def _source(label: str) -> InMemoryTraceSource:
     return InMemoryTraceSource([(TraceRef(f"{label}-{t}", task_id=t), _trace(label)) for t in _TASKS])
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("failure", [FileNotFoundError, asyncio.CancelledError])
+async def test_load_failure_settles_sibling_before_leaving(failure: type[BaseException]) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    closed = asyncio.Event()
+
+    class Source(InMemoryTraceSource):
+        async def load(self, ref: TraceRef) -> Trace:
+            if ref.task_id == "t2":
+                await started.wait()
+                raise failure("trace unavailable")
+
+            started.set()
+            try:
+                await release.wait()
+                return await super().load(ref)
+            finally:
+                await asyncio.sleep(0)  # Closing the reader can itself be asynchronous.
+                closed.set()
+
+    source = Source([(TraceRef(t, task_id=t), _trace(t)) for t in ("t1", "t2")])
+    try:
+        with pytest.raises(failure, match="trace unavailable"):
+            await evaluate_pairwise(
+                source, _source("b"), comparators=[TestComparator("k", {})], store_dir=None, concurrency=2
+            )
+        assert closed.is_set()
+    finally:
+        release.set()
 
 
 @pytest.mark.asyncio()
