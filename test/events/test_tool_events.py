@@ -126,3 +126,21 @@ def test_object_replay_uses_current_arguments_after_an_edit() -> None:
     call.arguments = '{"a": 2}'
 
     assert call.replay_arguments_dict() == {"a": 2}
+
+
+def test_string_replay_uses_current_arguments_after_an_edit() -> None:
+    call = ToolCallEvent(name="tool", arguments='{"a": 1}')
+    assert call.serialized_arguments == {"a": 1}
+
+    call.arguments = '{"a": 2}'
+
+    assert call.replay_arguments() == '{"a": 2}'
+
+
+def test_string_replay_returns_raw_string_when_edited_to_malformed_json() -> None:
+    call = ToolCallEvent(name="tool", arguments='{"a": 1}')
+    assert call.serialized_arguments == {"a": 1}
+
+    call.arguments = '{"a": '
+
+    assert call.replay_arguments() == '{"a": '
