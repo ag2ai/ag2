@@ -116,6 +116,39 @@ class TestTokenMonitor:
         assert len(signals) == 1
         assert signals[0].severity is Severity.CRITICAL
 
+    async def test_no_warning_after_critical(self) -> None:
+        """A total that skips the warning band must not report WARNING after CRITICAL."""
+        stream = MemoryStream()
+        ctx = Context(stream=stream)
+        monitor = TokenMonitor(warn_threshold=100, alert_threshold=200)
+
+        signals: list = []
+        stream.where(ObserverAlert).subscribe(lambda e: signals.append(e))
+
+        monitor.register(ExitStack(), ctx)
+
+        # Jump straight past both thresholds, then keep spending
+        await ctx.send(UsageEvent(Usage(total_tokens=250)))
+        await ctx.send(UsageEvent(Usage(total_tokens=10)))
+
+        assert [s.severity for s in signals] == [Severity.CRITICAL]
+
+    async def test_warning_then_critical(self) -> None:
+        stream = MemoryStream()
+        ctx = Context(stream=stream)
+        monitor = TokenMonitor(warn_threshold=100, alert_threshold=200)
+
+        signals: list = []
+        stream.where(ObserverAlert).subscribe(lambda e: signals.append(e))
+
+        monitor.register(ExitStack(), ctx)
+
+        await ctx.send(UsageEvent(Usage(total_tokens=110)))
+        await ctx.send(UsageEvent(Usage(total_tokens=110)))
+        await ctx.send(UsageEvent(Usage(total_tokens=10)))
+
+        assert [s.severity for s in signals] == [Severity.WARNING, Severity.CRITICAL]
+
     async def test_reset_clears_counter_and_allows_rewarning(self) -> None:
         stream = MemoryStream()
         ctx = Context(stream=stream)

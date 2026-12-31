@@ -109,6 +109,10 @@ class TokenMonitor(BaseObserver):
 
         if not self._alerted and self._total_tokens >= self._alert_threshold:
             self._alerted = True
+            # The critical alert supersedes the warning. Without this, a total that
+            # jumps past both thresholds at once emits CRITICAL now and a stale
+            # WARNING on the next usage event.
+            self._warned = True
             return ObserverAlert(
                 source=self.name,
                 severity=Severity.CRITICAL,
