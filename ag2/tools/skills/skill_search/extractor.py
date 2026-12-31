@@ -43,7 +43,7 @@ def _find_target_prefix(
     # 3. Fuzzy: read every SKILL.md in the archive and match by name frontmatter
     if skill_id:
         for member in members:
-            if not (member.isfile() and member.name.endswith("/SKILL.md")):
+            if not (member.isfile() and (member.name == "SKILL.md" or member.name.endswith("/SKILL.md"))):
                 continue
             fobj = tar.extractfile(member)
             if fobj is None:
@@ -55,7 +55,9 @@ def _find_target_prefix(
             except Exception:
                 continue
 
-    # 4. Standalone repo fallback
+    # 4. Standalone repo fallback (including flat archives with SKILL.md at root)
+    if "SKILL.md" in member_names:
+        return ""
     return f"{root_dir}/"
 
 
@@ -108,7 +110,11 @@ def extract_skill(tar_path: Path, skill_id: str, dest: Path) -> SkillMetadata:
                         target_path.write_bytes(file_obj.read())
                         target_path.chmod(target_path.stat().st_mode | (member.mode & 0o111))
                     if rel_path == "SKILL.md" and skill_fm is None:
-                        skill_fm = parse_frontmatter(target_path.read_text(encoding="utf-8"))
+                        skill_fm = {
+                            k: v
+                            for k, v in parse_frontmatter(target_path.read_text(encoding="utf-8")).items()
+                            if v is not None
+                        }
 
         if skill_fm is None or "name" not in skill_fm:
             raise SkillInstallError(f"No SKILL.md found in archive (skill_id={skill_id!r})")
