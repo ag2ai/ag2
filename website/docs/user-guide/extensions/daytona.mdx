@@ -68,7 +68,7 @@ env = DaytonaEnvironment(
 | `api_key` | `DAYTONA_API_KEY` | API authentication |
 | `target` | `DAYTONA_TARGET` or your project's region | [Region](https://www.daytona.com/docs/regions){.external-link target="_blank"} of the sandbox, such as `us` or `eu` |
 | `image` | Daytona's default image | Registry reference to import, or a `daytona.v2.ImageBuilder` to build |
-| `snapshot` | `None` | Name or ID of an image in your Daytona project; use either this or `image` |
+| `snapshot` | `None` | Name or ID of an image that was pulled, built or captured on Daytona v2; use either this or `image` |
 | `env_vars` | `{}` | Environment variables set in the sandbox |
 | `resources` | Daytona default | vCPUs, and memory and disk in GiB |
 | `timeout` | `60` seconds | Per-command timeout; a command that runs longer is killed and returns its output so far with exit code `124` |
@@ -120,7 +120,7 @@ The bundled `ag2.extensions.daytona` and `ag2-extension` 0.1.0 run sandboxes on 
 | Argument | On Daytona v2 |
 | :--- | :--- |
 | `api_url` | Remove it. Daytona v2 runs only on Daytona Cloud, so a custom URL is an error. To keep using one, install `ag2-extension[daytona]==0.1.0`. |
-| `snapshot` | The [container snapshots you made on v0](https://www.daytona.com/docs/v0/upgrade-to-v2#snapshots){.external-link target="_blank"} are images in your Daytona project, so their names still work. Daytona's own v0 snapshots do not carry over. |
+| `snapshot` | Name an image that was pulled, built or captured on Daytona v2. Daytona copies v0 snapshots to v2 as images, but a copied one cannot be started yet. Pass the image it was made from as `image` instead, or stay on `ag2-extension[daytona]==0.1.0`. |
 | `image` | Replace a `daytona.Image` with a `daytona.v2.ImageBuilder`. |
 | `resources` | The units are the same, but it now also applies when you do not set `image`. |
 
