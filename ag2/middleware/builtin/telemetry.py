@@ -339,6 +339,10 @@ class TelemetryMiddleware(MiddlewareFactory):
 class _AskTelemetry(TelemetryMiddleware):
     """One eval task owns its agent span until ask() returns through outer middleware."""
 
+    # Task-scoped, unlike ordinary call-level middleware: a reply.ask()
+    # continuation inside the same eval task must land in the same trace.
+    _ag2_carry_to_continuations = True
+
     _pending: tuple[trace.Span, "_TelemetryMiddlewareInstance"] | None = None
 
     def __call__(self, event: BaseEvent, context: Context) -> "_TelemetryMiddlewareInstance":

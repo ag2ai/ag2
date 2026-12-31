@@ -116,6 +116,7 @@ class AgentReply(Generic[TResult, TAgent]):
         agent: "Agent[TAgent]",
         provider: Provider | None,
         response_schema: ResponseProto[TResult] | None,
+        continuation_middleware: tuple[MiddlewareFactory, ...] = (),
     ) -> None:
         self.response = response
         self.context = context
@@ -123,6 +124,15 @@ class AgentReply(Generic[TResult, TAgent]):
         self.__agent = agent
         self.__provider = provider
         self.__schema = response_schema
+        self.__continuation_middleware = continuation_middleware
+
+    def _with_continuation_middleware(self, middleware: Iterable[MiddlewareFactory]) -> tuple[MiddlewareFactory, ...]:
+        # Task-scoped factories (the eval runner's telemetry) carry into
+        # continuations; ordinary call-level middleware stays single-turn.
+        # Identity dedupe keeps manual forwarding from running one twice.
+        carried = self.__continuation_middleware
+        explicit = tuple(factory for factory in middleware if all(factory is not kept for kept in carried))
+        return (*carried, *explicit)
 
     async def content(
         self,
@@ -281,7 +291,7 @@ class AgentReply(Generic[TResult, TAgent]):
             hitl_hook=hitl_hook,
             additional_tools=tools,
             additional_plugins=plugins,
-            additional_middleware=middleware,
+            additional_middleware=self._with_continuation_middleware(middleware),
             additional_observers=observers,
             response_schema=response_schema,
         )
@@ -390,7 +400,7 @@ class AgentReply(Generic[TResult, TAgent]):
             config=config,
             tools=tools,
             plugins=plugins,
-            middleware=middleware,
+            middleware=self._with_continuation_middleware(middleware),
             observers=observers,
             response_schema=response_schema,
             capability=capability,
@@ -1817,6 +1827,11 @@ class Agent(PluginTarget, Generic[TResult]):
                             client=client,
                             provider=self.dependency_provider,
                             response_schema=final_schema,
+                            continuation_middleware=tuple(
+                                factory
+                                for factory in additional_middleware
+                                if getattr(factory, "_ag2_carry_to_continuations", False)
+                            ),
                         )
 
                     yield drive
