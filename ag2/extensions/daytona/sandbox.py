@@ -17,6 +17,7 @@ from daytona import (
     DaytonaRateLimitError,
     DaytonaTimeoutError,
 )
+from typing_extensions import deprecated
 
 from ag2.annotations import Variable
 from ag2.tools.sandbox import ExecResult, SandboxBase
@@ -24,6 +25,10 @@ from ag2.tools.sandbox import ExecResult, SandboxBase
 logger = logging.getLogger(__name__)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.daytona.sandbox.DaytonaSandbox once available.",
+    category=None,
+)
 class DaytonaSandbox(SandboxBase):
     """Sandbox backed by a Daytona managed cloud sandbox.
 

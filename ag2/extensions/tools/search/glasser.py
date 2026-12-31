@@ -18,6 +18,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 import anyio
 import httpx
 from pydantic import Field
+from typing_extensions import deprecated
 
 from ag2.annotations import Context, Variable
 from ag2.events import ToolResult
@@ -48,6 +49,10 @@ def _content(value: Any, remaining: int | None) -> tuple[Any, int | None, bool]:
     return text[:remaining], 0, True
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.GlasserResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class GlasserResult:
     """The Glasser outcome, with content bounded separately from billing and retrieval fields."""
@@ -160,6 +165,10 @@ class _GlasserClient:
             return ToolResult(GlasserResult.from_api(result, max_characters))
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.GlasserToolkit once available.",
+    category=None,
+)
 class GlasserToolkit(Toolkit):
     """Six narrow tools backed by Glasser's GTM Solution API."""
 

@@ -25,6 +25,7 @@ from acp import schema
 
 from ag2.exceptions import missing_additional_dependency
 
+from .bridge import connect_client
 from .config import ACPConfig
 from .session import _model_values
 from .types import ContentBlock, SessionUpdate
@@ -235,7 +236,11 @@ class FakeACPConnection:
             return schema.PromptResponse(stop_reason="cancelled")
         for update in turn.updates:
             await self._client.session_update(session_id=session_id, update=update)
-        return schema.PromptResponse(stop_reason=turn.stop_reason, usage=turn.usage)
+        if turn.usage is not None:
+            await self._client.session_update(
+                session_id=session_id, update=schema.SessionUpdateTokenUsage(usage=turn.usage)
+            )
+        return schema.PromptResponse(stop_reason=turn.stop_reason)
 
 
 class _FakeConfigViews:
@@ -439,7 +444,7 @@ def _duplex_connect(
         serving = asyncio.ensure_future(agent_conn.listen())
         # The same arguments the real transports pass: a harness that connected
         # differently would not be exercising AG2's wiring.
-        conn = acp.connect_to_agent(client, client_writer, client_reader, use_unstable_protocol=True)
+        conn = connect_client(client, client_writer, client_reader)
         try:
             yield conn, None
         finally:
@@ -560,6 +565,7 @@ class _RecordingClientAdapter:
     create_elicitation: Callable[..., Coroutine[Any, Any, schema.CreateElicitationResponse]]
     complete_elicitation: Callable[..., Coroutine[Any, Any, None]]
     auth_status_update: Callable[..., Coroutine[Any, Any, None]]
+    quota_status_update: Callable[..., Coroutine[Any, Any, None]]
 
     def __init__(self, recorder: RecordingClient) -> None:
         self.recorder = recorder

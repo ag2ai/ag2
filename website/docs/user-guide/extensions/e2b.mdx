@@ -3,17 +3,14 @@ title: E2B Sandbox Integration
 sidebarTitle: E2B Sandbox
 ---
 
-The `ag2.extensions.e2b` module runs AG2 shell and code tools in isolated [E2B](https://e2b.dev/){.external-link target="_blank"} cloud sandboxes. It implements AG2's native sandbox factory, so one environment keeps files across tool calls and cleans up deterministically.
-
-!!! warning "Deprecated import path"
-    These examples use `ag2.extensions.e2b`, which AG2 1.6.0 will remove. Once [ag2-extensions](https://github.com/ag2ai/ag2-extensions){.external-link target="_blank"} is on PyPI, install `ag2-extensions[e2b]` and import from `ag2_extensions.e2b` instead.
+The `ag2_extension.e2b` module runs AG2 shell and code tools in isolated [E2B](https://e2b.dev/){.external-link target="_blank"} cloud sandboxes. It implements AG2's native sandbox factory, so one environment keeps files across tool calls and cleans up deterministically.
 
 ## Installation
 
-Install AG2, your model provider, and E2B's Python SDK:
+Install [ag2-extension](/docs/user-guide/extensions/extensions) with the `e2b` extra and the Anthropic provider used below:
 
 ```bash
-pip install "ag2[anthropic]<1.6" "e2b>=2.0.0,<3"
+pip install "ag2-extension[e2b]" "ag2[anthropic]"
 ```
 
 Create an API key in the [E2B dashboard](https://e2b.dev/dashboard){.external-link target="_blank"} and export it:
@@ -31,8 +28,8 @@ import asyncio
 
 from ag2 import Agent
 from ag2.config import AnthropicConfig
-from ag2.extensions.e2b import E2BEnvironment
 from ag2.tools import SandboxCodeTool, SandboxShellTool
+from ag2_extension.e2b import E2BEnvironment
 
 async def main() -> None:
     env = E2BEnvironment()
@@ -54,7 +51,7 @@ The default template ships `python` and `node`, so `SandboxCodeTool(env, languag
 ## Configure the sandbox
 
 ```python linenums="1"
-from ag2.extensions.e2b import E2BEnvironment
+from ag2_extension.e2b import E2BEnvironment
 
 env = E2BEnvironment(
     template="my-template",
@@ -90,6 +87,6 @@ Always close the environment with `async with` or `await env.aclose()`. Closing 
 
 ## Testing
 
-The bundled unit tests mock the E2B SDK and run offline, so no E2B account is needed for the AG2 test suite. Exercising the integration against real sandboxes requires an E2B account and an `E2B_API_KEY`.
+The [E2B tests](https://github.com/ag2ai/ag2-extension/tree/main/tests/e2b){.external-link target="_blank"} mock the SDK and run offline. Exercising the integration against real sandboxes requires an E2B account and an `E2B_API_KEY`.
 
 Maintainer: [@OndrejDrapalik](https://github.com/OndrejDrapalik){.external-link target="_blank"} / E2B.

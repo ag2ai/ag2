@@ -7,7 +7,6 @@ No external dependencies — all governance evaluation is deterministic and
 runs inline with no LLM in the governance path.
 """
 
-from ag2.extensions._compat import warn_moved_extension
 from ag2.extensions.tealtiger.middleware import TealTigerMiddleware
 from ag2.extensions.tealtiger.types import (
     DEFAULT_INJECTION_CONFIDENCE_THRESHOLD,
@@ -21,8 +20,6 @@ from ag2.extensions.tealtiger.types import (
     OutputAction,
     TEECReceipt,
 )
-
-warn_moved_extension(__name__)
 
 __all__ = [
     "DEFAULT_INJECTION_CONFIDENCE_THRESHOLD",

@@ -86,7 +86,7 @@ asyncio.run(main())
 
 Output is a printed summary table plus a JSON file under `./runs/`.
 
-```
+```text
 Run abc123def
   Suite:       inline (2 tasks, source: inline)
   Runs:        2
@@ -128,7 +128,7 @@ Same suite, same scorers, no API key required. Output is identical on every mach
 
 ## What you get back
 
-Every `run_agent()` returns a `RunResult` and writes a JSON file to `store_dir`. The result exposes:
+`#!python run_agent()` returns a `#!python RunResult`. By default, the result stays in memory until you save it explicitly. Pass `#!python store_dir` to save it automatically as JSON. The result exposes:
 
 - `result.summary()` — a printable text table (above)
 - `result.pass_rate("scorer_name")` — float between 0 and 1 for boolean scorers
@@ -139,7 +139,7 @@ Every `run_agent()` returns a `RunResult` and writes a JSON file to `store_dir`.
 - `result.tasks` — per-task records with full `Trace`, feedback list, and budget status
 - `result.diff(load_run("runs/old.json"))` — compare against a prior run; `.regressions` gates CI (`assert not diff.regressions`)
 
-The JSON file is the persistence format. It's schema-versioned (`"0.1"`) and is what a future hosted dashboard will render. See [Runs](/docs/user-guide/evaluation/runs/) for the full shape.
+Fresh runs use persistence schema `"0.2"`. Older stored runs retain their original schema version; token counts from schema 0.1 are not comparable with schema 0.2. See [Persistence & tracking](/docs/user-guide/evaluation/persistence/) for details.
 
 ## Where to next
 

@@ -3,10 +3,7 @@ title: Contribution Policy
 sidebarTitle: Contribution Policy
 ---
 
-AG2 is what it is today because of its contributors. This page explains how contributions will work in the v1.0 era — what lives in Core, what lives as an Extension, and what we ask of contributors in each.
-
-!!! note
-    This policy applies to AG2 (`ag2`), which becomes the official AG2 framework at v1.0.
+This page explains what belongs in Core, what belongs in an Extension, and [where to contribute](#where-to-contribute). To install or migrate an Extension, see the [Extensions overview](/docs/user-guide/extensions/extensions).
 
 ## Why a new policy
 
@@ -20,7 +17,7 @@ For v1.0, we want a focused **Core** that AG2 actively maintains, alongside a vi
 
 **Core** is the foundational AG2 framework — maintained by AG2 with contributions from the community and AG2 team, kept lightweight, and held to a strict quality bar.
 
-Today, everything shipped under `ag2` is Core: the Agent runtime, primary LLM providers, common built-in tools, middleware, structured output, telemetry, history management, and the context and dependency-injection primitives.
+Core includes the Agent runtime, primary LLM providers, common built-in tools, middleware, structured output, telemetry, history management, and the context and dependency-injection primitives.
 
 **Extensions** are first-class components of the AG2 ecosystem — agents, tools, providers, middleware, and integrations that extend what you can build with Core. Most are community-contributed, but AG2 may also author Extensions where it makes sense (for example, integrations we want to ship without expanding Core's dependency surface). The defining characteristic of an Extension is **who maintains it** — every Extension has a named maintainer (AG2 or community) who commits to keeping it working. Typical Extensions include:
 
@@ -35,15 +32,13 @@ Reliance on a third-party SDK is a strong signal that something belongs in Exten
 !!! note "Extensions are first-class"
     An Extension is not a second-tier component. The bar for documentation, tests, and code quality is the same one Core is held to — the difference is who commits to maintaining it over time, not how good it has to be on the day it ships.
 
-## Phase 1 — until v1.0
+<a id="phase-1-until-v10"></a>
+<a id="phase-2-at-v10"></a>
 
-Core and Extensions live in the same repository. Extensions go under `ag2/extensions/` and ship as part of `pip install ag2`. The contribution flow stays familiar during the transition.
+## Where to contribute
 
-## Phase 2 — at v1.0
-
-- **Core** stays in this repository.
-- **Extensions** move to a dedicated repository, with their own documentation alongside.
-- A separate **Extensions-archived** repository holds Extensions that are no longer maintained. Archived Extensions remain available and can be revived (see [Maintainership and inactivity](#maintainership-and-inactivity)).
+- For all Extensions, use [ag2ai/ag2-extension](https://github.com/ag2ai/ag2-extension){.external-link target="_blank"}. Put the implementation under `ag2_extension/` and tests under `tests/`. The entire bundled `ag2.extensions` package is [deprecated](/docs/user-guide/extensions/extensions#migrate-existing-imports).
+- For Core and the documentation site, use [ag2ai/ag2](https://github.com/ag2ai/ag2){.external-link target="_blank"}. Link related pull requests when the implementation and guide are in different repositories.
 
 ## Contributing to Core
 
@@ -64,8 +59,7 @@ Extensions are held to the same quality bar as Core; the difference is that the 
 
 - Include **documentation** that lets a new user understand and use it — at minimum a module-level docstring summarising the Extension, docstrings on public classes and functions, and a page under the **Extensions** section of the docs. Following standards as noted in [Code Documentation example](#code-documentation-example).
 - Include **tests** covering the Extension's behaviour.
-- Declare third-party packages as **additional dependencies**, not as `pip install ag2[...]` extras — Extensions are not shipped as pyproject extras. Guard the optional imports with a `try/except ImportError` block in the Extension's `__init__.py` and fall back via `missing_additional_dependency`, so the install hint points at the upstream package directly (for example `pip install "daytona>=0.171.0,<1"`). Use `missing_optional_dependency` (the `ag2[...]` extra form) only for Core modules.
-- Add those same packages to the **`optionals` dependency group** in `pyproject.toml`, so CI installs them and your tests actually run. This is a [PEP 735](https://peps.python.org/pep-0735/){.external-link target="_blank"} dependency group, *not* a published extra — it is never part of `pip install ag2`; it exists so the test workflow can collect and run the full non-LLM suite. Skipping this step is easy to miss: a test module guarded by `pytest.importorskip("<package>")` is silently skipped on every CI run, so the Extension ships with no test coverage and CI still passes.
+- In `ag2-extension`, declare optional SDKs as extras in [pyproject.toml](https://github.com/ag2ai/ag2-extension/blob/main/pyproject.toml){.external-link target="_blank"}. Follow the [development instructions](https://github.com/ag2ai/ag2-extension#development){.external-link target="_blank"} to test with the relevant extra installed.
 - Pass **code review by AG2** so we can confirm it is safe to ship alongside Core.
 - Have a **named maintainer** (you, your team, or a designated successor) who agrees to:
     - respond to issues and PRs,
@@ -73,7 +67,7 @@ Extensions are held to the same quality bar as Core; the difference is that the 
     - **let us know if you can no longer maintain it**, so we can find a new maintainer or move it to the archive.
 
 !!! note "Keep an eye on the dependency footprint"
-    The `optionals` group is resolved as a single environment alongside every other optional dependency AG2 tests against. A package with heavy or loosely-bounded transitive dependencies can downgrade shared packages (`protobuf`, `httpx`, `pydantic`, provider SDKs) for *unrelated* tests, so prefer upper bounds and a slim dependency list. If your package pulls in large optional subsystems, consider moving them behind its own extras before adding it here.
+    Users can install several extensions together. Keep dependencies small and test compatible version ranges for shared packages such as `httpx` and `pydantic`.
 
 AG2 facilitates Extension PR reviews, but ongoing bug fixes and evolution are the maintainer's role.
 
@@ -91,7 +85,7 @@ When Core functionality is deprecated or Extensions are archived, corresponding 
 
 We do not expect anyone to maintain an Extension forever. What we ask is that maintainers tell us when they cannot continue, so users are not left guessing.
 
-In Phase 2, an Extension is considered for archival if **all** of the following hold:
+An Extension is considered for archival if **all** of the following hold:
 
 - It has been broken (failing CI against the latest Core, or an unresolved critical bug) for **30+ days**,
 - The maintainer has not responded to issues or PRs for **30 days**, and
@@ -108,9 +102,6 @@ Promotion to Core is an exception, not a planned path. It requires a core mainta
 We are grateful for everyone who has contributed to AG2 — past, present, and future. This policy exists so AG2 can keep growing without losing the stability production users depend on, and so contributors have clear, fair expectations on both sides.
 
 If anything is unclear or you have ideas to improve it, open an Issue or join us on [Discord](https://discord.com/invite/pAbnFJrkgZ){.external-link target="_blank"}.
-
-!!! note
-    The repository's [`CONTRIBUTING.md`](https://github.com/ag2ai/ag2/blob/main/CONTRIBUTING.md){.external-link target="_blank"} will be updated to reflect this policy as we move toward v1.0.
 
 ## Code documentation example
 

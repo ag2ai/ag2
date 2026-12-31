@@ -1,0 +1,51 @@
+---
+title: Install AG2 extensions
+sidebarTitle: Overview
+---
+
+Install extensions from [ag2-extension](https://github.com/ag2ai/ag2-extension){.external-link target="_blank"} and import them from `ag2_extension`. Keep importing agents, core tools and model providers from `ag2`.
+
+!!! warning "Bundled imports are deprecated"
+    AG2 1.6.0 will remove the entire `ag2.extensions` package. See [Migrate existing imports](#migrate-existing-imports) for which imports you can change now.
+
+## Choose an extension
+
+| Guide | What it does | Extra | Python module |
+| --- | --- | --- | --- |
+| [Monty](/docs/user-guide/extensions/monty) | Run Python locally, including [Code Mode callbacks](/docs/user-guide/extensions/monty#code-mode-callbacks) | `monty` | `ag2_extension.monty` |
+| [boxd](/docs/user-guide/extensions/boxd) | Run commands and code on a reusable cloud machine | `boxd` | `ag2_extension.boxd` |
+| [E2B](/docs/user-guide/extensions/e2b) | Run code and shell commands in a cloud sandbox built from a template | `e2b` | `ag2_extension.e2b` |
+| [Tenki](/docs/user-guide/extensions/tenki) | Run commands in a cloud sandbox with configurable resources | `tenki` | `ag2_extension.tenki` |
+| [TealTiger](/docs/user-guide/extensions/tealtiger) | Apply policies to tool calls and results | None | `ag2_extension.tealtiger` |
+| [Compaction Verifier](/docs/user-guide/extensions/compaction_verifier) | Compare tool calls before and after history compaction | None | `ag2_extension.compaction_verifier` |
+| [mi4afa](/docs/user-guide/extensions/mi4afa) | Identify the agent and step responsible for a failed run | `mi4afa` | `ag2_extension.mi4afa` |
+
+## Installation
+
+`ag2-extension` requires Python 3.11 or later and `ag2>=1.4.4,<2`. If you already have a compatible AG2 installation, you can keep it.
+
+For TealTiger or Compaction Verifier, install the base package:
+
+```bash
+pip install ag2-extension
+```
+
+For the other extensions, add the extra from the table. You can combine extras in one command. For example, to use both Monty and E2B:
+
+```bash
+pip install "ag2-extension[monty,e2b]"
+```
+
+Model provider extras such as `ag2[openai]` still belong to AG2. See the [quick start](/docs/user-guide/quick-start) for provider setup.
+
+## Migrate existing imports
+
+All modules under `ag2.extensions` are moving to `ag2_extension`. For extensions [listed above](#choose-an-extension), install the standalone package with the required extras and replace `ag2.extensions` with `ag2_extension`. For example:
+
+```diff
+ from ag2.tools import SandboxCodeTool
+-from ag2.extensions.monty import MontyEnvironment
++from ag2_extension.monty import MontyEnvironment
+```
+
+[Docker and Daytona](/docs/user-guide/tools/code_execution#client-side-code-execution), [NLIP](/docs/user-guide/extensions/nlipagent) and the [search toolkits](/docs/user-guide/extensions/tools/search/exa) are not yet in the standalone package. If you use them, keep their current imports on `ag2<1.6.0` until their replacements are available. Migrate those imports before upgrading to AG2 1.6.0.

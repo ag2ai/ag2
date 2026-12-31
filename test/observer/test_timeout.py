@@ -126,7 +126,7 @@ async def test_base_observer_timeout_is_logged_for_every_trigger(kind: str, capl
 
         assert any(
             "Observer 'recovering' process() failed" in record.message
-            and record.exc_info is not None
+            and record.exc_info
             and isinstance(record.exc_info[1], TimeoutError)
             for record in caplog.records
         )

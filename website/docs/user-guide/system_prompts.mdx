@@ -69,25 +69,21 @@ agent = Agent(
 
 ### On each conversation turn
 
-While dynamic prompt hooks are evaluated once per conversation, you might need to update the prompt dynamically on each turn. You can do this by mutating the `prompt` list within the `Context` directly between calls to `reply.ask()`.
+To change the instructions without losing the conversation history, update `#!python reply.context.prompt` before calling `#!python reply.ask()`. Here `#!python config` is your [model configuration](/docs/user-guide/quick-start#1-install-ag2).
 
 ```python linenums="1" hl_lines="5"
-# Initial conversation turn
-reply = await agent.ask("Hi, agent!")
+from ag2 import Agent
 
-# Change the prompt for the next turn
-reply.context.prompt = ["You are now a funny agent!"]
-await reply.ask("Tell me a joke")
+agent = Agent("assistant", config=config)
+reply = await agent.ask("Explain recursion.")
+reply.context.prompt = ["Use everyday analogies."]
+follow_up = await reply.ask("Give me an example.")
 ```
 
-You can also completely override the agent's default prompt for a specific run or turn by passing the `prompt` parameter directly to `ask()`:
+To override the agent's default instructions when starting a conversation, pass `#!python prompt=` directly to `#!python agent.ask()`:
 
-```python linenums="1" hl_lines="4"
-# Overrides the default prompt for this conversation
-reply = await agent.ask(
-    "Hi!",
-    prompt=["Temporary prompt for this run"]
-)
+```python linenums="1"
+reply = await agent.ask("Explain recursion.", prompt=["Use everyday analogies."])
 ```
 
 ## Plugins for one invocation
@@ -99,11 +95,11 @@ catalog and tool schemas:
 
 ```python linenums="1" hl_lines="8 11 15"
 from ag2 import Agent
-from ag2.config import OpenAICompletionsConfig
+from ag2.config import OpenAIResponsesConfig
 from ag2.tools.skills import LocalRuntime, SkillPlugin
 
 runtime = LocalRuntime("./skills")
-agent = Agent("assistant", prompt="You are a helpful assistant.", config=OpenAICompletionsConfig(model="gpt-5-mini"))
+agent = Agent("assistant", prompt="You are a helpful assistant.", config=OpenAIResponsesConfig(model="gpt-6-luna"))
 
 reply = await agent.ask("Help with my project", plugins=[SkillPlugin(runtime)])
 
@@ -141,23 +137,3 @@ Reusing a `SkillPlugin` preserves its snapshot.
 !!! note
     Cleanup of a default compares by identity: if code later assigns the identical object
     to the same key, the value is treated as the plugin's own and removed.
-
-## Prompt updates
-
-For continuous and event-driven prompt updates, you can mutate `context.prompt` dynamically from an event subscriber. This allows you to respond to specific events in the stream and adjust the agent's behavior on the fly during an ongoing conversation. See the [Stream](/docs/user-guide/advanced/stream) documentation for more details on this advanced feature.
-
-```python linenums="1" hl_lines="11"
-from ag2 import Agent, Context, MemoryStream
-from ag2.events import ModelRequest
-
-agent = Agent("assistant", prompt="You are a helpful assistant.")
-stream = MemoryStream()
-
-@stream.where(ModelRequest).subscribe()
-async def mutate_prompt(event: ModelRequest, context: Context) -> None:
-    # Update the prompt dynamically when a ModelRequest is triggered
-    if "joke" in event.content.lower():
-        context.prompt = ["You are now a comedian."]
-
-await agent.ask("Tell me a joke", stream=stream)
-```

@@ -7,6 +7,7 @@ import json
 import threading
 from typing import Any, Never
 
+import acp
 import pytest
 from acp import schema
 from acp.exceptions import RequestError
@@ -15,9 +16,20 @@ from ag2 import Agent, Context
 from ag2.acp import ACPAgent
 from ag2.acp.executor import META_VARIABLE, AgentExecutor, UpdateDeliveryError
 from ag2.acp.sessions import SessionStore
-from ag2.acp.testing import RecordingClient, connect, tool_call_text
-from ag2.acp.types import McpServer, SessionUpdate
-from ag2.events import ModelMessageChunk, ModelRequest, TextInput, ToolCallEvent
+from ag2.acp.testing import RecordingClient, connect, duplex_acp_config, tool_call_text
+from ag2.acp.types import ContentBlock, McpServer, SessionUpdate
+from ag2.events import (
+    ChildEvent,
+    ModelMessage,
+    ModelMessageChunk,
+    ModelRequest,
+    ModelResponse,
+    TextInput,
+    ToolCallEvent,
+    ToolCallsEvent,
+    Usage,
+    UsageEvent,
+)
 from ag2.testing import TestConfig, TrackingConfig, Turn
 
 
@@ -223,6 +235,65 @@ class TestPromptTurn:
                     await conn.prompt(
                         session_id=session.session_id, prompt=[schema.TextContentBlock(type="text", text="go")]
                     )
+
+
+@pytest.mark.asyncio
+class TestTokenUsage:
+    async def test_only_the_connection_that_opted_in_receives_live_usage(self) -> None:
+        agent = _agent(
+            UsageEvent(Usage(total_tokens=5), kind="compaction", model="summary"),
+            ModelResponse(ModelMessage("done"), usage=Usage(prompt_tokens=3, completion_tokens=2), model="answer"),
+        )
+        server = ACPAgent(agent)
+        caps = schema.ClientCapabilities(
+            session=schema.ClientSessionCapabilities(token_usage=schema.TokenUsageCapabilities())
+        )
+        prompt: list[ContentBlock] = [schema.TextContentBlock(type="text", text="hi")]
+        async with connect(server, initialize=False) as (conn, recorder), connect(server) as (other, silent):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION, client_capabilities=caps)
+            sid = (await conn.new_session(cwd="/tmp")).session_id
+            other_sid = (await other.new_session(cwd="/tmp")).session_id
+            await other.prompt(session_id=other_sid, prompt=prompt)
+            await conn.prompt(session_id=sid, prompt=prompt)
+            await conn.load_session(session_id=sid, cwd="/tmp")
+
+        assert silent.agent_texts_for(other_sid) == ["done"]
+        assert not any(isinstance(u, schema.SessionUpdateTokenUsage) for u in silent.updates_for(other_sid))
+        # Equal totals from distinct calls count separately. Loading history must not bill them again.
+        assert [u for u in recorder.updates_for(sid) if isinstance(u, schema.SessionUpdateTokenUsage)] == [
+            schema.SessionUpdateTokenUsage(model="summary", usage=schema.Usage(total_tokens=5)),
+            schema.SessionUpdateTokenUsage(
+                model="answer", usage=schema.Usage(input_tokens=3, output_tokens=2, total_tokens=5)
+            ),
+        ]
+
+    async def test_two_observations_of_one_source_count_once(self) -> None:
+        source = UsageEvent(Usage(total_tokens=7), model="worker")
+        observation = ChildEvent(
+            inner=source, task_id="child", path=("child",), agent_name="worker", origin_event_id=source.event_id
+        )
+        server = ACPAgent(_agent(observation, observation, "done"))
+        async with duplex_acp_config(server.bind) as cfg:
+            reply = await Agent("caller", config=cfg).ask("go")
+
+        assert reply.response.usage == Usage(total_tokens=7)
+
+    async def test_ag2_client_receives_each_model_call_including_delegation_once(self) -> None:
+        worker = Agent("worker", config=TestConfig(ModelResponse(ModelMessage("ok"), usage=Usage(total_tokens=7))))
+        call = ToolCallEvent(name="task_worker", arguments='{"objective":"work"}')
+        parent = Agent(
+            "parent",
+            tools=[worker.as_tool(description="Do the work")],
+            config=TestConfig(
+                ModelResponse(tool_calls=ToolCallsEvent([call]), usage=Usage(total_tokens=3)),
+                ModelResponse(ModelMessage("done"), usage=Usage(total_tokens=5)),
+            ),
+        )
+        async with duplex_acp_config(ACPAgent(parent).bind) as cfg:
+            reply = await Agent("caller", config=cfg).ask("go")
+
+        assert reply.body == "done"
+        assert reply.response.usage == Usage(total_tokens=15)
 
 
 @pytest.mark.asyncio

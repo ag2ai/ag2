@@ -2,9 +2,7 @@
 title: Observers
 ---
 
-Observers let you attach lightweight, read-only event listeners directly to an Agent. Under the hood, each observer is a regular [Stream subscriber](/docs/user-guide/advanced/stream) — but you register it on the Agent instead of managing the stream yourself.
-
-Use observers when you want to monitor agent behavior (logging, metrics, debugging) without writing a full [Middleware](/docs/user-guide/middleware) class.
+An observer is a [stream subscriber](/docs/user-guide/advanced/stream) that you register directly on an Agent. By default, observers read events without changing them, so you can log responses or collect metrics without writing [middleware](/docs/user-guide/middleware).
 
 ## Creating an Observer
 
@@ -132,20 +130,31 @@ async def track(event: ModelResponse, ctx: Context) -> None:
 
 ## Advanced Options
 
-Since observers are stream subscribers, they support the same `interrupt` and `sync_to_thread` parameters as `#!python stream.subscribe()`:
+An observer with `#!python interrupt=True` can change an event before regular observers see it. Here, `#!python log_response` prints `#!python "HELLO"` even though you register it first.
 
-```python linenums="1" hl_lines="2 7"
-# Async observer — disable sync_to_thread since it's already async
+```python linenums="1" hl_lines="11 13-14 17"
+import asyncio
+
+from ag2 import Agent, observer
+from ag2.events import ModelMessage, ModelResponse
+from ag2.testing import TestConfig
+
 @observer(ModelResponse, sync_to_thread=False)
-async def async_tracker(event: ModelResponse) -> None:
-    await metrics.record(event)
+async def log_response(event: ModelResponse) -> None:
+    print(event.content)
 
-# Interrupter — processes before regular subscribers and can modify events
 @observer(ModelResponse, interrupt=True)
 def intercept(event: ModelResponse) -> ModelResponse:
-    event.content = event.content.upper()
+    if isinstance(event.message, ModelMessage):
+        event.message.content = event.message.content.upper()
     return event
+
+agent = Agent("assistant", config=TestConfig("hello"), observers=[log_response, intercept])
+reply = asyncio.run(agent.ask("Say hello"))
+assert reply.body == "HELLO"
 ```
+
+`#!python ModelResponse.content` is read-only, so the example edits the text on `#!python ModelMessage` and leaves other responses unchanged.
 
 ## Callback timeouts
 

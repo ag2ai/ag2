@@ -283,6 +283,32 @@ async with agent.run("Add a healthcheck endpoint") as run:
 | available commands | `ACPAvailableCommands` |
 | question for the user | `ACPElicitation` (see [Questions the agent asks you](#questions-the-agent-asks-you-elicitation)) |
 
+`#!python reply.response.usage` sums `token_usage` updates for the active session
+from the start of the SDK's `prompt()` call until the prompt response arrives.
+AG2 ignores cumulative session totals and updates received between calls.
+If a turn times out while the SDK is still delivering chunks after the response,
+AG2 keeps the reported counts. A hard stop without a response leaves usage empty.
+
+AG2 records one model call per ACP prompt. Even if the remote agent uses several
+models, `#!python (await reply.usage()).by_model` attributes their combined usage
+to the session model, or omits it from that breakdown if the model is unknown.
+Use the total rather than this breakdown for token budgets.
+
+ACP token updates identify the session, not the prompt. If the agent also does
+background work, AG2 can't distinguish its token counts from the prompt's while
+the call is active. This includes time spent waiting to send an HTTP request.
+
+Cached tokens are already part of the input count. If an agent
+reports only a total for some calls, the input and output counts cover only
+what it reported. If only cache or reasoning counts are available, they give
+lower bounds for input or output.
+
+**Upgrading to ACP SDK 1.2:** AG2 no longer reads `usage` from the prompt
+response. If the agent sends no `token_usage` updates, `#!python reply.response.usage`
+is empty. For Claude Code or Codex, update the ACP adapter with the `npm install`
+command at the top of this page to get token counts. Local agents also inherit
+the parent process's standard error stream by default in SDK 1.2.
+
 ## Your tools inside the CLI agent
 
 If the AG2 agent has tools, they are automatically served to the CLI agent

@@ -525,10 +525,8 @@ class TestContinuations:
                 )
             ],
         }
-        if entry == "run":
-            two = asyncio.create_task(drive_run(reply.run("two", **options)))
-        else:
-            two = asyncio.create_task(reply.ask("two", **options))
+        continuation = drive_run(reply.run("two", **options)) if entry == "run" else reply.ask("two", **options)
+        two = asyncio.create_task(continuation)
         await asyncio.sleep(0)
         assert reply.context.prompt == ["base", "plugin-one"]
         assert reply.context.variables == {"label": "one"}

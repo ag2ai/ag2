@@ -9,6 +9,7 @@ from typing import Annotated, Any, Literal, TypeAlias
 from exa_py import AsyncExa
 from exa_py.api import AnswerResponse
 from pydantic import Field
+from typing_extensions import deprecated
 
 from ag2.annotations import Context, Variable
 from ag2.events import ToolResult
@@ -30,6 +31,10 @@ Category: TypeAlias = Literal[
 Livecrawl: TypeAlias = Literal["never", "fallback", "always", "preferred"]
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.exa.ExaSearchResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class ExaSearchResult:
     title: str
@@ -40,12 +45,20 @@ class ExaSearchResult:
     text: str | None = None
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.exa.ExaSearchResponse once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class ExaSearchResponse:
     query: str
     results: list[ExaSearchResult] = field(default_factory=list)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.exa.ExaContentResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class ExaContentResult:
     url: str
@@ -55,6 +68,10 @@ class ExaContentResult:
     published_date: str | None = None
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.exa.ExaAnswerCitation once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class ExaAnswerCitation:
     url: str
@@ -62,12 +79,20 @@ class ExaAnswerCitation:
     text: str
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.exa.ExaAnswerResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class ExaAnswerResult:
     answer: str
     citations: list[ExaAnswerCitation] = field(default_factory=list)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.ExaToolkit once available.",
+    category=None,
+)
 class ExaToolkit(Toolkit):
     """Toolkit that exposes the Exa neural search engine as four related tools
     sharing one HTTP client.

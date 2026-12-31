@@ -73,7 +73,9 @@ async def test_public_function_types_describe_a_registered_tool(context: Context
     assert isinstance(schema, ToolSchema)
     assert schema.type == "function"
     parameters: FunctionParameters = {"type": "object", "properties": {}}
-    assert schema.function == FunctionDefinition(name="greet", description="Say hello.", parameters=parameters)
+    assert schema.function == FunctionDefinition(
+        name="greet", description="Say hello.", parameters=parameters, output_schema={"type": "string"}
+    )
     assert list(await standalone.schemas(context)) == [schema]
 
 
