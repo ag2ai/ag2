@@ -49,7 +49,7 @@ See the [Built-in Tools page](/docs/user-guide/tools/builtin_tools#code-executio
 
 Choose **Monty** for short Python calculations, **Docker** for a local container, or **E2B**, **Tenki**, **Daytona** or **boxd** for hosted execution. You can also implement your own backend.
 
-Use [ag2-extension](/docs/user-guide/extensions/extensions) for Monty, Tenki, E2B and boxd. The Docker and Daytona examples use [deprecated imports](/docs/user-guide/extensions/extensions#migrate-existing-imports) until those backends are available in the standalone package.
+Use [ag2-extension](/docs/user-guide/extensions/extensions) for Monty, Tenki, E2B, Daytona and boxd. The Docker example uses [deprecated imports](/docs/user-guide/extensions/extensions#migrate-existing-imports) until that backend is available in the standalone package.
 
 <Tabs>
   <Tab title="Monty">
@@ -132,29 +132,28 @@ async with env:
   </Tab>
 
   <Tab title="Daytona">
-[Daytona](https://www.daytona.io/){.external-link target="_blank"} is a hosted sandbox service. Strongest isolation; pay per use.
+[Daytona](https://www.daytona.com/){.external-link target="_blank"} is a hosted sandbox service. Strongest isolation; pay per use.
 
-```bash
-pip install "ag2[anthropic]<1.6.0" "daytona>=0.171.0,<1"
-```
+[Install the Daytona extension and set your API key](/docs/user-guide/extensions/daytona#installation).
 
 ```python linenums="1"
 from ag2 import Agent
 from ag2.config import AnthropicConfig
 from ag2.tools import SandboxCodeTool
-from ag2.extensions.daytona import DaytonaEnvironment
+from ag2_extension.daytona import DaytonaEnvironment
 
-agent = Agent(
-    "analyst",
-    config=AnthropicConfig(model="claude-sonnet-5"),
-    tools=[SandboxCodeTool(DaytonaEnvironment())],
-)
-
-reply = await agent.ask("Compute the 50th Fibonacci number in Python.")
-print(await reply.content())
+env = DaytonaEnvironment()
+async with env:
+    agent = Agent(
+        "analyst",
+        config=AnthropicConfig(model="claude-sonnet-5"),
+        tools=[SandboxCodeTool(env)],
+    )
+    reply = await agent.ask("Compute the 50th Fibonacci number in Python.")
+    print(await reply.content())
 ```
 
-`DaytonaEnvironment` reads `DAYTONA_API_KEY`, `DAYTONA_API_URL`, and `DAYTONA_TARGET` from the environment by default. Out-of-the-box supported languages: `python`, `bash`, `javascript`, `typescript`.
+`DaytonaEnvironment` reads `DAYTONA_API_KEY` and `DAYTONA_TARGET` from the environment by default. The default image has `python` and `bash`. See the [Daytona Sandbox extension guide](/docs/user-guide/extensions/daytona) for images, other languages and the lifetime of a sandbox.
   </Tab>
 
   <Tab title="boxd">
@@ -245,8 +244,8 @@ Monty reuses workers, not interpreter sessions. For environments that reuse a co
 ```python linenums="1"
 from ag2 import Agent
 from ag2.config import AnthropicConfig
-from ag2.extensions.daytona import DaytonaEnvironment
 from ag2.tools import SandboxCodeTool
+from ag2_extension.daytona import DaytonaEnvironment
 
 async with DaytonaEnvironment(image="python:3.12") as env:
     agent = Agent(
@@ -262,11 +261,11 @@ The same pattern works with `E2BEnvironment`, `TenkiEnvironment`, `BoxdEnvironme
 
 ### Credentials and runtime config
 
-`DaytonaEnvironment` accepts [`Variable`](/docs/user-guide/context/variables) markers for `api_key`, `api_url`, `target`, `image`, `snapshot`, and `env_vars`. `TenkiEnvironment` accepts them for `api_key`, `api_url`, `workspace_id`, `image`, and `env_vars`. `E2BEnvironment` accepts them for `api_key`, `template`, and `env_vars`. `BoxdEnvironment` accepts them for `api_key`, `base_url`, `region`, `name`, `image`, `env_vars`, and `labels`. `DockerEnvironment` accepts them for `image`, `env_vars`, and `network_mode`. Variables resolve from `context.variables` on the first `run_code` call — useful for multi-tenant setups:
+`DaytonaEnvironment` accepts [`Variable`](/docs/user-guide/context/variables) markers for `api_key`, `target`, `image`, `snapshot`, and `env_vars`. `TenkiEnvironment` accepts them for `api_key`, `api_url`, `workspace_id`, `image`, and `env_vars`. `E2BEnvironment` accepts them for `api_key`, `template`, and `env_vars`. `BoxdEnvironment` accepts them for `api_key`, `base_url`, `region`, `name`, `image`, `env_vars`, and `labels`. `DockerEnvironment` accepts them for `image`, `env_vars`, and `network_mode`. Variables resolve from `context.variables` on the first `run_code` call — useful for multi-tenant setups:
 
 ```python linenums="1"
 from ag2 import Variable
-from ag2.extensions.daytona import DaytonaEnvironment
+from ag2_extension.daytona import DaytonaEnvironment
 
 env = DaytonaEnvironment(
     api_key=Variable("daytona_key"),  # resolved from ctx.variables["daytona_key"]

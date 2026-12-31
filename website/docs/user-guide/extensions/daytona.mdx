@@ -1,0 +1,129 @@
+---
+title: Daytona Sandbox Integration
+sidebarTitle: Daytona Sandbox
+---
+
+The `ag2_extension.daytona` module runs AG2 shell and code tools in [Daytona](https://www.daytona.com/){.external-link target="_blank"} cloud sandboxes. One environment keeps its files across tool calls and deletes its sandbox when you close it. The sandboxes run on Daytona v2. If you use `ag2.extensions.daytona`, see [Move from Daytona v0](#move-from-daytona-v0).
+
+## Installation
+
+Install [ag2-extension](/docs/user-guide/extensions/extensions) with the `daytona` extra and the Anthropic provider used below:
+
+```bash
+pip install "ag2-extension[daytona]" "ag2[anthropic]"
+```
+
+Create an API key in the [Daytona dashboard](https://app.daytona.com/dashboard/keys){.external-link target="_blank"} and export it:
+
+```bash
+export DAYTONA_API_KEY="your-daytona-api-key"
+```
+
+## Use Daytona with an agent
+
+Use the environment as an async context manager. Every shell and code call inside the scope runs in the same sandbox, and the sandbox is deleted when the scope exits.
+
+```python linenums="1"
+import asyncio
+
+from ag2 import Agent
+from ag2.config import AnthropicConfig
+from ag2.tools import SandboxCodeTool, SandboxShellTool
+from ag2_extension.daytona import DaytonaEnvironment
+
+async def main() -> None:
+    env = DaytonaEnvironment()
+    async with env:
+        agent = Agent(
+            "developer",
+            config=AnthropicConfig(model="claude-sonnet-5"),
+            tools=[SandboxShellTool(env), SandboxCodeTool(env)],
+        )
+        reply = await agent.ask("Write hello.txt, then read it with Python.")
+        print(await reply.content())
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+## Configure the sandbox
+
+```python linenums="1"
+from ag2_extension.daytona import DaytonaEnvironment, DaytonaResources
+
+env = DaytonaEnvironment(
+    image="python:3.12",
+    target="eu",
+    env_vars={"APP_ENV": "sandbox"},
+    resources=DaytonaResources(cpu=2, memory=4),
+    timeout=120,
+    lifetime=3600,
+)
+```
+
+| Parameter | Default | Purpose |
+| :--- | :--- | :--- |
+| `api_key` | `DAYTONA_API_KEY` | API authentication |
+| `target` | `DAYTONA_TARGET` or your project's region | [Region](https://www.daytona.com/docs/regions){.external-link target="_blank"} of the sandbox, such as `us` or `eu` |
+| `image` | Daytona's default image | Registry reference to import, or a `daytona.v2.ImageBuilder` to build |
+| `snapshot` | `None` | Name or ID of an image in your Daytona project; use either this or `image` |
+| `env_vars` | `{}` | Environment variables set in the sandbox |
+| `resources` | Daytona default | vCPUs, and memory and disk in GiB |
+| `timeout` | `60` seconds | Per-command timeout; a command that runs longer is killed and returns its output so far with exit code `124` |
+| `create_timeout` | `300` seconds | Time a new sandbox has to start, including its image and the wait for free capacity |
+| `lifetime` | `86400` seconds | Time after which Daytona deletes the sandbox; see [Lifecycle](#lifecycle) |
+| `workdir` | `/workspace` | Directory for uploaded files; commands start in the image's own working directory |
+
+`api_key`, `target`, `image`, `snapshot` and `env_vars` accept [`Variable`](/docs/user-guide/context/variables) values for per-request resolution, for example per-tenant credentials. Sandboxes are cached by their resolved values, so calls that resolve to the same values share one sandbox.
+
+### Add packages
+
+Daytona imports or builds an `image` once and then reuses it, so only the first sandbox waits for it.
+
+```python linenums="1"
+from ag2_extension.daytona import DaytonaEnvironment
+from daytona.v2 import ImageBuilder
+
+env = DaytonaEnvironment(image=ImageBuilder.debian_slim("3.12").pip_install("pandas"))
+```
+
+### Run JavaScript and TypeScript
+
+The default image has Python and Bash. For other languages, use an image that has them. Node.js 22 also runs TypeScript files:
+
+```python linenums="1"
+from ag2.tools import SandboxCodeTool
+from ag2.tools.sandbox import LanguageRunner
+from ag2_extension.daytona import DaytonaEnvironment
+
+code = SandboxCodeTool(
+    DaytonaEnvironment(image="node:22"),
+    languages=("javascript", "typescript"),
+    runners={"typescript": LanguageRunner(file_extension="ts", file_runner_argv=("node",))},
+)
+```
+
+## Lifecycle
+
+Close the environment with `async with` or `await env.aclose()`. Closing deletes the sandbox, and calling `aclose()` again retries a delete that failed. An `atexit` fallback deletes sandboxes that are still open when the process exits.
+
+Daytona itself deletes a sandbox when its `lifetime` ends, even one in use. The next call then reports that the sandbox and its files are gone, and the call after that starts a new one. Daytona allows at most one day, unless your organization or plan sets another maximum.
+
+When Daytona has no free capacity, a new sandbox waits for it. If the sandbox does not start within `create_timeout`, it is deleted and the tool call fails.
+
+## Move from Daytona v0
+
+The bundled `ag2.extensions.daytona` and `ag2-extension` 0.1.0 run sandboxes on Daytona v0. Your API key works on both versions, and the class names are the same. When you move, check these arguments of `DaytonaEnvironment`:
+
+| Argument | On Daytona v2 |
+| :--- | :--- |
+| `api_url` | Remove it. Daytona v2 runs only on Daytona Cloud, so a custom URL is an error. To keep using one, install `ag2-extension[daytona]==0.1.0`. |
+| `snapshot` | The [container snapshots you made on v0](https://www.daytona.com/docs/v0/upgrade-to-v2#snapshots){.external-link target="_blank"} are images in your Daytona project, so their names still work. Daytona's own v0 snapshots do not carry over. |
+| `image` | Replace a `daytona.Image` with a `daytona.v2.ImageBuilder`. |
+| `resources` | The units are the same, but it now also applies when you do not set `image`. |
+
+The home directory is `/root` instead of `/home/daytona`, and the default image no longer has Node.js. The v2 SDK does not read `.env` files, so set `DAYTONA_API_KEY` in the environment.
+
+## Testing
+
+The [Daytona tests](https://github.com/ag2ai/ag2-extension/tree/main/tests/daytona){.external-link target="_blank"} run the SDK against a local server, so they need no account. To try the integration on real sandboxes, you need a Daytona account and a `DAYTONA_API_KEY`.
