@@ -84,3 +84,36 @@ async def test_additional_properties_stripped_from_anyof_branches(context: Conte
             ]
         )
     ]
+
+
+@pytest.mark.asyncio
+async def test_parameter_named_additional_properties_is_preserved(context: Context) -> None:
+    tool = ClientTool({
+        "type": "function",
+        "function": {
+            "name": "configure",
+            "description": "Configure a schema.",
+            "parameters": {
+                "type": "object",
+                "properties": {"additionalProperties": {"type": "string"}},
+                "required": ["additionalProperties"],
+                "additionalProperties": False,
+            },
+        },
+        })
+            [schema] = await tool.schemas(context)
+            assert build_tools([schema]) == [
+                types.Tool(
+                    function_declarations=[
+                        types.FunctionDeclaration(
+                            name="configure",
+                            description="Configure a schema.",
+                            parameters_json_schema={
+                                "type": "object",
+                                "properties": {"additionalProperties": {"type": "string"}},
+                                "required": ["additionalProperties"],
+                            },
+                    )
+                ]
+            )
+        ]
