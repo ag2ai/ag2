@@ -73,7 +73,28 @@ def _strip_additional_properties(node: Any) -> Any:
     everywhere is safe.
     """
     if isinstance(node, dict):
-        return {k: _strip_additional_properties(v) for k, v in node.items() if k != "additionalProperties"}
+        result: dict[str, Any] = {}
+        for key, value in node.items():
+            if key == "additionalProperties":
+                continue
+            if key in {"default", "const", "enum", "examples"}:
+                # Literal instance values, not schemas: never rewrite them.
+                result[key] = value
+            elif key in {
+                "properties",
+                "patternProperties",
+                "$defs",
+                "definitions",
+                "dependentSchemas",
+                "dependentRequired",
+                "dependencies",
+            } and isinstance(value, dict):
+                # Keys here are user-defined names, not schema keywords: a
+                # parameter may legitimately be named "additionalProperties".
+                result[key] = {name: _strip_additional_properties(schema) for name, schema in value.items()}
+            else:
+                result[key] = _strip_additional_properties(value)
+        return result
     if isinstance(node, list):
         return [_strip_additional_properties(v) for v in node]
     return node
