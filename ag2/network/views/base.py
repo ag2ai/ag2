@@ -6,7 +6,7 @@
 
 Pure function. Called once per turn before the participant's LLM call.
 Translates ``Envelope``s into ``BaseEvent``s (``ModelRequest`` for
-inbound envelopes, ``ModelMessage`` for the participant's own past
+inbound envelopes, ``ModelResponse`` for the participant's own past
 turns) in chronological order. The current turn's ``ModelRequest`` is
 appended by the caller.
 

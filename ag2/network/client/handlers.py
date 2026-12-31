@@ -25,7 +25,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from ag2._telemetry_consts import TRACEPARENT_DEP_KEY
-from ag2.events import BaseEvent, Input, ModelMessage, ModelRequest, TextInput
+from ag2.events import BaseEvent, Input, ModelMessage, ModelRequest, ModelResponse, TextInput
 from ag2.stream import MemoryStream
 
 from ..adapters.base import ensure_parts
@@ -97,7 +97,7 @@ async def _render_current_input(
             parts = [part for part in event.parts if not isinstance(part, TextInput) or part.content]
             if parts:
                 return parts
-        if isinstance(event, ModelMessage) and event.content:
+        if isinstance(event, (ModelMessage, ModelResponse)) and event.content:
             return [TextInput(event.content)]
     return ensure_parts(adapter.extract_turn_input(envelope)) or None
 

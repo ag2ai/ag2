@@ -21,7 +21,7 @@ import pytest
 
 from ag2 import Agent
 from ag2.compact import CompactionSummary
-from ag2.events import ModelMessage, ModelRequest, TextInput
+from ag2.events import ModelMessage, ModelRequest, ModelResponse, TextInput
 from ag2.knowledge import DiskKnowledgeStore, MemoryKnowledgeStore
 from ag2.network import (
     EV_CHANNEL_INVITE,
@@ -240,7 +240,7 @@ async def test_windowed_summary_short_history_passes_through() -> None:
 
     assert projection == [
         ModelRequest([TextInput("hi")]),
-        ModelMessage("hello"),
+        ModelResponse(ModelMessage("hello")),
         ModelRequest([TextInput("how's it going")]),
     ]
 

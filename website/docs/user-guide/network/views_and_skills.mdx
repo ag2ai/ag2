@@ -86,7 +86,7 @@ Implement the protocol and give the view a unique `name`. For example, a view th
 
 ```python linenums="1"
 from typing import ClassVar
-from ag2.events import BaseEvent, ModelMessage, ModelRequest, TextInput
+from ag2.events import BaseEvent, ModelMessage, ModelRequest, ModelResponse, TextInput
 from ag2.network import (
     ChannelMetadata,
     EV_TEXT,
@@ -121,7 +121,7 @@ class FromOneOnly(ViewPolicy):
             if not parts:
                 continue
             if env.sender_id == participant_id:
-                out.extend(ModelMessage(part.content) for part in parts if isinstance(part, TextInput))
+                out.extend(ModelResponse(ModelMessage(part.content)) for part in parts if isinstance(part, TextInput))
             else:
                 # Use name_for to label so the LLM knows who said it.
                 label = name_for(env.sender_id)
@@ -141,7 +141,7 @@ class FromAliceConversation(ConversationAdapter):
 hub.register_adapter(FromAliceConversation())
 ```
 
-The `#!python BaseEvent` types you emit determine how the LLM sees the history: `#!python ModelRequest` for messages "from the user," `#!python ModelMessage` for messages "from the assistant," and so on. Look at `#!python ag2.events` for the full taxonomy.
+Use `#!python ModelRequest` for user turns and `#!python ModelResponse(ModelMessage(text))` for assistant turns. A bare `#!python ModelMessage` is skipped during history replay.
 
 ## CompactionSummary
 
