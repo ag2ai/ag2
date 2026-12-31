@@ -441,6 +441,42 @@ async def test_reply_ask_chain_records_every_response_and_its_tokens(tmp_path: P
 
 
 @pytest.mark.asyncio
+async def test_reply_ask_continuation_wrong_answer_scores_false(tmp_path: Path) -> None:
+    """Negative control: a wrong continuation fails a scorer the first turn passed."""
+
+    class TwoTurnWeather(Agent):
+        async def ask(self, *msg: SendableMessage | Input, **kwargs: Any) -> AgentReply[Any, str]:
+            reply: AgentReply[Any, str] = await super().ask(*msg, **kwargs)
+            return await reply.ask("Follow-up")
+
+    cassette = TestConfig(
+        ModelResponse(ModelMessage("final"), usage=Usage(prompt_tokens=100, completion_tokens=20)),
+        ModelResponse(ModelMessage("wrong"), usage=Usage(prompt_tokens=200, completion_tokens=30)),
+    )
+
+    @scorer
+    def final_answer_is_final(trace: Trace) -> bool:
+        answers = [response.content for response in trace.events_of(ModelResponse) if response.content]
+        return bool(answers) and answers[-1] == "final"
+
+    result = await run_agent(
+        Suite.from_list([{"task_id": "t1", "inputs": {"input": "Weather?"}}]),
+        agent=TwoTurnWeather("weather"),
+        scorers=[final_answer_is_final],
+        model_config={"t1": cassette},
+        store_dir=tmp_path,
+        concurrency=1,
+    )
+
+    [task_result] = result.tasks
+    assert task_result.trace.exception is None
+    answers = [response.content for response in task_result.trace.events_of(ModelResponse)]
+    assert answers == ["final", "wrong"]
+    assert task_result.feedback == (Feedback(key="final_answer_is_final", score=False),)
+    assert (task_result.trace.tokens.input, task_result.trace.tokens.output) == (300, 50)
+
+
+@pytest.mark.asyncio
 async def test_store_dir_is_optional(tmp_path: Path) -> None:
     """Omitting store_dir runs the eval without persisting a run JSON."""
     suite = Suite.from_list([{"task_id": "t1", "inputs": {"input": "?"}}])
