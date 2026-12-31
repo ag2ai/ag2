@@ -140,9 +140,10 @@ def compute_diff(current: RunResult, baseline: RunResult, *, strict: bool = True
         # Pair on tasks both sides scored. A None on one side must not shrink only
         # that side's denominator (raised scorer / judge with no verdict).
         bool_pairs = [
-            (b, c)
+            (base_bool, cur_bool)
             for t in comparable
-            if (b := _bool(base_fb[t].get(key))) is not None and (c := _bool(cur_fb[t].get(key))) is not None
+            if (base_bool := _bool(base_fb[t].get(key))) is not None
+            and (cur_bool := _bool(cur_fb[t].get(key))) is not None
         ]
         if bool_pairs:
             pass_rate_deltas[key] = (_rate([b for b, _ in bool_pairs]), _rate([c for _, c in bool_pairs]))
@@ -150,19 +151,24 @@ def compute_diff(current: RunResult, baseline: RunResult, *, strict: bool = True
         num_pairs = [
             (base_num, cur_num)
             for t in comparable
-            if (base_num := _num(base_fb[t].get(key))) is not None
-            and (cur_num := _num(cur_fb[t].get(key))) is not None
+            if (base_num := _num(base_fb[t].get(key))) is not None and (cur_num := _num(cur_fb[t].get(key))) is not None
         ]
         if num_pairs:
             mean_deltas[key] = (_mean([b for b, _ in num_pairs]), _mean([c for _, c in num_pairs]))
 
         for t in comparable:
-            b, c = base_fb[t].get(key), cur_fb[t].get(key)
-            if b is None or c is None or not isinstance(b.score, bool) or not isinstance(c.score, bool):
+            base_item: Feedback | None = base_fb[t].get(key)
+            cur_item: Feedback | None = cur_fb[t].get(key)
+            if (
+                base_item is None
+                or cur_item is None
+                or not isinstance(base_item.score, bool)
+                or not isinstance(cur_item.score, bool)
+            ):
                 continue
-            if b.score and not c.score:
+            if base_item.score and not cur_item.score:
                 flipped_to_fail.append((key, t))
-            elif not b.score and c.score:
+            elif not base_item.score and cur_item.score:
                 flipped_to_pass.append((key, t))
 
     return RunDiff(
