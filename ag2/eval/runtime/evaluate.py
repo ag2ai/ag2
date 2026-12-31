@@ -176,7 +176,7 @@ async def _grade(
         if isinstance(outcome, BaseException):
             reraise_if_not_exception(outcome)
             logger.error("eval ref failed: %s", getattr(ref, "task_id", ref), exc_info=outcome)
-            task_results.append(_error_task_result(ref, outcome))
+            task_results.append(_error_task_result(ref, outcome, tasks_by_id))
         else:
             task_results.append(outcome)
     duration_ms = int((time.perf_counter() - started_at) * 1000)
@@ -223,14 +223,20 @@ def _uncovered_tasks(suite: Suite | None, refs: list[TraceRef], on_missing_task:
     return missing
 
 
-def _error_task_result(ref: TraceRef, exc: BaseException) -> TaskResult:
+def _task_for_ref(ref: TraceRef, tasks_by_id: dict[str, Task]) -> Task:
+    if ref.task_id is not None and ref.task_id in tasks_by_id:
+        return tasks_by_id[ref.task_id]
+    return Task(task_id=ref.task_id or ref.trace_id, inputs={}, reference_outputs=None)
+
+
+def _error_task_result(ref: TraceRef, exc: BaseException, tasks_by_id: dict[str, Task]) -> TaskResult:
     """Build a failed :class:`TaskResult` when ``_evaluate_ref`` raises.
 
     The Trace carries the exception so :attr:`~ag2.eval.Aggregates.errors`
     is incremented correctly, and all other fields match what the success path
     would produce for the same ref.
     """
-    task = Task(task_id=ref.task_id or ref.trace_id, inputs={}, reference_outputs=None)
+    task = _task_for_ref(ref, tasks_by_id)
     trace = Trace(events=(), exception=exc, duration_ms=0)
     return TaskResult(task=task, trace=trace, feedback=(), budget_violation=False, trace_ref=ref)
 
@@ -247,9 +253,7 @@ async def _evaluate_ref(
 ) -> TaskResult:
     async with semaphore:
         trace = await source.load(ref)
-        task = tasks_by_id.get(ref.task_id) if ref.task_id is not None else None
-        if task is None:
-            task = Task(task_id=ref.task_id or ref.trace_id, inputs={}, reference_outputs=None)
+        task = _task_for_ref(ref, tasks_by_id)
         return await _score(task, trace, ref, scorers=scorers, budgets=budgets, on_result=on_result)
 
 

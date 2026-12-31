@@ -194,7 +194,13 @@ async def test_evaluate_does_not_crash_whole_run_on_one_ref_failure(tmp_path) ->
         fail_trace_id="t1",
     )
     suite = Suite.from_list([
-        {"task_id": "task-1", "inputs": {"input": "capital of France?"}},
+        {
+            "task_id": "task-1",
+            "inputs": {"input": "capital of France?"},
+            "reference_outputs": {"answer": "Paris"},
+            "tags": ["geography"],
+            "metadata": {"locale": "en"},
+        },
         {"task_id": "task-2", "inputs": {"input": "capital of UK?"}},
     ])
 
@@ -205,9 +211,28 @@ async def test_evaluate_does_not_crash_whole_run_on_one_ref_failure(tmp_path) ->
     # The failed ref has its exception captured on the trace
     failed = next(tr for tr in result.tasks if tr.task.task_id == "task-1")
     assert isinstance(failed.trace.exception, RuntimeError)
+    assert failed.task == suite.tasks[0]
+    loaded = load_run(tmp_path / f"{result.run_id}.json")
+    assert loaded.tasks[0].task == suite.tasks[0]
+    assert loaded.tasks[0].trace_ref == TraceRef("t1", task_id="task-1")
     # The surviving ref scored correctly
     surviving = next(tr for tr in result.tasks if tr.task.task_id == "task-2")
     assert surviving.feedback == (Feedback(key="has_one_response", score=True),)
+
+
+@pytest.mark.asyncio()
+async def test_failed_trace_id_does_not_join_an_unrelated_task() -> None:
+    ref = TraceRef("t1")
+    source = _FailOnLoadSource([(ref, _trace("Paris"))], fail_trace_id="t1")
+    suite = Suite.from_list([{"task_id": "t1", "inputs": {"input": "unrelated"}}])
+
+    result = await evaluate_traces(source, scorers=[], suite=suite, store_dir=None, on_missing_task="ignore")
+
+    (failed,) = result.tasks
+    assert failed.task.task_id == ref.trace_id
+    assert failed.task.inputs == {}
+    assert failed.trace_ref == ref
+    assert result.aggregates.errors == 1
 
 
 @pytest.mark.asyncio()
