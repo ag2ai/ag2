@@ -298,9 +298,8 @@ class OpenAIResponsesClient(LLMClient):
                     if isinstance(item, ImageGenerationCall) and item.result:
                         files.extend(_generated_images(result_event))
 
-            elif isinstance(item, ResponseFunctionShellToolCallOutput):
-                if shell_result := shell_calls.close(item):
-                    await context.send(shell_result)
+            elif isinstance(item, ResponseFunctionShellToolCallOutput) and (shell_result := shell_calls.close(item)):
+                await context.send(shell_result)
 
         usage = normalize_responses_usage(response.usage) if response.usage else Usage()
 
@@ -411,9 +410,10 @@ class OpenAIResponsesClient(LLMClient):
                         if isinstance(event.item, ImageGenerationCall) and event.item.result:
                             files.extend(_generated_images(result_event))
 
-                elif isinstance(event.item, ResponseFunctionShellToolCallOutput):
-                    if shell_result := shell_calls.close(event.item):
-                        await context.send(shell_result)
+                elif isinstance(event.item, ResponseFunctionShellToolCallOutput) and (
+                    shell_result := shell_calls.close(event.item)
+                ):
+                    await context.send(shell_result)
 
             elif isinstance(event, ResponseFailedEvent):
                 await self._raise_failed_response(event.response, context, response_stream.response.request)
