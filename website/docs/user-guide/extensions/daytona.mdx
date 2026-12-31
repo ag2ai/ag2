@@ -19,6 +19,8 @@ Create an API key in the [Daytona dashboard](https://app.daytona.com/dashboard/k
 export DAYTONA_API_KEY="your-daytona-api-key"
 ```
 
+The key needs the `read:sandboxes`, `write:sandboxes` and `delete:sandboxes` permissions. To use the `image` parameter, it also needs `read:images` and `write:images`.
+
 ## Use Daytona with an agent
 
 Use the environment as an async context manager. Every shell and code call inside the scope runs in the same sandbox, and the sandbox is deleted when the scope exits.
@@ -78,7 +80,7 @@ env = DaytonaEnvironment(
 
 ### Add packages
 
-Daytona imports or builds an `image` once and then reuses it, so only the first sandbox waits for it.
+Daytona imports or builds an `image` for the first sandbox and then reuses it. It deletes an image that no sandbox has been created from for 7 days.
 
 ```python linenums="1"
 from ag2_extension.daytona import DaytonaEnvironment
