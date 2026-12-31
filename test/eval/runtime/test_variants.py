@@ -9,7 +9,7 @@ import pytest
 pytest.importorskip("opentelemetry.sdk")
 
 from ag2 import Agent
-from ag2.eval import Suite, Variants, run_variants, scorer
+from ag2.eval import Suite, Variants, load_run, run_variants, scorer
 from ag2.eval.scorers import final_answer_matches
 from ag2.testing import TestConfig
 
@@ -111,3 +111,26 @@ async def test_tie_shares_a_rank_and_has_no_unique_best(tmp_path) -> None:
 
     assert {row.rank for row in board.leaderboard("final_answer_matches")} == {1}  # both rank 1
     assert board.best("final_answer_matches") is None  # no unique winner
+
+
+@scorer
+def variant_name(outputs: dict[str, str]) -> str:
+    return outputs["body"]
+
+
+@pytest.mark.asyncio()
+async def test_variant_names_keep_distinct_saved_runs(tmp_path) -> None:
+    names = ["local/a", "local:a", "LOCAL_A", "local_a-2", "baseline"]
+    variants = Variants({name: _build(config=TestConfig(name)) for name in names})
+    suite = Suite.from_list([{"inputs": {"input": "identify yourself"}}])
+
+    board = await run_variants(suite, variants=variants, run_id="sweep", store_dir=tmp_path, scorers=[variant_name])
+
+    assert len({run.run_id.lower() for run in board.results.values()}) == len(names)
+    assert board.results["baseline"].run_id == "sweep-baseline"
+    assert board.results["local_a-2"].run_id == "sweep-local_a-2"
+    assert len(list(tmp_path.glob("*.json"))) == len(names)
+    for name, run in board.results.items():
+        saved = load_run(tmp_path / f"{run.run_id}.json")
+        assert saved.run_id == run.run_id
+        assert saved.tasks[0].feedback[0].value == name

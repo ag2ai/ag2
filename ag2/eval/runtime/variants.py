@@ -141,7 +141,8 @@ async def run_variants(
     Variants run sequentially; within each, tasks run up to ``concurrency`` in
     parallel (and ``repeats`` times each). When ``store_dir`` is set, every
     variant's run is persisted as its own schema-0.2 JSON under it
-    (``<run_id>-<variant>.json``); omit it to run without persisting.
+    (``<run_id>-<variant>.json``). If normalized variant names collide,
+    later variants receive a numeric suffix. Omit ``store_dir`` to run without persisting.
 
     Pass ``stream`` to observe the sweep: ``VariantStarted`` / ``VariantCompleted``
     wrap each variant, and that variant's own ``EvalStarted`` / ``TaskEvaluated``
@@ -156,6 +157,7 @@ async def run_variants(
     eval_ctx = ConversationContext(stream=stream) if stream is not None else None
 
     results: dict[str, RunResult] = {}
+    slugs = _variant_slugs(variants.agents)
     total = len(variants.agents)
     for index, (name, agent) in enumerate(variants.agents.items(), start=1):
         if eval_ctx is not None:
@@ -170,7 +172,7 @@ async def run_variants(
             store_dir=store_dir,
             repeats=repeats,
             concurrency=concurrency,
-            run_id=f"{base_run_id}-{_slug(name)}",
+            run_id=f"{base_run_id}-{slugs[name]}",
             label=label,
             stream=stream,
             variant=name,
@@ -191,6 +193,20 @@ async def run_variants(
     )
 
 
-def _slug(name: str) -> str:
-    """Filesystem-safe form of a variant name for the run-JSON filename."""
-    return re.sub(r"[^A-Za-z0-9._-]", "_", name)
+def _variant_slugs(names: Iterable[str]) -> dict[str, str]:
+    """Keep each variant's run ID distinct even on case-insensitive filesystems."""
+    slugs = {name: re.sub(r"[^A-Za-z0-9._-]", "_", name) for name in names}
+    # Reserve every original filename before allocating suffixes for collisions.
+    reserved = {slug.lower() for slug in slugs.values()}
+    next_suffix: dict[str, int] = {}
+    for name, slug in slugs.items():
+        key = slug.lower()
+        if key not in next_suffix:
+            next_suffix[key] = 2
+            continue
+        suffix = next_suffix[key]
+        while f"{key}-{suffix}" in reserved:
+            suffix += 1
+        slugs[name] = f"{slug}-{suffix}"
+        next_suffix[key] = suffix + 1
+    return slugs
