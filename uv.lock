@@ -327,11 +327,11 @@ requires-dist = [
     { name = "agent-client-protocol", marker = "extra == 'acp'", specifier = ">=1.2.0,<2" },
     { name = "aiobotocore", marker = "extra == 'bedrock'", specifier = ">=3.9.1,<4" },
     { name = "anthropic", marker = "extra == 'anthropic'", specifier = ">=2.17.0,<3" },
-    { name = "anyio", specifier = ">=4.0.0,<5.0.0" },
+    { name = "anyio", specifier = ">=4.1.0,<5.0.0" },
     { name = "dashscope", marker = "extra == 'dashscope'", specifier = ">=2.1.2,<3" },
     { name = "ddgs", marker = "extra == 'ddgs'", specifier = ">=9.0.0,<10" },
     { name = "elevenlabs", marker = "extra == 'elevenlabs'", specifier = ">=2.73.0,<3" },
-    { name = "fast-depends", extras = ["pydantic"], specifier = ">=3.0.8,<4.0.0" },
+    { name = "fast-depends", extras = ["pydantic"], specifier = ">=3.1.0,<4.0.0" },
     { name = "google-auth", marker = "extra == 'gemini'" },
     { name = "google-genai", marker = "extra == 'gemini'", specifier = ">=3.11,<4" },
     { name = "httpx", specifier = ">=0.28.1,<1" },
@@ -1896,15 +1896,15 @@ wheels = [
 
 [[package]]
 name = "fast-depends"
-version = "3.0.8"
+version = "3.1.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f8/6d/787a21ca8043a8fdb737cf28f645e94a46fc30b44a31de54573299156bad/fast_depends-3.0.8.tar.gz", hash = "sha256:896b16f79a512b6ea1df721b0aa1708a192a06f964be6597e01fcf5412559101", size = 18382, upload-time = "2026-03-02T19:54:28.649Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f9/b1/5418e295efc6293a27e59c912c1f31bc84cffa1f40f5ac1b9a8fd460506c/fast_depends-3.1.0.tar.gz", hash = "sha256:03475d5c485b1526b1d4384007b6729e2679256abb319365ef960ef17763c9af", size = 22290, upload-time = "2026-12-27T19:44:08.25Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1d/1d/e4843e4eeb65f51447b8c22d200d12d8f94f27c97e77bb7162515cc8d61f/fast_depends-3.0.8-py3-none-any.whl", hash = "sha256:4c52c8a3907bca46d43e70e4364d6d016872d9a3aae4bc0c1c85e72e0a6a21c7", size = 25507, upload-time = "2026-03-02T19:54:27.594Z" },
+    { url = "https://files.pythonhosted.org/packages/b4/9d/9de25e9b7ee9989d10070095075600bec0bfc396107d461d2ce7f1ec901f/fast_depends-3.1.0-py3-none-any.whl", hash = "sha256:4d506d78838713354feab9d7e385c89b21056850bfa3472d8901a4552e359545", size = 28182, upload-time = "2026-12-27T19:44:06.954Z" },
 ]
 
 [package.optional-dependencies]

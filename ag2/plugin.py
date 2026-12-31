@@ -26,7 +26,7 @@ from .observers import observer as observer_factory
 from .tools.executor import ToolExecutor
 from .tools.final import FunctionParameters, FunctionTool, tool
 from .tools.tool import Tool
-from .types import ClassInfo
+from .types import ClassInfo, Omittable, omit
 from .utils import CONTEXT_OPTION_NAME, build_model
 
 PromptHook: TypeAlias = Callable[..., str] | Callable[..., Awaitable[str]]
@@ -136,6 +136,7 @@ class PromptObserverMixin:
         name: str | None = None,
         description: str | None = None,
         schema: FunctionParameters | None = None,
+        output_schema: Omittable[dict[str, Any] | None] = omit,
         sync_to_thread: bool = True,
         validate_output: bool = False,
         timeout: float | None = None,
@@ -150,6 +151,7 @@ class PromptObserverMixin:
         name: str | None = None,
         description: str | None = None,
         schema: FunctionParameters | None = None,
+        output_schema: Omittable[dict[str, Any] | None] = omit,
         sync_to_thread: bool = True,
         validate_output: bool = False,
         timeout: float | None = None,
@@ -163,6 +165,7 @@ class PromptObserverMixin:
         name: str | None = None,
         description: str | None = None,
         schema: FunctionParameters | None = None,
+        output_schema: Omittable[dict[str, Any] | None] = omit,
         sync_to_thread: bool = True,
         validate_output: bool = False,
         timeout: float | None = None,
@@ -174,6 +177,7 @@ class PromptObserverMixin:
                 name=name,
                 description=description,
                 schema=schema,
+                output_schema=output_schema,
                 sync_to_thread=sync_to_thread,
                 validate_output=validate_output,
                 timeout=timeout,

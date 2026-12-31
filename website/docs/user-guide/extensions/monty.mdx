@@ -7,10 +7,10 @@ Monty runs Python calculations in a local worker process without a cloud account
 
 ## Installation
 
-Install [ag2-extension](/docs/user-guide/extensions/extensions) with the `monty` extra for the Monty runtime:
+Install [ag2-extension](/docs/user-guide/extensions/extensions) with the `monty` extra. Using `#!python CodeModeTool` or sharing state across calls in one agent turn requires AG2 1.4.5 or later:
 
 ```bash
-pip install "ag2-extension[monty]"
+pip install "ag2>=1.4.5,<2" "ag2-extension[monty]"
 ```
 
 Import `MontyEnvironment` and `MontyMount` from `ag2_extension.monty`. The bundled version lacks callback support. The old `ag2[monty]` extra was removed in 1.4.4.
@@ -26,9 +26,9 @@ Import `MontyEnvironment` and `MontyMount` from `ag2_extension.monty`. The bundl
 Suppose a program needs a customer's order total. It can look up the customer, pass the ID to a second function and return just the sum. Monty gives that program a fresh `tools` module containing only the functions the host declares for this run.
 
 !!! note "Using Code Mode with an agent"
-    Adding a function to `Agent(tools=...)` does not expose it to `SandboxCodeTool`. In AG2 builds that include `CodeModeTool`, pass the functions to `CodeModeTool(env, tools=[...])` to run them through AG2 middleware and approvals. See the [agent example](https://github.com/ag2ai/ag2/blob/a1027a7c8d0cc33748399536e945e58c7e2d07d2/website/docs/user-guide/tools/code_execution.mdx#call-host-functions-from-python){.external-link target="_blank"}. AG2 1.4.4 does not include `CodeModeTool`.
+    Pass the functions to `#!python CodeModeTool(env, tools=[...])` to run them through AG2 middleware and approvals. Registering them on the agent alone does not make them available to Python. See [Call host functions from Python](/docs/user-guide/tools/code_execution#call-host-functions-from-python) for a complete agent example.
 
-You can try the Monty side of Code Mode on AG2 1.4.4 without a model or API key. The interpreter session implements `CallbackSandbox.run_code_with_callbacks`. Here you supply the callback yourself, so your code must check the arguments and decide which requests to allow. AG2 tool middleware and approvals do not run in this example.
+To handle requests yourself without an agent, call `#!python run_code_with_callbacks` on the interpreter session. Your callback must check the arguments and decide which requests to allow. AG2 tool middleware and approvals do not run in this example.
 
 ```python linenums="1"
 import asyncio
@@ -69,7 +69,7 @@ asyncio.run(main())
 
 ## Share state within an agent turn
 
-For multi-step calculations with `SandboxCodeTool`, use `MontyEnvironment(scope="turn")` on an AG2 version with [turn state support](https://github.com/ag2ai/ag2/pull/3884){.external-link target="_blank"}. AG2 1.4.4 does not support turn scope.
+In AG2 1.4.5 or later, pass `#!python MontyEnvironment(scope="turn")` to `#!python SandboxCodeTool` to keep Python state between calculations in the same agent turn.
 
 If the agent runs `x = 40` and then `x + 2` in separate `run_code` calls during one `agent.ask()`, the second call returns `42`. Variables, functions and imports survive successful steps. A new `ask()` starts clean, even on the same stream. Concurrent turns are isolated. Calls to the same environment within a turn run one at a time. Request dependent steps in separate model responses rather than relying on the order of parallel calls.
 

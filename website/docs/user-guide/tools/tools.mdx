@@ -6,7 +6,7 @@ title: Agent Tools
 
 Tools allow agents to interact with the outside world. By providing tools, you enable your agents to perform actions such as executing code, fetching data from APIs, querying databases, or performing complex calculations.
 
-Under the hood, a tool is a standard Python function accompanied by a schema that describes its purpose, inputs, and outputs to the underlying Large Language Model (LLM).
+A function tool pairs a Python function with a schema that tells the model what the tool does and which arguments it accepts.
 
 ## Creating Agent Tools
 
@@ -65,7 +65,30 @@ agent = Agent(name="CalculatorBot")
 def multiply(a: int, b: int) -> int:
     """Multiplies two integers and returns the result."""
     return a * b
+
+assert multiply.schema.function.output_schema == {"type": "integer"}
 ```
+
+### Inspecting tool results before a call
+
+Read `#!python schema.function.output_schema` to see the JSON Schema for a tool's return value without running it. For example, FastDepends infers an integer from the return annotation on `multiply` above.
+
+The schema is `None` if the function has no return annotation or the serializer cannot describe it. AG2 also skips inference for `Input`, its subclasses and `ToolResult`. For a tool returning `DataInput`, you can describe the data inside the wrapper yourself.
+
+```python linenums="1"
+from ag2 import Agent, DataInput, tool
+
+@tool(output_schema={"type": "integer", "minimum": 0})
+def count_items(items: list[str]) -> DataInput:
+    """Count the items in a list."""
+    return DataInput(len(items))
+
+agent = Agent(name="Inventory", tools=[count_items])
+```
+
+On `@tool`, `@agent.tool` and `@toolkit.tool`, any dictionary overrides inference. An empty schema (`{}`) allows any value. Pass `output_schema=None` to leave the schema unspecified.
+
+The schema is local metadata. AG2 leaves provider requests and returned values unchanged. To validate results against the Python return annotation, set `validate_output=True` on `@tool` or `@agent.tool`. This works even with `output_schema=None`.
 
 ### Tool middleware
 

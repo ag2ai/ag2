@@ -10,6 +10,7 @@ from pydantic import Field, StringConstraints, ValidationError
 from ag2 import Agent, Inject, tool
 from ag2.events import ToolCallEvent, ToolErrorEvent, ToolResultEvent, ToolResultsEvent
 from ag2.testing import TestConfig, TrackingConfig
+from ag2.tools.types import FunctionToolSchema
 
 
 @pytest.mark.asyncio
@@ -29,7 +30,10 @@ async def test_sync_output_validation_is_opt_in(validate_output: bool | None) ->
 
     await agent.ask("Count both")
 
-    _, follow_up = config.calls
+    initial, follow_up = config.calls
+    [schema] = initial.tools
+    assert isinstance(schema, FunctionToolSchema)
+    assert schema.function.output_schema is not None
     batch = follow_up.messages[-1]
     assert isinstance(batch, ToolResultsEvent)
     first, second = batch.results
@@ -50,13 +54,16 @@ async def test_agent_tool_validates_async_results_after_argument_conversion_and_
     config = TrackingConfig(TestConfig([valid, invalid], "done", raise_tool_errors=False))
     agent = Agent("test", config=config, dependencies={"counts": [42, -1]})
 
-    @agent.tool(validate_output=True)
+    @agent.tool(validate_output=True, output_schema=None)
     async def lookup(index: int, counts: Annotated[list[int], Inject()]) -> Annotated[int, Field(ge=0)]:
         return counts[index]
 
     await agent.ask("Look up both counts")
 
-    _, follow_up = config.calls
+    initial, follow_up = config.calls
+    [schema] = initial.tools
+    assert isinstance(schema, FunctionToolSchema)
+    assert schema.function.output_schema is None
     batch = follow_up.messages[-1]
     assert isinstance(batch, ToolResultsEvent)
     first, second = batch.results

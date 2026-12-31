@@ -9,8 +9,9 @@ from dataclasses import dataclass, field
 
 from ag2.annotations import Context
 
-from .builtin.tool_search import ToolSearchTool
-from .final import FunctionToolSchema, Toolkit
+from .builtin.tool_search import ToolSearchTool, ToolSearchToolSchema
+from .code.mode import CodeModeTool
+from .final import FunctionTool, FunctionToolSchema, Toolkit
 from .schemas import ToolSchema
 from .tool import Tool
 
@@ -64,10 +65,16 @@ async def resolve_tools(tools: Iterable[Tool], context: Context) -> ResolvedTool
 
     selected, targets = _select(leaves)
     keep = iter(selected)
-    resolved = [pruned for tool in declared if (pruned := _prune(tool, keep)) is not None]
+    resolved = [pruned for tool in declared if (pruned := _prune(tool, keep, targets)) is not None]
 
     schemas = [schema for tool in resolved for schema in await tool.schemas(context)]
-    known_tools = {s.function.name if isinstance(s, FunctionToolSchema) else s.type for s in schemas}
+    # Tool search is a provider signal, not a local subscriber for an
+    # ordinary function call named "tool_search".
+    known_tools = {
+        s.function.name if isinstance(s, FunctionToolSchema) else s.type
+        for s in schemas
+        if not isinstance(s, ToolSearchToolSchema)
+    }
     return ResolvedTools(resolved, schemas, known_tools, targets)
 
 
@@ -97,16 +104,51 @@ async def _collect_leaves(
     return tool
 
 
+def _with_catalogs(leaves: list[_Leaf]) -> Iterable[_Leaf]:
+    """Include program methods in precedence, without creating direct registrations.
+
+    An overridden executor must not shadow other tools through its unused catalog.
+    CodeModeTool is local, so only a later local declaration can displace it.
+    """
+    if not any(isinstance(leaf.tool, CodeModeTool) for leaf in leaves):
+        return leaves
+    # Share a leaf across catalogs, preferring the direct registration when
+    # present so the winning implementation keeps both call paths.
+    members = {
+        (leaf.tool.name, leaf.tool._registration_key): leaf for leaf in leaves if isinstance(leaf.tool, FunctionTool)
+    }
+    claimed: set[str] = set()
+    expanded: list[_Leaf] = []
+    for leaf in reversed(leaves):
+        if isinstance(leaf.tool, CodeModeTool) and leaf.tool.name not in claimed:
+            for name, function in reversed(leaf.tool._functions.items()):
+                key = (name, function._registration_key)
+                if key not in members:
+                    source = f"{leaf.source} > {type(function).__name__}({name!r})"
+                    members[key] = _Leaf(function, [(name, True)], source, (function._registration_key,))
+                expanded.append(members[key])
+                if function.declared_in_code:
+                    claimed.add(name)
+        expanded.append(leaf)
+        if leaf.tool.declared_in_code:
+            claimed.update(name for name, _ in leaf.keys)
+    return reversed(expanded)
+
+
 def _select(leaves: list[_Leaf]) -> tuple[list[bool], dict[str, tuple[object, ...]]]:
     """Whether each leaf, in order, keeps its place in the turn."""
     owners: dict[str, list[tuple[_Leaf, bool]]] = {}
     kept: list[_Leaf] = []
-    for leaf in leaves:
+    for leaf in _with_catalogs(leaves):
         rivals: list[_Leaf] = []
         for name, is_function in leaf.keys:
             for rival, rival_is_function in owners.get(name, ()):
                 if (is_function or rival_is_function) and rival not in rivals:
                     rivals.append(rival)
+
+        # A second path to the current winner is not an override.
+        if leaf in rivals:
+            continue
 
         # A tool declared in code wins over every rival; a tool a remote peer
         # provides loses to any rival already in place.
@@ -151,15 +193,17 @@ def _report(winner: _Leaf, loser: _Leaf) -> None:
         )
 
 
-def _prune(tool: Tool, keep: Iterator[bool]) -> Tool | None:
+def _prune(tool: Tool, keep: Iterator[bool], targets: dict[str, tuple[object, ...]]) -> Tool | None:
     """``tool`` without the members dropped by :func:`_select`; ``None`` if it is dropped itself.
 
     Walks members in the order :func:`_collect_leaves` did, consuming one flag per leaf.
     """
     if not isinstance(tool, Toolkit | ToolSearchTool):
-        return tool if next(keep) else None
+        if not next(keep):
+            return None
+        return tool._for_turn(targets) if isinstance(tool, CodeModeTool) else tool
 
-    members = {name: _prune(child, keep) for name, child in tool._tools.items()}
+    members = {name: _prune(child, keep, targets) for name, child in tool._tools.items()}
     if all(member is child for member, child in zip(members.values(), tool.tools, strict=True)):
         return tool
 

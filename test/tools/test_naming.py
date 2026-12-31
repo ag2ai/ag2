@@ -19,6 +19,7 @@ class TestDefaultSchema:
         "function": {
             "description": "Tool description.",
             "name": "my_tool",
+            "output_schema": {"type": "string"},
             "parameters": {
                 "properties": {
                     "a": {"title": "A", "type": "string"},
@@ -126,6 +127,7 @@ def test_empty_args() -> None:
         "function": {
             "description": "Tool description.",
             "name": "my_tool",
+            "output_schema": {"type": "string"},
             "parameters": {"type": "object", "properties": {}},
         },
         "type": "function",
@@ -143,6 +145,7 @@ def test_explicit_schema_is_preserved() -> None:
         "function": {
             "description": "Tool description.",
             "name": "my_tool",
+            "output_schema": {"type": "string"},
             "parameters": {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]},
         },
         "type": "function",
@@ -162,6 +165,7 @@ def test_create_dynamic_options() -> None:
         "function": {
             "description": "Tool description.",
             "name": "my_tool",
+            "output_schema": {"type": "string"},
             "parameters": {
                 "properties": {
                     "a": {
