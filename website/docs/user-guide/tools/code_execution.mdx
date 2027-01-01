@@ -153,7 +153,7 @@ async with env:
     print(await reply.content())
 ```
 
-`DaytonaEnvironment` reads `DAYTONA_API_KEY` and `DAYTONA_TARGET` from the environment by default. The default image has `python` and `bash`. See the [Daytona Sandbox extension guide](/docs/user-guide/extensions/daytona) for images, other languages and the lifetime of a sandbox.
+`DaytonaEnvironment` reads `DAYTONA_API_KEY`, `DAYTONA_API_URL`, and `DAYTONA_TARGET` from the environment by default. The default image on Daytona Cloud has `python` and `bash`. See the [Daytona Sandbox extension guide](/docs/user-guide/extensions/daytona) for images, other languages, self-hosted servers and the lifetime of a sandbox.
   </Tab>
 
   <Tab title="boxd">
@@ -261,7 +261,7 @@ The same pattern works with `E2BEnvironment`, `TenkiEnvironment`, `BoxdEnvironme
 
 ### Credentials and runtime config
 
-`DaytonaEnvironment` accepts [`Variable`](/docs/user-guide/context/variables) markers for `api_key`, `target`, `image`, `snapshot`, and `env_vars`. `TenkiEnvironment` accepts them for `api_key`, `api_url`, `workspace_id`, `image`, and `env_vars`. `E2BEnvironment` accepts them for `api_key`, `template`, and `env_vars`. `BoxdEnvironment` accepts them for `api_key`, `base_url`, `region`, `name`, `image`, `env_vars`, and `labels`. `DockerEnvironment` accepts them for `image`, `env_vars`, and `network_mode`. Variables resolve from `context.variables` on the first `run_code` call — useful for multi-tenant setups:
+`DaytonaEnvironment` accepts [`Variable`](/docs/user-guide/context/variables) markers for `api_key`, `api_url`, `target`, `image`, `snapshot`, and `env_vars`. `TenkiEnvironment` accepts them for `api_key`, `api_url`, `workspace_id`, `image`, and `env_vars`. `E2BEnvironment` accepts them for `api_key`, `template`, and `env_vars`. `BoxdEnvironment` accepts them for `api_key`, `base_url`, `region`, `name`, `image`, `env_vars`, and `labels`. `DockerEnvironment` accepts them for `image`, `env_vars`, and `network_mode`. Variables resolve from `context.variables` on the first `run_code` call — useful for multi-tenant setups:
 
 ```python linenums="1"
 from ag2 import Variable

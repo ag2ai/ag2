@@ -14,7 +14,7 @@ Install extensions from [ag2-extension](https://github.com/ag2ai/ag2-extension){
 | --- | --- | --- | --- |
 | [Monty](/docs/user-guide/extensions/monty) | Run Python locally, including [Code Mode callbacks](/docs/user-guide/extensions/monty#code-mode-callbacks) | `monty` | `ag2_extension.monty` |
 | [boxd](/docs/user-guide/extensions/boxd) | Run commands and code on a reusable cloud machine | `boxd` | `ag2_extension.boxd` |
-| [Daytona](/docs/user-guide/extensions/daytona) | Run commands and code in a cloud sandbox created from an image | `daytona` | `ag2_extension.daytona` |
+| [Daytona](/docs/user-guide/extensions/daytona) | Run commands and code in a sandbox on Daytona Cloud or your own Daytona server | `daytona` | `ag2_extension.daytona` |
 | [E2B](/docs/user-guide/extensions/e2b) | Run code and shell commands in a cloud sandbox built from a template | `e2b` | `ag2_extension.e2b` |
 | [Tenki](/docs/user-guide/extensions/tenki) | Run commands in a cloud sandbox with configurable resources | `tenki` | `ag2_extension.tenki` |
 | [TealTiger](/docs/user-guide/extensions/tealtiger) | Apply policies to tool calls and results | None | `ag2_extension.tealtiger` |
@@ -23,7 +23,7 @@ Install extensions from [ag2-extension](https://github.com/ag2ai/ag2-extension){
 
 ## Installation
 
-`ag2-extension` requires Python 3.11 or later and `ag2>=1.4.4,<2`. If you already have a compatible AG2 installation, you can keep it.
+`ag2-extension` requires Python 3.11 or later and `ag2>=1.4.5,<2`. If you already have a compatible AG2 installation, you can keep it.
 
 For TealTiger or Compaction Verifier, install the base package:
 
@@ -49,6 +49,6 @@ All modules under `ag2.extensions` are moving to `ag2_extension`. For extensions
 +from ag2_extension.monty import MontyEnvironment
 ```
 
-`ag2_extension.daytona` also moves from Daytona v0 to v2. See [what to check](/docs/user-guide/extensions/daytona#move-from-daytona-v0).
+On Daytona Cloud, `ag2_extension.daytona` also moves from Daytona v0 to v2. See [what to check](/docs/user-guide/extensions/daytona#move-from-daytona-v0).
 
 [Docker](/docs/user-guide/tools/code_execution#client-side-code-execution), [NLIP](/docs/user-guide/extensions/nlipagent) and the [search toolkits](/docs/user-guide/extensions/tools/search/exa) are not yet in the standalone package. If you use them, keep their current imports on `ag2<1.6.0` until their replacements are available. Migrate those imports before upgrading to AG2 1.6.0.
