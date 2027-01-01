@@ -17,6 +17,7 @@ from typing import Any, TypeAlias
 import torch
 from safetensors.torch import load_file, save_file
 from transformers import AutoModelForCausalLM, AutoTokenizer
+from typing_extensions import deprecated
 
 from ag2.eval.scorers import Attribution
 
@@ -40,6 +41,7 @@ _FORMAT = "ag2.mi4afa.probe"
 _FORMAT_VERSION = 1
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.mi4afa.ProbeAttributor.", category=None)
 class ProbeAttributor:
     """Attribute a failed multi-agent conversation to its decisive step by probing a model's activations.
 

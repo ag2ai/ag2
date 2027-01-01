@@ -7,7 +7,7 @@ from typing import Annotated
 import pytest
 
 from ag2 import Agent, Context, Depends, Inject, Variable, observer, tool
-from ag2.events import BaseEvent, ModelRequest, ModelResponse, ToolCallEvent
+from ag2.events import BaseEvent, ModelMessage, ModelRequest, ModelResponse, ToolCallEvent
 from ag2.testing import TestConfig
 
 
@@ -104,6 +104,32 @@ class TestObserverFilters:
 
         assert persistent == [first.response, second.response]
         assert temporary == [first.response]
+
+
+@pytest.mark.asyncio
+async def test_interrupter_edits_text_before_regular_observers_see_it() -> None:
+    seen: list[str | None] = []
+
+    @observer(ModelResponse, sync_to_thread=False)
+    async def log_response(event: ModelResponse) -> None:
+        seen.append(event.content)
+
+    @observer(ModelResponse, interrupt=True)
+    def intercept(event: ModelResponse) -> ModelResponse:
+        if isinstance(event.message, ModelMessage):
+            event.message.content = event.message.content.upper()
+        return event
+
+    agent = Agent(
+        "test",
+        config=TestConfig(ToolCallEvent(name="ping"), "hello"),
+        tools=[tool(lambda: "pong", name="ping")],
+        observers=[log_response, intercept],
+    )
+    reply = await agent.ask("Hi!")
+
+    assert seen == [None, "HELLO"]
+    assert reply.body == "HELLO"
 
 
 @pytest.mark.asyncio

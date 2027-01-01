@@ -10,6 +10,8 @@ from contextlib import asynccontextmanager
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
+from typing_extensions import deprecated
+
 from ag2.annotations import Variable
 from ag2.tools.builtin._resolve import resolve_variable
 
@@ -19,6 +21,7 @@ if TYPE_CHECKING:
     from ag2.context import ConversationContext
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.e2b.E2BEnvironment.", category=None)
 class E2BEnvironment:
     """:class:`~ag2.tools.sandbox.SandboxFactory` for :class:`E2BSandbox`.
 

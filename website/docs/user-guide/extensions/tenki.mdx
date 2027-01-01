@@ -3,17 +3,14 @@ title: Tenki Sandbox Integration
 sidebarTitle: Tenki Sandbox
 ---
 
-The `ag2.extensions.tenki` module runs AG2 shell and code tools in isolated [Tenki Sandbox](https://tenki.cloud/){.external-link target="_blank"} sessions. It implements AG2's native sandbox factory, so one environment provides persistent files across tool calls and deterministic cleanup.
-
-!!! warning "Deprecated import path"
-    These examples use `ag2.extensions.tenki`, which AG2 1.6.0 will remove. Once [ag2-extensions](https://github.com/ag2ai/ag2-extensions){.external-link target="_blank"} is on PyPI, install `ag2-extensions[tenki]` and import from `ag2_extensions.tenki` instead.
+The `ag2_extension.tenki` module runs AG2 shell and code tools in isolated [Tenki Sandbox](https://tenki.cloud/){.external-link target="_blank"} sessions. It implements AG2's native sandbox factory, so one environment provides persistent files across tool calls and deterministic cleanup.
 
 ## Installation
 
-Install AG2, your model provider, and Tenki's Python SDK:
+Install [ag2-extension](/docs/user-guide/extensions/extensions) with the `tenki` extra and the Anthropic provider used below:
 
 ```bash
-pip install "ag2[anthropic]<1.6" "tenki>=1.4.0,<2"
+pip install "ag2-extension[tenki]" "ag2[anthropic]"
 ```
 
 Create an API key in Tenki and export it:
@@ -33,8 +30,8 @@ import asyncio
 
 from ag2 import Agent
 from ag2.config import AnthropicConfig
-from ag2.extensions.tenki import TenkiEnvironment
 from ag2.tools import SandboxCodeTool, SandboxShellTool
+from ag2_extension.tenki import TenkiEnvironment
 
 async def main() -> None:
     env = TenkiEnvironment()
@@ -54,7 +51,7 @@ if __name__ == "__main__":
 `TenkiEnvironment()` discovers the sole workspace visible to the API key. If the key can access multiple workspaces, select one explicitly:
 
 ```python linenums="1"
-from ag2.extensions.tenki import TenkiEnvironment
+from ag2_extension.tenki import TenkiEnvironment
 
 env = TenkiEnvironment(workspace_id="your-workspace-id")
 ```
@@ -72,7 +69,7 @@ The default working directory is `/home/tenki`. Inbound networking is disabled, 
     `SandboxCodeTool` needs one: pass `env.code_environment()` instead of `env` to get a `CodeAdapter` whose `python` runner is `python3`. It accepts `languages=` to restrict what the tool runs.
 
 ```python linenums="1"
-from ag2.extensions.tenki import TenkiEnvironment, TenkiResources
+from ag2_extension.tenki import TenkiEnvironment, TenkiResources
 
 env = TenkiEnvironment(
     workspace_id="your-workspace-id",
@@ -102,6 +99,6 @@ All credential and sandbox selection parameters accept [`Variable`](/docs/user-g
 
 ## Testing
 
-The bundled unit tests mock the Tenki SDK and run offline, so no Tenki account is needed for the AG2 test suite. Exercising the integration against real sandboxes requires a Tenki account and a `TENKI_API_KEY`.
+The [Tenki tests](https://github.com/ag2ai/ag2-extension/tree/main/tests/tenki){.external-link target="_blank"} mock the SDK and run offline. Exercising the integration against real sandboxes requires a Tenki account and a `TENKI_API_KEY`.
 
 Maintainer: [@camcalaquian](https://github.com/camcalaquian){.external-link target="_blank"} / Tenki.

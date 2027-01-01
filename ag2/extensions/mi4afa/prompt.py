@@ -18,6 +18,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from typing_extensions import deprecated
+
 from .types import Conversation
 
 __all__ = (
@@ -41,10 +43,12 @@ DEFAULT_PREFIX = (
 DEFAULT_POSTFIX = "Focus on errors that clearly derail the process.\nRespond ONLY with a number\n"
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.mi4afa.TurnPositionError.", category=None)
 class TurnPositionError(ValueError):
     """Raised when a turn cannot be located in the tokenized prompt."""
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.mi4afa.PromptTemplate.", category=None)
 @dataclass(frozen=True, slots=True)
 class PromptTemplate:
     """Wording of the judge prompt.
@@ -88,6 +92,7 @@ class PromptTemplate:
         ]
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.mi4afa.PromptEncoding.", category=None)
 @dataclass(frozen=True, slots=True)
 class PromptEncoding:
     """A tokenized judge prompt.
@@ -102,6 +107,7 @@ class PromptEncoding:
     turn_positions: tuple[int, ...]
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.mi4afa.build_prompt.", category=None)
 def build_prompt(
     conversation: Conversation,
     tokenizer: Any,

@@ -22,6 +22,7 @@ from e2b import (
 )
 from e2b import Sandbox as SyncSandbox
 from e2b.connection_config import ApiParams
+from typing_extensions import deprecated
 
 from ag2.annotations import Variable
 from ag2.tools.sandbox import ExecResult, SandboxBase
@@ -35,6 +36,7 @@ _LIFETIME_GRACE = 30
 _API_PARAMS = frozenset(ApiParams.__annotations__)
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.e2b.sandbox.E2BSandbox.", category=None)
 class E2BSandbox(SandboxBase):
     """Sandbox backed by an E2B cloud sandbox.
 

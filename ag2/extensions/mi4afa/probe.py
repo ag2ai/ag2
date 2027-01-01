@@ -5,12 +5,14 @@
 """Standardized logistic probe that scores each turn as "is this the mistake?"."""
 
 import torch
+from typing_extensions import deprecated
 
 __all__ = ("LogisticProbe",)
 
 _STD_EPSILON = 1e-6
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.mi4afa.LogisticProbe.", category=None)
 class LogisticProbe:
     """A linear probe over standardized activations.
 

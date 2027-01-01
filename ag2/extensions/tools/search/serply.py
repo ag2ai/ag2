@@ -17,6 +17,7 @@ from typing import Annotated, Any, Literal, TypeAlias
 
 import httpx
 from pydantic import Field
+from typing_extensions import deprecated
 
 from ag2.annotations import Context, Variable
 from ag2.events import ToolResult
@@ -39,6 +40,10 @@ _USER_AGENT = "ag2-serply-extension"
 _NEWS_MAX_RESULTS = 10
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.serply.SerplyWebResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class SerplyWebResult:
     title: str
@@ -47,12 +52,20 @@ class SerplyWebResult:
     position: int | None = None
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.serply.SerplyWebSearchResponse once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class SerplyWebSearchResponse:
     query: str
     results: list[SerplyWebResult] = field(default_factory=list)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.serply.SerplyNewsResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class SerplyNewsResult:
     title: str
@@ -61,12 +74,20 @@ class SerplyNewsResult:
     source: str = ""
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.serply.SerplyNewsSearchResponse once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class SerplyNewsSearchResponse:
     query: str
     results: list[SerplyNewsResult] = field(default_factory=list)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.serply.SerplyScholarResult once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class SerplyScholarResult:
     title: str
@@ -76,6 +97,10 @@ class SerplyScholarResult:
     citations: int | None = None
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.serply.SerplyScholarSearchResponse once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class SerplyScholarSearchResponse:
     query: str
@@ -142,6 +167,10 @@ async def _get(
     return raw if isinstance(raw, dict) else {}
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.tools.search.SerplySearchToolkit once available.",
+    category=None,
+)
 class SerplySearchToolkit(Toolkit):
     """Toolkit that searches Google web, news and scholar results through the Serply REST API.
 
