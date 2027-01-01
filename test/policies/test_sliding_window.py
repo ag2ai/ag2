@@ -220,3 +220,9 @@ class TestOrphanedToolResults:
         _, result = await policy.apply([], events, context)
 
         assert result == [events[4], events[6]]
+
+
+@pytest.mark.parametrize("max_events", [-1])
+def test_rejects_negative_max_events(max_events: int) -> None:
+    with pytest.raises(ValueError, match="max_events"):
+        SlidingWindowPolicy(max_events=max_events)

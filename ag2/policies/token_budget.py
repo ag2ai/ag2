@@ -25,6 +25,8 @@ class TokenBudgetPolicy(AssemblyPolicy):
     name = "token_budget"
 
     def __init__(self, max_tokens: int, chars_per_token: int = 4, transparent: bool = False) -> None:
+        if max_tokens < 0:
+            raise ValueError("max_tokens must be >= 0")
         if chars_per_token < 1:
             raise ValueError("chars_per_token must be greater than 0")
         self._max_tokens = max_tokens
