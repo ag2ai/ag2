@@ -3,23 +3,20 @@ title: mi4afa Probing Failure Attribution
 sidebarTitle: mi4afa Probing
 ---
 
-The `ag2.extensions.mi4afa` module attributes failed multi-agent runs to their **decisive step** and **responsible agent** by reading an open-weight model's internal activations. It is the white-box counterpart of the core [`failure_attribution`](/docs/user-guide/evaluation/scorers#failure-attribution-failure_attribution) scorer: instead of asking a judge model which step went wrong, it trains a small linear probe on labelled failures and reads the answer out of the model's hidden states.
+The `ag2_extension.mi4afa` module attributes failed multi-agent runs to their **decisive step** and **responsible agent** by reading an open-weight model's internal activations. It is the white-box counterpart of the core [`failure_attribution`](/docs/user-guide/evaluation/scorers#failure-attribution-failure_attribution) scorer: instead of asking a judge model which step went wrong, it trains a small linear probe on labelled failures and reads the answer out of the model's hidden states.
 
 It targets the setting of the [Who&When](https://arxiv.org/abs/2505.00212){.external-link target="_blank"} benchmark, where judge models asked to name the failing step usually answer wrongly, yet the correct step is often linearly decodable from a model's activations while it reads the transcript.
 
-!!! warning "Deprecated import path"
-    These examples use `ag2.extensions.mi4afa`, which AG2 1.6.0 will remove. Once [ag2-extensions](https://github.com/ag2ai/ag2-extensions){.external-link target="_blank"} is on PyPI, install `ag2-extensions[mi4afa]` and import from `ag2_extensions.mi4afa` instead.
-
 ## Installation
 
-The extension needs PyTorch, Hugging Face Transformers and safetensors, plus an open-weight chat model (for example `Qwen/Qwen2.5-0.5B-Instruct`). A GPU is recommended for anything beyond small models.
+Install [ag2-extension](/docs/user-guide/extensions/extensions) with the `mi4afa` extra for PyTorch, Hugging Face Transformers and safetensors. You also need an open-weight chat model (for example `Qwen/Qwen2.5-0.5B-Instruct`). A GPU is recommended for anything beyond small models.
 
 ```bash
-pip install "ag2<1.6" "torch>=2.5,<3" "transformers>=4.57,<6" "safetensors>=0.4.3,<1"
+pip install "ag2-extension[mi4afa]"
 ```
 
 ```python linenums="1"
-from ag2.extensions.mi4afa import Conversation, ProbeAttributor, probe_failure_attribution
+from ag2_extension.mi4afa import Conversation, ProbeAttributor, probe_failure_attribution
 ```
 
 Without PyTorch installed, the data types (`Conversation`, `Turn`, `PromptTemplate`, `conversation_from_trace`, `subagent_names`) still import; the probing classes raise an `ImportError` with the install command.
@@ -32,7 +29,7 @@ Train on labelled failures, select a layer on a validation split, and score held
 import json
 import random
 
-from ag2.extensions.mi4afa import Conversation, ProbeAttributor
+from ag2_extension.mi4afa import Conversation, ProbeAttributor
 
 records = json.load(open("who_and_when.json"))  # a list of Who&When records
 conversations = [Conversation.from_who_and_when(record) for record in records]
@@ -59,7 +56,7 @@ print(attribution.decisive_step, attribution.responsible_agent)
 
 ```python linenums="1"
 from ag2.eval import evaluate_traces
-from ag2.extensions.mi4afa import probe_failure_attribution, subagent_names
+from ag2_extension.mi4afa import probe_failure_attribution, subagent_names
 
 blame = probe_failure_attribution(
     attributor,
@@ -155,6 +152,6 @@ The probe is stored as `probe.safetensors` (no pickle) next to `probe.json`, whi
 
 ## Testing
 
-The bundled unit tests build a tiny random Llama and an in-memory tokenizer, so they run offline on CPU without downloading any model.
+The [mi4afa tests](https://github.com/ag2ai/ag2-extension/tree/main/tests/mi4afa){.external-link target="_blank"} build a tiny random Llama and an in-memory tokenizer, so they run offline on CPU without downloading any model.
 
 Maintainer: [@wuliang211](https://github.com/wuliang211){.external-link target="_blank"} (Liang Wu). Based on research by Wendy Zheng.

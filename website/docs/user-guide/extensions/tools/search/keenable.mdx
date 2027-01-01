@@ -5,6 +5,8 @@ sidebarTitle: Keenable Search
 
 `KeenableSearchToolkit` gives an agent two related tools powered by [Keenable](https://keenable.ai){.external-link target="_blank"}, an independent web index: web search and page fetch. Use it when an agent needs current search results and then needs to read the full content of selected pages as markdown.
 
+The `ag2.extensions.tools.search` import is [deprecated](/docs/user-guide/extensions/extensions#migrate-existing-imports). These examples require `ag2<1.6.0`.
+
 !!! note
     Works without an API key, and no extra package is needed: the toolkit talks to the REST API with `httpx`, which AG2 already depends on. Setting `KEENABLE_API_KEY` raises the rate limits.
 

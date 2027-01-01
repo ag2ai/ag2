@@ -212,6 +212,7 @@ class _MCPProxyTool(Tool):
                 name=self.name,
                 description=raw_tool.description or "",
                 parameters=dict(raw_tool.input_schema or {}),
+                output_schema=deepcopy(raw_tool.output_schema),
             )
         )
 

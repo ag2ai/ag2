@@ -111,17 +111,15 @@ If you write a custom adapter, override `#!python tools_for` to offer your chann
 
 Every grouped tool accepts `#!python AgentClientInject`, `#!python ChannelInject`, and (for `#!python tasks`) `#!python TaskInject` parameters that the framework resolves from the context when the tool runs inside a notify handler (`#!python TaskInject` resolves to the enclosing `#!python Task(...)` block on the same conversation — see [Tasks](/docs/user-guide/tasks)). Your code does not need to wire them up — the default handler stamps them via `#!python stamp_dependencies` before invoking the agent's turn.
 
-If you are testing a tool *outside* the notify-handler context, pass them yourself:
+Outside the notify handler, use `#!python stamp_dependencies()` to populate the context. Given the registered client `#!python alice` and its `#!python channel` from the [network quick start](/docs/user-guide/network/quick_start):
 
-```python linenums="1"
-from ag2 import Context
-from ag2.network import AGENT_CLIENT_DEP, CHANNEL_DEP, Channel
+```python linenums="1" hl_lines="5-6"
+from ag2 import Context, MemoryStream
+from ag2.network import stamp_dependencies
 
 ctx = Context(
-    dependencies={
-        AGENT_CLIENT_DEP: alice,
-        CHANNEL_DEP: Channel(metadata=channel.metadata, client=alice),
-    },
+    stream=MemoryStream(),
+    dependencies=stamp_dependencies(alice, channel, state=None),
 )
 ```
 

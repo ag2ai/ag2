@@ -11,6 +11,7 @@ from functools import partial
 from typing import Any
 
 import torch
+from typing_extensions import deprecated
 
 from .prompt import PromptEncoding, PromptTemplate, build_prompt
 from .types import ActivationSite, Conversation
@@ -23,6 +24,7 @@ __all__ = (
 _FINGERPRINT_FIELDS = ("model_type", "hidden_size", "num_hidden_layers", "intermediate_size", "vocab_size")
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.mi4afa.ConversationActivations.", category=None)
 @dataclass(frozen=True, slots=True)
 class ConversationActivations:
     """Per-turn activations of one conversation.
@@ -39,6 +41,7 @@ class ConversationActivations:
     values: torch.Tensor
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.mi4afa.ActivationExtractor.", category=None)
 class ActivationExtractor:
     """Run a causal LM over judge prompts and read one activation per turn.
 

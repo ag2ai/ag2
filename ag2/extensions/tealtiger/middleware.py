@@ -17,6 +17,8 @@ import time
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
+from typing_extensions import deprecated
+
 if TYPE_CHECKING:
     from ag2.annotations import Context
     from ag2.events import BaseEvent, ToolCallEvent
@@ -183,6 +185,7 @@ def _scan_unnamed_args(args_str: str, constraints: dict[str, dict[str, Any]]) ->
     return None
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.tealtiger.TealTigerMiddleware.", category=None)
 class TealTigerMiddleware:
     """Deterministic governance middleware factory for AG2.
 

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from typing import Self, TypedDict
 
 import httpx
-from typing_extensions import Unpack
+from typing_extensions import Unpack, deprecated
 
 from ag2.config.config import ModelConfig, ModelProvider
 from ag2.files.protocol import FilesClient
@@ -23,6 +23,10 @@ class NlipConfigOverrides(TypedDict, total=False):
     httpx_client_factory: Callable[[], httpx.AsyncClient] | None
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.NlipConfig once available.",
+    category=None,
+)
 @dataclass(slots=True)
 class NlipConfig(ModelConfig):
     """Connection config for a remote NLIP agent acting as an LLM provider.

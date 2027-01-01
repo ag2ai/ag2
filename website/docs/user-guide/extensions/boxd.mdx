@@ -3,17 +3,14 @@ title: boxd Integration
 sidebarTitle: boxd
 ---
 
-The `ag2.extensions.boxd` module runs AG2 shell and code tools on [boxd](https://boxd.sh/?ref=ag2){.external-link target="_blank"} machines. A boxd machine is a full Linux microVM (KVM) with a persistent disk that starts in about a second. The extension implements AG2's native sandbox factory, so one environment keeps its files across tool calls and deletes its machine when you close it.
-
-!!! warning "Deprecated import path"
-    These examples use `ag2.extensions.boxd`, which AG2 1.6.0 will remove. Once [ag2-extensions](https://github.com/ag2ai/ag2-extensions){.external-link target="_blank"} is on PyPI, install `ag2-extensions[boxd]` and import from `ag2_extensions.boxd` instead.
+The `ag2_extension.boxd` module runs AG2 shell and code tools on [boxd](https://boxd.sh/?ref=ag2){.external-link target="_blank"} machines. A boxd machine is a full Linux microVM (KVM) with a persistent disk that starts in about a second. The extension implements AG2's native sandbox factory, so one environment keeps its files across tool calls and deletes its machine when you close it.
 
 ## Installation
 
-Install AG2, your model provider, and boxd's Python SDK:
+Install [ag2-extension](/docs/user-guide/extensions/extensions) with the `boxd` extra and the Anthropic provider used below:
 
 ```bash
-pip install "ag2[anthropic]<1.6" "boxd>=0.3.0,<1"
+pip install "ag2-extension[boxd]" "ag2[anthropic]"
 ```
 
 Create an API key in the [boxd console](https://boxd.sh/?ref=ag2){.external-link target="_blank"} and export it:
@@ -33,8 +30,8 @@ import asyncio
 
 from ag2 import Agent
 from ag2.config import AnthropicConfig
-from ag2.extensions.boxd import BoxdEnvironment
 from ag2.tools import SandboxCodeTool, SandboxShellTool
+from ag2_extension.boxd import BoxdEnvironment
 
 async def main() -> None:
     env = BoxdEnvironment()
@@ -58,7 +55,7 @@ The default image is Ubuntu 24.04. Commands run as the user `boxd` (with passwor
 Machines are created **isolated** by default: they have no in-machine boxd credential, no metadata endpoint and no private network peers, so code the model writes cannot reach your boxd account. Outbound internet access stays on. Every machine also gets a one-hour `delete_after` timer, which boxd enforces even if your process dies before it can clean up.
 
 ```python linenums="1"
-from ag2.extensions.boxd import BoxdEnvironment, BoxdResources
+from ag2_extension.boxd import BoxdEnvironment, BoxdResources
 
 env = BoxdEnvironment(
     region="fra",
@@ -92,6 +89,6 @@ A command that runs past its timeout is killed on the machine and returns exit c
 
 ## Testing
 
-The bundled unit tests mock the boxd SDK and run offline, so no boxd account is needed for the AG2 test suite. Exercising the integration against real machines requires a boxd account and a `BOXD_API_KEY`.
+The [boxd tests](https://github.com/ag2ai/ag2-extension/tree/main/tests/boxd){.external-link target="_blank"} mock the SDK and run offline. Exercising the integration against real machines requires a boxd account and a `BOXD_API_KEY`.
 
 Maintainer: [boxd](https://boxd.sh/?ref=ag2){.external-link target="_blank"}.

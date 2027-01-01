@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any, Literal
 
+from typing_extensions import deprecated
+
 from .actions import Action
 from .boundary import ContextSize
 from .burden import BoundaryDelta
@@ -40,6 +42,7 @@ as significant: a percentile bootstrap over so few units is not reliable, and
 over one unit it collapses to the point estimate."""
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.Rollout.", category=None)
 @dataclass(frozen=True, slots=True)
 class Rollout:
     """One free-running continuation from a boundary.
@@ -62,6 +65,7 @@ class Rollout:
     error: str | None = None
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.BoundaryResult.", category=None)
 @dataclass(frozen=True, slots=True)
 class BoundaryResult:
     """One strategy at one boundary."""
@@ -94,6 +98,7 @@ class BoundaryResult:
         raise KeyError(horizon)
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.HorizonSummary.", category=None)
 @dataclass(frozen=True, slots=True)
 class HorizonSummary:
     """Mean POST-minus-PRE burden across boundaries at one horizon."""
@@ -107,6 +112,7 @@ class HorizonSummary:
     stopped: Interval
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.StrategyReport.", category=None)
 @dataclass(frozen=True, slots=True)
 class StrategyReport:
     """Everything measured for one strategy."""
@@ -203,6 +209,9 @@ def _permutation_p(deltas: Sequence[Fraction]) -> tuple[float | None, str | None
         return None, str(exc)
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.VerificationReport.", category=None
+)
 @dataclass(frozen=True, slots=True)
 class VerificationReport:
     """The verdict on every strategy, over the same boundaries and PRE rollouts."""

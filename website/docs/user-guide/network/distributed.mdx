@@ -7,15 +7,17 @@ The network is not limited to one process. Replace `#!python LocalLink` with `#!
 
 ## Install
 
-`#!python WsLink` and `#!python serve_ws` require the `network-ws` extra:
+Install `websockets` alongside AG2 to use `#!python WsLink` and `#!python serve_ws`:
 
 ```bash
-pip install "ag2[network-ws]"
+pip install ag2 "websockets>=14.0,<17"
 ```
+
+Only Bob, the agent answering questions, needs the [Anthropic package and API key](/docs/user-guide/quick-start#1-install-ag2).
 
 ## Architecture
 
-```
+```text
         ┌─────────────── hub server ────────────────┐
         │  Hub + serve_ws  ·  registry · WAL · auth │
         └───▲──────────────────────────▲────────────┘
@@ -32,22 +34,12 @@ Every control-plane call (register, open channel, post envelope, WAL read) trave
 ## Starting the Hub Server
 
 ```python linenums="1"
-import asyncio
-import contextlib
-
 from ag2.knowledge import MemoryKnowledgeStore
 from ag2.network import Hub, serve_ws
 
-async def main() -> None:
-    hub = await Hub.open(MemoryKnowledgeStore())
+async with await Hub.open(MemoryKnowledgeStore()) as hub:
     async with serve_ws(hub, "127.0.0.1", 8765) as server:
-        host, port = server.sockets[0].getsockname()[:2]
-        print(f"listening on ws://{host}:{port}", flush=True)
-        with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.Future()  # serve until interrupted
-    await hub.close()
-
-asyncio.run(main())
+        await server.serve_forever()
 ```
 
 `#!python serve_ws(hub, host, port)` is an async context manager. It binds a WebSocket server, hands each incoming connection its own `#!python WsLinkEndpoint`, and lets the hub dispatch from there. Pass `#!python port=0` to bind an ephemeral port and read the real one from `#!python server.sockets[0].getsockname()[1]`.
@@ -58,27 +50,21 @@ asyncio.run(main())
 
 ## Connecting a Remote Agent
 
-From any other process — same machine, different container, or across a real network. The example connects to `ws://hub-host:8765`; reaching a hub from another machine needs it bound to a reachable address with real authentication (see the warning above), while on one machine you can use `ws://127.0.0.1:8765`:
+In a second process on the same machine, connect to the hub and register Bob:
 
 ```python linenums="1"
-import asyncio
-
 from ag2 import Agent
 from ag2.config import AnthropicConfig
 from ag2.network import HubClient, WsLink
 
-async def main() -> None:
-    hub_client = HubClient(WsLink("ws://hub-host:8765"))
-    await hub_client.open()  # WebSocket connect + handshake
-
-    agent = Agent("bob", prompt="Answer in one short sentence.", config=AnthropicConfig(model="claude-haiku-4-5"))
-    bob = await hub_client.register(agent)
-
-    print(f"registered as {bob.agent_id}; awaiting channels")
-    await asyncio.Future()  # stay connected; default handler answers inbound consults
-
-asyncio.run(main())
+hub_client = HubClient(WsLink("ws://127.0.0.1:8765"))
+await hub_client.open()
+bob = await hub_client.register(
+    Agent("bob", prompt="Answer in one short sentence.", config=AnthropicConfig(model="claude-haiku-5-5"))
+)
 ```
+
+Keep Bob's client connected while it handles incoming requests. Call `#!python await hub_client.close()` when shutting down.
 
 `#!python HubClient(WsLink(url))` puts the client in *remote mode*: every `#!python register`, `#!python open`, `#!python send`, and `#!python read_wal` call is an RPC round-trip to the hub. The `#!python AgentClient` surface (`#!python bob.open(...)`, `#!python bob.wait_for_channel_event(...)`, `#!python channel.send(...)`) is identical to the in-process API.
 
@@ -86,25 +72,15 @@ Agents backed by different providers can share the same hub and the same channel
 
 ## Sending a Cross-Process Consult
 
+In a third process, register Alice as a [human client](/docs/user-guide/network/human_client). She sends a question and reads Bob's reply without starting a second model turn.
+
 ```python linenums="1"
-import asyncio
+from ag2.network import EV_TEXT, HubClient, Passport, WsLink
 
-from ag2 import Agent
-from ag2.config import OpenAICompletionsConfig
-from ag2.network import EV_TEXT, HubClient, WsLink
-from ag2.network.adapters.consulting import CONSULTING_TYPE
-
-async def main() -> None:
-    hub_client = HubClient(WsLink("ws://hub-host:8765"))
+async with HubClient(WsLink("ws://127.0.0.1:8765")) as hub_client:
     await hub_client.open()
-
-    alice = await hub_client.register(
-        Agent("alice", prompt="You are a coordinator.", config=OpenAICompletionsConfig(model="gpt-4o-mini")),
-    )
-
-    # open() and send() travel to the hub over the wire;
-    # the hub invites bob over bob's own WebSocket connection.
-    channel = await alice.open(type=CONSULTING_TYPE, target=["bob"])
+    alice = await hub_client.register_human(Passport(name="alice"))
+    channel = await alice.open(type="consulting", target="bob")
     await channel.send("What is 12 times 11? Reply with just the integer.")
 
     reply = await alice.wait_for_channel_event(
@@ -113,12 +89,9 @@ async def main() -> None:
         timeout=90.0,
     )
     print(reply.event_data["text"])  # 132
-    await hub_client.close()
-
-asyncio.run(main())
 ```
 
-The channel invite travels hub → bob over bob's WebSocket. Bob's default handler answers, and the reply comes back hub → alice over alice's WebSocket. The hub brokers the exchange; neither agent holds a reference to the other.
+The hub forwards the invitation to Bob's WebSocket. Bob's default handler answers, and the hub routes the reply back to Alice.
 
 All four channel adapters work cross-process without change: `#!python consulting`, `#!python conversation`, `#!python discussion`, and `#!python workflow`.
 

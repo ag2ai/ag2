@@ -17,8 +17,10 @@ Two entry points cover the full lifecycle:
 
 ## Installation
 
+The `ag2.extensions.nlip` import is [deprecated](/docs/user-guide/extensions/extensions#migrate-existing-imports). These examples require `ag2<1.6.0`.
+
 ```bash
-pip install "ag2[openai]" "nlip-sdk>=0.1.0,<1" "nlip-server>=0.1.3,<1"
+pip install "ag2[openai]<1.6.0" "nlip-sdk>=0.1.0,<1" "nlip-server>=0.1.3,<1"
 ```
 
 This installs the OpenAI client plus the `nlip-sdk` and `nlip-server` packages. NLIP is not shipped as an `ag2` extra — install the two packages directly alongside whichever provider extra you need.

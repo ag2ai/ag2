@@ -11,7 +11,9 @@ verifier asks for it through :class:`Environment`.
 """
 
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Protocol, runtime_checkable
+from typing import Any
+
+from typing_extensions import Protocol, deprecated, runtime_checkable
 
 from ag2.annotations import Context
 from ag2.context import ConversationContext
@@ -26,6 +28,7 @@ from .actions import Action
 __all__ = ("Environment", "ReplayEnvironment", "ReplayMismatchError")
 
 
+@deprecated("AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.Environment.", category=None)
 @runtime_checkable
 class Environment(Protocol):
     """Rebuilds the environment in the state a sequence of executed calls left it in."""
@@ -40,10 +43,16 @@ class Environment(Protocol):
         ...
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.ReplayMismatchError.", category=None
+)
 class ReplayMismatchError(RuntimeError):
     """A replayed call succeeded where the recording failed, or the reverse."""
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.compaction_verifier.ReplayEnvironment.", category=None
+)
 class ReplayEnvironment:
     """An :class:`Environment` whose state is rebuilt by re-executing the recorded calls.
 
