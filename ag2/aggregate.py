@@ -11,6 +11,7 @@ triggered at deterministic milestones to maintain agent effectiveness.
 Unlike compaction (which removes), aggregation creates.
 """
 
+import re
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
@@ -186,10 +187,14 @@ class WorkingMemoryAggregate:
 
     async def _merge(self, existing: str, events: list[BaseEvent], context: Context) -> str:
         client = self._config.create()
-        prompt = self._prompt_template.format(
-            existing=existing or "(empty)",
-            events="\n".join(render_for_prompt(e) for e in events),
-        )
+        # Substitute only the two documented placeholders, in one pass, so
+        # literal braces in a custom prompt (a JSON example, say) survive and
+        # placeholder-shaped text inside the substituted content is untouched.
+        values = {
+            "existing": existing or "(empty)",
+            "events": "\n".join(render_for_prompt(e) for e in events),
+        }
+        prompt = re.sub(r"\{(existing|events)\}", lambda m: values[m.group(1)], self._prompt_template)
         response = await client(
             [ModelRequest.ensure_request([prompt])],
             Context(MemoryStream()),
