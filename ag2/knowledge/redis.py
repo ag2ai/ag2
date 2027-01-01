@@ -7,7 +7,7 @@ import contextlib
 from typing import Any, cast
 
 from ._mutation import KnowledgeMutationScope
-from .base import ChangeCallback, ChangeSubscription, _normalize
+from .base import ChangeCallback, ChangeSubscription, _normalize, _validate_read_range
 from .polling import PollingChangeWatcher
 
 try:
@@ -162,6 +162,7 @@ class RedisKnowledgeStore:
         return size - len(payload)
 
     async def read_range(self, path: str, start: int, end: int | None = None) -> str:
+        _validate_read_range(start, end)
         existing = await self._client.get(self._key(path))
         if existing is None:
             return ""

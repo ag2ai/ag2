@@ -86,7 +86,8 @@ class KnowledgeStore(Protocol):
         """Read the byte slice ``[start, end)`` of the file at ``path``.
 
         ``end`` of ``None`` means "up to the current end of file". Returns an
-        empty string if the file does not exist. Slices are returned as UTF-8
+        empty string if the file does not exist. Negative offsets raise
+        ``ValueError``. Slices are returned as UTF-8
         text; callers that append multi-byte content must align offsets to
         character boundaries themselves.
         """
@@ -112,3 +113,10 @@ def _normalize(path: str) -> str:
     if path != "/" and path.endswith("/"):
         path = path.rstrip("/")
     return path
+
+
+def _validate_read_range(start: int, end: int | None) -> None:
+    if start < 0:
+        raise ValueError(f"read_range start must be >= 0, got {start}")
+    if end is not None and end < 0:
+        raise ValueError(f"read_range end must be >= 0, got {end}")

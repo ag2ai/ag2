@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TypeVar
 
 from ._mutation import KnowledgeMutationScope
-from .base import ChangeCallback, ChangeSubscription, _normalize
+from .base import ChangeCallback, ChangeSubscription, _normalize, _validate_read_range
 from .polling import PollingChangeWatcher
 
 # Prefix predicate, bound as ``(len(prefix), prefix)``. Never use ``LIKE`` for
@@ -225,6 +225,7 @@ class SqliteKnowledgeStore:
             return await self._run(functools.partial(self._sync_append, normalized, payload, version))
 
     async def read_range(self, path: str, start: int, end: int | None = None) -> str:
+        _validate_read_range(start, end)
         normalized = _normalize(path)
         async with self._lock:
             return await self._run(functools.partial(self._sync_read_range, normalized, start, end))
