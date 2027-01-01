@@ -218,14 +218,20 @@ class TestCadenceWatchRearm:
         first_ctx, second_ctx = Context(stream=first), Context(stream=second)
         original_done, new_done = asyncio.Event(), asyncio.Event()
         batches: list[list[BaseEvent]] = []
+        contexts: list[Context] = []
+        timer_tasks: list[asyncio.Task | None] = []
         fresh = ModelMessage("new batch")
 
-        async def callback(events, _ctx):
+        async def callback(events, ctx):
             batches.append(events)
+            contexts.append(ctx)
+            timer_tasks.append(asyncio.current_task())
             new_done.set()
 
-        async def rearm(events, _ctx):
+        async def rearm(events, ctx):
             batches.append(events)
+            contexts.append(ctx)
+            timer_tasks.append(asyncio.current_task())
             watch.arm(second, callback)
             await second_ctx.send(fresh)
             await asyncio.sleep(0)
@@ -239,5 +245,7 @@ class TestCadenceWatchRearm:
             await asyncio.wait_for(original_done.wait(), timeout=1)
             await asyncio.wait_for(new_done.wait(), timeout=1)
             assert batches == [[initial], [fresh]]
+            assert contexts[0].stream is first and contexts[1].stream is second
+            assert timer_tasks[0] is not timer_tasks[1]
         finally:
             watch.disarm()
