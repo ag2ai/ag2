@@ -159,6 +159,8 @@ class _ToolScope:
     hosts: dict[str, Callable[[ToolCallEvent, "ConversationContext"], Awaitable[None]]] = field(default_factory=dict)
     owner: asyncio.Task[Any] | None = None
     parent: "_ToolScope | None" = None
+    # An interpreter can track rejected inputs without changing host error events.
+    input_errors: dict[str, str] | None = None
 
     def invocation(self) -> "_ToolScope":
         return _ToolScope(

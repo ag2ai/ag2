@@ -9,24 +9,29 @@ This page is the configuration reference for those primitives. For the conversat
 
 ## Constructor
 
+Only `#!python name` is required to construct an agent. You can also pass `#!python prompt` positionally. All other arguments are keyword-only. Supply a model configuration at construction or when calling `#!python ask()`.
+
+With a [model configuration](/docs/user-guide/quick-start#1-install-ag2) named `#!python config`:
+
 ```python linenums="1"
-Agent(
-    name: str,
-    prompt: str | Callable | Iterable = (),
-    *,
-    config: ModelConfig | None = None,
-    tools: Iterable = (),
-    middleware: Iterable = (),
-    observers: Iterable = (),
-    dependencies: dict | None = None,
-    variables: dict | None = None,
-    response_schema: ResponseProto | type | None = None,
-    hitl_hook: HumanHook | None = None,
-    plugins: Iterable[Plugin] = (),
-)
+from ag2 import Agent
+
+agent = Agent("assistant", prompt="Answer in one sentence.", config=config)
 ```
 
-The loop-related parameters (`config`, `tools`, `middleware`, `observers`, `prompt`, …) are covered in [Agent Communication](/docs/user-guide/agents) and the parameter-specific guides. Context policies use `middleware=`; persistent knowledge is configured through `plugins=[KnowledgePlugin(...)]`.
+| Argument | What to pass | Default |
+| --- | --- | --- |
+| `name` | Agent name | Required |
+| `prompt` | [Instructions or prompt functions](/docs/user-guide/system_prompts) | `()` |
+| `config` | [Model configuration](/docs/user-guide/model_configuration) | `None` |
+| `hitl_hook` | [Human input handler](/docs/user-guide/context/human_in_the_loop) | `None` |
+| `tools` | [Functions and tools](/docs/user-guide/tools/tools) | `()` |
+| `middleware` | [Middleware](/docs/user-guide/middleware), including context policies | `()` |
+| `observers` | [Event observers](/docs/user-guide/advanced/observers) | `()` |
+| `dependencies` | [Dependencies](/docs/user-guide/context/inject) available to handlers | `None` |
+| `variables` | Initial [context variables](/docs/user-guide/context/variables) | `None` |
+| `response_schema` | [Expected response type or schema](/docs/user-guide/structured_output) | `None` |
+| `plugins` | Plugins such as [KnowledgePlugin](#knowledgeplugin) | `()` |
 
 ## Context policies through `middleware=`
 
@@ -128,12 +133,12 @@ Provide each strategy together with its trigger. Omit compaction or aggregation 
 
 ```python linenums="1"
 from ag2 import Agent
-from ag2.config import OpenAICompletionsConfig
+from ag2.config import OpenAIResponsesConfig
 from ag2.knowledge import KnowledgePlugin, MemoryKnowledgeStore
 
 agent = Agent(
     "assistant",
-    config=OpenAICompletionsConfig(model="gpt-5"),
+    config=OpenAIResponsesConfig(model="gpt-6-luna"),
     plugins=[KnowledgePlugin(store=MemoryKnowledgeStore())],
 )
 ```
@@ -197,9 +202,9 @@ Expose any Agent as a `FunctionTool` so another Agent can invoke it like any oth
 
 ```python linenums="1" hl_lines="15 18"
 from ag2 import Agent
-from ag2.config import OpenAICompletionsConfig
+from ag2.config import OpenAIResponsesConfig
 
-config = OpenAICompletionsConfig(model="gpt-4o-mini")
+config = OpenAIResponsesConfig(model="gpt-6-luna")
 
 child = Agent(
     "researcher",

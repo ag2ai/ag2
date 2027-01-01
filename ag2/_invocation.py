@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextlib import AsyncExitStack
 from copy import copy
 from itertools import chain
@@ -19,6 +19,9 @@ from .utils import CONTEXT_OPTION_NAME
 if TYPE_CHECKING:
     from .context import ConversationContext
     from .mcp.tools import MCPExecutionContext
+
+
+_InputValidator = Callable[[CallModel, dict[str, Any]], dict[str, Any]]
 
 
 class InvocationArgumentsError(ValueError):
@@ -39,6 +42,7 @@ def prepare_call(
     *,
     provider: Provider | None = None,
     resolved_names: Collection[str] = (),
+    validate_inputs: _InputValidator | None = None,
 ) -> CallModel:
     """Validate input bindings and snapshot the same dependency edges for execution.
 
@@ -79,8 +83,10 @@ def prepare_call(
             # Without normalization (e.g. an override with no serializer), a
             # raw variadic binding can expand into the final call after DI.
             raw_variadic.update(variadic.difference(source.alias_arguments))
-            if source.serializer is not None and source.kwargs_name is not None:
-                target.serializer = _GuardVariadicKeywords(source.serializer, source.kwargs_name, protected)
+        variadic_name = source.kwargs_name if protected else None
+        # A dependency may bind public arguments using its own serializer.
+        if source.serializer is not None and (variadic_name is not None or validate_inputs is not None):
+            target.serializer = _GuardArguments(source, variadic_name, protected, validate_inputs)
 
         target.dependency_provider = Provider()
         for key in chain(source.dependencies.values(), source.extra_dependencies):
@@ -136,19 +142,27 @@ def _check_binding_aliases(model: CallModel, protected: set[str], variadic: set[
                 _reject({key}, "Public parameters conflict with MCP Resolve")
 
 
-class _GuardVariadicKeywords(Serializer):
-    """Check normalized extras before FastDepends merges them over named arguments."""
+class _GuardArguments(Serializer):
+    """Validate arguments and check extra keywords before FastDepends merges them."""
 
-    def __init__(self, serializer: Serializer, variadic: str, protected: set[str]) -> None:
+    def __init__(
+        self, model: CallModel, variadic: str | None, protected: set[str], validate_inputs: _InputValidator | None
+    ) -> None:
+        serializer = model.serializer
+        assert serializer is not None
+        self._model = model
         self.name = serializer.name
         self.options = serializer.options
         self.response_option = serializer.response_option
         self._serializer = serializer
         self._variadic = variadic
         self._protected = protected
+        self._validate = validate_inputs
 
     def __call__(self, call_kwargs: dict[str, Any]) -> dict[str, Any]:
-        normalized = self._serializer(call_kwargs)
+        normalized = self._validate(self._model, call_kwargs) if self._validate else self._serializer(call_kwargs)
+        if self._variadic is None:
+            return normalized
         if self._variadic in normalized:
             extras = normalized[self._variadic]
         elif self._variadic in call_kwargs:
@@ -197,6 +211,8 @@ async def guarded_call(
     context: "ConversationContext | MCPExecutionContext",
     *,
     provider: Provider | None = None,
+    validate_inputs: _InputValidator | None = None,
 ) -> Any:
     snapshot = copy_call_arguments(arguments)
-    return await execute_call(prepare_call(model, snapshot, provider=provider), snapshot, context)
+    prepared = prepare_call(model, snapshot, provider=provider, validate_inputs=validate_inputs)
+    return await execute_call(prepared, snapshot, context)

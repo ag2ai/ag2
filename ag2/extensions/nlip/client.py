@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 from fast_depends.library.serializer import SerializerProto
 from nlip_sdk.nlip import NLIP_Message
+from typing_extensions import deprecated
 
 from ag2._peer_variables import apply_peer_variables, export_peer_variables
 from ag2.config.client import LLMClient
@@ -23,6 +24,10 @@ from .mappers import build_request_message, parse_response_message
 _PROVIDER = "nlip"
 
 
+@deprecated(
+    "AG2 1.6.0 will remove this import. Use ag2_extension.nlip.client.NlipClient once available.",
+    category=None,
+)
 class NlipClient(LLMClient):
     """``LLMClient`` that delegates a turn to a remote NLIP endpoint.
 

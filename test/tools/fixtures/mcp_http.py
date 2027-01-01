@@ -39,9 +39,9 @@ async def serve_mcp(server: Server) -> AsyncGenerator[str]:
         yield f"{url}/"
 
 
-def page(*names: str, next_cursor: str | None = None) -> ListToolsResult:
+def page(*tools: str | MCPTool, next_cursor: str | None = None) -> ListToolsResult:
     return ListToolsResult(
-        tools=[MCPTool(name=name, inputSchema={"type": "object"}) for name in names],
+        tools=[MCPTool(name=tool, inputSchema={"type": "object"}) if isinstance(tool, str) else tool for tool in tools],
         nextCursor=next_cursor,
     )
 
