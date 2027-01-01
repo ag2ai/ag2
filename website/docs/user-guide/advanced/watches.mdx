@@ -104,7 +104,7 @@ async def summarize(events, ctx):
     print(f"Batched {len(events)} responses")
 ```
 
-The timer starts on the **first** buffered event in a cadence — a quiet stream produces no firings. Any unfilled buffer at disarm-time is discarded.
+The timer starts on the **first** buffered event in a cadence — a quiet stream produces no firings. Any unfilled buffer at disarm-time is discarded. Re-arming an active `CadenceWatch` also discards its previous buffer, cancels its timer, and replaces the old subscription.
 
 ## Time-driven Watches
 
