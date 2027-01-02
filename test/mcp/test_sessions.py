@@ -282,6 +282,58 @@ def test_session_config_defaults() -> None:
 class TestEvictionSparesTurnsInFlight:
     """A turn holds its conversation for its whole scope, so neither bound may drop it midway."""
 
+    @pytest.mark.parametrize("expire", [False, True], ids=["overflow", "ttl"])
+    async def test_eviction_spares_the_turn_handoff(self, expire: bool) -> None:
+        clock = Clock()
+        store = SessionStore(max_sessions=2 if expire else 1, ttl=10.0, clock=clock)
+        request = ModelRequest([TextInput("first turn")])
+        queued = asyncio.Event()
+
+        async def next_turn(handle: str) -> None:
+            queued.set()
+            async with store.by_handle(handle) as turn:
+                assert list(await turn.stream.history.get_events()) == [request]
+
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            async with store.session("a") as first:
+                handle = first.handle
+                assert handle is not None
+                await first.stream.send(request, ConversationContext(stream=first.stream))
+                tasks.create_task(next_turn(handle))
+                await queued.wait()
+
+            # The lock has woken the next turn, but it has not run yet.
+            if expire:
+                clock.advance(20.0)
+            async with store.fresh():
+                pass
+
+        async with store.by_handle(handle) as continued:
+            assert continued.stream.id == first.stream.id
+
+    async def test_cancelled_queued_turn_does_not_prevent_eviction(self) -> None:
+        store = SessionStore(max_sessions=1)
+        queued = asyncio.Event()
+
+        async def next_turn() -> None:
+            queued.set()
+            async with store.session("a"):
+                pytest.fail("cancelled turn entered")
+
+        async with asyncio.timeout(5), store.session("a") as first:
+            pending = asyncio.create_task(next_turn())
+            await queued.wait()
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+
+        async with store.fresh():
+            pass
+        assert first.handle is not None
+        with pytest.raises(UnknownConversationError):
+            async with store.by_handle(first.handle):
+                pass
+
     async def test_idle_expiry_keeps_the_history_of_a_turn_slower_than_the_ttl(self) -> None:
         clock = Clock()
         store = SessionStore(ttl=10.0, clock=clock)

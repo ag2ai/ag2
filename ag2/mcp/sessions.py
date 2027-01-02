@@ -74,7 +74,7 @@ class Conversation:
 
 
 class _Entry:
-    __slots__ = ("stream_id", "handle", "principal", "last", "turn_lock", "resumed")
+    __slots__ = ("stream_id", "handle", "principal", "last", "turn_lock", "active_turns")
 
     def __init__(self, stream_id: UUID, handle: str, principal: str | None, last: float) -> None:
         self.stream_id = stream_id
@@ -94,14 +94,13 @@ class _Entry:
         # caller that releases it while a run is still inside ``ask`` (the
         # modern-era pause) must keep the next call away by other means.
         self.turn_lock = asyncio.Lock()
-        # Paused runs continuing right now, each without the turn lock it
-        # released when it paused.
-        self.resumed = 0
+        # Include queued turns and resumed runs, neither of which holds the lock.
+        self.active_turns = 0
 
     @property
     def in_turn(self) -> bool:
-        """Whether a turn is running on this conversation, which makes it ineligible for eviction."""
-        return self.turn_lock.locked() or self.resumed > 0
+        """Whether a turn is waiting or running, making this conversation ineligible for eviction."""
+        return self.active_turns > 0
 
 
 class SessionStore:
@@ -197,11 +196,11 @@ class SessionStore:
             if entry is None:
                 raise UnknownConversationError()
             self._refresh(entry)
-            entry.resumed += 1
+            entry.active_turns += 1
         try:
             yield
         finally:
-            entry.resumed -= 1
+            entry.active_turns -= 1
             self._refresh(entry)
 
     async def acquire(self, session_id: str, *, principal: str | None = None) -> MemoryStream:
@@ -225,11 +224,17 @@ class SessionStore:
         The turn counts as use, so its end restarts the idle window — before the
         lock is released, or maintenance could expire it in between.
         """
-        async with entry.turn_lock:
-            try:
-                yield Conversation(stream=self._stream(entry), handle=entry.handle)
-            finally:
-                self._refresh(entry)
+        # A lock is briefly unlocked between waking a waiter and that waiter
+        # acquiring it. Count the turn before it waits so eviction cannot slip in.
+        entry.active_turns += 1
+        try:
+            async with entry.turn_lock:
+                try:
+                    yield Conversation(stream=self._stream(entry), handle=entry.handle)
+                finally:
+                    self._refresh(entry)
+        finally:
+            entry.active_turns -= 1
 
     def _refresh(self, entry: _Entry) -> None:
         # Synchronous, so a cancelled turn cannot lose it to a contended
@@ -280,8 +285,8 @@ class SessionStore:
             await self._drop(sid)
 
     async def _evict_overflow(self, *, serving: str) -> None:
-        # ``serving`` is the conversation being handed out: its turn lock is not
-        # taken yet, so it would otherwise read as the oldest idle one.
+        # ``serving`` is the conversation being handed out: its turn hasn't
+        # been counted yet, so it could otherwise read as the oldest idle one.
         while len(self._entries) > self._max:
             victim = next((sid for sid, e in self._entries.items() if sid != serving and not e.in_turn), None)
             if victim is None:
