@@ -118,14 +118,14 @@ class VariantRunResult:
         return leaders[0].variant if len(leaders) == 1 else None
 
     def summary(self, key: str) -> str:
-        """Printable ranked leaderboard for ``key``, with ungraded numeric scores shown as ``n/a``."""
+        """Printable ranked leaderboard for ``key``, with ungraded scores shown as ``n/a``."""
         rows = self.leaderboard(key)
         is_rate = any(key in res.aggregates.pass_rate for res in self.results.values())
         width = max((len(row.variant) for row in rows), default=0)
         lines = [f"Variants (axis: {self.axis}) — ranked by {key}:"]
         for row in rows:
             value = f"{row.score * 100:5.1f}%" if is_rate else f"{row.score:.3f}"
-            if not is_rate and row.n == 0:
+            if row.n == 0:
                 value = "n/a"
             lines.append(f"  {row.rank}. {row.variant:<{width}}  {value}  (n={row.n})")
         return "\n".join(lines)

@@ -151,3 +151,24 @@ async def test_ungraded_numeric_variants_rank_last_and_never_win(
     for name, score, n, rank in expected:
         value = f"{score:.3f}" if n else "n/a"
         assert f"{rank}. {name}  {value}  (n={n})" in summary
+
+
+@pytest.mark.asyncio()
+async def test_ungraded_boolean_variant_shows_na_in_summary(tmp_path) -> None:
+    @scorer
+    def passed(outputs) -> bool:
+        if outputs["body"] == "ungraded":
+            raise ValueError("no grade available")
+        return True
+
+    board = await run_variants(
+        "hi",
+        variants=Variants({"a": _build(config=TestConfig("ok")), "b": _build(config=TestConfig("ungraded"))}),
+        scorers=[passed],
+        store_dir=tmp_path,
+    )
+
+    assert board.best("passed") == "a"
+    summary = board.summary("passed")
+    assert "1. a  100.0%  (n=1)" in summary
+    assert "2. b  n/a  (n=0)" in summary
