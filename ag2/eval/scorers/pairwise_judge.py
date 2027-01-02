@@ -24,7 +24,6 @@ from pydantic import BaseModel, Field
 
 from ag2.agent import Agent
 from ag2.config import ModelConfig
-from ag2.events import ModelResponse
 from ag2.middleware.base import MiddlewareFactory
 
 from .._types import Side, Winner, other_side
@@ -171,10 +170,7 @@ def _pref_to_ab(preferred: str, first: Side) -> Winner:
 
 
 def _final_text(trace: Trace) -> str:
-    responses = trace.events_of(ModelResponse)
-    if responses and responses[-1].content is not None:
-        return responses[-1].content
-    return "(no answer)"
+    return trace._final_text if trace._final_text is not None else "(no answer)"
 
 
 def _system_prompt(criterion: str) -> str:

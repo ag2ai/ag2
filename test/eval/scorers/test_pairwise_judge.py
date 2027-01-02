@@ -16,7 +16,7 @@ from ag2.eval.dataset.task import Task
 from ag2.eval.pairwise import PairwiseComparator
 from ag2.eval.scorers import pairwise_judge
 from ag2.eval.trace import Trace
-from ag2.events import ModelMessage, ModelResponse
+from ag2.events import ModelMessage, ModelResponse, ToolCallEvent, ToolCallsEvent
 from ag2.testing import TestConfig, TrackingConfig
 
 _TASK = Task(task_id="t", inputs={"input": "Which is better?"})
@@ -112,3 +112,26 @@ async def test_no_swap_uses_single_call() -> None:
     outcome = await _compare(judge)
     assert outcome.winner == "b"
     assert "order2" not in outcome.detail
+
+
+@pytest.mark.asyncio()
+async def test_does_not_judge_tool_call_text_as_a_final_answer() -> None:
+    config = TrackingConfig(TestConfig(_verdict("tie")))
+    judge = pairwise_judge(config, criterion="quality", key="quality", swap=False)
+    trace = Trace(
+        events=[
+            ModelResponse(
+                message=ModelMessage("Let me look that up."),
+                tool_calls=ToolCallsEvent([ToolCallEvent(name="lookup")]),
+            )
+        ],
+        exception=None,
+        duration_ms=0,
+    )
+
+    await judge.compare(task=_TASK, trace_a=trace, trace_b=_trace("answer B"), reference_outputs=None)
+
+    [part] = config.mock.call_args.args[0].parts
+    prompt = part.content
+    assert "Let me look that up." not in prompt
+    assert "## Response 1\n(no answer)" in prompt

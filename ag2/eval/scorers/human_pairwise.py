@@ -28,8 +28,6 @@ from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-from ag2.events import ModelResponse
-
 from .._types import Side, Winner, other_side
 from ..dataset import Suite, Task
 from ..pairwise import PairwiseComparator, PairwiseOutcome
@@ -187,10 +185,7 @@ def _as_side(value: str) -> Side:
 
 
 def _final_text(trace: Trace) -> str:
-    responses = trace.events_of(ModelResponse)
-    if responses and responses[-1].content is not None:
-        return responses[-1].content
-    return "(no answer)"
+    return trace._final_text if trace._final_text is not None else "(no answer)"
 
 
 def _terminal_ask(task: Task, response_1: str, response_2: str) -> str:
