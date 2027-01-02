@@ -165,13 +165,16 @@ class SummarizeCompact:
         if not recent:
             return events
 
+        # A blank summary cannot replace the context it is meant to preserve.
+        summary_text = await self._summarize(old, context)
+        if not summary_text.strip():
+            raise ValueError("Summarization returned an empty summary")
+
         # Persist full old events before dropping
         if store:
             writer = EventLogWriter(store)
             await writer.persist_dropped(context.stream.id, old)
 
-        # Summarize via LLM
-        summary_text = await self._summarize(old, context)
         summary_event = CompactionSummary(
             summary=summary_text,
             event_count=len(old),

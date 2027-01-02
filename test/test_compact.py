@@ -615,3 +615,39 @@ class TestCompactionLifecycleEvents:
         assert failures[0].error_type == "RuntimeError"
         assert "compact boom" in failures[0].error
         assert completions == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("summary", ["", " \n\t"])
+async def test_empty_summary_preserves_conversation(summary: str) -> None:
+    store = MemoryKnowledgeStore()
+    stream = MemoryStream()
+    failures: list[CompactionFailed] = []
+    completions: list[CompactionCompleted] = []
+    stream.where(CompactionFailed).subscribe(lambda e: failures.append(e))
+    stream.where(CompactionCompleted).subscribe(lambda e: completions.append(e))
+    agent = Agent(
+        "compactor",
+        config=TestConfig("answer"),
+        plugins=[
+            KnowledgePlugin(
+                store=store,
+                compact=SummarizeCompact(
+                    target=1, config=TestConfig(ModelResponse(ModelMessage(summary), usage=Usage(total_tokens=7)))
+                ),
+                compact_trigger=CompactTrigger(max_events=1),
+                write_event_log=False,
+            )
+        ],
+    )
+
+    reply = await agent.ask("original request", stream=stream)
+
+    conversation = [event for event in await stream.history.get_events() if is_conversational(event)]
+    assert reply.body == "answer"
+    assert conversation == [ModelRequest([TextInput("original request")]), ModelResponse(ModelMessage("answer"))]
+    assert len(failures) == 1
+    assert failures[0].strategy == "SummarizeCompact"
+    assert completions == []
+    assert not any("dropped" in entry for entry in await store.list("/log/"))
+    assert (await reply.usage()).total.total_tokens == 7
