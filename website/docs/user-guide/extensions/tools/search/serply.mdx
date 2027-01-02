@@ -19,7 +19,7 @@ from ag2_extension.tools.search import SerplySearchToolkit
 
 agent = Agent(
     "researcher",
-    config=AnthropicConfig(model="claude-sonnet-5"),
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
     tools=[SerplySearchToolkit(api_key=os.environ["SERPLY_API_KEY"])],
 )
 ```

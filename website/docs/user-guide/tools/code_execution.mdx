@@ -27,7 +27,7 @@ from ag2.tools import CodeExecutionTool
 
 agent = Agent(
     "analyst",
-    config=AnthropicConfig(model="claude-sonnet-5"),
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
     tools=[CodeExecutionTool()],
 )
 ```
@@ -64,7 +64,7 @@ from ag2_extension.monty import MontyEnvironment
 async with MontyEnvironment() as env:
     agent = Agent(
         "analyst",
-        config=AnthropicConfig(model="claude-sonnet-5"),
+        config=AnthropicConfig(model="claude-sonnet-5-6"),
         tools=[SandboxCodeTool(env)],
     )
     reply = await agent.ask("Use Python to sum the squares of the integers from 1 to 10.")
@@ -88,7 +88,7 @@ env = TenkiEnvironment()
 async with env:
     agent = Agent(
         "analyst",
-        config=AnthropicConfig(model="claude-sonnet-5"),
+        config=AnthropicConfig(model="claude-sonnet-5-6"),
         tools=[SandboxCodeTool(env.code_environment())],
     )
     reply = await agent.ask("Compute the 50th Fibonacci number in Python.")
@@ -113,7 +113,7 @@ env = E2BEnvironment()
 async with env:
     agent = Agent(
         "analyst",
-        config=AnthropicConfig(model="claude-sonnet-5"),
+        config=AnthropicConfig(model="claude-sonnet-5-6"),
         tools=[SandboxCodeTool(env)],
     )
     reply = await agent.ask("Compute the 50th Fibonacci number in Python.")
@@ -138,7 +138,7 @@ from ag2.extensions.daytona import DaytonaEnvironment
 
 agent = Agent(
     "analyst",
-    config=AnthropicConfig(model="claude-sonnet-5"),
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
     tools=[SandboxCodeTool(DaytonaEnvironment())],
 )
 
@@ -164,7 +164,7 @@ env = BoxdEnvironment()
 async with env:
     agent = Agent(
         "analyst",
-        config=AnthropicConfig(model="claude-sonnet-5"),
+        config=AnthropicConfig(model="claude-sonnet-5-6"),
         tools=[SandboxCodeTool(env)],
     )
     reply = await agent.ask("Compute the 50th Fibonacci number in Python.")
@@ -189,7 +189,7 @@ from ag2_extension.docker import DockerEnvironment
 
 agent = Agent(
     "analyst",
-    config=AnthropicConfig(model="claude-sonnet-5"),
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
     tools=[SandboxCodeTool(DockerEnvironment(image="python:3.12-slim"))],
 )
 ```
@@ -243,7 +243,7 @@ from ag2.tools import SandboxCodeTool
 async with DaytonaEnvironment(image="python:3.12") as env:
     agent = Agent(
         "analyst",
-        config=AnthropicConfig(model="claude-sonnet-5"),
+        config=AnthropicConfig(model="claude-sonnet-5-6"),
         tools=[SandboxCodeTool(env)],
     )
     await agent.ask("...")
@@ -325,7 +325,7 @@ async with MontyEnvironment(scope="call") as env:
     )
     agent = Agent(
         "guide",
-        config=AnthropicConfig(model="claude-sonnet-5"),
+        config=AnthropicConfig(model="claude-sonnet-5-6"),
         tools=[bookmark, search, mode],
     )
     reply = await agent.ask("Use Code Mode to find out when the moon garden opens.")

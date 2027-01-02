@@ -22,7 +22,7 @@ from ag2_extension.tools.search import GlasserToolkit
 
 agent = Agent(
     "researcher",
-    config=AnthropicConfig(model="claude-haiku-4-5-20251001"),
+    config=AnthropicConfig(model="claude-haiku-5-5"),
     tools=[GlasserToolkit(api_key=os.environ["GLASSER_API_KEY"], limit=5)],
 )
 ```
@@ -51,7 +51,7 @@ from ag2 import Agent
 from ag2.config import AnthropicConfig
 from ag2_extension.tools.search import GlasserToolkit
 
-config = AnthropicConfig(model="claude-haiku-4-5-20251001")
+config = AnthropicConfig(model="claude-haiku-5-5")
 toolkit = GlasserToolkit(api_key="YOUR_GLASSER_API_KEY")
 agent = Agent(
     "researcher",
@@ -74,7 +74,7 @@ from ag2 import Agent, Variable
 from ag2.config import AnthropicConfig
 from ag2_extension.tools.search import GlasserToolkit
 
-config = AnthropicConfig(model="claude-haiku-4-5-20251001")
+config = AnthropicConfig(model="claude-haiku-5-5")
 toolkit = GlasserToolkit(api_key="YOUR_GLASSER_API_KEY")
 agent = Agent(
     "researcher",

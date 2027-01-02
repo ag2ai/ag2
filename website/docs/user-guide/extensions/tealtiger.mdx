@@ -48,7 +48,7 @@ governance = TealTigerMiddleware(
 
 agent = Agent(
     "assistant",
-    config=AnthropicConfig(model="claude-sonnet-5"),
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
     middleware=[governance],
 )
 reply = await agent.ask("Summarize the AG2 middleware guide.")
@@ -600,7 +600,7 @@ governance = TealTigerMiddleware(
         GovernancePolicy.cost_limit(max_per_session=10.0),
     ],
 )
-config = AnthropicConfig(model="claude-sonnet-5")
+config = AnthropicConfig(model="claude-sonnet-5-6")
 
 researcher = Agent("researcher", config=config, middleware=[governance])
 analyst = Agent("analyst", config=config, middleware=[governance])
@@ -650,7 +650,7 @@ governance = TealTigerMiddleware(
 
 agent = Agent(
     "research_assistant",
-    config=AnthropicConfig(model="claude-sonnet-5"),
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
     middleware=[governance],
 )
 reply = await agent.ask("Research AI governance frameworks for enterprise deployment.")

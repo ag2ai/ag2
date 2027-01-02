@@ -19,7 +19,7 @@ from ag2_extension.tools.search import TinyFishSearchToolkit
 
 agent = Agent(
     "researcher",
-    config=AnthropicConfig(model="claude-sonnet-5"),
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
     tools=[TinyFishSearchToolkit(api_key=os.environ["TINYFISH_API_KEY"])],
 )
 ```

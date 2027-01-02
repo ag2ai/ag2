@@ -19,7 +19,7 @@ from ag2_extension.tools.search import XquikSearchToolkit
 
 agent = Agent(
     "social-researcher",
-    config=AnthropicConfig(model="claude-sonnet-5"),
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
     tools=[XquikSearchToolkit(api_key=os.environ["XQUIK_API_KEY"])],
 )
 ```
@@ -53,7 +53,7 @@ search_tool = toolkit.search(
 
 agent = Agent(
     "social-researcher",
-    config=AnthropicConfig(model="claude-sonnet-5"),
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
     tools=[search_tool],
 )
 ```

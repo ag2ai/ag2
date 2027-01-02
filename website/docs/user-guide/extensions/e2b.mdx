@@ -32,7 +32,7 @@ from ag2_extension.e2b import E2BEnvironment
 async with E2BEnvironment() as env:
     agent = Agent(
         "developer",
-        config=AnthropicConfig(model="claude-sonnet-5"),
+        config=AnthropicConfig(model="claude-sonnet-5-6"),
         tools=[SandboxShellTool(env), SandboxCodeTool(env)],
     )
     reply = await agent.ask("Write hello.txt, then read it with Python.")

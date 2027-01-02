@@ -19,7 +19,7 @@ from ag2_extension.tools.search import FirecrawlToolkit
 
 agent = Agent(
     "researcher",
-    config=AnthropicConfig(model="claude-sonnet-5"),
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
     tools=[FirecrawlToolkit(api_key=os.environ["FIRECRAWL_API_KEY"])],
 )
 ```

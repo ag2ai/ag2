@@ -37,7 +37,7 @@ from ag2_extension.nlip import NlipServer
 agent = Agent(
     name="python_expert",
     prompt="You are an expert Python developer. Answer questions clearly and concisely with practical examples.",
-    config=OpenAICompletionsConfig(model="gpt-4o-mini"),
+    config=OpenAICompletionsConfig(model="gpt-6.2-sol"),
 )
 
 server = NlipServer(agent)
@@ -186,7 +186,7 @@ agent = Agent(
         "get_weather_alerts takes a 2-letter US state code. "
         "get_weather_forecast takes latitude and longitude."
     ),
-    config=OpenAICompletionsConfig(model="gpt-4o-mini"),
+    config=OpenAICompletionsConfig(model="gpt-6.2-sol"),
     tools=[get_weather_alerts, get_weather_forecast],
 )
 
@@ -260,7 +260,7 @@ coordinator = Agent(
         "then use ask_weather_agent to get the forecast using those coordinates. "
         "Summarize the final result for the user."
     ),
-    config=OpenAICompletionsConfig(model="gpt-4o-mini"),
+    config=OpenAICompletionsConfig(model="gpt-6.2-sol"),
     tools=[geocode_location, ask_weather_agent],
 )
 

@@ -34,7 +34,7 @@ from ag2_extension.tenki import TenkiEnvironment
 async with TenkiEnvironment() as env:
     agent = Agent(
         "developer",
-        config=AnthropicConfig(model="claude-sonnet-5"),
+        config=AnthropicConfig(model="claude-sonnet-5-6"),
         tools=[SandboxShellTool(env), SandboxCodeTool(env.code_environment())],
     )
     reply = await agent.ask("Write hello.txt, then read it with Python.")

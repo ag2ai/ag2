@@ -29,7 +29,7 @@ from ag2_extension.loom import LoomMemory, LoomMemoryToolkit
 async with LoomMemory(org="acme", namespace="support", user_id="alice") as memory:
     agent = Agent(
         "assistant",
-        config=AnthropicConfig(model="claude-sonnet-5"),
+        config=AnthropicConfig(model="claude-sonnet-5-6"),
         tools=[LoomMemoryToolkit(memory)],
     )
     reply = await agent.ask("Save our deployment window under 'deploy-window': Friday at 14:00 UTC.")
