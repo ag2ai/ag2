@@ -4,6 +4,7 @@
 
 import base64
 from dataclasses import dataclass
+from urllib.parse import unquote, urlsplit
 
 import pytest
 from mcp.types import BlobResourceContents, TextContent
@@ -82,6 +83,24 @@ class TestContentMapping:
         assert isinstance(resource, BlobResourceContents)
         assert resource.mime_type == "application/pdf"
         assert base64.b64decode(resource.blob) == _BLOB
+
+    @pytest.mark.parametrize("filename", ["my report.pdf", "a#b?.pdf", "dir/a b.pdf", "résumé.pdf"])
+    async def test_embedded_resource_uri_keeps_filename_intact(self, filename: str) -> None:
+        response = ModelResponse(
+            message=ModelMessage(""),
+            files=[BinaryResult(_BLOB, metadata={"media_type": "application/pdf", "filename": filename})],
+        )
+        server = MCPServer(_replying(response))
+
+        async with connect(server) as session:
+            result = await session.call_tool("ask", {"message": "write"})
+
+        resource = next(c.resource for c in result.content if c.type == "resource")
+        uri = str(resource.uri)
+        parts = urlsplit(uri)
+        assert (parts.scheme, parts.query, parts.fragment) == ("resource", "", "")
+        assert " " not in uri
+        assert unquote(parts.netloc) == filename
 
     async def test_empty_reply_maps_to_single_empty_text(self) -> None:
         server = MCPServer(_replying(ModelResponse(message=None)), sessions=False)
