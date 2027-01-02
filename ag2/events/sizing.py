@@ -22,7 +22,7 @@ from .input_events import (
     TextInput,
     UrlInput,
 )
-from .tool_events import BuiltinToolCallEvent, BuiltinToolResultEvent, ToolResultsEvent
+from .tool_events import ToolCallEvent, ToolCallsEvent, ToolResultEvent, ToolResultsEvent
 from .types import ModelResponse
 
 # One flat per-modality token budget for all providers. A rough heuristic: real
@@ -41,8 +41,8 @@ _Piece = tuple[str, str]
 
 _LABELS = (
     (ModelRequest, "User: "),
-    ((ModelResponse, BuiltinToolCallEvent), "Assistant: "),
-    ((ToolResultsEvent, BuiltinToolResultEvent), "Tool: "),
+    ((ModelResponse, ToolCallEvent, ToolCallsEvent), "Assistant: "),
+    ((ToolResultsEvent, ToolResultEvent), "Tool: "),
 )
 
 
@@ -76,10 +76,16 @@ def _content_pieces(event: BaseEvent) -> Iterator[_Piece]:
     elif isinstance(event, ToolResultsEvent):
         for r in event.results:
             yield from _part_pieces(r.result.parts)
-    elif isinstance(event, BuiltinToolResultEvent):
+    elif isinstance(event, ToolResultEvent):
+        # Also covers BuiltinToolResultEvent and ToolErrorEvent (whose result
+        # holds the full traceback) via inheritance.
         yield from _part_pieces(event.result.parts)
-    elif isinstance(event, BuiltinToolCallEvent):
+    elif isinstance(event, ToolCallEvent):
+        # Also covers BuiltinToolCallEvent via inheritance.
         yield ("text", f"{event.name}({event.arguments})")
+    elif isinstance(event, ToolCallsEvent):
+        for call in event.calls:
+            yield ("text", f"{call.name}({call.arguments})")
     elif isinstance(event, ModelResponse):
         if event.message and event.message.content:
             yield ("text", event.message.content)
