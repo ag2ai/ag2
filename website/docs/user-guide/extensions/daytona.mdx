@@ -34,7 +34,7 @@ from ag2_extension.daytona import DaytonaEnvironment
 async with DaytonaEnvironment() as env:
     agent = Agent(
         "developer",
-        config=AnthropicConfig(model="claude-sonnet-5"),
+        config=AnthropicConfig(model="claude-sonnet-5-6"),
         tools=[SandboxShellTool(env), SandboxCodeTool(env)],
     )
     reply = await agent.ask("Write hello.txt, then read it with Python.")
@@ -99,7 +99,7 @@ code = SandboxCodeTool(
     languages=("javascript", "typescript"),
     runners={"typescript": LanguageRunner(file_extension="ts", file_runner_argv=("node",))},
 )
-agent = Agent("developer", config=AnthropicConfig(model="claude-sonnet-5"), tools=[code])
+agent = Agent("developer", config=AnthropicConfig(model="claude-sonnet-5-6"), tools=[code])
 ```
 
 ## Lifecycle

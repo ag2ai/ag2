@@ -145,7 +145,7 @@ from ag2_extension.daytona import DaytonaEnvironment
 async with DaytonaEnvironment() as env:
     agent = Agent(
         "analyst",
-        config=AnthropicConfig(model="claude-sonnet-5"),
+        config=AnthropicConfig(model="claude-sonnet-5-6"),
         tools=[SandboxCodeTool(env)],
     )
     reply = await agent.ask("Compute the 50th Fibonacci number in Python.")
@@ -249,7 +249,7 @@ from ag2_extension.daytona import DaytonaEnvironment
 async with DaytonaEnvironment(image="python:3.12") as env:
     agent = Agent(
         "analyst",
-        config=AnthropicConfig(model="claude-sonnet-5"),
+        config=AnthropicConfig(model="claude-sonnet-5-6"),
         tools=[SandboxCodeTool(env)],
     )
     await agent.ask("...")
