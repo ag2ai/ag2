@@ -111,3 +111,64 @@ async def test_tie_shares_a_rank_and_has_no_unique_best(tmp_path) -> None:
 
     assert {row.rank for row in board.leaderboard("final_answer_matches")} == {1}  # both rank 1
     assert board.best("final_answer_matches") is None  # no unique winner
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize(
+    ("replies", "expected", "best"),
+    [
+        ({"a": "ungraded", "b": "-1"}, [("b", -1.0, 1, 1), ("a", 0.0, 0, 2)], "b"),
+        ({"a": "ungraded", "b": "0"}, [("b", 0.0, 1, 1), ("a", 0.0, 0, 2)], "b"),
+        (
+            {"a": "ungraded", "b": "-1", "c": "-1"},
+            [("b", -1.0, 1, 1), ("c", -1.0, 1, 1), ("a", 0.0, 0, 3)],
+            None,
+        ),
+        ({"a": "ungraded"}, [("a", 0.0, 0, 1)], None),
+        ({"a": "ungraded", "b": "ungraded"}, [("a", 0.0, 0, 1), ("b", 0.0, 0, 1)], None),
+    ],
+)
+async def test_ungraded_numeric_variants_rank_last_and_never_win(
+    tmp_path, replies: dict[str, str], expected: list[tuple[str, float, int, int]], best: str | None
+) -> None:
+    @scorer
+    def reward(outputs) -> float:
+        if outputs["body"] == "ungraded":
+            raise ValueError("no grade available")
+        return float(outputs["body"])
+
+    board = await run_variants(
+        "hi",
+        variants=Variants({name: _build(config=TestConfig(reply)) for name, reply in replies.items()}),
+        scorers=[reward],
+        store_dir=tmp_path,
+    )
+
+    assert [(row.variant, row.score, row.n, row.rank) for row in board.leaderboard("reward")] == expected
+    assert board.best("reward") == best
+
+    summary = board.summary("reward")
+    for name, score, n, rank in expected:
+        value = f"{score:.3f}" if n else "n/a"
+        assert f"{rank}. {name}  {value}  (n={n})" in summary
+
+
+@pytest.mark.asyncio()
+async def test_ungraded_boolean_variant_shows_na_in_summary(tmp_path) -> None:
+    @scorer
+    def passed(outputs) -> bool:
+        if outputs["body"] == "ungraded":
+            raise ValueError("no grade available")
+        return True
+
+    board = await run_variants(
+        "hi",
+        variants=Variants({"a": _build(config=TestConfig("ok")), "b": _build(config=TestConfig("ungraded"))}),
+        scorers=[passed],
+        store_dir=tmp_path,
+    )
+
+    assert board.best("passed") == "a"
+    summary = board.summary("passed")
+    assert "1. a  100.0%  (n=1)" in summary
+    assert "2. b  n/a  (n=0)" in summary
