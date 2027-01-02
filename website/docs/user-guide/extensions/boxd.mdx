@@ -26,26 +26,19 @@ Set `BOXD_REGION` (for example `fra`) to create machines in a specific region.
 Use the environment as an async context manager. The machine is reused for every shell or code call inside the scope and deleted when the scope exits.
 
 ```python linenums="1"
-import asyncio
-
 from ag2 import Agent
 from ag2.config import AnthropicConfig
 from ag2.tools import SandboxCodeTool, SandboxShellTool
 from ag2_extension.boxd import BoxdEnvironment
 
-async def main() -> None:
-    env = BoxdEnvironment()
-    async with env:
-        agent = Agent(
-            "developer",
-            config=AnthropicConfig(model="claude-sonnet-5"),
-            tools=[SandboxShellTool(env), SandboxCodeTool(env)],
-        )
-        reply = await agent.ask("Write hello.txt, then read it with Python.")
-        print(await reply.content())
-
-if __name__ == "__main__":
-    asyncio.run(main())
+async with BoxdEnvironment() as env:
+    agent = Agent(
+        "developer",
+        config=AnthropicConfig(model="claude-sonnet-5"),
+        tools=[SandboxShellTool(env), SandboxCodeTool(env)],
+    )
+    reply = await agent.ask("Write hello.txt, then read it with Python.")
+    print(await reply.content())
 ```
 
 ## Configure the machine

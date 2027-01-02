@@ -49,34 +49,26 @@ See the [Built-in Tools page](/docs/user-guide/tools/builtin_tools#code-executio
 
 Choose **Monty** for short Python calculations, **Docker** for a local container, or **E2B**, **Tenki**, **Daytona** or **boxd** for hosted execution. You can also implement your own backend.
 
-Use [ag2-extension](/docs/user-guide/extensions/extensions) for Monty, Tenki, E2B and boxd. The Docker and Daytona examples use [deprecated imports](/docs/user-guide/extensions/extensions#migrate-existing-imports) until those backends are available in the standalone package.
+Install the [extension](/docs/user-guide/extensions/extensions) for your backend. The agent examples use `ANTHROPIC_API_KEY`. Run snippets with top-level `await` or `async with` in a notebook or inside an async function.
 
 <Tabs>
   <Tab title="Monty">
-Monty runs a subset of Python in a local worker process. Install the [Monty extension](/docs/user-guide/extensions/monty#installation), then give the agent a `#!python SandboxCodeTool`. This example uses a fixed tool call instead of an API key:
+Monty runs a subset of Python in a local worker process. Install the [Monty extension](/docs/user-guide/extensions/monty#installation) and the Anthropic provider (`ag2[anthropic]`):
 
 ```python linenums="1"
-import asyncio
-import json
-
 from ag2 import Agent
-from ag2.events import ToolCallEvent, ToolResultsEvent
-from ag2.testing import TestConfig, TrackingConfig
+from ag2.config import AnthropicConfig
 from ag2.tools import SandboxCodeTool
 from ag2_extension.monty import MontyEnvironment
 
-async def main() -> None:
-    args = {"code": "sum(n * n for n in range(1, 11))", "language": "python"}
-    call = ToolCallEvent("run_code", arguments=json.dumps(args))
-    config = TrackingConfig(TestConfig([call], "done"))
-    async with MontyEnvironment() as env:
-        agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
-        await agent.ask("Sum the first ten squares")
-    batch = config.calls[1].messages[-1]
-    assert isinstance(batch, ToolResultsEvent)
-    print(batch.results[0].result.parts[0].content)  # 385
-
-asyncio.run(main())
+async with MontyEnvironment() as env:
+    agent = Agent(
+        "analyst",
+        config=AnthropicConfig(model="claude-sonnet-5"),
+        tools=[SandboxCodeTool(env)],
+    )
+    reply = await agent.ask("Use Python to sum the squares of the integers from 1 to 10.")
+    print(await reply.content())
 ```
 
 Each snippet starts fresh by default. See the [Monty guide](/docs/user-guide/extensions/monty) to share state within a turn, mount files or set limits. To let Python call selected tools, see [Call host functions from Python](#call-host-functions-from-python).
@@ -183,17 +175,17 @@ async with env:
   </Tab>
 
   <Tab title="Docker">
-A local container managed via the Docker daemon. Free, cross-platform (Mac/Linux/Win via Docker Desktop), real container isolation.
+Start the Docker engine and install the `docker` extra. The extra installs the Python client, not the engine.
 
 ```bash
-pip install "ag2[anthropic]<1.6.0" "docker>=6.0.0,<8"
+pip install "ag2-extension[docker]" "ag2[anthropic]"
 ```
 
 ```python linenums="1"
 from ag2 import Agent
 from ag2.config import AnthropicConfig
 from ag2.tools import SandboxCodeTool
-from ag2.extensions.docker import DockerEnvironment
+from ag2_extension.docker import DockerEnvironment
 
 agent = Agent(
     "analyst",
@@ -262,7 +254,7 @@ The same pattern works with `E2BEnvironment`, `TenkiEnvironment`, `BoxdEnvironme
 
 ### Credentials and runtime config
 
-`DaytonaEnvironment` accepts [`Variable`](/docs/user-guide/context/variables) markers for `api_key`, `api_url`, `target`, `image`, `snapshot`, and `env_vars`. `TenkiEnvironment` accepts them for `api_key`, `api_url`, `workspace_id`, `image`, and `env_vars`. `E2BEnvironment` accepts them for `api_key`, `template`, and `env_vars`. `BoxdEnvironment` accepts them for `api_key`, `base_url`, `region`, `name`, `image`, `env_vars`, and `labels`. `DockerEnvironment` accepts them for `image`, `env_vars`, and `network_mode`. Variables resolve from `context.variables` on the first `run_code` call — useful for multi-tenant setups:
+`DaytonaEnvironment` accepts [`Variable`](/docs/user-guide/context/variables) markers for `api_key`, `api_url`, `target`, `image`, `snapshot`, and `env_vars`. `TenkiEnvironment` accepts them for `api_key`, `api_url`, `workspace_id`, `name`, `image`, and `env_vars`. `E2BEnvironment` accepts them for `api_key`, `template`, and `env_vars`. `BoxdEnvironment` accepts them for `api_key`, `base_url`, `region`, `name`, `image`, `env_vars`, and `labels`. `DockerEnvironment` accepts them for `image`, `env_vars`, and `network_mode`. Variables resolve from `context.variables` on each `run_code` call:
 
 ```python linenums="1"
 from ag2 import Variable
@@ -276,15 +268,15 @@ env = DaytonaEnvironment(
 
 ### State persistence
 
-For persistent container backends, a single `CodeEnvironment` instance reuses the **same** container across `run_code` calls. Files written in one call are visible in the next, and packages installed once stay installed. Each snippet still runs as a fresh process, so Python globals defined in one call are not visible to the next — persist state on disk.
+The Docker and cloud extensions cache sandboxes by resolved parameters. Calls share files and installed packages only while they reuse a live sandbox. Each snippet runs in a fresh process, so Python globals do not persist. For in-memory Python state, see [Monty](/docs/user-guide/extensions/monty).
 
 | Scenario | Same sandbox? |
 | :--- | :---: |
-| Multiple `run_code` calls within one `agent.ask(...)` | yes |
-| `agent.ask(...)` → `reply.ask(...)` (same agent, same tool) | yes |
-| Two agents sharing the same `SandboxCodeTool` instance | yes (shared filesystem state) |
-| New `CodeEnvironment(...)` per request | no — each spins up its own sandbox |
-| After `await env.aclose()` or process exit | no — sandbox is deleted |
+| Same environment and resolved parameters across calls or turns | Yes, while the sandbox is live |
+| Two agents sharing the environment with identical settings | Yes, including filesystem state |
+| Same environment but different resolved credentials or images | No |
+| Separate environment per request | No |
+| After `await env.aclose()` or sandbox expiry | No |
 
 For most chat-style agents, instantiate one `CodeEnvironment` per agent (or per conversation) so state is scoped the way you'd expect. The first tool call pays the sandbox-creation round-trip; subsequent calls reuse it.
 
@@ -292,24 +284,21 @@ For most chat-style agents, instantiate one `CodeEnvironment` per agent (or per 
 
 Use `#!python CodeModeTool` when one operation needs the result of another. The model writes a Python program and receives its output. AG2 runs each selected function on the host with the current dependencies, middleware and approval policy. Observers can follow the nested calls by their `#!python outer_call_id`. Intermediate tool results stay out of subsequent model requests unless the program includes them in its output.
 
-Install AG2 1.4.5 or later with the Monty extension:
+Install AG2 1.4.5 or later with the Monty extension and set `ANTHROPIC_API_KEY` for the agent:
 
 ```bash
-pip install "ag2>=1.4.5,<2" "ag2-extension[monty]"
+pip install "ag2[anthropic]>=1.4.5,<2" "ag2-extension[monty]"
 ```
 
-In this example, `#!python TestConfig` supplies the program a model might write. Monty runs it against fictional sources. The program selects the first matching ID and reads that source in the same call.
+Give the agent a `CodeModeTool` so it can search for a source and read the first match in one Python program.
 
 ```python linenums="1"
-import asyncio
-import json
 from typing import Annotated
 
 from pydantic import Field
 
 from ag2 import Agent, DataInput, tool
-from ag2.events import ToolCallEvent, ToolResultEvent, ToolResultsEvent
-from ag2.testing import TestConfig, TrackingConfig
+from ag2.config import AnthropicConfig
 from ag2.tools import CodeModeTool
 from ag2_extension.monty import MontyEnvironment
 
@@ -328,26 +317,26 @@ def bookmark(source_id: int) -> str:
     """Bookmark a source."""
     return f"Bookmarked source {source_id}"
 
-async def main() -> None:
-    code = '''ids = await tools.search(query="moon garden")
-await tools.read_source(source_id=ids[0]) if ids else "No matches"'''
-    call = ToolCallEvent("code_mode", arguments=json.dumps({"code": code}))
-    config = TrackingConfig(TestConfig(call, "At dusk."))
-    async with MontyEnvironment(scope="call") as env:
-        mode = CodeModeTool(
-            env,
-            tools=[search, read_source],
-            description="Use Python with await and keyword arguments.\n{tools}\nEnd with the answer.",
-        )
-        agent = Agent("guide", tools=[bookmark, search, mode], config=config)
-        await agent.ask("When does the moon garden open?")
+async with MontyEnvironment(scope="call") as env:
+    mode = CodeModeTool(
+        env,
+        tools=[search, read_source],
+        description="Use Python with await and keyword arguments.\n{tools}\nEnd with the answer.",
+    )
+    agent = Agent(
+        "guide",
+        config=AnthropicConfig(model="claude-sonnet-5"),
+        tools=[bookmark, search, mode],
+    )
+    reply = await agent.ask("Use Code Mode to find out when the moon garden opens.")
+    print(await reply.content())
+```
 
-    _, follow_up = config.calls
-    result = ToolResultEvent.from_call(call, "The moon garden opens at dusk.")
-    assert follow_up.messages[-1] == ToolResultsEvent([result])
+For example, the model can send this program to Monty. Only the text of the first match goes back to the model:
 
-if __name__ == "__main__":
-    asyncio.run(main())
+```python linenums="1"
+ids = await tools.search(query="moon garden")
+await tools.read_source(source_id=ids[0]) if ids else "No matches"
 ```
 
 The two tool lists determine who can call each function. The program can search and read sources. Only a direct model call can bookmark one.

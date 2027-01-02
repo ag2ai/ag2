@@ -24,26 +24,19 @@ export E2B_API_KEY="e2b_your_api_key"
 Use the environment as an async context manager. Every shell and code call inside the scope runs in the same sandbox, and the sandbox is killed when the scope exits.
 
 ```python linenums="1"
-import asyncio
-
 from ag2 import Agent
 from ag2.config import AnthropicConfig
 from ag2.tools import SandboxCodeTool, SandboxShellTool
 from ag2_extension.e2b import E2BEnvironment
 
-async def main() -> None:
-    env = E2BEnvironment()
-    async with env:
-        agent = Agent(
-            "developer",
-            config=AnthropicConfig(model="claude-sonnet-5"),
-            tools=[SandboxShellTool(env), SandboxCodeTool(env)],
-        )
-        reply = await agent.ask("Write hello.txt, then read it with Python.")
-        print(await reply.content())
-
-if __name__ == "__main__":
-    asyncio.run(main())
+async with E2BEnvironment() as env:
+    agent = Agent(
+        "developer",
+        config=AnthropicConfig(model="claude-sonnet-5"),
+        tools=[SandboxShellTool(env), SandboxCodeTool(env)],
+    )
+    reply = await agent.ask("Write hello.txt, then read it with Python.")
+    print(await reply.content())
 ```
 
 The default template ships `python` and `node`, so `SandboxCodeTool(env, languages=("python", "bash", "javascript"))` works without a custom template. TypeScript needs a template with `ts-node`.

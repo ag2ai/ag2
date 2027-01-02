@@ -13,39 +13,32 @@ Install [ag2-extension](/docs/user-guide/extensions/extensions) with the `tenki`
 pip install "ag2-extension[tenki]" "ag2[anthropic]"
 ```
 
-Create an API key in Tenki and export it:
+Tenki accepts `lx_` and `tk_` keys. Export your key and set `ANTHROPIC_API_KEY` for the agent example:
 
 ```bash
-export TENKI_API_KEY="tk_your_api_key"
+export TENKI_API_KEY="lx_your_api_key"
 ```
 
-The SDK uses `https://api.tenki.cloud` by default. Set `TENKI_API_URL` only when targeting another Tenki deployment.
+The SDK selects the endpoint by default. To target another deployment, pass `api_url` or set `TENKI_API_URL`.
 
 ## Use Tenki with an agent
 
 Use the environment as an async context manager. The sandbox is reused for every shell or code call inside the scope and terminated when the scope exits.
 
 ```python linenums="1"
-import asyncio
-
 from ag2 import Agent
 from ag2.config import AnthropicConfig
 from ag2.tools import SandboxCodeTool, SandboxShellTool
 from ag2_extension.tenki import TenkiEnvironment
 
-async def main() -> None:
-    env = TenkiEnvironment()
-    async with env:
-        agent = Agent(
-            "developer",
-            config=AnthropicConfig(model="claude-sonnet-5"),
-            tools=[SandboxShellTool(env), SandboxCodeTool(env.code_environment())],
-        )
-        reply = await agent.ask("Write hello.txt, then read it with Python.")
-        print(await reply.content())
-
-if __name__ == "__main__":
-    asyncio.run(main())
+async with TenkiEnvironment() as env:
+    agent = Agent(
+        "developer",
+        config=AnthropicConfig(model="claude-sonnet-5"),
+        tools=[SandboxShellTool(env), SandboxCodeTool(env.code_environment())],
+    )
+    reply = await agent.ask("Write hello.txt, then read it with Python.")
+    print(await reply.content())
 ```
 
 `TenkiEnvironment()` discovers the sole workspace visible to the API key. If the key can access multiple workspaces, select one explicitly:
@@ -58,15 +51,13 @@ env = TenkiEnvironment(workspace_id="your-workspace-id")
 
 ## Configure the sandbox
 
-The default working directory is `/home/tenki`. Inbound networking is disabled, outbound networking is enabled, and every sandbox has a 15-minute `max_duration` backstop if client cleanup cannot run.
+`TenkiEnvironment` resolves the guest user's home when the sandbox starts. Use relative paths for shell filters, or set `workdir` explicitly if you need absolute paths before startup or select a sandbox with a `Variable`.
+
+Inbound networking is disabled and outbound networking is enabled. The default `max_duration` limits each session to 15 minutes.
 
 !!! note "Use `code_environment()` for `SandboxCodeTool`"
 
-    A Tenki sandbox runs as `uid=1000(tenki)` with a read-only root, so it works out of `/home/tenki` and its image ships `python3` rather than `python`.
-
-    `TenkiEnvironment` satisfies [`WorkdirAware`](https://github.com/ag2ai/ag2/blob/main/ag2/tools/sandbox/factory.py){.external-link target="_blank"}, so `SandboxShellTool(env)` reports the real working directory to the model on its own — no extra wiring.
-
-    `SandboxCodeTool` needs one: pass `env.code_environment()` instead of `env` to get a `CodeAdapter` whose `python` runner is `python3`. It accepts `languages=` to restrict what the tool runs.
+    Pass `env` directly to `SandboxShellTool`. For `SandboxCodeTool`, pass `env.code_environment()` to run Python with `python3` on the default guest image. Use `languages=` to restrict what the adapter runs.
 
 ```python linenums="1"
 from ag2_extension.tenki import TenkiEnvironment, TenkiResources
@@ -93,7 +84,7 @@ env = TenkiEnvironment(
 | `resources` | Tenki defaults | CPU, memory, and disk overrides |
 | `timeout` | `60` seconds | Sandbox startup and command timeout |
 | `max_duration` | `900` seconds | Server-enforced session lifetime backstop |
-| `workdir` | `/home/tenki` | Working directory for commands and files |
+| `workdir` | Guest user's home | Base directory for commands and relative file paths |
 
 All credential and sandbox selection parameters accept [`Variable`](/docs/user-guide/context/variables) values for per-request resolution. Always close the environment with `async with` or `await env.aclose()`; `max_duration` is a fail-safe, not the normal cleanup path.
 

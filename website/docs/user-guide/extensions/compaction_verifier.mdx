@@ -48,9 +48,9 @@ Burden only counts actions the agent took, so an agent that gives up wastes noth
 
 ## Quick start
 
-```python linenums="1"
-import asyncio
+Set `OPENAI_API_KEY`.
 
+```python linenums="1"
 from ag2 import Agent, MemoryStream, tool
 from ag2.compact import SummarizeCompact, TailWindowCompact
 from ag2.config import OpenAICompletionsConfig
@@ -61,7 +61,7 @@ from ag2_extension.compaction_verifier import (
     ReplayEnvironment,
 )
 
-config = OpenAICompletionsConfig(model="gpt-4.1-mini", temperature=0.7)
+config = OpenAICompletionsConfig(model="gpt-6.2-sol")
 
 class Shop:
     """Deterministic state: the same calls always leave it the same way."""
@@ -103,36 +103,33 @@ def fresh_tools() -> dict:
     shop = Shop()
     return {"login": shop.login, "list_items": shop.list_items, "check": shop.check, "reorder": shop.reorder}
 
-async def main() -> None:
-    # 1. Record a few runs, uncompacted.
-    agent = Agent("stock-keeper", "Keep every item in stock.", config=config)
-    task = "Check every item on every page and reorder what is out of stock."
-    recordings = []
-    for _ in range(3):
-        stream = MemoryStream()
-        tools = [tool(f, name=n) for n, f in fresh_tools().items()]
-        await agent.ask(task, stream=stream, tools=tools)
-        events = list(await stream.history.get_events())
-        recordings.append(Recording(events, ReplayEnvironment(fresh_tools)))
+# 1. Record a few runs, uncompacted.
+agent = Agent("stock-keeper", "Keep every item in stock.", config=config)
+task = "Check every item on every page and reorder what is out of stock."
+recordings = []
+for _ in range(3):
+    stream = MemoryStream()
+    tools = [tool(f, name=n) for n, f in fresh_tools().items()]
+    await agent.ask(task, stream=stream, tools=tools)
+    events = list(await stream.history.get_events())
+    recordings.append(Recording(events, ReplayEnvironment(fresh_tools)))
 
-    # 2. Verify strategies against them.
-    verifier = CompactionVerifier(agent, horizon=5, samples=3)
-    report = await verifier.verify(
-        recordings,
-        {
-            "control": IdentityCompact(),
-            "tail": TailWindowCompact(target=15),
-            "summary": SummarizeCompact(target=15, config=config),
-        },
-        every=3,
-        min_prefix=3,
-    )
-    print(report.summary())
-
-asyncio.run(main())
+# 2. Verify strategies against them.
+verifier = CompactionVerifier(agent, horizon=5, samples=3)
+report = await verifier.verify(
+    recordings,
+    {
+        "control": IdentityCompact(),
+        "tail": TailWindowCompact(target=15),
+        "summary": SummarizeCompact(target=15, config=config),
+    },
+    every=3,
+    min_prefix=3,
+)
+print(report.summary())
 ```
 
-With gpt-4.1-mini, each recorded run logs in, lists the four pages one at a time, and checks and restocks the items on each: 17 tool calls in 13 rounds. `every=3, min_prefix=3` takes four boundaries from each run, 12 in all, and the script finishes in about three minutes. One run printed:
+In this sample report, `every=3` and `min_prefix=3` selected four boundaries per recording, 12 in total. The number of boundaries depends on the tool calls in each recording.
 
 ```text
 compaction verifier: POST minus PRE over the first 5 actions (3 samples per arm; * = 95% CI excludes 0)

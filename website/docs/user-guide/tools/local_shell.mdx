@@ -5,7 +5,7 @@ sidebarTitle: Sandbox Shell
 
 # Sandbox Shell Tool
 
-`SandboxShellTool` lets an agent run shell commands inside an **environment** you choose — a local subprocess, a Docker container, an E2B, Daytona, or Tenki sandbox, or any custom backend. Unlike the provider-hosted [`ShellTool`](/docs/user-guide/tools/builtin_tools#shell) (which runs server-side, and only on OpenAI), it executes client-side, so it works with **any model provider**.
+`SandboxShellTool` lets an agent run shell commands inside an **environment** you choose — a local subprocess, a Docker container, an E2B, Daytona, Tenki or boxd sandbox, or any custom backend. Unlike the provider-hosted [`ShellTool`](/docs/user-guide/tools/builtin_tools#shell) (which runs server-side, and only on OpenAI), it executes client-side, so it works with **any model provider**.
 
 The design has two orthogonal pieces:
 
@@ -36,34 +36,69 @@ With no arguments, `SandboxShellTool` uses a `LocalEnvironment` with a temporary
 
 ## Choosing an Environment
 
-Install only the backend you use. [Tenki](/docs/user-guide/extensions/tenki#installation) and [E2B](/docs/user-guide/extensions/e2b#installation) come from [ag2-extension](/docs/user-guide/extensions/extensions). The Docker and Daytona examples use [deprecated imports](/docs/user-guide/extensions/extensions#migrate-existing-imports) until those backends are available in the standalone package.
+Pass the environment as the first argument to `SandboxShellTool`. Local execution is built into AG2. For Docker or cloud execution, install only the [extension](/docs/user-guide/extensions/extensions) you use and [close the environment](/docs/user-guide/tools/code_execution#lifecycle) after the last call.
 
-The first argument is the environment. Pass a `LocalEnvironment`, `DockerEnvironment`, `DaytonaEnvironment`, `TenkiEnvironment`, or `E2BEnvironment`:
+<Tabs>
+  <Tab title="Local">
+`LocalEnvironment` creates the directory if needed. When you supply a path, it keeps the directory on exit.
 
 ```python linenums="1"
-from ag2.tools import SandboxShellTool, LocalEnvironment
-from ag2.extensions.docker import DockerEnvironment
+from ag2.tools import LocalEnvironment, SandboxShellTool
+
+sh = SandboxShellTool(LocalEnvironment("/tmp/my_project"))
+```
+  </Tab>
+  <Tab title="Docker">
+Install `ag2-extension[docker]` and start the Docker engine.
+
+```python linenums="1"
+from ag2.tools import SandboxShellTool
+from ag2_extension.docker import DockerEnvironment
+
+sh = SandboxShellTool(DockerEnvironment(image="python:3.12-slim", network_mode="none"))
+```
+  </Tab>
+  <Tab title="Daytona">
+[Install the backend and set your API key](/docs/user-guide/tools/code_execution#client-side-code-execution).
+
+```python linenums="1"
+from ag2.tools import SandboxShellTool
 from ag2.extensions.daytona import DaytonaEnvironment
+
+sh = SandboxShellTool(DaytonaEnvironment(image="python:3.12"))
+```
+  </Tab>
+  <Tab title="Tenki">
+[Install Tenki and set your API key](/docs/user-guide/extensions/tenki#installation).
+
+```python linenums="1"
+from ag2.tools import SandboxShellTool
 from ag2_extension.tenki import TenkiEnvironment
+
+sh = SandboxShellTool(TenkiEnvironment())
+```
+  </Tab>
+  <Tab title="E2B">
+[Install E2B and set your API key](/docs/user-guide/extensions/e2b#installation).
+
+```python linenums="1"
+from ag2.tools import SandboxShellTool
 from ag2_extension.e2b import E2BEnvironment
 
-# Local subprocess in a specific directory
-sh = SandboxShellTool(LocalEnvironment("/tmp/my_project"))
-
-# Docker container — configure the backend once
-sh = SandboxShellTool(DockerEnvironment(image="python:3.12-slim", network_mode="none"))
-
-# Daytona hosted sandbox
-sh = SandboxShellTool(DaytonaEnvironment(image="python:3.12"))
-
-# Tenki hosted sandbox
-sh = SandboxShellTool(TenkiEnvironment())
-
-# E2B hosted sandbox
 sh = SandboxShellTool(E2BEnvironment())
 ```
+  </Tab>
+  <Tab title="boxd">
+[Install boxd and set your API key](/docs/user-guide/extensions/boxd#installation).
 
-A `LocalEnvironment` directory is created automatically if it does not exist, and is **not** deleted on exit when an explicit path is given.
+```python linenums="1"
+from ag2.tools import SandboxShellTool
+from ag2_extension.boxd import BoxdEnvironment
+
+sh = SandboxShellTool(BoxdEnvironment())
+```
+  </Tab>
+</Tabs>
 
 ## Command Filtering
 
@@ -87,7 +122,7 @@ sh = SandboxShellTool(
 
 | Parameter | Default | Description |
 | :--- | :--- | :--- |
-| `environment` | `None` | Backend: `LocalEnvironment` / `DockerEnvironment` / `DaytonaEnvironment` / `TenkiEnvironment` / `E2BEnvironment`. `None` → `LocalEnvironment()` |
+| `environment` | `None` | [Execution backend](/docs/user-guide/tools/local_shell#choosing-an-environment). `None` selects `LocalEnvironment()`. |
 | `allowed` | `None` | Whitelist of command prefixes, matched word by word. Setting it switches on [restricted mode](#restricted-mode). `None` → all commands allowed |
 | `blocked` | `None` | Blacklist of command prefixes, matched word by word against the argv. Setting it switches on [restricted mode](#restricted-mode). `None` → nothing blocked |
 | `ignore` | `None` | Gitignore-style path patterns. Commands referencing matching paths return `"Access denied: <path>"`. Setting it switches on [restricted mode](#restricted-mode) |

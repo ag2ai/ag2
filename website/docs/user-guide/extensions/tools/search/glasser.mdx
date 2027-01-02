@@ -5,7 +5,11 @@ sidebarTitle: Glasser
 
 `#!python GlasserToolkit` gives AG2 agents six focused paid-data tools through [Glasser](https://glasser.ai){.external-link target="_blank"}. An application supplies one Glasser API key and selects which tools the agent may call.
 
-The `ag2.extensions.tools.search` import is [deprecated](/docs/user-guide/extensions/extensions#migrate-existing-imports). These examples require `ag2<1.6.0`.
+Install the base package and the Anthropic provider used below:
+
+```bash
+pip install ag2-extension "ag2[anthropic]"
+```
 
 !!! note
     Each call can incur a charge. The toolkit uses AG2's existing `#!python httpx` dependency. Set `GLASSER_API_KEY` in your environment; the toolkit does not read environment variables itself.
@@ -14,7 +18,7 @@ The `ag2.extensions.tools.search` import is [deprecated](/docs/user-guide/extens
 import os
 from ag2 import Agent
 from ag2.config import AnthropicConfig
-from ag2.extensions.tools.search import GlasserToolkit
+from ag2_extension.tools.search import GlasserToolkit
 
 agent = Agent(
     "researcher",
@@ -45,7 +49,7 @@ Passing the toolkit to an agent registers all six tools. Use factory methods to 
 ```python linenums="1"
 from ag2 import Agent
 from ag2.config import AnthropicConfig
-from ag2.extensions.tools.search import GlasserToolkit
+from ag2_extension.tools.search import GlasserToolkit
 
 config = AnthropicConfig(model="claude-haiku-4-5-20251001")
 toolkit = GlasserToolkit(api_key="YOUR_GLASSER_API_KEY")
@@ -68,7 +72,7 @@ Options support AG2 `#!python Variable` values:
 ```python linenums="1"
 from ag2 import Agent, Variable
 from ag2.config import AnthropicConfig
-from ag2.extensions.tools.search import GlasserToolkit
+from ag2_extension.tools.search import GlasserToolkit
 
 config = AnthropicConfig(model="claude-haiku-4-5-20251001")
 toolkit = GlasserToolkit(api_key="YOUR_GLASSER_API_KEY")
@@ -101,7 +105,7 @@ Each POST has an `Idempotency-Key` derived from the stream ID, tool-call ID, and
 ## Connection settings
 
 ```python linenums="1"
-from ag2.extensions.tools.search import GlasserToolkit
+from ag2_extension.tools.search import GlasserToolkit
 
 toolkit = GlasserToolkit(
     api_key="YOUR_GLASSER_API_KEY",

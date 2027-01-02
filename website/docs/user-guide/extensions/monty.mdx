@@ -31,8 +31,6 @@ Suppose a program needs a customer's order total. It can look up the customer, p
 To handle requests yourself without an agent, call `#!python run_code_with_callbacks` on the interpreter session. Your callback must check the arguments and decide which requests to allow. AG2 tool middleware and approvals do not run in this example.
 
 ```python linenums="1"
-import asyncio
-
 from ag2.tools.types import FunctionDefinition
 from ag2_extension.monty import MontyEnvironment
 from pydantic import JsonValue
@@ -44,28 +42,25 @@ async def dispatch(name: str, arguments: dict[str, JsonValue]) -> JsonValue:
         return [{"cents": 1200}, {"cents": 800}]
     raise ValueError("Unknown request")
 
-async def main() -> None:
-    code = """customer = await tools.get_customer(email="alice@example.org")
+code = """customer = await tools.get_customer(email="alice@example.org")
 orders = await tools.list_orders(customer_id=customer["id"])
 sum(order["cents"] for order in orders)"""
-    async with MontyEnvironment() as env, env.open_interpreter() as session:
-        async with asyncio.timeout(10):
-            result = await session.run_code_with_callbacks(
-                code,
-                functions=[FunctionDefinition("get_customer"), FunctionDefinition("list_orders")],
-                callback=dispatch,
-            )
-    assert result.exit_code == 0, result.output
-    print(result.output)  # 2000
 
-asyncio.run(main())
+async with MontyEnvironment() as env, env.open_interpreter() as session:
+    result = await session.run_code_with_callbacks(
+        code,
+        functions=[FunctionDefinition("get_customer"), FunctionDefinition("list_orders")],
+        callback=dispatch,
+    )
+assert result.exit_code == 0, result.output
+print(result.output)  # 2000
 ```
 
 - Use the default `scope="call"`. Callback programs reject `scope="turn"` and reserve the `tools` input. The callback expires when the program ends.
 - Use `await tools.name(...)` with JSON-compatible keyword arguments. The callback receives the function name and argument dictionary and returns a JSON-compatible value.
 - Monty does not load `external_modules` or `external_lookup` for callback programs.
 - Monty captures printed text in the result, even if you set `print_callback`. To return only the total, leave the rows out of both printed output and the final expression.
-- The host sets the overall deadline. The `asyncio.timeout` above covers the program and its host calls. Cancellation cannot undo host operations that have already run.
+- The host sets the overall deadline. Wrap `run_code_with_callbacks` in `asyncio.timeout` to limit both the program and its host calls. Cancellation cannot undo host operations that have already run.
 
 ## Share state within an agent turn
 
@@ -81,39 +76,26 @@ Snapshots preserve interpreter state, not host resources. Mounts reopen and `inp
 
 Pass a `MontyMount` or a list of mounts to expose specific directories. Monty opens each directory for the interpreter session and closes it when the session ends, including on error or cancellation.
 
-This example uses `TestConfig` to run a fixed snippet without an API key. A [variable](/docs/user-guide/context/variables) supplies the file name at runtime:
+Mount a directory at `/data` and pass the file name to Python through `inputs`. You can run the code directly without an agent or API key:
 
 ```python linenums="1"
-import asyncio
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ag2 import Agent, Variable
-from ag2.events import ToolCallEvent, ToolResultsEvent
-from ag2.testing import TestConfig, TrackingConfig
-from ag2.tools import SandboxCodeTool
 from ag2_extension.monty import MontyEnvironment, MontyMount
 
-async def main() -> None:
-    with TemporaryDirectory() as directory:
-        Path(directory, "orders.csv").write_text("id,total\n1,42\n")
-        args = {"code": "len(open(filename).read().splitlines())", "language": "python"}
-        call = ToolCallEvent("run_code", arguments=json.dumps(args))
-        config = TrackingConfig(TestConfig([call], "done"))
-        async with MontyEnvironment(
-            mount=MontyMount(host_path=directory, virtual_path="/data", mode="read-only"),
-            cwd="/data",
-            inputs=Variable("params"),
-        ) as env:
-            agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
-            await agent.ask("Count lines", variables={"params": {"filename": "orders.csv"}})
-        batch = config.calls[1].messages[-1]
-        assert isinstance(batch, ToolResultsEvent)
-        print(batch.results[0].result.parts[0].content)  # 2
-
-asyncio.run(main())
+with TemporaryDirectory() as directory:
+    Path(directory, "orders.csv").write_text("id,total\n1,42\n")
+    async with MontyEnvironment(
+        mount=MontyMount(host_path=directory, virtual_path="/data", mode="read-only"),
+        cwd="/data",
+        inputs={"filename": "orders.csv"},
+    ) as env, env.open_interpreter() as session:
+        result = await session.run_code("len(open(filename).read().splitlines())", "python")
+        print(result.output)  # 2, including the header
 ```
+
+With `SandboxCodeTool`, you can supply the file name per request. Set `inputs=Variable("params")` on the environment and pass `variables={"params": {"filename": "orders.csv"}}` to [`agent.ask()`](/docs/user-guide/context/variables).
 
 `read-only` rejects writes. Monty's default `overlay` mode discards writes after each call. `read-write` changes real files, even if a call is later cancelled. Only mount directories the agent may access. Use `write_bytes_limit` and `memory_usage_limit` on each `MontyMount` to bound writes and mount memory.
 
@@ -127,39 +109,28 @@ For virtual files, pass `os=OSAccess([MemoryFile("/data/orders.csv", content="id
 For ordinary `run_code` calls, pass `ExternalModule` objects or async module factories to make selected host functions importable. Use `external_lookup` for names that should be available without an import:
 
 ```python linenums="1"
-import asyncio
 from pydantic_monty import ExternalModule
 
 from ag2_extension.monty import MontyEnvironment
 
-async def main() -> None:
-    async with MontyEnvironment(
-        external_modules={"stats": ExternalModule({"total": sum})},
-        external_lookup={"base": 20},
-        max_processes=2,
-    ) as env, env.open_interpreter() as session:
-        result = await session.run_code("import stats; stats.total([base, 22])", "python")
-        print(result.output)  # 42
-
-asyncio.run(main())
+async with MontyEnvironment(
+    external_modules={"stats": ExternalModule({"total": sum})},
+    external_lookup={"base": 20},
+    max_processes=2,
+) as env, env.open_interpreter() as session:
+    result = await session.run_code("import stats; stats.total([base, 22])", "python")
+    print(result.output)  # 42
 ```
 
 Synchronous host functions and print callbacks block the event loop. The adapter cannot interrupt them at the deadline. Keep them short and use async host functions for slow I/O.
 
-With pandas and NumPy installed **on the host**, you can expose a few operations to the agent without exposing either package. Return ordinary Python values across the boundary: a raw `DataFrame`, `ndarray` or `numpy.int64` cannot be returned directly.
+With pandas and NumPy installed **on the host**, you can expose a few operations to Monty without exposing either package. Return ordinary Python values across the boundary: a raw `DataFrame`, `ndarray` or `numpy.int64` cannot be returned directly.
 
 ```python linenums="1"
-import asyncio
-import json
-
 import numpy as np
 import pandas as pd
 from pydantic_monty import ExternalModule
 
-from ag2 import Agent
-from ag2.events import ToolCallEvent, ToolResultsEvent
-from ag2.testing import TestConfig, TrackingConfig
-from ag2.tools import SandboxCodeTool
 from ag2_extension.monty import MontyEnvironment
 
 def totals(rows):
@@ -168,8 +139,7 @@ def totals(rows):
 def mean(values):
     return float(np.mean(values))
 
-async def main() -> None:
-    code = """
+code = """
 import stats
 rows = [
     {"currency": "EUR", "amount": 1200},
@@ -179,19 +149,12 @@ rows = [
 print(stats.totals(rows)["EUR"])
 stats.mean([row["amount"] for row in rows if row["currency"] == "EUR"])
 """
-    args = {"code": code, "language": "python"}
-    call = ToolCallEvent("run_code", arguments=json.dumps(args))
-    config = TrackingConfig(TestConfig([call], "done"))
-    async with MontyEnvironment(
-        external_modules={"stats": ExternalModule({"totals": totals, "mean": mean})},
-    ) as env:
-        agent = Agent("analyst", config=config, tools=[SandboxCodeTool(env)])
-        await agent.ask("Calculate the total and average for EUR")
-    batch = config.calls[1].messages[-1]
-    assert isinstance(batch, ToolResultsEvent)
-    print(batch.results[0].result.parts[0].content)  # 2000 and 1000.0 on separate lines
 
-asyncio.run(main())
+async with MontyEnvironment(
+    external_modules={"stats": ExternalModule({"totals": totals, "mean": mean})},
+) as env, env.open_interpreter() as session:
+    result = await session.run_code(code, "python")
+    print(result.output)  # 2000 and 1000.0 on separate lines
 ```
 
 ## Worker lifecycle and limits
