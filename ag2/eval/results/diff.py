@@ -132,15 +132,27 @@ def compute_diff(current: RunResult, baseline: RunResult, *, strict: bool = True
     flipped_to_pass: list[tuple[str, str]] = []
 
     for key in shared_keys:
-        base_bools = [s for t in comparable if (s := _bool(base_fb[t].get(key))) is not None]
-        cur_bools = [s for t in comparable if (s := _bool(cur_fb[t].get(key))) is not None]
-        if base_bools or cur_bools:
-            pass_rate_deltas[key] = (_rate(base_bools), _rate(cur_bools))
+        paired_bools = [
+            (bs, cs)
+            for t in comparable
+            if (bs := _bool(base_fb[t].get(key))) is not None and (cs := _bool(cur_fb[t].get(key))) is not None
+        ]
+        if paired_bools:
+            pass_rate_deltas[key] = (
+                _rate([bs for bs, _ in paired_bools]),
+                _rate([cs for _, cs in paired_bools]),
+            )
 
-        base_nums = [n for t in comparable if (n := _num(base_fb[t].get(key))) is not None]
-        cur_nums = [n for t in comparable if (n := _num(cur_fb[t].get(key))) is not None]
-        if base_nums or cur_nums:
-            mean_deltas[key] = (_mean(base_nums), _mean(cur_nums))
+        paired_nums = [
+            (bn, cn)
+            for t in comparable
+            if (bn := _num(base_fb[t].get(key))) is not None and (cn := _num(cur_fb[t].get(key))) is not None
+        ]
+        if paired_nums:
+            mean_deltas[key] = (
+                _mean([bn for bn, _ in paired_nums]),
+                _mean([cn for _, cn in paired_nums]),
+            )
 
         for t in comparable:
             b, c = base_fb[t].get(key), cur_fb[t].get(key)
