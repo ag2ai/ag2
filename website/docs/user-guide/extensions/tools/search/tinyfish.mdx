@@ -5,20 +5,21 @@ sidebarTitle: TinyFish Search
 
 `TinyFishSearchToolkit` gives an agent two related tools powered by [TinyFish](https://www.tinyfish.ai/){.external-link target="_blank"}: web search and browser-rendered page fetch. Use it when an agent needs current search results and then needs to read the full content of selected URLs.
 
-The `ag2.extensions.tools.search` import is [deprecated](/docs/user-guide/extensions/extensions#migrate-existing-imports). These examples require `ag2<1.6.0`.
+Install the `tinyfish` extra and the Anthropic provider used below. Set `TINYFISH_API_KEY` in your environment.
 
-!!! note
-    Requires the `tinyfish` package and an API key: `pip install "tinyfish>=0.2.3"`
+```bash
+pip install "ag2-extension[tinyfish]" "ag2[anthropic]"
+```
 
 ```python linenums="1"
 import os
 from ag2 import Agent
 from ag2.config import AnthropicConfig
-from ag2.extensions.tools.search import TinyFishSearchToolkit
+from ag2_extension.tools.search import TinyFishSearchToolkit
 
 agent = Agent(
     "researcher",
-    config=AnthropicConfig(model="claude-sonnet-5"),
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
     tools=[TinyFishSearchToolkit(api_key=os.environ["TINYFISH_API_KEY"])],
 )
 ```

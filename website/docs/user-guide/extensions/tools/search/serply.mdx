@@ -5,20 +5,21 @@ sidebarTitle: Serply Search
 
 `SerplySearchToolkit` gives an agent three related tools powered by [Serply](https://serply.io){.external-link target="_blank"}: Google web search, Google News search, and Google Scholar search. Use it when an agent needs current web results, recent news coverage, or academic articles with citation counts from a single API key.
 
-The `ag2.extensions.tools.search` import is [deprecated](/docs/user-guide/extensions/extensions#migrate-existing-imports). These examples require `ag2<1.6.0`.
+Install the base package and the Anthropic provider used below. Set `SERPLY_API_KEY` in your environment.
 
-!!! note
-    Requires a Serply API key. No extra package is needed: the toolkit talks to the REST API with `httpx`, which AG2 already depends on.
+```bash
+pip install ag2-extension "ag2[anthropic]"
+```
 
 ```python linenums="1"
 import os
 from ag2 import Agent
 from ag2.config import AnthropicConfig
-from ag2.extensions.tools.search import SerplySearchToolkit
+from ag2_extension.tools.search import SerplySearchToolkit
 
 agent = Agent(
     "researcher",
-    config=AnthropicConfig(model="claude-sonnet-5"),
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
     tools=[SerplySearchToolkit(api_key=os.environ["SERPLY_API_KEY"])],
 )
 ```

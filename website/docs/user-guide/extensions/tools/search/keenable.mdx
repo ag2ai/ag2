@@ -5,19 +5,20 @@ sidebarTitle: Keenable Search
 
 `KeenableSearchToolkit` gives an agent two related tools powered by [Keenable](https://keenable.ai){.external-link target="_blank"}, an independent web index: web search and page fetch. Use it when an agent needs current search results and then needs to read the full content of selected pages as markdown.
 
-The `ag2.extensions.tools.search` import is [deprecated](/docs/user-guide/extensions/extensions#migrate-existing-imports). These examples require `ag2<1.6.0`.
+Install the base package and the Anthropic provider used below. Keenable needs no extra or API key.
 
-!!! note
-    Works without an API key, and no extra package is needed: the toolkit talks to the REST API with `httpx`, which AG2 already depends on. Setting `KEENABLE_API_KEY` raises the rate limits.
+```bash
+pip install ag2-extension "ag2[anthropic]"
+```
 
 ```python linenums="1"
 from ag2 import Agent
 from ag2.config import AnthropicConfig
-from ag2.extensions.tools.search import KeenableSearchToolkit
+from ag2_extension.tools.search import KeenableSearchToolkit
 
 agent = Agent(
     "researcher",
-    config=AnthropicConfig(model="claude-sonnet-5"),
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
     tools=[KeenableSearchToolkit()],
 )
 ```

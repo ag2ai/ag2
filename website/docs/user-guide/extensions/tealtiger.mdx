@@ -30,9 +30,7 @@ from ag2_extension.tealtiger import (
 
 `TealTigerMiddleware` is a [middleware factory](/docs/user-guide/middleware) — pass the instance straight into an agent's `middleware` list.
 
-```python linenums="1" hl_lines="7-16 22"
-import asyncio
-
+```python linenums="1" hl_lines="5-14 19"
 from ag2 import Agent
 from ag2.config import AnthropicConfig
 from ag2_extension.tealtiger import GovernanceMode, GovernancePolicy, TealTigerMiddleware
@@ -48,19 +46,15 @@ governance = TealTigerMiddleware(
     ],
 )
 
-async def main() -> None:
-    agent = Agent(
-        "assistant",
-        config=AnthropicConfig(model="claude-sonnet-5"),
-        middleware=[governance],
-    )
-    reply = await agent.ask("Summarize the AG2 middleware guide.")
-    print(await reply.content())
-    print(governance.decisions)
-    print(f"Cost: ${governance.total_cost:.4f}")
-
-if __name__ == "__main__":
-    asyncio.run(main())
+agent = Agent(
+    "assistant",
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
+    middleware=[governance],
+)
+reply = await agent.ask("Summarize the AG2 middleware guide.")
+print(await reply.content())
+print(governance.decisions)
+print(f"Cost: ${governance.total_cost:.4f}")
 ```
 
 Every tool call now flows through deterministic governance evaluation before execution.
@@ -591,9 +585,7 @@ flowchart TB
     style W fill:#fef2f2,stroke:#fca5a5
 ```
 
-```python linenums="1" hl_lines="20-21 25"
-import asyncio
-
+```python linenums="1" hl_lines="17-18 22"
 from ag2 import Agent
 from ag2.config import AnthropicConfig
 from ag2_extension.tealtiger import GovernanceMode, GovernancePolicy, TealTigerMiddleware
@@ -608,38 +600,33 @@ governance = TealTigerMiddleware(
         GovernancePolicy.cost_limit(max_per_session=10.0),
     ],
 )
-config = AnthropicConfig(model="claude-sonnet-5")
+config = AnthropicConfig(model="claude-sonnet-5-6")
 
-async def main() -> None:
-    researcher = Agent("researcher", config=config, middleware=[governance])
-    analyst = Agent("analyst", config=config, middleware=[governance])
-    coordinator = Agent(
-        "coordinator",
-        config=config,
-        middleware=[governance],
-        tools=[
-            researcher.as_tool(description="Research a topic and return findings."),
-            analyst.as_tool(description="Analyze findings and return a summary."),
-        ],
-    )
-    reply = await coordinator.ask("Research AI governance trends, then analyze them.")
-    print(await reply.content())
-    # Cost, decisions, and receipts are shared across all three agents
-    print(f"Total decisions: {len(governance.decisions)}")
-    print(f"Denied: {governance.deny_count}")
-    print(f"Total cost: ${governance.total_cost:.4f}")
-    # Freeze one agent — it can no longer take turns or call tools
-    governance.freeze("researcher")
+researcher = Agent("researcher", config=config, middleware=[governance])
+analyst = Agent("analyst", config=config, middleware=[governance])
+coordinator = Agent(
+    "coordinator",
+    config=config,
+    middleware=[governance],
+    tools=[
+        researcher.as_tool(description="Research a topic and return findings."),
+        analyst.as_tool(description="Analyze findings and return a summary."),
+    ],
+)
+reply = await coordinator.ask("Research AI governance trends, then analyze them.")
+print(await reply.content())
 
-if __name__ == "__main__":
-    asyncio.run(main())
+# Cost, decisions, and receipts are shared across all three agents
+print(f"Total decisions: {len(governance.decisions)}")
+print(f"Denied: {governance.deny_count}")
+print(f"Total cost: ${governance.total_cost:.4f}")
+# Freeze one agent — it can no longer take turns or call tools
+governance.freeze("researcher")
 ```
 
 ## Complete Example: Governed Research Agent
 
 ```python linenums="1"
-import asyncio
-
 from ag2 import Agent
 from ag2.config import AnthropicConfig
 from ag2_extension.tealtiger import GovernanceMode, GovernancePolicy, TealTigerMiddleware
@@ -661,28 +648,25 @@ governance = TealTigerMiddleware(
     on_decision=lambda d: print(f"  [{d.action}] {d.tool_name} — {d.reason_codes}"),
 )
 
-async def main() -> None:
-    agent = Agent(
-        "research_assistant",
-        config=AnthropicConfig(model="claude-sonnet-5"),
-        middleware=[governance],
-    )
-    reply = await agent.ask("Research AI governance frameworks for enterprise deployment.")
-    print(await reply.content())
-    # Post-run analysis
-    allowed = [d for d in governance.decisions if d.action == "ALLOW"]
-    denied = [d for d in governance.decisions if d.action == "DENY"]
-    print("\n--- Governance Summary ---")
-    print(f"Total evaluations: {len(governance.decisions)}")
-    print(f"Allowed: {len(allowed)}")
-    print(f"Denied: {len(denied)}")
-    print(f"Session cost: ${governance.total_cost:.4f}")
-    print(f"TEEC receipts: {len(governance.receipts)}")
-    for d in denied:
-        print(f"  • {d.tool_name}: {d.reason_codes} (risk={d.risk_score})")
+agent = Agent(
+    "research_assistant",
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
+    middleware=[governance],
+)
+reply = await agent.ask("Research AI governance frameworks for enterprise deployment.")
+print(await reply.content())
 
-if __name__ == "__main__":
-    asyncio.run(main())
+# Post-run analysis
+allowed = [d for d in governance.decisions if d.action == "ALLOW"]
+denied = [d for d in governance.decisions if d.action == "DENY"]
+print("\n--- Governance Summary ---")
+print(f"Total evaluations: {len(governance.decisions)}")
+print(f"Allowed: {len(allowed)}")
+print(f"Denied: {len(denied)}")
+print(f"Session cost: ${governance.total_cost:.4f}")
+print(f"TEEC receipts: {len(governance.receipts)}")
+for d in denied:
+    print(f"  • {d.tool_name}: {d.reason_codes} (risk={d.risk_score})")
 ```
 
 ## Evaluation Order

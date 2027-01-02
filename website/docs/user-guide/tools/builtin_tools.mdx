@@ -39,7 +39,7 @@ from ag2.tools import WebSearchTool, UserLocation
 
 agent = Agent(
     "researcher",
-    config=AnthropicConfig(model="claude-sonnet-5"),
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
     tools=[
         WebSearchTool(
             max_uses=5,
@@ -75,7 +75,7 @@ from ag2.tools import WebFetchTool
 
 agent = Agent(
     "researcher",
-    config=AnthropicConfig(model="claude-sonnet-5"),
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
     tools=[
         WebFetchTool(
             max_uses=3,
@@ -110,7 +110,7 @@ from ag2.tools import WebFetchTool
 
 agent = Agent(
     "researcher",
-    config=AnthropicConfig(model="claude-sonnet-5"),
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
     tools=[
         # Asking this agent anything raises: `use_cache` needs web_fetch_20260309 or later,
         # and no request is sent.
@@ -141,7 +141,7 @@ async def search_docs(query: str) -> list[str]:
 
 agent = Agent(
     "researcher",
-    config=AnthropicConfig(model="claude-sonnet-5"),
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
     tools=[
         search_docs,
         WebFetchTool(
@@ -174,7 +174,7 @@ user message is fetched, and so is one reaching it only through a client tool's 
 
 ## Google Maps
 
-`GoogleMapsTool` enables Grounding with Google Maps on the Gemini 3 family, giving the
+`GoogleMapsTool` enables Grounding with Google Maps on supported Gemini models, giving the
 model access to up-to-date places, business info, and location data.
 
 ```python linenums="1"
@@ -184,7 +184,7 @@ from ag2.tools import GoogleMapsTool
 
 agent = Agent(
     "concierge",
-    config=GeminiConfig(model="gemini-3.6-flash"),
+    config=GeminiConfig(model="gemini-4-neon"),
     tools=[
         GoogleMapsTool(
             latitude=40.7128,
@@ -215,7 +215,7 @@ from ag2.tools import FileSearchTool
 
 agent = Agent(
     "librarian",
-    config=OpenAIResponsesConfig(model="gpt-4o"),
+    config=OpenAIResponsesConfig(model="gpt-6.2-sol"),
     tools=[
         FileSearchTool(
             vector_store_ids=["vs_abc123"],
@@ -253,7 +253,7 @@ from ag2.tools import CodeExecutionTool
 
 agent = Agent(
     "analyst",
-    config=AnthropicConfig(model="claude-sonnet-5"),
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
     tools=[CodeExecutionTool()],
 )
 ```
@@ -277,7 +277,7 @@ from ag2.tools import MemoryTool
 
 agent = Agent(
     "assistant",
-    config=AnthropicConfig(model="claude-sonnet-5"),
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
     tools=[MemoryTool()],
 )
 ```
@@ -297,7 +297,7 @@ from ag2.tools.builtin.shell import ContainerAutoEnvironment, NetworkPolicy
 
 agent = Agent(
     "devops",
-    config=OpenAIResponsesConfig(model="gpt-4.1"),
+    config=OpenAIResponsesConfig(model="gpt-6.2-sol"),
     tools=[
         ShellTool(
             environment=ContainerAutoEnvironment(
@@ -347,7 +347,7 @@ from ag2.tools import AnthropicBashTool
 
 agent = Agent(
     "devops",
-    config=AnthropicConfig(model="claude-sonnet-5"),
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
     tools=[AnthropicBashTool()],
 )
 
@@ -358,11 +358,11 @@ print(await reply.content())
 With no arguments, commands run in a local subprocess. Execution is backed by the
 same machinery as [`SandboxShellTool`](/docs/user-guide/tools/local_shell), so the
 first argument picks the backend and the keyword arguments restrict what the model
-may run. This example uses the [deprecated Docker import](/docs/user-guide/extensions/extensions#migrate-existing-imports):
+may run. For this example, install `ag2-extension[docker]` and start the Docker engine:
 
 ```python linenums="1"
-from ag2.extensions.docker import DockerEnvironment
 from ag2.tools import AnthropicBashTool
+from ag2_extension.docker import DockerEnvironment
 
 bash = AnthropicBashTool(
     DockerEnvironment(image="python:3.12-slim", network_mode="none"),
@@ -424,7 +424,7 @@ from ag2.tools import Skill, SkillsTool
 
 agent = Agent(
     "analyst",
-    config=AnthropicConfig(model="claude-sonnet-5"),
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
     tools=[SkillsTool("pptx", Skill("xlsx", version="latest"))],
 )
 ```
@@ -438,7 +438,7 @@ from ag2.tools import SkillsTool
 
 agent = Agent(
     "analyst",
-    config=OpenAIResponsesConfig(model="gpt-5.4"),
+    config=OpenAIResponsesConfig(model="gpt-6.2-sol"),
     tools=[SkillsTool("openai-spreadsheets")],
 )
 ```
@@ -463,7 +463,7 @@ from ag2.tools import MCPServerTool
 
 agent = Agent(
     "assistant",
-    config=AnthropicConfig(model="claude-sonnet-5"),
+    config=AnthropicConfig(model="claude-sonnet-5-6"),
     tools=[
         MCPServerTool(
             server_url="https://mcp.example.com/sse",
@@ -495,7 +495,7 @@ from ag2.tools import ImageGenerationTool
 
 agent = Agent(
     "designer",
-    config=OpenAIResponsesConfig(model="gpt-4.1"),
+    config=OpenAIResponsesConfig(model="gpt-6.2-sol"),
     tools=[
         ImageGenerationTool(
             quality="high",
@@ -526,7 +526,7 @@ from ag2.tools import XSearchTool
 
 agent = Agent(
     "researcher",
-    config=XAIConfig(model="grok-4"),
+    config=XAIConfig(model="grok-4.7"),
     tools=[
         XSearchTool(
             allowed_x_handles=["xai"],
@@ -559,7 +559,7 @@ from ag2.tools.builtin import RetrievalTool
 
 agent = Agent(
     "researcher",
-    config=ZAIConfig(model="glm-4.6"),
+    config=ZAIConfig(model="glm-5.4"),
     tools=[
         RetrievalTool(
             knowledge_id="kb_123",
@@ -579,7 +579,7 @@ agent = Agent(
 
 ## Anthropic Tool Versions
 
-Anthropic versions their server-side tools. Newer versions support dynamic filtering (Claude writes code to filter results before loading into context), but require Opus 4.6 or Sonnet 4.6.
+Anthropic versions its server-side tools. On supported models, newer web search and web fetch versions enable dynamic filtering: Claude writes code to filter results before loading them into context.
 
 Set the version on each built-in tool (defaults match the older Anthropic tool revisions):
 

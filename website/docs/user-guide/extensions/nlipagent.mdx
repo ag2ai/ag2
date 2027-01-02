@@ -3,7 +3,7 @@ title: NLIP Agent Integration
 sidebarTitle: NLIP Agent
 ---
 
-[NLIP (Natural Language Interaction Protocol)](https://ecma-international.org/publications-and-standards/standards/ecma-430/){.external-link target="_blank"} is an ECMA-430 standard for interoperable agent communication over HTTP. The `ag2.extensions.nlip` module lets you:
+[NLIP (Natural Language Interaction Protocol)](https://ecma-international.org/publications-and-standards/standards/ecma-430/){.external-link target="_blank"} is an ECMA-430 standard for interoperable agent communication over HTTP. The `ag2_extension.nlip` module lets you:
 
 1. **Expose** any `Agent` as a standards-compliant NLIP endpoint.
 2. **Connect** to any remote NLIP server as if it were a local AG2 agent.
@@ -12,23 +12,15 @@ Two entry points cover the full lifecycle:
 
 | Class | Role |
 |-------|---|
-| [`NlipServer`](#server-expose-an-agent-via-nlip) | Wraps an `Agent` as an ASGI callable — pass it directly to `uvicorn.run` |
+| [`NlipServer`](#server-expose-an-agent-via-nlip) | Wraps an `Agent` as an ASGI callable for a server such as Uvicorn |
 | [`NlipConfig`](#client-connect-to-a-remote-nlip-endpoint) | A `ModelConfig` — connects to any remote NLIP endpoint and turns it into the LLM provider for a local `Agent` |
 
 ## Installation
 
-The `ag2.extensions.nlip` import is [deprecated](/docs/user-guide/extensions/extensions#migrate-existing-imports). These examples require `ag2<1.6.0`.
+The `nlip` extra installs both `nlip-sdk` and `nlip-server`. The server examples also use Uvicorn and the OpenAI provider. Set `OPENAI_API_KEY` before starting the server.
 
 ```bash
-pip install "ag2[openai]<1.6.0" "nlip-sdk>=0.1.0,<1" "nlip-server>=0.1.3,<1"
-```
-
-This installs the OpenAI client plus the `nlip-sdk` and `nlip-server` packages. NLIP is not shipped as an `ag2` extra — install the two packages directly alongside whichever provider extra you need.
-
-You'll also need an ASGI server (e.g. `uvicorn`) to actually serve the application:
-
-```bash
-pip install uvicorn
+pip install "ag2-extension[nlip]" "ag2[openai]" uvicorn
 ```
 
 ## Server — Expose an Agent via NLIP
@@ -38,30 +30,21 @@ pip install uvicorn
 Each request creates an isolated session: the agent runs, responds, and the session tears down. No conversation state is shared between requests — every call ships the full AG2 conversation history as a JSON submessage on the wire.
 
 ```python title="server.py"
-import uvicorn
-
 from ag2 import Agent
 from ag2.config import OpenAICompletionsConfig
-from ag2.extensions.nlip import NlipServer
+from ag2_extension.nlip import NlipServer
 
 agent = Agent(
     name="python_expert",
     prompt="You are an expert Python developer. Answer questions clearly and concisely with practical examples.",
-    config=OpenAICompletionsConfig(model="gpt-4o-mini"),
+    config=OpenAICompletionsConfig(model="gpt-6.2-sol"),
 )
 
 server = NlipServer(agent)
-
-if __name__ == "__main__":
-    uvicorn.run(server, host="0.0.0.0", port=8000)
 ```
 
-Start the server:
-```bash
-python server.py
-```
+Serve the endpoint with Uvicorn:
 
-Or run it directly via `uvicorn`:
 ```bash
 uvicorn server:server --host 0.0.0.0 --port 8000
 ```
@@ -90,7 +73,7 @@ Similar to how AG2 integrates with the [A2A protocol](/docs/user-guide/a2a/overv
 
 ```python linenums="1"
 from ag2 import Agent
-from ag2.extensions.nlip import NlipConfig
+from ag2_extension.nlip import NlipConfig
 
 remote_agent = Agent(
     "remote_python_expert",
@@ -142,11 +125,10 @@ The weather server is an AG2 `Agent` with two tools — `get_weather_alerts` (by
 
 ```python title="weather_agent.py"
 import httpx
-import uvicorn
 
 from ag2 import Agent
 from ag2.config import OpenAICompletionsConfig
-from ag2.extensions.nlip import NlipServer
+from ag2_extension.nlip import NlipServer
 
 NWS_API_BASE = "https://api.weather.gov"
 NWS_HEADERS = {"User-Agent": "ag2-weather-nlip/1.0", "Accept": "application/geo+json"}
@@ -204,25 +186,14 @@ agent = Agent(
         "get_weather_alerts takes a 2-letter US state code. "
         "get_weather_forecast takes latitude and longitude."
     ),
-    config=OpenAICompletionsConfig(model="gpt-4o-mini"),
+    config=OpenAICompletionsConfig(model="gpt-6.2-sol"),
     tools=[get_weather_alerts, get_weather_forecast],
 )
 
 server = NlipServer(agent)
-
-if __name__ == "__main__":
-    uvicorn.run(server, host="127.0.0.1", port=8014)
 ```
 
-This file contains a weather agent with two tools, `get_weather_alerts` and `get_weather_forecast`, which is then exposed as an NLIP server with `NlipServer` on port 8014.
-
-Start the server with:
-
-```bash
-python weather_agent.py
-```
-
-Or run it directly via `uvicorn`:
+Serve the weather agent on port 8014:
 
 ```bash
 uvicorn weather_agent:server --host 127.0.0.1 --port 8014
@@ -238,18 +209,14 @@ curl -X POST http://127.0.0.1:8014/nlip/ \
 
 ### Step 2 — Connect to the weather agent with NlipConfig
 
-In the coordinator file, we define a `geocode_location` tool, a `weather_agent` backed by `NlipConfig`, and a coordinator `Agent` that delegates between them.
+Use `NlipConfig` to connect to the weather agent. The coordinator can call `geocode_location` locally and delegate forecasts through `ask_weather_agent`.
 
-
-```python title="coordinator.py" linenums="1" hl_lines="35-38 40-43"
-import argparse
-import asyncio
-
+```python linenums="1" hl_lines="31-34 36-39"
 import httpx
 
 from ag2 import Agent
 from ag2.config import OpenAICompletionsConfig
-from ag2.extensions.nlip import NlipConfig
+from ag2_extension.nlip import NlipConfig
 
 async def geocode_location(location: str) -> dict:
     """Convert a location name (city, address) to latitude/longitude coordinates."""
@@ -275,55 +242,28 @@ async def geocode_location(location: str) -> dict:
             "display_name": result["display_name"],
         }
 
-async def run_weather_task(task: str, weather_server_url: str = "http://localhost:8014") -> None:
-    weather_agent = Agent(
-        name="weather_agent",
-        config=NlipConfig(url=weather_server_url),
-    )
+weather_agent = Agent(
+    name="weather_agent",
+    config=NlipConfig(url="http://localhost:8014"),
+)
 
-    async def ask_weather_agent(question: str) -> str:
-        """Ask the remote weather agent a question, e.g. a forecast for a lat/lon."""
-        reply = await weather_agent.ask(question)
-        return reply.response.content or ""
+async def ask_weather_agent(question: str) -> str:
+    """Ask the remote weather agent a question, e.g. a forecast for a lat/lon."""
+    reply = await weather_agent.ask(question)
+    return reply.response.content or ""
 
-    coordinator = Agent(
-        name="coordinator",
-        prompt=(
-            "You coordinate weather information requests. "
-            "When a user asks about weather, first use geocode_location to look up coordinates, "
-            "then use ask_weather_agent to get the forecast using those coordinates. "
-            "Summarize the final result for the user."
-        ),
-        config=OpenAICompletionsConfig(model="gpt-4o-mini"),
-        tools=[geocode_location, ask_weather_agent],
-    )
+coordinator = Agent(
+    name="coordinator",
+    prompt=(
+        "You coordinate weather information requests. "
+        "When a user asks about weather, first use geocode_location to look up coordinates, "
+        "then use ask_weather_agent to get the forecast using those coordinates. "
+        "Summarize the final result for the user."
+    ),
+    config=OpenAICompletionsConfig(model="gpt-6.2-sol"),
+    tools=[geocode_location, ask_weather_agent],
+)
 
-    reply = await coordinator.ask(task)
-    print("Final Result:", reply.response.content)
-
-async def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--task",
-        type=str,
-        default="What's the weather forecast for Bloomington, Indiana?",
-        help="Weather query to execute",
-    )
-    parser.add_argument(
-        "--server",
-        type=str,
-        default="http://localhost:8014",
-        help="URL of the weather_agent NLIP server (default: http://localhost:8014)",
-    )
-    args = parser.parse_args()
-    await run_weather_task(task=args.task, weather_server_url=args.server)
-
-if __name__ == "__main__":
-    asyncio.run(main())
-```
-
-The coordinator connects to the NLIP weather agent through `weather_agent`, a regular `Agent` configured with `NlipConfig` (highlighted lines 35-38), and delegates to it via the plain tool function `ask_weather_agent` (highlighted lines 40-43).
-
-```bash
-python coordinator.py
+reply = await coordinator.ask("What's the weather forecast for Bloomington, Indiana?")
+print(await reply.content())
 ```

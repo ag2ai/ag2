@@ -1,0 +1,48 @@
+---
+title: Shared memory with ClickHouse Loom
+sidebarTitle: ClickHouse Loom
+---
+
+Use `ag2_extension.loom` to give an agent access to memories across conversations. The agent can search and save memories with tools, or you can add matching memories to the prompt automatically.
+
+## Installation
+
+Install [ag2-extension](/docs/user-guide/extensions/extensions) with the `loom` extra and the Anthropic provider used below:
+
+```bash
+pip install "ag2-extension[loom]" "ag2[anthropic]"
+```
+
+The `loom` extra installs the `clickhouse-loom` client, not the [ClickHouse Loom server](https://github.com/ClickHouse/loom){.external-link target="_blank"}.
+
+The client defaults to `http://localhost:7777`. For a team server, set `LOOM_BASE_URL` and authenticate with `LOOM_API_KEY` or `loom login`. Set `ANTHROPIC_API_KEY` for the example below.
+
+## Search and save memories
+
+`LoomMemoryToolkit` registers `loom_search` and `loom_save`. Share one `LoomMemory` client across calls, then close it with `async with` to flush pending writes.
+
+```python linenums="1"
+from ag2 import Agent
+from ag2.config import AnthropicConfig
+from ag2_extension.loom import LoomMemory, LoomMemoryToolkit
+
+async with LoomMemory(org="acme", namespace="support", user_id="alice") as memory:
+    agent = Agent(
+        "assistant",
+        config=AnthropicConfig(model="claude-sonnet-5-6"),
+        tools=[LoomMemoryToolkit(memory)],
+    )
+    reply = await agent.ask("Save our deployment window under 'deploy-window': Friday at 14:00 UTC.")
+    print(reply.body)
+```
+
+To allow searches without writes, use `tools=[LoomMemoryToolkit(memory).search()]`. A search immediately after a save may miss the new memory until Loom indexes it.
+
+## Recall memories automatically
+
+Import `LoomRecallPolicy` from `ag2_extension.loom` and pass `middleware=[LoomRecallPolicy(memory)]` to the agent. The policy searches using the latest eligible user message before each model call, including after a tool result. You can omit `tools` if the agent only needs automatic recall.
+
+!!! warning "Scope recall to trusted memories"
+    Recall adds text to the system prompt. Only enable it for trusted sources. Create a separate policy and history per conversation, and set `user_id` on `LoomMemory` from the authenticated user. Without it, searches span users in the namespace. Tool overrides do not change recall, and filters do not replace server-side access controls.
+
+See the [Loom extension guide](https://github.com/ag2ai/ag2-extension/tree/main/ag2_extension/loom){.external-link target="_blank"} for tool options, response fields and recall during replay.
