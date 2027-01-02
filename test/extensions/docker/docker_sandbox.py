@@ -5,6 +5,7 @@
 import asyncio
 import io
 import tarfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
 from pathlib import PurePosixPath
 
@@ -96,6 +97,65 @@ class TestExec:
                 await task
         assert sandbox.closed
         assert engine.stops == [("c1", "1")]
+
+    async def test_cancellation_discards_container_and_next_exec_restarts(self, engine: Engine) -> None:
+        gate = engine.exec_gate = Gate()
+        async with DockerSandbox() as sandbox:
+            task = asyncio.create_task(sandbox.exec(["sleep", "60"]))
+            await gate.wait_until_running()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert engine.stops == [("c1", "1")]
+            engine.exec_gate = None
+            engine.stdout = b"ready"
+            assert await sandbox.exec(["echo", "ready"]) == ExecResult("ready", 0)
+        assert engine.starts == ["c1", "c2"]
+        assert engine.stops == [("c1", "1"), ("c2", "1")]
+
+    async def test_outer_timeout_stops_container(self, engine: Engine) -> None:
+        gate = engine.exec_gate = Gate()
+        async with DockerSandbox() as sandbox:
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.25):
+                    await sandbox.exec(["sleep", "60"])
+            assert gate.entered
+            assert engine.stops == [("c1", "1")]
+
+    async def test_restart_finishes_when_cancelled_again(self, engine: Engine) -> None:
+        running = engine.exec_gate = Gate()
+        stopping = engine.stop_gate = Gate()
+        async with DockerSandbox() as sandbox:
+            task = asyncio.create_task(sandbox.exec(["sleep", "60"]))
+            await running.wait_until_running()
+            task.cancel()
+            await stopping.wait_until_running()
+            task.cancel()
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            stopping.release()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert engine.stops == [("c1", "1")]
+
+    @pytest.mark.parametrize("outer", [True, False], ids=["outer-timeout", "own-timeout"])
+    async def test_timeout_is_not_held_by_running_execs(self, engine: Engine, outer: bool) -> None:
+        # Every running exec holds a worker of the default executor until its command ends.
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=3))
+        gate = engine.exec_gate = Gate()
+        async with DockerSandbox() as sandbox, asyncio.timeout(10):
+            others = [asyncio.create_task(sandbox.exec(["sleep", "60"])) for _ in range(2)]
+            await gate.wait_until_running(2)
+            if outer:
+                with pytest.raises(TimeoutError):
+                    async with asyncio.timeout(0.25):
+                        await sandbox.exec(["sleep", "60"])
+            else:
+                result = await sandbox.exec(["sleep", "60"], timeout=0.25)
+                assert result == ExecResult("Execution timed out after 0.25s", 124)
+            assert gate.peak == 3
+            assert engine.stops == [("c1", "1")]
+            await asyncio.gather(*others)
 
 
 @pytest.mark.asyncio

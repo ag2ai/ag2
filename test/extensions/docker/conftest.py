@@ -43,4 +43,6 @@ async def engine(docker_listener: socket.socket) -> AsyncGenerator[Engine]:
                 api.create_gate.release()
             if api.exec_gate:
                 api.exec_gate.release()
+            if api.stop_gate:
+                api.stop_gate.release()
     assert api.unexpected == []

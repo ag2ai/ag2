@@ -50,6 +50,7 @@ class Engine:
     errors: dict[str, int] = field(default_factory=dict)
     create_gate: Gate | None = None
     exec_gate: Gate | None = None
+    stop_gate: Gate | None = None
     disconnected: asyncio.Event | None = None
     stdout: bytes = b""
     stderr: bytes = b""
@@ -140,6 +141,8 @@ class Engine:
                     return 200, {}
             case "POST", ["containers", cid, "stop"]:
                 self.stops.append((cid, query["t"][0]))
+                if self.stop_gate:
+                    await self.stop_gate.pause()
                 if self.exec_gate:
                     self.exec_gate.release()
                 if path not in self.errors:
