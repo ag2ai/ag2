@@ -69,6 +69,7 @@ async def _check_native_schema(
 
 @pytest.mark.asyncio
 class TestNativeSchema:
+    @pytest.mark.parametrize("description", [None, "A measurement"])
     @pytest.mark.parametrize(
         ("type_", "name", "kind", "value"),
         [
@@ -78,13 +79,22 @@ class TestNativeSchema:
         ],
     )
     async def test_embedded_primitive(
-        self, type_: type[int | float | bool], name: str, kind: str, value: int | float | bool
+        self,
+        type_: type[int | float | bool],
+        name: str,
+        kind: str,
+        value: int | float | bool,
+        description: str | None,
     ) -> None:
         await _check_native_schema(
-            ResponseSchema(type_, name=name, description="A measurement"),
+            ResponseSchema(type_, name=name, description=description),
             json.dumps({"data": value}),
             value,
-            {"schema": _embedded_data_schema({"type": kind}), "name": name, "description": "A measurement"},
+            {
+                "schema": _embedded_data_schema({"type": kind}),
+                "name": name,
+                **({"description": description} if description is not None else {}),
+            },
         )
 
     async def test_embedded_union(self) -> None:

@@ -110,18 +110,24 @@ async def test_prompted_schema_appends_instructions_instead_of_native_format(con
 
 @pytest.mark.asyncio
 class TestStrictSchema:
+    @pytest.mark.parametrize("description", [None, "A measurement"])
     @pytest.mark.parametrize(
         ("primitive", "name", "kind"),
         [(int, "IntSchema", "integer"), (float, "FloatSchema", "number"), (bool, "BoolSchema", "boolean")],
     )
     async def test_primitives(
-        self, context: Context, primitive: type[int] | type[float] | type[bool], name: str, kind: str
+        self,
+        context: Context,
+        primitive: type[int] | type[float] | type[bool],
+        name: str,
+        kind: str,
+        description: str | None,
     ) -> None:
         await _check_formats(
             context,
-            ResponseSchema(primitive, name=name, description="A measurement"),
+            ResponseSchema(primitive, name=name, description=description),
             name=name,
-            description="A measurement",
+            description=description,
             expected=_embedded({"type": kind}),
         )
 
