@@ -49,7 +49,7 @@ See the [Built-in Tools page](/docs/user-guide/tools/builtin_tools#code-executio
 
 Choose **Monty** for short Python calculations, **Docker** for a local container, or **E2B**, **Tenki**, **Daytona** or **boxd** for hosted execution. You can also implement your own backend.
 
-Use [ag2-extension](/docs/user-guide/extensions/extensions) for Monty, Tenki, E2B and boxd. The Docker and Daytona examples use [deprecated imports](/docs/user-guide/extensions/extensions#migrate-existing-imports) until those backends are available in the standalone package.
+Use [ag2-extension](/docs/user-guide/extensions/extensions) for Monty, Tenki, E2B, Daytona and boxd. The Docker example uses [deprecated imports](/docs/user-guide/extensions/extensions#migrate-existing-imports) until that backend is available in the standalone package.
 
 <Tabs>
   <Tab title="Monty">
@@ -132,29 +132,27 @@ async with env:
   </Tab>
 
   <Tab title="Daytona">
-[Daytona](https://www.daytona.io/){.external-link target="_blank"} is a hosted sandbox service. Strongest isolation; pay per use.
+[Daytona](https://www.daytona.com/){.external-link target="_blank"} runs sandboxes on Daytona Cloud or a self-hosted server.
 
-```bash
-pip install "ag2[anthropic]<1.6.0" "daytona>=0.171.0,<1"
-```
+[Install the Daytona extension and set your API key](/docs/user-guide/extensions/daytona#installation).
 
 ```python linenums="1"
 from ag2 import Agent
 from ag2.config import AnthropicConfig
 from ag2.tools import SandboxCodeTool
-from ag2.extensions.daytona import DaytonaEnvironment
+from ag2_extension.daytona import DaytonaEnvironment
 
-agent = Agent(
-    "analyst",
-    config=AnthropicConfig(model="claude-sonnet-5"),
-    tools=[SandboxCodeTool(DaytonaEnvironment())],
-)
-
-reply = await agent.ask("Compute the 50th Fibonacci number in Python.")
-print(await reply.content())
+async with DaytonaEnvironment() as env:
+    agent = Agent(
+        "analyst",
+        config=AnthropicConfig(model="claude-sonnet-5"),
+        tools=[SandboxCodeTool(env)],
+    )
+    reply = await agent.ask("Compute the 50th Fibonacci number in Python.")
+    print(await reply.content())
 ```
 
-`DaytonaEnvironment` reads `DAYTONA_API_KEY`, `DAYTONA_API_URL`, and `DAYTONA_TARGET` from the environment by default. Out-of-the-box supported languages: `python`, `bash`, `javascript`, `typescript`.
+The default Cloud v2 image has Python and Bash. See the [Daytona guide](/docs/user-guide/extensions/daytona) for other languages, endpoint selection and sandbox lifetime.
   </Tab>
 
   <Tab title="boxd">
@@ -240,13 +238,13 @@ The `context` argument is the active `ConversationContext`, forwarded so backend
 
 ### Lifecycle
 
-Monty reuses workers, not interpreter sessions. For environments that reuse a container, the container is created lazily on the first call and reused for the lifetime of the environment instance. Cleanup is registered via `atexit` so resources are released even if you forget to close the environment. For tighter scoping, use the environment as an async context manager:
+Container and cloud environments start a sandbox on demand. Use `async with` or call `await env.aclose()` to release resources. A provider can also end a session early, for example when the [Daytona Cloud lifetime](/docs/user-guide/extensions/daytona#lifecycle) expires.
 
 ```python linenums="1"
 from ag2 import Agent
 from ag2.config import AnthropicConfig
-from ag2.extensions.daytona import DaytonaEnvironment
 from ag2.tools import SandboxCodeTool
+from ag2_extension.daytona import DaytonaEnvironment
 
 async with DaytonaEnvironment(image="python:3.12") as env:
     agent = Agent(
@@ -266,7 +264,7 @@ The same pattern works with `E2BEnvironment`, `TenkiEnvironment`, `BoxdEnvironme
 
 ```python linenums="1"
 from ag2 import Variable
-from ag2.extensions.daytona import DaytonaEnvironment
+from ag2_extension.daytona import DaytonaEnvironment
 
 env = DaytonaEnvironment(
     api_key=Variable("daytona_key"),  # resolved from ctx.variables["daytona_key"]
